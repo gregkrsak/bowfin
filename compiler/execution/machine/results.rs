@@ -538,7 +538,7 @@ impl<'a> Machine<'a> {
             };
             self.eval_at(frame, &field.value, depth + 1, site)
         } else {
-            self.finish_record(record, fields)?;
+            self.finish_record(frame, record, fields)?;
             if id + 1 != self.results.as_ref().unwrap().records.len() {
                 return Err(self.integrity("inert record completion order"));
             }

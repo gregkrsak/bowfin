@@ -1,0 +1,9920 @@
+//! Private representation of the original-approved N1 closure.
+//!
+//! This is a structural plan foundation.  Geometry, event templates and
+//! canonical serialization remain separate required pre-entry obligations.
+use super::super::*;
+use crate::{hir::TypedExpr, mir::{BasicBlockId, Origin, Statement, Terminator}};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlanBlock {
+    pub(super) id: BasicBlockId,
+    pub(super) origin: Origin,
+    pub(super) statements: Vec<Statement>,
+    pub(super) terminator: Terminator,
+}
+
+#[cfg(test)]
+mod accounted_core_tests {
+    use super::super::{
+        fixture::{Fixture, Request},
+        run_accounted_slice,
+    };
+    use super::*;
+
+    const WORK: usize = 1_000_000;
+    const STORAGE: usize = 20_000_000;
+
+    fn request(root: FunctionId) -> Request {
+        Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap()
+    }
+
+    #[test]
+    fn real_compute_core_reaches_only_closed_boundary_with_exact_work() {
+        let original = request(FunctionId(2));
+        ACCOUNTED_CLONE_VISITS.with(|v| v.set(0));
+        run_accounted_slice(&original, WORK, STORAGE).unwrap();
+        let visits = ACCOUNTED_CLONE_VISITS.with(|v| v.get());
+        assert!(visits > 0, "real source expressions were not constructed");
+        let (left, _, failed, closed) = original.attempt_snapshot();
+        assert!(!failed && closed);
+        let paid = WORK - left;
+        assert!(paid > visits && paid < WORK);
+        // A later invocation has a newly issued identity and own account.
+        run_accounted_slice(&original, WORK, STORAGE).unwrap();
+        let exact = request(FunctionId(2));
+        run_accounted_slice(&exact, paid, STORAGE).unwrap();
+        let (exact_left, _, failed, closed) = exact.attempt_snapshot();
+        assert_eq!(exact_left, 0);
+        assert!(!failed && closed);
+        let short = request(FunctionId(2));
+        ACCOUNTED_CLONE_VISITS.with(|v| v.set(0));
+        assert!(run_accounted_slice(&short, paid - 1, STORAGE).is_err());
+        assert!(
+            ACCOUNTED_CLONE_VISITS.with(|v| v.get()) > 0,
+            "the one-unit-short failure did not reach construction"
+        );
+        let (_, _, failed, closed) = short.attempt_snapshot();
+        assert!(failed && closed);
+        run_accounted_slice(&short, WORK, STORAGE).unwrap();
+    }
+
+    #[test]
+    fn real_compute_core_charges_nested_storage_and_preserves_independent_approval() {
+        let original = request(FunctionId(2));
+        run_accounted_slice(&original, WORK, STORAGE).unwrap();
+        let (_, remaining, failed, closed) = original.attempt_snapshot();
+        assert!(!failed && closed);
+        assert_eq!(remaining, STORAGE); // all actual owned storage was destroyed
+        let paid = original.attempt_storage_snapshot().1;
+        assert!(paid > std::mem::size_of::<PlanFunction>());
+        let exact = request(FunctionId(2));
+        run_accounted_slice(&exact, WORK, paid).unwrap();
+        assert_eq!(exact.attempt_snapshot().1, paid);
+        let short = request(FunctionId(2));
+        ACCOUNTED_CLONE_VISITS.with(|v| v.set(0));
+        let failure = run_accounted_slice(&short, WORK, paid - 1).unwrap_err();
+        assert_eq!(
+            failure.kind,
+            ErrorKind::ConfiguredLimit("N1 attempt storage")
+        );
+        // The observed peak can occur during validation's second temporary
+        // Contract, before MIR cloning. Work-limit controls exercise clone
+        // traversal independently; do not call this a nested-clone failure.
+        assert!(short.attempt_snapshot().2);
+        // An independently prepared approval remains free to issue its own
+        // root attempt; the rejected original cannot be reconstructed.
+        let separate = request(FunctionId(2));
+        run_accounted_slice(&separate, WORK, STORAGE).unwrap();
+        assert!(!separate.attempt_snapshot().2);
+    }
+
+    #[test]
+    fn admitted_owners_construct_independently_without_crossed_accounting() {
+        let retained = request(FunctionId(4));
+        let foreign = request(FunctionId(4));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let other = foreign.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let foreign_admitted = super::super::admit::admit_accounted(&other).unwrap();
+        let foreign_before = foreign.attempt_snapshot();
+        lower_accounted(&admitted).unwrap();
+        assert_eq!(foreign.attempt_snapshot(), foreign_before);
+        let own_after = retained.attempt_snapshot();
+        lower_accounted(&foreign_admitted).unwrap();
+        assert_eq!(retained.attempt_snapshot(), own_after);
+        drop(admitted);
+        drop(foreign_admitted);
+        owner.finish_closed().unwrap();
+        other.finish_closed().unwrap();
+    }
+
+    #[test]
+    fn real_compute_cfg_edges_keep_independent_attempts_isolated() {
+        let root = FunctionId(2);
+        let retained = request(root);
+        let foreign = request(root);
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let other = foreign.begin_attempt(WORK + 1, STORAGE + 1).unwrap();
+        assert_ne!(owner.identity(), other.identity());
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let foreign_admitted = super::super::admit::admit_accounted(&other).unwrap();
+        let snapshot = |request: &Request| {
+            (
+                request.attempt_snapshot(),
+                request.attempt_storage_snapshot(),
+            )
+        };
+        let before = owner.remaining();
+        let foreign_before = snapshot(&foreign);
+        let foreign_balance = other.remaining();
+        lower_accounted(&admitted).unwrap();
+        assert!(owner.remaining().0 < before.0);
+        assert_eq!(owner.remaining().1, before.1);
+        assert_eq!(snapshot(&foreign), foreign_before);
+        assert_eq!(other.remaining(), foreign_balance);
+
+        let retained_after = (snapshot(&retained), owner.remaining());
+        lower_accounted(&foreign_admitted).unwrap();
+        assert!(other.remaining().0 < foreign_balance.0);
+        assert_eq!(other.remaining().1, foreign_balance.1);
+        assert_eq!((snapshot(&retained), owner.remaining()), retained_after);
+
+        drop(admitted);
+        drop(foreign_admitted);
+        owner.finish_closed().unwrap();
+        other.finish_closed().unwrap();
+        for (fixture, storage) in [(&retained, STORAGE), (&foreign, STORAGE + 1)] {
+            let (balance, memory) = snapshot(fixture);
+            assert_eq!((balance.1, balance.2, balance.3), (storage, false, true));
+            assert_eq!((memory.0, memory.2), (0, storage));
+        }
+    }
+
+    fn compute_edges() -> [PlanEdge; 8] {
+        use EdgeKind::{BranchFalse, BranchTrue, Goto};
+
+        [
+            (0, 0, 1, Goto),
+            (1, 1, 2, BranchTrue),
+            (2, 1, 3, BranchFalse),
+            (3, 2, 4, BranchTrue),
+            (4, 2, 5, BranchFalse),
+            (5, 4, 6, Goto),
+            (6, 5, 6, Goto),
+            (7, 6, 1, Goto),
+        ]
+        .map(|(id, source, target, kind)| PlanEdge {
+            id,
+            function: FunctionId(2),
+            source: BasicBlockId(source),
+            target: BasicBlockId(target),
+            kind,
+        })
+    }
+
+    #[test]
+    fn real_cfg_edge_check_rejects_redirected_and_reordered_rows() {
+        let fixture = request(FunctionId(2));
+        let expected = compute_edges();
+        let mut redirected_branch = expected;
+        redirected_branch[1].target = expected[2].target;
+        let mut reordered = expected;
+        reordered.swap(1, 2);
+        let mut redirected_backedge = expected;
+        redirected_backedge[7].target = BasicBlockId(0);
+        for bad in [
+            &[expected[0]; 8][..],
+            &redirected_branch,
+            &reordered,
+            &redirected_backedge,
+            &expected[..7],
+        ] {
+            let attempt = fixture.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&attempt).unwrap();
+            validate_edges_accounted(&admitted, &expected).unwrap();
+            let error = validate_edges_accounted(&admitted, bad).unwrap_err();
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 accounted CFG edge correspondence")
+            );
+            drop(admitted);
+            assert_eq!(attempt.finish_closed().unwrap_err(), error);
+        }
+
+        for root in [FunctionId(3), FunctionId(4), FunctionId(6)] {
+            let other = request(root);
+            let attempt = other.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&attempt).unwrap();
+            validate_edges_accounted(&admitted, &[]).unwrap();
+            assert_eq!(
+                validate_edges_accounted(&admitted, &expected[..1])
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Integrity("N1 accounted CFG edge correspondence")
+            );
+            drop(admitted);
+            assert!(attempt.finish_closed().is_err());
+            run_accounted_slice(&other, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn cfg_edge_allocation_component_charges_exact_capacity_and_releases_it() {
+        let root = FunctionId(2);
+        let fixture = request(root);
+        let retained = super::super::admit::admit(fixture.fixture(), root).unwrap();
+        // Supply the real approved shape before the component account opens
+        // so an exact shortage reaches this buffer rather than admission.
+        let core = lower(fixture.fixture(), &retained).unwrap();
+        let expected = compute_edges();
+        let bytes = std::mem::size_of_val(&expected);
+        for storage in [bytes, bytes - 1] {
+            let attempt = fixture.begin_attempt(WORK, storage).unwrap();
+            // SAFETY: only the returned edge buffer is allocated in the
+            // scope. It is dropped before scope reconciliation on every path.
+            let result = unsafe {
+                attempt.with_temporary_scope(|cleanup| {
+                    let edges = edge_table_accounted(&attempt, cleanup, &core.functions)?;
+                    assert_eq!(edges.as_slice(), &expected);
+                    assert_eq!(edges.capacity(), expected.len());
+                    assert_eq!(attempt.remaining().1, 0);
+                    drop(edges);
+                    Ok(())
+                })
+            };
+            let (live, peak, available, disposed) = fixture.attempt_storage_snapshot();
+            assert_eq!((live, available), (0, storage));
+            if storage == bytes {
+                result.unwrap();
+                assert_eq!((peak, disposed), (bytes, 1));
+                attempt.finish_closed().unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+                assert_eq!((peak, disposed), (0, 0));
+                assert_eq!(attempt.finish_closed().unwrap_err(), error);
+            }
+        }
+    }
+
+    #[test]
+    fn real_cfg_slice_exact_work_and_final_validation_shortage_close() {
+        let root = FunctionId(2);
+        let fixture = request(root);
+        run_accounted_slice(&fixture, WORK, STORAGE).unwrap();
+        let (work_left, _, _, _) = fixture.attempt_snapshot();
+        let required = WORK - work_left;
+        let lawful_storage = fixture.attempt_storage_snapshot();
+
+        run_accounted_slice(&fixture, required, STORAGE).unwrap();
+        assert_eq!(fixture.attempt_snapshot(), (0, STORAGE, false, true));
+
+        // The final work unit checks table exhaustion in the independent
+        // FA3 walk. The one-short attempt still owns the complete table.
+        let error = run_accounted_slice(&fixture, required - 1, STORAGE).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+        assert_eq!(fixture.attempt_snapshot(), (0, STORAGE, true, true));
+        assert_eq!(fixture.attempt_storage_snapshot(), lawful_storage);
+        run_accounted_slice(&fixture, required, STORAGE).unwrap();
+    }
+
+    #[test]
+    fn original_mir_core_rejects_missing_swapped_and_crossed_identities() {
+        let root = FunctionId(2);
+        for case in 0..7 {
+            let retained = request(root);
+            let foreign = request(root);
+            let foreign_owner = foreign.begin_attempt(WORK, STORAGE).unwrap();
+            let foreign_before = (
+                foreign.attempt_snapshot(),
+                foreign.attempt_storage_snapshot(),
+            );
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Core(mut core) = view else {
+                    return;
+                };
+                match case {
+                    0 => core.omit_last_operation(),
+                    1 => core.swap_operations(1, 2),
+                    2 => core.set_contract_site(1, Some(1)),
+                    3 => core.set_operation_function(1, FunctionId(3)),
+                    4 => core.set_block_id(0, 0, BasicBlockId(1)),
+                    5 => core.advance_origin(2),
+                    6 => core.set_request_id(foreign.identity()),
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            let expected = if case == 6 {
+                "N1 foreign static candidate"
+            } else {
+                "N1 accounted core correspondence"
+            };
+            assert_eq!(error.kind, ErrorKind::Integrity(expected));
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(
+                (
+                    foreign.attempt_snapshot(),
+                    foreign.attempt_storage_snapshot()
+                ),
+                foreign_before
+            );
+            foreign_owner.finish_closed().unwrap();
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn real_path_rejects_edge_mutations_before_reach_construction() {
+        let root = FunctionId(2);
+        for case in 0..4 {
+            let retained = request(root);
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Edges(mut edges) = view else {
+                    return;
+                };
+                match case {
+                    0 => {
+                        edges.pop();
+                    }
+                    1 => edges.swap(1, 2),
+                    2 => edges[1].target = edges[2].target,
+                    3 => edges[7].function = FunctionId(4),
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 accounted CFG edge correspondence")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn real_path_rejects_reach_mutations_and_reconciles_storage() {
+        let root = FunctionId(2);
+        for case in 0..9 {
+            let retained = request(root);
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Relationships(mut rows) = view else {
+                    return;
+                };
+                assert!(!rows.is_empty());
+                match case {
+                    0 => {
+                        rows.pop();
+                    }
+                    1 => rows.swap(1, 2),
+                    2 => rows[1] = rows[0],
+                    3 => rows[0].operation = u32::MAX,
+                    4 => rows[1].parent_operation = u32::MAX,
+                    5 => rows[1].producer_operation = u32::MAX,
+                    6 | 7 => {
+                        let operand = rows
+                            .iter()
+                            .position(|row| row.operand_ordinal != u16::MAX)
+                            .unwrap();
+                        if case == 6 {
+                            rows[operand].operand_ordinal = u16::MAX;
+                        } else {
+                            rows[operand].parent_operand_arity = 0;
+                        }
+                    }
+                    8 => rows[1].selected_target = Some(BasicBlockId(6)),
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 accounted reach correspondence")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn reach_buffer_exact_bytes_and_one_short_fail_at_its_allocation() {
+        let root = FunctionId(2);
+        // This is a component pressure control: the older diagnostic lower
+        // supplies a real source-shaped core before the metered attempt. The
+        // integrated path above constructs that same core after issuance.
+        let baseline = request(root);
+        let owner = baseline.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let (live, admission_peak, _, _) = baseline.attempt_storage_snapshot();
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert!(live > 0 && admission_peak >= live);
+
+        for short in [false, true] {
+            let retained = request(root);
+            let contract = super::super::admit::admit(retained.fixture(), root).unwrap();
+            let core = lower(retained.fixture(), &contract).unwrap();
+            let bytes = core.relationships.len() * std::mem::size_of::<ReachRelationship>();
+            let dummy_bytes = admission_peak - live + 1;
+            let exact = live + dummy_bytes + bytes;
+            let storage = exact - usize::from(short);
+            let owner = retained.begin_attempt(WORK, storage).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, live);
+            // SAFETY: the dummy and relationship vectors remain in this
+            // closure and are destroyed before its scope reconciliation.
+            let result = unsafe {
+                owner.with_temporary_scope(|cleanup| {
+                    let mut dummy = Vec::<u8>::new();
+                    cleanup.reserve_allocation(1)?;
+                    owner.reserve_vec(&mut dummy, dummy_bytes, cleanup)?;
+                    let rows = super::super::accounted_relations::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        cleanup,
+                    )?;
+                    assert_eq!(rows.len(), core.relationships.len());
+                    assert_eq!(rows.capacity(), rows.len());
+                    drop(rows);
+                    drop(dummy);
+                    Ok(())
+                })
+            };
+            drop(admitted);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            if short {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+                assert_eq!(owner.finish_closed().unwrap_err(), error);
+            } else {
+                result.unwrap();
+                owner.finish_closed().unwrap();
+            }
+            assert_eq!(retained.attempt_storage_snapshot().2, storage);
+        }
+    }
+
+    #[test]
+    fn original_mir_checker_rejects_an_extra_reach_row() {
+        let root = FunctionId(2);
+        // Supplementary component mutation: the extra proposal lives in a
+        // test stack array. The checker itself uses the real attempt account.
+        let retained = request(root);
+        let contract = super::super::admit::admit(retained.fixture(), root).unwrap();
+        let core = lower(retained.fixture(), &contract).unwrap();
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let error = unsafe {
+            owner.with_temporary_scope(|cleanup| {
+                super::super::accounted_relations::validate(
+                    &admitted,
+                    &core.relationships,
+                    &core.operations,
+                    cleanup,
+                )?;
+                let mut extra = [core.relationships[0]; 128];
+                let count = core.relationships.len();
+                extra[..count].copy_from_slice(&core.relationships);
+                extra[count] = core.relationships[0];
+                super::super::accounted_relations::validate(
+                    &admitted,
+                    &extra[..count + 1],
+                    &core.operations,
+                    cleanup,
+                )
+            })
+        }
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            ErrorKind::Integrity("N1 accounted reach correspondence")
+        );
+        drop(admitted);
+        assert_eq!(owner.finish_closed().unwrap_err(), error);
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn all_approved_roots_keep_exact_static_reach_rows_and_closed_authority() {
+        for (root, expected) in [(2, 42), (3, 18), (4, 13), (6, 8)] {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            lower_accounted_with(&admitted, |view| {
+                if let CandidateFault::Relationships(rows) = view {
+                    observed = true;
+                    assert_eq!(rows.len(), expected);
+                    if root == 4 {
+                        assert!(rows
+                            .iter()
+                            .any(|row| row.operand_ordinal == 1 && row.parent_operand_arity == 2));
+                    }
+                }
+            })
+            .unwrap();
+            assert!(observed);
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+    #[test]
+    fn real_path_rejects_color_free_fact_identity_and_semantic_mutations() {
+        for case in 0..21 {
+            let retained = request(FunctionId(2));
+            let foreign = request(FunctionId(2));
+            let foreign_owner = foreign.begin_attempt(WORK, STORAGE).unwrap();
+            let foreign_before = (
+                foreign.attempt_snapshot(),
+                foreign.attempt_storage_snapshot(),
+            );
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Facts(mut rows) = view else {
+                    return;
+                };
+                reached = true;
+                assert!(rows.len() > 3);
+                match case {
+                    0 => {
+                        rows.pop();
+                    }
+                    1 => rows.swap(1, 2),
+                    2 => rows[1] = rows[0],
+                    3 => rows[1].operation = u32::MAX,
+                    4 => rows[1].function = FunctionId(6),
+                    5 => rows[1].block = BasicBlockId(6),
+                    6 => rows[1].origin.start += 1,
+                    7 => rows[1].fuel_charge = 0,
+                    8 => rows[1].returns_from_function = !rows[1].returns_from_function,
+                    9 => rows[1].kind = super::super::accounted_facts::FactKind::Return,
+                    10 => {
+                        let child = rows
+                            .iter()
+                            .position(|row| row.parent_operation.is_some())
+                            .unwrap();
+                        rows[child].parent_operation = None;
+                    }
+                    11 => rows[1].request_id = foreign.identity(),
+                    12 => rows[1].responsibility = Responsibility::Primitive("forged"),
+                    13 => rows[1].root = FunctionId(6),
+                    14 => rows[1].attempt_id = foreign_owner.identity(),
+                    15 => rows[1].contract_site = None,
+                    16 => {
+                        rows[1].task_origin = super::super::accounted_facts::TaskOriginRule::Block
+                    }
+                    17 => rows[1].operand_arity = 3,
+                    18 => {
+                        let entry = rows
+                            .iter()
+                            .position(|row| {
+                                matches!(
+                                    row.kind,
+                                    super::super::accounted_facts::FactKind::Entry {
+                                        parameter: Some(_),
+                                        ..
+                                    }
+                                )
+                            })
+                            .unwrap();
+                        let super::super::accounted_facts::FactKind::Entry {
+                            entry: block,
+                            parameters,
+                            ..
+                        } = rows[entry].kind
+                        else {
+                            unreachable!()
+                        };
+                        rows[entry].kind = super::super::accounted_facts::FactKind::Entry {
+                            entry: block,
+                            parameters,
+                            parameter: None,
+                        };
+                    }
+                    19 => {
+                        let row = rows
+                            .iter()
+                            .position(|row| {
+                                matches!(
+                                    row.kind,
+                                    super::super::accounted_facts::FactKind::Let { .. }
+                                )
+                            })
+                            .unwrap();
+                        let super::super::accounted_facts::FactKind::Let { local, .. } =
+                            rows[row].kind
+                        else {
+                            unreachable!()
+                        };
+                        rows[row].kind = super::super::accounted_facts::FactKind::Let {
+                            local,
+                            initializer_type: crate::hir::ExprType::Bool,
+                        };
+                    }
+                    20 => {
+                        let row = rows
+                            .iter()
+                            .position(|row| {
+                                matches!(
+                                    row.kind,
+                                    super::super::accounted_facts::FactKind::CopyFieldAssign { .. }
+                                )
+                            })
+                            .unwrap();
+                        let super::super::accounted_facts::FactKind::CopyFieldAssign {
+                            owner,
+                            record,
+                            field,
+                        } = rows[row].kind
+                        else {
+                            unreachable!()
+                        };
+                        rows[row].kind = super::super::accounted_facts::FactKind::CopyFieldAssign {
+                            owner,
+                            record,
+                            field: crate::hir::FieldId(field.0 ^ 1),
+                        };
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(reached, "the mutation must reach the fact-check stage");
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 color-free fact correspondence")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(
+                (
+                    foreign.attempt_snapshot(),
+                    foreign.attempt_storage_snapshot()
+                ),
+                foreign_before,
+            );
+            foreign_owner.finish_closed().unwrap();
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn all_approved_roots_have_exact_static_color_free_facts_and_closed_storage() {
+        for (root, expected, roles) in [
+            (2, 40, (3, 5, 9, 23)),
+            (3, 18, (3, 2, 3, 10)),
+            (4, 13, (2, 0, 2, 9)),
+            (6, 8, (2, 0, 2, 4)),
+        ] {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            lower_accounted_with(&admitted, |view| {
+                if let CandidateFault::Facts(rows) = view {
+                    observed = true;
+                    assert_eq!(rows.len(), expected);
+                    let actual = (
+                        rows.iter()
+                            .filter(|row| row.role == PlanRole::Entry)
+                            .count(),
+                        rows.iter()
+                            .filter(|row| row.role == PlanRole::Statement)
+                            .count(),
+                        rows.iter()
+                            .filter(|row| row.role == PlanRole::Terminator)
+                            .count(),
+                        rows.iter()
+                            .filter(|row| row.role == PlanRole::Expression)
+                            .count(),
+                    );
+                    assert_eq!(actual, roles);
+                    assert!(rows.iter().any(|row| matches!(
+                        row.kind,
+                        super::super::accounted_facts::FactKind::Entry { .. }
+                    )));
+                    assert!(rows.iter().any(|row| matches!(
+                        row.kind,
+                        super::super::accounted_facts::FactKind::Return
+                    )));
+                    assert!(rows.iter().all(|row| row.request_id == retained.identity()
+                        && row.attempt_id == owner.identity()
+                        && row.root == FunctionId(root)));
+                }
+            })
+            .unwrap_or_else(|error| {
+                panic!("root {root}, census stage reached {observed}: {error:?}")
+            });
+            assert!(observed);
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(retained.attempt_snapshot().1, STORAGE);
+        }
+    }
+
+    #[test]
+    fn fact_buffer_exact_bytes_and_one_short_fail_at_its_allocation() {
+        let root = FunctionId(2);
+        let baseline = request(root);
+        let owner = baseline.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let (admission_live, admission_peak, _, _) = baseline.attempt_storage_snapshot();
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert!(admission_live > 0 && admission_peak >= admission_live);
+
+        for short in [false, true] {
+            let retained = request(root);
+            // This component control supplies the genuine source shape
+            // separately. The integrated tests construct it after issuance.
+            let contract = super::super::admit::admit(retained.fixture(), root).unwrap();
+            let core = lower(retained.fixture(), &contract).unwrap();
+            let bytes = core.operations.len()
+                * std::mem::size_of::<super::super::accounted_facts::ColorFreeFact>();
+            let dummy_bytes = admission_peak - admission_live + 1;
+            let exact = admission_live + dummy_bytes + bytes;
+            let storage = exact - usize::from(short);
+            let owner = retained.begin_attempt(WORK, storage).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, admission_live);
+            // SAFETY: both buffers die before scope reconciliation on all exits.
+            let result = unsafe {
+                owner.with_temporary_scope(|cleanup| {
+                    let mut dummy = Vec::<u8>::new();
+                    cleanup.reserve_allocation(1)?;
+                    owner.reserve_vec(&mut dummy, dummy_bytes, cleanup)?;
+                    let facts = super::super::accounted_facts::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        cleanup,
+                    )?;
+                    assert_eq!(facts.len(), core.operations.len());
+                    assert_eq!(facts.capacity(), facts.len());
+                    drop(facts);
+                    drop(dummy);
+                    Ok(())
+                })
+            };
+            drop(admitted);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            if short {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+                assert_eq!(owner.finish_closed().unwrap_err(), error);
+            } else {
+                result.unwrap();
+                owner.finish_closed().unwrap();
+            }
+            assert_eq!(retained.attempt_storage_snapshot().2, storage);
+        }
+    }
+
+    #[test]
+    fn original_mir_fact_checker_has_an_exact_final_work_boundary() {
+        let root = FunctionId(2);
+        let mut paid = 0;
+        for case in 0..3 {
+            let retained = request(root);
+            // Supplementary fact-component check. The integrated path above
+            // separately proves source construction after issuance.
+            let contract = super::super::admit::admit(retained.fixture(), root).unwrap();
+            let core = lower(retained.fixture(), &contract).unwrap();
+            let budget = match case {
+                0 => WORK,
+                1 => paid,
+                _ => paid - 1,
+            };
+            let owner = retained.begin_attempt(budget, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached_checker = false;
+            let result = unsafe {
+                owner.with_temporary_scope(|cleanup| {
+                    let facts = super::super::accounted_facts::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        cleanup,
+                    )?;
+                    reached_checker = true;
+                    let result =
+                        super::super::accounted_facts::validate(&admitted, &facts, cleanup);
+                    drop(facts);
+                    result
+                })
+            };
+            assert!(reached_checker);
+            drop(admitted);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            if case == 2 {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+                assert_eq!(owner.finish_closed().unwrap_err(), error);
+            } else {
+                result.unwrap();
+                if case == 0 {
+                    paid = budget - retained.attempt_snapshot().0;
+                    assert!(paid > core.operations.len());
+                } else {
+                    assert_eq!(retained.attempt_snapshot().0, 0);
+                }
+                owner.finish_closed().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn nominal_site_multiplicity_and_capacity_columns_stay_distinct() {
+        let cases = [
+            (2, (66, 193, 324, 1_092, 1_675, 1_675, 1_675, 15_266), 64),
+            (3, (3, 2, 3, 10, 18, 12, 14, 160), 0),
+            (4, (1, 0, 1, 2, 4, 4, 4, 44), 0),
+            (6, (2, 0, 2, 4, 8, 5, 6, 69), 0),
+        ];
+        for (root, expected, decision_count) in cases {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            lower_accounted_with(&admitted, |view| {
+                if let CandidateFault::Census(census) = view {
+                    observed = true;
+                    let totals = &*census.totals;
+                    assert_eq!(
+                        (
+                            totals.entries,
+                            totals.statements,
+                            totals.terminators,
+                            totals.expressions,
+                            totals.reached,
+                            totals.completed,
+                            totals.conservative_complete,
+                            totals.event_envelope
+                        ),
+                        expected
+                    );
+                    assert_eq!(census.decisions.len(), decision_count);
+                    if root == 2 {
+                        assert_eq!(census.decisions.iter().filter(|d| d.inner_true).count(), 2);
+                        assert_eq!(
+                            census.decisions.iter().filter(|d| !d.inner_true).count(),
+                            62
+                        );
+                    }
+                    assert_eq!(*census.request_id, retained.identity());
+                    assert_eq!(*census.attempt_id, owner.identity());
+                }
+            })
+            .unwrap();
+            assert!(observed);
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(retained.attempt_snapshot().1, STORAGE);
+        }
+    }
+
+    #[test]
+    fn real_path_rejects_nominal_site_path_and_bound_mutations() {
+        for case in 0..16 {
+            let root = match case {
+                10 | 11 | 14 => 3,
+                12 => 4,
+                13 | 15 => 6,
+                _ => 2,
+            };
+            let retained = request(FunctionId(root));
+            let foreign = request(FunctionId(root));
+            let foreign_owner = foreign.begin_attempt(WORK, STORAGE).unwrap();
+            let foreign_before = (
+                foreign.attempt_snapshot(),
+                foreign.attempt_storage_snapshot(),
+            );
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Census(mut census) = view else {
+                    return;
+                };
+                observed = true;
+                match case {
+                    0 => {
+                        census.rows.pop();
+                    }
+                    1 => census.rows.swap(1, 2),
+                    2 => census.rows[1] = census.rows[0],
+                    3 => census.rows[1].operation = u32::MAX,
+                    4 => census.rows[1].function = FunctionId(6),
+                    5 => census.rows[1].completed = 0,
+                    6 => census.decisions[0].selected_inner = BasicBlockId(5),
+                    7 => census.decisions.swap(0, 1),
+                    8 => census.totals.reached -= 1,
+                    9 => *census.request_id = foreign.identity(),
+                    10 => {
+                        let complete = census
+                            .rows
+                            .iter()
+                            .position(|row| row.completed == 1)
+                            .unwrap();
+                        let terminal = census
+                            .rows
+                            .iter()
+                            .position(|row| row.reached == 1 && row.completed == 0)
+                            .unwrap();
+                        census.rows[complete].completed = 0;
+                        census.rows[terminal].completed = 1;
+                    }
+                    11 => census.totals.completed = census.totals.conservative_complete,
+                    12 => {
+                        let skipped = census.rows.iter().position(|row| row.reached == 0).unwrap();
+                        census.rows[skipped].reached = 1;
+                        census.rows[skipped].completed = 1;
+                    }
+                    13 => census.totals.completed = census.totals.conservative_complete,
+                    14 => census.totals.event_envelope = 158,
+                    15 => census.totals.event_envelope = 68,
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(observed, "mutation must reach the nominal checker");
+            let expected = if case == 9 {
+                "N1 foreign nominal census"
+            } else {
+                "N1 accounted nominal census"
+            };
+            assert_eq!(error.kind, ErrorKind::Integrity(expected));
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(
+                (
+                    foreign.attempt_snapshot(),
+                    foreign.attempt_storage_snapshot()
+                ),
+                foreign_before
+            );
+            foreign_owner.finish_closed().unwrap();
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn nominal_census_buffers_reconcile_exact_and_one_byte_short_storage() {
+        let root = FunctionId(2);
+        let baseline = request(root);
+        let owner = baseline.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let (admission_live, admission_peak, _, _) = baseline.attempt_storage_snapshot();
+        drop(admitted);
+        owner.finish_closed().unwrap();
+
+        for short in [false, true] {
+            let retained = request(root);
+            // Supplementary component pressure: these source-shaped core
+            // objects are prepared outside the attempt only for this test.
+            let contract = super::super::admit::admit(retained.fixture(), root).unwrap();
+            let core = lower(retained.fixture(), &contract).unwrap();
+            let fact_bytes = core.operations.len()
+                * std::mem::size_of::<super::super::accounted_facts::ColorFreeFact>();
+            let decision_bytes =
+                64 * std::mem::size_of::<super::super::accounted_census::ComputeDecision>();
+            let row_bytes = core.operations.len()
+                * std::mem::size_of::<super::super::accounted_census::NominalCount>();
+            let dummy_bytes = admission_peak - admission_live + 1;
+            let exact = admission_live + dummy_bytes + fact_bytes + decision_bytes + row_bytes;
+            let storage = exact - usize::from(short);
+            let owner = retained.begin_attempt(WORK, storage).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, admission_live);
+            // SAFETY: dummy, facts, and census remain local and are destroyed
+            // before the attempt's scope reconciles their actual storage.
+            let result = unsafe {
+                owner.with_temporary_scope(|cleanup| {
+                    let mut dummy = Vec::<u8>::new();
+                    cleanup.reserve_allocation(1)?;
+                    owner.reserve_vec(&mut dummy, dummy_bytes, cleanup)?;
+                    let facts = super::super::accounted_facts::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        cleanup,
+                    )?;
+                    let census = super::super::accounted_census::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        &facts,
+                        cleanup,
+                    )?;
+                    assert_eq!(census.rows.capacity(), census.rows.len());
+                    assert_eq!(census.decisions.capacity(), 64);
+                    assert_eq!(
+                        retained.attempt_storage_snapshot().0,
+                        admission_live + dummy_bytes + fact_bytes + decision_bytes + row_bytes
+                    );
+                    drop(census);
+                    drop(facts);
+                    drop(dummy);
+                    Ok(())
+                })
+            };
+            drop(admitted);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            if short {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+                assert_eq!(owner.finish_closed().unwrap_err(), error);
+            } else {
+                result.unwrap();
+                owner.finish_closed().unwrap();
+            }
+            assert_eq!(retained.attempt_storage_snapshot().2, storage);
+        }
+    }
+
+    #[test]
+    fn original_mir_nominal_checker_has_an_exact_final_work_boundary() {
+        let root = FunctionId(2);
+        let mut paid = 0;
+        for case in 0..3 {
+            let retained = request(root);
+            // Supplementary component boundary; integrated construction
+            // separately traverses the genuine core after issuance.
+            let contract = super::super::admit::admit(retained.fixture(), root).unwrap();
+            let core = lower(retained.fixture(), &contract).unwrap();
+            let budget = match case {
+                0 => WORK,
+                1 => paid,
+                _ => paid - 1,
+            };
+            let owner = retained.begin_attempt(budget, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached_checker = false;
+            let result = unsafe {
+                // SAFETY: the fact and census owners die within this scope.
+                owner.with_temporary_scope(|cleanup| {
+                    let facts = super::super::accounted_facts::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        cleanup,
+                    )?;
+                    let census = super::super::accounted_census::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        &facts,
+                        cleanup,
+                    )?;
+                    reached_checker = true;
+                    let result =
+                        super::super::accounted_census::validate(&admitted, &census, cleanup);
+                    drop(census);
+                    drop(facts);
+                    result
+                })
+            };
+            assert!(reached_checker);
+            drop(admitted);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            if case == 2 {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+                assert_eq!(owner.finish_closed().unwrap_err(), error);
+            } else {
+                result.unwrap();
+                if case == 0 {
+                    paid = budget - retained.attempt_snapshot().0;
+                    assert!(paid > core.operations.len());
+                } else {
+                    assert_eq!(retained.attempt_snapshot().0, 0);
+                }
+                owner.finish_closed().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_nominal_source_reaches_keep_path_and_activation_identities() {
+        for (root, reached, completed, activations) in [
+            (2, 1_675, 1_675, 66),
+            (3, 18, 12, 3),
+            (4, 4, 4, 1),
+            (6, 8, 5, 2),
+        ] {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            lower_accounted_with(&admitted, |view| {
+                if let CandidateFault::Ordered(table) = view {
+                    observed = true;
+                    assert_eq!(table.rows.len(), reached);
+                    assert_eq!(
+                        table.rows.iter().filter(|row| row.completed).count(),
+                        completed
+                    );
+                    assert_eq!(
+                        table.rows.iter().map(|row| row.activation).max(),
+                        Some(activations - 1)
+                    );
+                    assert!(table.rows.iter().enumerate().all(|(index, row)| {
+                        row.ordinal as usize == index
+                            && row.predecessor == (index as u32).checked_sub(1)
+                            && row.request_id == retained.identity()
+                            && row.attempt_id == owner.identity()
+                    }));
+                    if root == 2 {
+                        let inner =
+                            |row: &&super::super::accounted_occurrences::NominalOccurrence| {
+                                row.function == FunctionId(2)
+                                    && row.block == BasicBlockId(2)
+                                    && row.role == PlanRole::Terminator
+                            };
+                        assert_eq!(table.rows.iter().filter(inner).count(), 64);
+                        assert_eq!(
+                            table
+                                .rows
+                                .iter()
+                                .filter(inner)
+                                .filter(|row| row.selected_successor == Some(BasicBlockId(4)))
+                                .count(),
+                            2
+                        );
+                        assert_eq!(
+                            table
+                                .rows
+                                .iter()
+                                .filter(inner)
+                                .filter(|row| row.selected_successor == Some(BasicBlockId(5)))
+                                .count(),
+                            62
+                        );
+                    }
+                    if root == 4 {
+                        assert!(table.rows.iter().all(|row| row.function != FunctionId(1)));
+                    }
+                }
+            })
+            .unwrap_or_else(|error| panic!("root {root}: {error:?}"));
+            assert!(observed);
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(retained.attempt_snapshot().1, STORAGE);
+        }
+    }
+
+    #[test]
+    fn ordered_nominal_checker_rejects_identity_path_and_completion_swaps() {
+        for case in 0..17 {
+            let root = if case == 15 {
+                3
+            } else if case == 16 {
+                4
+            } else {
+                2
+            };
+            let retained = request(FunctionId(root));
+            let foreign = request(FunctionId(root));
+            let foreign_owner = foreign.begin_attempt(WORK, STORAGE).unwrap();
+            let foreign_before = (
+                foreign.attempt_snapshot(),
+                foreign.attempt_storage_snapshot(),
+            );
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Ordered(mut table) = view else {
+                    return;
+                };
+                observed = true;
+                match case {
+                    0 => {
+                        table.rows.pop();
+                    }
+                    1 => table.rows.swap(2, 3),
+                    2 => table.rows[2] = table.rows[1],
+                    3 => table.rows[2].operation = u32::MAX,
+                    4 => table.rows[2].activation = u32::MAX,
+                    5 => table.rows[2].lexical_parent = None,
+                    6 => table.rows[2].predecessor = None,
+                    7 => table.rows[2].loop_iteration = Some(63),
+                    8 => {
+                        let branch = table
+                            .rows
+                            .iter()
+                            .position(|row| {
+                                row.function == FunctionId(2)
+                                    && row.block == BasicBlockId(2)
+                                    && row.role == PlanRole::Terminator
+                            })
+                            .unwrap();
+                        table.rows[branch].selected_successor = Some(BasicBlockId(5));
+                    }
+                    9 => table.rows[2].completed = false,
+                    10 => table.rows[2].origin.start += 1,
+                    11 => table.rows[2].function = FunctionId(6),
+                    12 => table.rows[2].contract_site = None,
+                    13 => table.rows[2].request_id = foreign.identity(),
+                    14 => *table.request_id = foreign.identity(),
+                    15 => {
+                        let done = table.rows.iter().position(|row| row.completed).unwrap();
+                        let terminal = table.rows.iter().position(|row| !row.completed).unwrap();
+                        table.rows[done].completed = false;
+                        table.rows[terminal].completed = true;
+                    }
+                    16 => table.rows[3].operation = table.rows[2].operation,
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(observed);
+            let expected = if case == 14 {
+                "N1 foreign ordered occurrence"
+            } else {
+                "N1 ordered nominal occurrence"
+            };
+            assert_eq!(error.kind, ErrorKind::Integrity(expected));
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(
+                (
+                    foreign.attempt_snapshot(),
+                    foreign.attempt_storage_snapshot()
+                ),
+                foreign_before
+            );
+            foreign_owner.finish_closed().unwrap();
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn ordered_occurrence_buffer_exact_and_one_byte_short_storage() {
+        let root = FunctionId(2);
+        let baseline = request(root);
+        let owner = baseline.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let (admission_live, admission_peak, _, _) = baseline.attempt_storage_snapshot();
+        drop(admitted);
+        owner.finish_closed().unwrap();
+
+        for short in [false, true] {
+            let retained = request(root);
+            // Component pressure uses unmetered source shape solely as a
+            // fixture; the integrated entry constructs it after issuance.
+            let contract = super::super::admit::admit(retained.fixture(), root).unwrap();
+            let core = lower(retained.fixture(), &contract).unwrap();
+            let count = core.operations.len();
+            let bytes = count * std::mem::size_of::<super::super::accounted_facts::ColorFreeFact>()
+                + 64 * std::mem::size_of::<super::super::accounted_census::ComputeDecision>()
+                + count * std::mem::size_of::<super::super::accounted_census::NominalCount>()
+                + 1_675
+                    * std::mem::size_of::<super::super::accounted_occurrences::NominalOccurrence>();
+            let dummy_bytes = admission_peak - admission_live + 1;
+            let exact = admission_live + dummy_bytes + bytes;
+            let storage = exact - usize::from(short);
+            let owner = retained.begin_attempt(WORK, storage).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let result = unsafe {
+                // SAFETY: all four owned buffers and the source Contract die
+                // before their original attempt scopes release live storage.
+                owner.with_temporary_scope(|cleanup| {
+                    let mut dummy = Vec::<u8>::new();
+                    cleanup.reserve_allocation(1)?;
+                    owner.reserve_vec(&mut dummy, dummy_bytes, cleanup)?;
+                    let facts = super::super::accounted_facts::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        cleanup,
+                    )?;
+                    let census = super::super::accounted_census::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        &facts,
+                        cleanup,
+                    )?;
+                    let ordered = super::super::accounted_occurrences::build(
+                        &admitted, &facts, &census, cleanup,
+                    )?;
+                    assert_eq!(ordered.rows.len(), 1_675);
+                    assert_eq!(ordered.rows.capacity(), ordered.rows.len());
+                    assert_eq!(retained.attempt_storage_snapshot().0, exact);
+                    drop(ordered);
+                    drop(census);
+                    drop(facts);
+                    drop(dummy);
+                    Ok(())
+                })
+            };
+            drop(admitted);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            if short {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+                assert_eq!(owner.finish_closed().unwrap_err(), error);
+            } else {
+                result.unwrap();
+                owner.finish_closed().unwrap();
+            }
+            assert_eq!(retained.attempt_storage_snapshot().2, storage);
+        }
+    }
+
+    #[test]
+    fn initial_machine_task_prefix_binds_lifo_work_and_closed_storage() {
+        use super::super::accounted_machine_prefix::{PrefixGate, PrefixPhase, QueueAction};
+        for (root, rows, final_storage, is_let) in [
+            (2, 11, 560, true),
+            (3, 11, 560, true),
+            (4, 8, 360, false),
+            (6, 8, 360, false),
+        ] {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Machine(table) = view else {
+                    return;
+                };
+                observed = true;
+                assert_eq!(table.len(), rows);
+                assert_eq!(table[0].phase, PrefixPhase::EntryFuel);
+                assert_eq!(table[1].phase, PrefixPhase::EntryDepth);
+                assert_eq!(table[2].phase, PrefixPhase::FrameReserve);
+                assert_eq!(table[3].phase, PrefixPhase::QueueRootDrive);
+                assert_eq!(table[4].phase, PrefixPhase::PopRootDrive);
+                assert_eq!(table[5].phase, PrefixPhase::FirstSiteFuel);
+                assert_eq!(table[0].steps, 1);
+                assert_eq!(table[5].steps, 2);
+                assert_eq!(table[2].storage, 88);
+                assert_eq!(table[3].storage, 224);
+                assert!(table[4].queue.iter().all(Option::is_none));
+                assert_eq!(table[4].queue_capacity, 1);
+                if is_let {
+                    assert_eq!(table[6].phase, PrefixPhase::QueueContinueDrive);
+                    assert_eq!(table[6].statement_cursor, 1);
+                    assert_eq!(table[6].queue[0].unwrap().action, QueueAction::Drive);
+                    assert_eq!(table[7].phase, PrefixPhase::SlotReserve);
+                    assert_eq!(table[7].gate, Some(PrefixGate::Storage));
+                    assert_eq!(table[7].storage, 288);
+                    assert_eq!(table[8].phase, PrefixPhase::SlotUninitialized);
+                    assert_eq!(table[9].phase, PrefixPhase::QueueCommit);
+                    assert_eq!(table[9].storage, 424);
+                    assert_eq!(table[10].queue[0].unwrap().action, QueueAction::Drive);
+                    assert_eq!(table[10].queue[1].unwrap().action, QueueAction::Commit);
+                    assert_eq!(table[10].queue[2].unwrap().action, QueueAction::Eval);
+                } else {
+                    assert_eq!(table[6].phase, PrefixPhase::QueueReturn);
+                    assert_eq!(table[6].queue[0].unwrap().action, QueueAction::Return);
+                    assert_eq!(table[7].queue[1].unwrap().action, QueueAction::Eval);
+                    assert_eq!(table[7].statement_cursor, 0);
+                }
+                assert_eq!(table.last().unwrap().phase, PrefixPhase::QueueEval);
+                assert_eq!(table.last().unwrap().storage, final_storage);
+                assert!(table
+                    .iter()
+                    .all(|row| row.queue.iter().flatten().all(|task| task.request_id
+                        == retained.identity()
+                        && task.attempt_id == owner.identity()
+                        && task.root == FunctionId(root)
+                        && task.frame == 0)));
+            })
+            .unwrap();
+            assert!(observed);
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(retained.attempt_snapshot().1, STORAGE);
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn original_machine_task_checker_rejects_order_identity_gate_and_capacity_faults() {
+        use super::super::accounted_machine_prefix::{PrefixGate, PrefixPhase, QueueAction};
+        for case in 0..20 {
+            let retained = request(FunctionId(2));
+            let foreign = request(FunctionId(2));
+            let foreign_owner = foreign.begin_attempt(WORK, STORAGE).unwrap();
+            let foreign_before = (
+                foreign.attempt_snapshot(),
+                foreign.attempt_storage_snapshot(),
+            );
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Machine(mut table) = view else {
+                    return;
+                };
+                reached = true;
+                match case {
+                    0 => {
+                        table.pop();
+                    }
+                    1 => table.swap(3, 4),
+                    2 => table[3] = table[2],
+                    3 => table[6].phase = PrefixPhase::SlotReserve,
+                    4 => table[6].operation = u32::MAX,
+                    5 => table[6].occurrence = u32::MAX,
+                    6 => table[6].origin.start += 1,
+                    7 => table[10].expression = None,
+                    8 => table[6].queue[0].as_mut().unwrap().action = QueueAction::Commit,
+                    9 => table[9].queue[1].as_mut().unwrap().frame = 2,
+                    10 => table[10].queue[2].as_mut().unwrap().request_id = foreign.identity(),
+                    11 => {
+                        table[10].queue[2].as_mut().unwrap().attempt_id = foreign_owner.identity()
+                    }
+                    12 => table[10].queue[2].as_mut().unwrap().root = FunctionId(6),
+                    13 => table[7].gate = Some(PrefixGate::Fuel),
+                    14 => table[9].queue_capacity = 1,
+                    15 => table[5].steps = 1,
+                    16 => table[7].storage -= 1,
+                    17 => table[6].statement_cursor = 0,
+                    18 => table[8].slot_count = 0,
+                    19 => table[2].frame_count = 0,
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(reached, "case {case} failed at an earlier stage");
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 original machine-task prefix")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(
+                (
+                    foreign.attempt_snapshot(),
+                    foreign.attempt_storage_snapshot()
+                ),
+                foreign_before
+            );
+            foreign_owner.finish_closed().unwrap();
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn initial_machine_prefix_final_checker_work_and_owned_storage_are_bounded() {
+        let root = FunctionId(2);
+        let baseline = request(root);
+        run_accounted_slice(&baseline, WORK, STORAGE).unwrap();
+        let paid_work = WORK - baseline.attempt_snapshot().0;
+        let peak = baseline.attempt_storage_snapshot().1;
+        assert!(paid_work > 1 && peak > 1);
+
+        let exact = request(root);
+        run_accounted_slice(&exact, paid_work, peak).unwrap();
+        assert_eq!(exact.attempt_snapshot(), (0, peak, false, true));
+        assert_eq!(exact.attempt_storage_snapshot().0, 0);
+        let short_work = request(root);
+        let owner = short_work.begin_attempt(paid_work - 1, peak).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut reached_machine = false;
+        let error = lower_accounted_with(&admitted, |view| {
+            reached_machine |= matches!(view, CandidateFault::Machine(_));
+        })
+        .unwrap_err();
+        assert!(
+            reached_machine,
+            "short work failed before the machine checker"
+        );
+        assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+        drop(admitted);
+        assert_eq!(owner.finish_closed().unwrap_err(), error);
+        assert_eq!(short_work.attempt_storage_snapshot().0, 0);
+
+        // The integrated peak can occur during admission's temporary second
+        // Contract, so its one-byte-short neighbor need not reach this buffer.
+        // Isolate the later buffer with a source-shaped core and a paid padding
+        // owner. This is component pressure, not an end-to-end admission claim.
+        let probe = request(root);
+        let probe_owner = probe.begin_attempt(WORK, STORAGE).unwrap();
+        let probe_admitted = super::super::admit::admit_accounted(&probe_owner).unwrap();
+        let (admission_live, admission_peak, _, _) = probe.attempt_storage_snapshot();
+        drop(probe_admitted);
+        probe_owner.finish_closed().unwrap();
+        let dummy_bytes = admission_peak - admission_live + 1;
+        for short in [false, true] {
+            let retained = request(root);
+            let contract = super::super::admit::admit(retained.fixture(), root).unwrap();
+            let core = lower(retained.fixture(), &contract).unwrap();
+            let count = core.operations.len();
+            let table_bytes = count
+                * std::mem::size_of::<super::super::accounted_facts::ColorFreeFact>()
+                + count * std::mem::size_of::<super::super::accounted_census::NominalCount>()
+                + 64 * std::mem::size_of::<super::super::accounted_census::ComputeDecision>()
+                + 1_675
+                    * std::mem::size_of::<super::super::accounted_occurrences::NominalOccurrence>()
+                + 11 * std::mem::size_of::<super::super::accounted_machine_prefix::PrefixRow>();
+            let storage = admission_live + dummy_bytes + table_bytes - usize::from(short);
+            let owner = retained.begin_attempt(WORK, storage).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached_buffer = false;
+            let result = unsafe {
+                // SAFETY: every owner below is destroyed before scope return.
+                owner.with_temporary_scope(|cleanup| {
+                    let mut padding = Vec::<u8>::new();
+                    cleanup.reserve_allocation(1)?;
+                    owner.reserve_vec(&mut padding, dummy_bytes, cleanup)?;
+                    let facts = super::super::accounted_facts::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        cleanup,
+                    )?;
+                    let census = super::super::accounted_census::build(
+                        &admitted,
+                        &core.functions,
+                        &core.operations,
+                        &facts,
+                        cleanup,
+                    )?;
+                    let ordered = super::super::accounted_occurrences::build(
+                        &admitted, &facts, &census, cleanup,
+                    )?;
+                    reached_buffer = true;
+                    let result = super::super::accounted_machine_prefix::build(
+                        &admitted,
+                        &core.functions,
+                        &facts,
+                        &ordered,
+                        cleanup,
+                    );
+                    drop(ordered);
+                    drop(census);
+                    drop(facts);
+                    drop(padding);
+                    result.map(|machine| {
+                        drop(machine);
+                    })
+                })
+            };
+            assert!(reached_buffer, "one-byte shortage reached an earlier table");
+            drop(admitted);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            if short {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+                assert_eq!(owner.finish_closed().unwrap_err(), error);
+            } else {
+                result.unwrap();
+                owner.finish_closed().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn initial_machine_cut_classes_preserve_failed_gate_state_without_future_work() {
+        use super::super::accounted_machine_cuts::CutDimension;
+        use super::super::accounted_machine_prefix::{PrefixGate, PrefixPhase, QueueAction};
+        for (root, expected) in [
+            (
+                2,
+                &[
+                    (1, 87, PrefixPhase::FrameReserve, 88),
+                    (88, 223, PrefixPhase::QueueRootDrive, 224),
+                    (224, 287, PrefixPhase::SlotReserve, 288),
+                    (288, 423, PrefixPhase::QueueCommit, 424),
+                    (424, 559, PrefixPhase::QueueEval, 560),
+                ][..],
+            ),
+            (
+                3,
+                &[
+                    (1, 87, PrefixPhase::FrameReserve, 88),
+                    (88, 223, PrefixPhase::QueueRootDrive, 224),
+                    (224, 287, PrefixPhase::SlotReserve, 288),
+                    (288, 423, PrefixPhase::QueueCommit, 424),
+                    (424, 559, PrefixPhase::QueueEval, 560),
+                ][..],
+            ),
+            (
+                4,
+                &[
+                    (1, 87, PrefixPhase::FrameReserve, 88),
+                    (88, 223, PrefixPhase::QueueRootDrive, 224),
+                    (224, 359, PrefixPhase::QueueEval, 360),
+                ][..],
+            ),
+            (
+                6,
+                &[
+                    (1, 87, PrefixPhase::FrameReserve, 88),
+                    (88, 223, PrefixPhase::QueueRootDrive, 224),
+                    (224, 359, PrefixPhase::QueueEval, 360),
+                ][..],
+            ),
+        ] {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            lower_accounted_with(&admitted, |view| {
+                let CandidateFault::InitialCuts(table) = view else {
+                    return;
+                };
+                observed = true;
+                assert_eq!(table.len(), expected.len() + 3);
+                assert_eq!(
+                    (
+                        table[0].dimension,
+                        table[0].inclusive_min,
+                        table[0].inclusive_max,
+                        table[0].failed_at
+                    ),
+                    (CutDimension::Fuel, 1, 1, Some(PrefixPhase::FirstSiteFuel))
+                );
+                assert_eq!(table[0].committed.queue, [None; 3]);
+                assert_eq!(table[0].committed.queue_capacity, 1);
+                assert_eq!(table[0].committed.frame_count, 1);
+                assert_eq!(table[1].dimension, CutDimension::Fuel);
+                assert_eq!(table[1].inclusive_min, 2);
+                assert_eq!(table[1].failed_at, None);
+                for (position, &(lo, hi, phase, prospective)) in expected.iter().enumerate() {
+                    let row = &table[position + 2];
+                    assert_eq!(row.dimension, CutDimension::WorkingStorage);
+                    assert_eq!((row.inclusive_min, row.inclusive_max), (lo, hi));
+                    assert_eq!(row.representative, lo);
+                    assert_eq!(row.failed_at, Some(phase));
+                    assert_eq!(row.failed_gate, Some(PrefixGate::Storage));
+                    assert_eq!(row.prospective, prospective);
+                    assert!(row.committed.storage < prospective);
+                    if phase == PrefixPhase::SlotReserve {
+                        assert_eq!(row.committed.statement_cursor, 1);
+                        assert_eq!(row.committed.slot_count, 0);
+                        assert_eq!(row.committed.queue[0].unwrap().action, QueueAction::Drive);
+                        assert!(row.committed.queue[1].is_none());
+                    }
+                    if phase == PrefixPhase::QueueEval && root <= 3 {
+                        assert_eq!(row.committed.queue[1].unwrap().action, QueueAction::Commit);
+                        assert!(row.committed.queue[2].is_none());
+                    }
+                }
+                let success = table.last().unwrap();
+                assert_eq!(success.dimension, CutDimension::WorkingStorage);
+                assert_eq!(success.inclusive_min, expected.last().unwrap().3);
+                assert_eq!(success.failed_at, None);
+                assert_eq!(success.committed.storage, success.inclusive_min);
+            })
+            .unwrap();
+            assert!(observed);
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn original_initial_cut_checker_rejects_bounds_gates_queue_and_foreign_rows() {
+        use super::super::accounted_machine_cuts::CutDimension;
+        use super::super::accounted_machine_prefix::{PrefixGate, PrefixPhase, QueueAction};
+        for case in 0..18 {
+            let retained = request(FunctionId(2));
+            let foreign = request(FunctionId(2));
+            let foreign_owner = foreign.begin_attempt(WORK, STORAGE).unwrap();
+            let foreign_before = (
+                foreign.attempt_snapshot(),
+                foreign.attempt_storage_snapshot(),
+            );
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::InitialCuts(mut rows) = view else {
+                    return;
+                };
+                reached = true;
+                match case {
+                    0 => {
+                        rows.pop();
+                    }
+                    1 => rows.swap(3, 4),
+                    2 => rows[4] = rows[3],
+                    3 => rows[4].dimension = CutDimension::Fuel,
+                    4 => rows[4].inclusive_min += 1,
+                    5 => rows[4].inclusive_max += 1,
+                    6 => rows[4].representative += 1,
+                    7 => rows[4].failed_at = Some(PrefixPhase::QueueCommit),
+                    8 => rows[4].failed_gate = Some(PrefixGate::Fuel),
+                    9 => rows[4].failed_origin.as_mut().unwrap().start += 1,
+                    10 => rows[4].prospective += 1,
+                    11 => rows[4].committed.queue[0].as_mut().unwrap().action = QueueAction::Return,
+                    12 => {
+                        rows[4].committed.queue[0].as_mut().unwrap().request_id = foreign.identity()
+                    }
+                    13 => {
+                        rows[4].committed.queue[0].as_mut().unwrap().attempt_id =
+                            foreign_owner.identity()
+                    }
+                    14 => rows[4].committed.statement_cursor = 0,
+                    15 => rows[4].committed.slot_count = 1,
+                    16 => rows[4].committed.storage += 1,
+                    17 => rows[0].committed.steps += 1,
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(reached, "case {case} failed before cut validation");
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 original initial-cut partition")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(
+                (
+                    foreign.attempt_snapshot(),
+                    foreign.attempt_storage_snapshot()
+                ),
+                foreign_before
+            );
+            foreign_owner.finish_closed().unwrap();
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn next_machine_segment_preserves_lifo_child_order_and_callee_entry() {
+        use super::super::accounted_machine_next::{NextPhase, NextTaskKind};
+        for (root, rows, frames, storage) in [
+            (2, 9, 2, 648),
+            (3, 9, 2, 648),
+            (4, 5, 1, 496),
+            (6, 15, 2, 720),
+        ] {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            lower_accounted_with(&admitted, |view| {
+                let CandidateFault::NextMachine(table) = view else {
+                    return;
+                };
+                observed = true;
+                assert_eq!(table.len(), rows, "root {root}");
+                assert_eq!(table[0].phase, NextPhase::PopInitialEval);
+                assert_eq!(table[1].phase, NextPhase::EvalFuel);
+                assert_eq!(table[2].phase, NextPhase::ExpressionDepth);
+                assert_eq!(table[0].steps, 2);
+                assert_eq!(table[1].steps, 3);
+                assert_eq!(table.last().unwrap().frame_count, frames);
+                assert_eq!(table.last().unwrap().storage, storage);
+                if root == 6 {
+                    assert_eq!(table[4].phase, NextPhase::QueueRight);
+                    assert_eq!(table[5].phase, NextPhase::QueueLeft);
+                    assert_eq!(table[5].queue[2].unwrap().kind, NextTaskKind::Eval);
+                    assert_eq!(table[5].queue[3].unwrap().kind, NextTaskKind::Eval);
+                    assert_ne!(
+                        table[5].queue[2].unwrap().operation,
+                        table[5].queue[3].unwrap().operation
+                    );
+                    assert_eq!(table.last().unwrap().phase, NextPhase::QueueCalleeDrive);
+                    assert_eq!(
+                        table.last().unwrap().queue[3].unwrap().kind,
+                        NextTaskKind::Drive
+                    );
+                    assert_eq!(table.last().unwrap().queue[3].unwrap().frame, 1);
+                    assert_eq!(table.last().unwrap().steps, 5);
+                } else if root == 4 {
+                    assert_eq!(table[3].phase, NextPhase::QueueShortCircuit);
+                    assert_eq!(table[4].phase, NextPhase::QueueLeft);
+                    assert_eq!(table[4].queue[1].unwrap().kind, NextTaskKind::ShortCircuit);
+                    assert_eq!(table[4].queue[2].unwrap().kind, NextTaskKind::Eval);
+                    assert!(table[4].queue[3].is_none());
+                    assert_eq!(table[4].queue[2].unwrap().depth, 2);
+                    assert_eq!(table.last().unwrap().steps, 3);
+                } else {
+                    assert_eq!(table[3].phase, NextPhase::QueueInvoke);
+                    assert_eq!(table[5].phase, NextPhase::EntryFuel);
+                    assert_eq!(table[7].phase, NextPhase::FrameReserve);
+                    assert_eq!(table[8].phase, NextPhase::QueueCalleeDrive);
+                    assert_eq!(table[8].queue[0].unwrap().kind, NextTaskKind::Drive);
+                    assert_eq!(table[8].queue[1].unwrap().kind, NextTaskKind::Commit);
+                    assert_eq!(table[8].queue[2].unwrap().kind, NextTaskKind::Drive);
+                    assert_eq!(table[8].queue[2].unwrap().frame, 1);
+                    assert_eq!(table[8].steps, 4);
+                }
+                assert!(table
+                    .iter()
+                    .all(|row| row
+                        .queue
+                        .iter()
+                        .flatten()
+                        .all(|task| task.request_id == retained.identity()
+                            && task.attempt_id == owner.identity()
+                            && task.root == FunctionId(root))));
+            })
+            .unwrap();
+            assert!(observed);
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn original_next_machine_checker_rejects_count_preserving_task_and_gate_swaps() {
+        use super::super::accounted_machine_next::{NextGate, NextPhase, NextTaskKind};
+        for case in 0..19 {
+            let root = if case == 17 {
+                6
+            } else if case == 18 {
+                4
+            } else {
+                2
+            };
+            let retained = request(FunctionId(root));
+            let foreign = request(FunctionId(root));
+            let foreign_owner = foreign.begin_attempt(WORK, STORAGE).unwrap();
+            let foreign_before = (
+                foreign.attempt_snapshot(),
+                foreign.attempt_storage_snapshot(),
+            );
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::NextMachine(mut rows) = view else {
+                    return;
+                };
+                reached = true;
+                match case {
+                    0 => {
+                        rows.pop();
+                    }
+                    1 => rows.swap(1, 2),
+                    2 => rows[3] = rows[2],
+                    3 => rows[3].phase = NextPhase::PopInvoke,
+                    4 => rows[3].operation = u32::MAX,
+                    5 => rows[3].nominal_ordinal = Some(123),
+                    6 => rows[3].origin.start += 1,
+                    7 => rows[3].expression = None,
+                    8 => rows[3].queue[2].as_mut().unwrap().kind = NextTaskKind::Return,
+                    9 => rows[3].queue[2].as_mut().unwrap().frame = 8,
+                    10 => rows[3].queue[2].as_mut().unwrap().request_id = foreign.identity(),
+                    11 => rows[3].queue[2].as_mut().unwrap().attempt_id = foreign_owner.identity(),
+                    12 => rows[3].queue[2].as_mut().unwrap().root = FunctionId(6),
+                    13 => rows[1].gate = Some(NextGate::CallDepth),
+                    14 => rows[3].queue_capacity = 2,
+                    15 => rows[1].steps = 2,
+                    16 => rows[7].storage -= 1,
+                    17 => rows[5].queue.swap(2, 3),
+                    18 => rows[4].queue[1].as_mut().unwrap().kind = NextTaskKind::Binary,
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(reached, "case {case} failed before the next checker");
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 original next machine-task segment")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(
+                (
+                    foreign.attempt_snapshot(),
+                    foreign.attempt_storage_snapshot()
+                ),
+                foreign_before
+            );
+            foreign_owner.finish_closed().unwrap();
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn original_next_checker_rejects_wrong_action_payloads_with_lawful_pairs() {
+        use super::super::accounted_machine_next::NextPayload;
+        use crate::ast::BinaryOp;
+        use crate::hir::ExprType;
+        for case in 0..8 {
+            let root = if case < 2 {
+                2
+            } else if case < 4 {
+                6
+            } else {
+                4
+            };
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::NextMachine(mut rows) = view else {
+                    return;
+                };
+                reached = true;
+                let task = rows[3].queue[if root == 2 { 2 } else { 1 }]
+                    .as_mut()
+                    .unwrap();
+                match (&mut task.payload, case) {
+                    (NextPayload::Invoke { function, .. }, 0) => *function = FunctionId(5),
+                    (NextPayload::Invoke { arguments, .. }, 1) => *arguments = 1,
+                    (NextPayload::Binary { op, .. }, 2) => *op = BinaryOp::Equal,
+                    (NextPayload::Binary { ty, .. }, 3) => *ty = ExprType::Bool,
+                    (NextPayload::ShortCircuit { op, .. }, 4) => *op = BinaryOp::Or,
+                    (
+                        NextPayload::ShortCircuit {
+                            right_operation, ..
+                        },
+                        5,
+                    ) => *right_operation = u32::MAX,
+                    (NextPayload::ShortCircuit { right_origin, .. }, 6) => right_origin.start += 1,
+                    (NextPayload::ShortCircuit { depth, .. }, 7) => *depth = 3,
+                    _ => panic!("wrong source-bound action for case {case}"),
+                }
+            })
+            .unwrap_err();
+            assert!(reached, "case {case} stopped before the next checker");
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 original next machine-task segment")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn combined_initial_next_cuts_partition_valid_limit_axes_without_future_work() {
+        use super::super::accounted_machine_next::{NextGate, NextPhase, NextTaskKind};
+        use super::super::accounted_machine_next_cuts::{CombinedPhase, NextCutDimension};
+        use super::super::accounted_machine_prefix::PrefixPhase;
+        for (root, count, fuel_cut, last_storage, last_phase) in [
+            (2, 14, 4, 648, NextPhase::FrameReserve),
+            (3, 14, 4, 648, NextPhase::FrameReserve),
+            (4, 10, 3, 496, NextPhase::QueueLeft),
+            (6, 16, 5, 720, NextPhase::FrameReserve),
+        ] {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            lower_accounted_with(&admitted, |view| {
+                let CandidateFault::NextCuts(table) = view else {
+                    return;
+                };
+                observed = true;
+                assert_eq!(table.len(), count, "root {root}");
+                assert_eq!(table[0].dimension, NextCutDimension::Fuel);
+                assert_eq!((table[0].inclusive_min, table[0].inclusive_max), (1, 1));
+                assert_eq!(
+                    table[0].failed_at,
+                    Some(CombinedPhase::Initial(PrefixPhase::FirstSiteFuel))
+                );
+                assert_eq!(
+                    table[1].failed_at,
+                    Some(CombinedPhase::Next(NextPhase::EvalFuel))
+                );
+                assert_eq!(table[fuel_cut - 1].failed_at, None);
+                assert_eq!(table[fuel_cut - 1].dimension, NextCutDimension::Fuel);
+                assert_eq!(table[fuel_cut].dimension, NextCutDimension::CallDepth);
+                if root != 4 {
+                    assert_eq!(
+                        table[fuel_cut].failed_at,
+                        Some(CombinedPhase::Next(NextPhase::EntryDepth))
+                    );
+                    assert_eq!(table[fuel_cut].prospective, 2);
+                    assert_eq!(table[fuel_cut].committed.frame_count, 1);
+                }
+                let storage = table
+                    .iter()
+                    .filter(|row| row.dimension == NextCutDimension::WorkingStorage)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    storage[0].failed_at,
+                    Some(CombinedPhase::Initial(PrefixPhase::FrameReserve))
+                );
+                assert_eq!(
+                    (storage[0].inclusive_min, storage[0].inclusive_max),
+                    (1, 87)
+                );
+                for pair in storage.windows(2) {
+                    assert_eq!(
+                        pair[0].inclusive_max.checked_add(1),
+                        Some(pair[1].inclusive_min)
+                    );
+                    assert_eq!(pair[0].representative, pair[0].inclusive_min);
+                    assert_eq!(pair[0].failed_gate, Some(NextGate::Storage));
+                    assert!(pair[0].committed.storage < pair[0].prospective);
+                }
+                assert_eq!(storage.last().unwrap().inclusive_min, last_storage);
+                assert_eq!(storage.last().unwrap().failed_at, None);
+                assert_eq!(storage.last().unwrap().committed.storage, last_storage);
+                if root == 4 {
+                    assert_eq!(
+                        storage[storage.len() - 2].failed_at,
+                        Some(CombinedPhase::Next(last_phase))
+                    );
+                    assert_eq!(
+                        storage.last().unwrap().committed.queue[2].unwrap().kind,
+                        NextTaskKind::Eval
+                    );
+                    assert!(storage.last().unwrap().committed.queue[3].is_none());
+                } else {
+                    assert_eq!(
+                        storage[storage.len() - 2].failed_at,
+                        Some(CombinedPhase::Next(last_phase))
+                    );
+                    assert_eq!(storage.last().unwrap().committed.frame_count, 2);
+                    assert_eq!(
+                        storage
+                            .last()
+                            .unwrap()
+                            .committed
+                            .queue
+                            .iter()
+                            .flatten()
+                            .last()
+                            .unwrap()
+                            .kind,
+                        NextTaskKind::Drive
+                    );
+                }
+            })
+            .unwrap();
+            assert!(observed, "root {root} did not reach combined cuts");
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn original_combined_cut_checker_rejects_crossed_bounds_gates_and_states() {
+        use super::super::accounted_machine_next::{NextGate, NextTaskKind};
+        use super::super::accounted_machine_next_cuts::{CombinedPhase, NextCutDimension};
+        use super::super::accounted_machine_prefix::PrefixPhase;
+        for case in 0..18 {
+            let retained = request(FunctionId(2));
+            let foreign = request(FunctionId(2));
+            let foreign_owner = foreign.begin_attempt(WORK, STORAGE).unwrap();
+            let foreign_before = (
+                foreign.attempt_snapshot(),
+                foreign.attempt_storage_snapshot(),
+            );
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::NextCuts(mut rows) = view else {
+                    return;
+                };
+                reached = true;
+                match case {
+                    0 => {
+                        rows.pop();
+                    }
+                    1 => rows.swap(11, 12),
+                    2 => rows[12] = rows[11],
+                    3 => rows[12].dimension = NextCutDimension::Fuel,
+                    4 => rows[12].inclusive_min += 1,
+                    5 => rows[12].inclusive_max += 1,
+                    6 => rows[12].representative += 1,
+                    7 => {
+                        rows[12].failed_at = Some(CombinedPhase::Initial(PrefixPhase::FrameReserve))
+                    }
+                    8 => rows[12].failed_gate = Some(NextGate::Fuel),
+                    9 => rows[12].failed_origin.as_mut().unwrap().start += 1,
+                    10 => rows[12].failed_expression = None,
+                    11 => rows[12].prospective += 1,
+                    12 => rows[12].committed.queue[0].as_mut().unwrap().kind = NextTaskKind::Return,
+                    13 => {
+                        rows[12].committed.queue[0].as_mut().unwrap().request_id =
+                            foreign.identity()
+                    }
+                    14 => {
+                        rows[12].committed.queue[0].as_mut().unwrap().attempt_id =
+                            foreign_owner.identity()
+                    }
+                    15 => rows[12].committed.statement_cursor = 0,
+                    16 => rows[12].committed.storage += 1,
+                    17 => rows[12].committed.steps += 1,
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(reached, "case {case} failed before combined cut validation");
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 original combined machine cut")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(
+                (
+                    foreign.attempt_snapshot(),
+                    foreign.attempt_storage_snapshot()
+                ),
+                foreign_before
+            );
+            foreign_owner.finish_closed().unwrap();
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn combined_cut_work_and_storage_are_exact_after_closed_destruction() {
+        let baseline = request(FunctionId(2));
+        run_accounted_slice(&baseline, WORK, STORAGE).unwrap();
+        let (work_left, storage_left, failed, closed) = baseline.attempt_snapshot();
+        assert!(!failed && closed);
+        assert_eq!(storage_left, STORAGE);
+        let paid_work = WORK - work_left;
+        let peak = baseline.attempt_storage_snapshot().1;
+        let exact = request(FunctionId(2));
+        run_accounted_slice(&exact, paid_work, peak).unwrap();
+        assert_eq!(exact.attempt_snapshot().0, 0);
+        assert_eq!(exact.attempt_storage_snapshot().0, 0);
+        let short = request(FunctionId(2));
+        assert!(run_accounted_slice(&short, paid_work - 1, peak).is_err());
+        assert!(short.attempt_snapshot().2);
+        assert_eq!(short.attempt_storage_snapshot().0, 0);
+        let storage_short = request(FunctionId(2));
+        assert!(run_accounted_slice(&storage_short, WORK, peak - 1).is_err());
+        assert_eq!(storage_short.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn following_task_segment_preserves_callee_return_and_short_delivery() {
+        use super::super::accounted_machine_follow::FollowPhase;
+        use super::super::accounted_machine_next::{NextGate, NextTaskKind};
+        for (root, expected_rows, expected_storage) in
+            [(2, 4, 784), (3, 4, 784), (4, 15, 544), (6, 4, 856)]
+        {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Follow(rows) = view else {
+                    return;
+                };
+                observed = true;
+                assert_eq!(rows.len(), expected_rows);
+                let final_row = rows.last().unwrap();
+                assert_eq!(final_row.storage, expected_storage);
+                assert!(rows
+                    .iter()
+                    .all(|row| row
+                        .queue
+                        .iter()
+                        .flatten()
+                        .all(|task| task.request_id == retained.identity()
+                            && task.attempt_id == owner.identity()
+                            && task.root == FunctionId(root))));
+                if root == 4 {
+                    assert_eq!(rows[0].phase, FollowPhase::PopShortLeftEval);
+                    assert_eq!(rows[1].phase, FollowPhase::ShortLeftFuel);
+                    assert_eq!(rows[2].phase, FollowPhase::ShortLeftDepth);
+                    assert_eq!(rows[3].phase, FollowPhase::ValueReserve);
+                    assert_eq!(rows[3].gate, Some(NextGate::Storage));
+                    assert_eq!((rows[3].storage, rows[3].prospective_storage), (496, 544));
+                    let left = rows[4];
+                    assert_eq!(left.phase, FollowPhase::ValuePublish);
+                    assert_eq!((left.values_len, left.values_capacity), (1, 1));
+                    assert_eq!(left.value, Some(false));
+                    assert_eq!(left.queue[1].unwrap().kind, NextTaskKind::ShortCircuit);
+                    assert!(left.queue[2].is_none());
+                    for phase in [rows[7], rows[11]] {
+                        assert_eq!(phase.gate, Some(NextGate::Storage));
+                        assert_eq!((phase.storage, phase.prospective_storage), (544, 544));
+                        assert_eq!(phase.value, None);
+                        assert_eq!(phase.pending_value, Some(false));
+                    }
+                    assert_eq!(rows[8].phase, FollowPhase::PublishShortResult);
+                    assert_eq!(rows[12].phase, FollowPhase::PublishShortDelivery);
+                    assert_eq!(rows[12].frame_count, 1);
+                    assert_eq!(rows[13].phase, FollowPhase::RetireShortFrame);
+                    assert_eq!(rows[13].value, Some(false));
+                    assert_eq!(final_row.phase, FollowPhase::DeliverShortRoot);
+                    assert_eq!(final_row.delivered, Some(false));
+                    assert_eq!(final_row.frame_count, 0);
+                    assert_eq!((final_row.values_len, final_row.values_capacity), (0, 1));
+                    assert_eq!(final_row.value, None);
+                    assert_eq!(final_row.steps, 4);
+                    assert!(final_row.queue.iter().all(Option::is_none));
+                } else {
+                    assert_eq!(rows[0].phase, FollowPhase::PopCalleeDrive);
+                    assert_eq!(rows[1].phase, FollowPhase::ReturnFuel);
+                    assert_eq!(rows[1].gate, Some(NextGate::Fuel));
+                    assert_eq!(rows[2].phase, FollowPhase::QueueReturn);
+                    assert_eq!(final_row.phase, FollowPhase::QueueOperandEval);
+                    assert_eq!(final_row.gate, Some(NextGate::Storage));
+                    assert_eq!(
+                        final_row.queue.iter().flatten().last().unwrap().kind,
+                        NextTaskKind::Eval
+                    );
+                    assert_eq!(final_row.queue.iter().flatten().last().unwrap().frame, 1);
+                    assert_eq!(final_row.values_len, 0);
+                    assert_eq!(final_row.steps, if root == 6 { 6 } else { 5 });
+                }
+            })
+            .unwrap();
+            assert!(observed, "root {root} did not reach following Task segment");
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn original_following_checker_rejects_redirected_task_and_value_states() {
+        use super::super::accounted_machine_follow::FollowPhase;
+        use super::super::accounted_machine_next::{NextGate, NextTaskKind};
+        for case in 0..14 {
+            let root = if case >= 10 { 4 } else { 2 };
+            let retained = request(FunctionId(root));
+            let foreign = request(FunctionId(root));
+            let foreign_owner = foreign.begin_attempt(WORK, STORAGE).unwrap();
+            let foreign_before = (
+                foreign.attempt_snapshot(),
+                foreign.attempt_storage_snapshot(),
+            );
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Follow(mut rows) = view else {
+                    return;
+                };
+                reached = true;
+                match case {
+                    0 => {
+                        rows.pop();
+                    }
+                    1 => rows.swap(1, 2),
+                    2 => rows[2] = rows[1],
+                    3 => rows[2].phase = FollowPhase::ReturnFuel,
+                    4 => rows[2].operation = u32::MAX,
+                    5 => rows[2].origin.start += 1,
+                    6 => rows[2].queue[2].as_mut().unwrap().kind = NextTaskKind::Invoke,
+                    7 => rows[2].queue[2].as_mut().unwrap().request_id = foreign.identity(),
+                    8 => rows[2].queue[2].as_mut().unwrap().attempt_id = foreign_owner.identity(),
+                    9 => rows[3].storage -= 1,
+                    10 => rows[3].prospective_storage -= 1,
+                    11 => rows[4].value = Some(true),
+                    12 => rows[4].values_capacity = 0,
+                    13 => rows[1].gate = Some(NextGate::Storage),
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(reached, "case {case} stopped before following checker");
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 original following machine-task segment")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(
+                (
+                    foreign.attempt_snapshot(),
+                    foreign.attempt_storage_snapshot()
+                ),
+                foreign_before
+            );
+            foreign_owner.finish_closed().unwrap();
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn final_following_checker_charges_exact_work_and_releases_owned_storage() {
+        let baseline = request(FunctionId(4));
+        let mut observed = false;
+        let owner = baseline.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        lower_accounted_with(&admitted, |view| {
+            if let CandidateFault::Follow(rows) = view {
+                observed = true;
+                assert_eq!(
+                    rows.last().unwrap().phase,
+                    super::super::accounted_machine_follow::FollowPhase::DeliverShortRoot
+                );
+            }
+        })
+        .unwrap();
+        assert!(observed);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        let paid_work = WORK - baseline.attempt_snapshot().0;
+        let exact_storage = baseline.attempt_storage_snapshot().1;
+        assert_eq!(baseline.attempt_storage_snapshot().0, 0);
+        let exact = request(FunctionId(4));
+        run_accounted_slice(&exact, paid_work, exact_storage).unwrap();
+        assert_eq!(exact.attempt_snapshot().0, 0);
+        assert_eq!(exact.attempt_storage_snapshot().0, 0);
+        let short = request(FunctionId(4));
+        assert!(run_accounted_slice(&short, paid_work - 1, exact_storage).is_err());
+        assert_eq!(short.attempt_storage_snapshot().0, 0);
+        let storage_short = request(FunctionId(4));
+        assert!(run_accounted_slice(&storage_short, WORK, exact_storage - 1).is_err());
+        assert_eq!(storage_short.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn following_cut_classes_stop_at_exact_storage_gate_without_post_cut_work() {
+        use super::super::accounted_machine_follow::FollowPhase;
+        use super::super::accounted_machine_follow_cuts::{
+            FollowCombinedPhase, FollowCutDimension,
+        };
+        use super::super::accounted_machine_next::{NextGate, NextTaskKind};
+        for (root, count, fail_index, failed_upper, success_lower, phase) in [
+            (2, 16, 14, 783, 784, FollowPhase::QueueOperandEval),
+            (3, 16, 14, 783, 784, FollowPhase::QueueOperandEval),
+            (4, 13, 11, 543, 544, FollowPhase::ValueReserve),
+            (6, 18, 16, 855, 856, FollowPhase::QueueOperandEval),
+        ] {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut observed = false;
+            lower_accounted_with(&admitted, |view| {
+                let CandidateFault::FollowCuts(rows) = view else {
+                    return;
+                };
+                observed = true;
+                assert_eq!(rows.len(), count);
+                let failed = rows[fail_index];
+                assert_eq!(failed.dimension, FollowCutDimension::WorkingStorage);
+                assert_eq!(failed.inclusive_max, failed_upper);
+                assert_eq!(failed.failed_at, Some(FollowCombinedPhase::Follow(phase)));
+                assert_eq!(failed.failed_gate, Some(NextGate::Storage));
+                assert_eq!(failed.prospective, success_lower);
+                assert!(failed.committed.storage < success_lower);
+                assert_eq!(failed.committed.values_len, 0);
+                let success = rows[fail_index + 1];
+                assert_eq!(success.inclusive_min, success_lower);
+                assert_eq!(success.representative, success_lower);
+                assert_eq!(success.failed_at, None);
+                assert_eq!(success.committed.storage, success_lower);
+                if root == 4 {
+                    assert_eq!(failed.committed.storage, 496);
+                    assert_eq!(failed.committed.steps, 4);
+                    assert_eq!(
+                        failed.committed.queue[1].unwrap().kind,
+                        NextTaskKind::ShortCircuit
+                    );
+                    assert!(failed.committed.queue[2].is_none());
+                    assert_eq!(
+                        (
+                            success.committed.values_len,
+                            success.committed.values_capacity
+                        ),
+                        (0, 1)
+                    );
+                    assert_eq!(success.committed.value, None);
+                    assert_eq!(success.committed.delivered, Some(false));
+                    assert_eq!(success.committed.frame_count, 0);
+                    assert_eq!(failed.committed.delivered, None);
+                    assert_eq!(
+                        rows[5].failed_at,
+                        Some(FollowCombinedPhase::Follow(FollowPhase::ShortLeftDepth))
+                    );
+                    assert_eq!((rows[5].inclusive_min, rows[5].inclusive_max), (1, 1));
+                } else {
+                    assert_eq!(failed.committed.frame_count, 2);
+                    assert_eq!(
+                        failed.committed.queue.iter().flatten().last().unwrap().kind,
+                        NextTaskKind::Return
+                    );
+                    assert_eq!(
+                        success
+                            .committed
+                            .queue
+                            .iter()
+                            .flatten()
+                            .last()
+                            .unwrap()
+                            .kind,
+                        NextTaskKind::Eval
+                    );
+                }
+                assert!(rows
+                    .iter()
+                    .all(|row| row
+                        .committed
+                        .queue
+                        .iter()
+                        .flatten()
+                        .all(|task| task.request_id == retained.identity()
+                            && task.attempt_id == owner.identity()
+                            && task.root == FunctionId(root))));
+            })
+            .unwrap();
+            assert!(observed, "root {root} did not reach following cuts");
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn original_short_checker_rejects_fabricated_suffix_and_delivery() {
+        use super::super::accounted_machine_follow::FollowPhase;
+        use super::super::accounted_machine_next::NextTaskKind;
+
+        let retained = request(FunctionId(4));
+        for case in 0..9 {
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached_suffix = false;
+            let mut reached_cuts = false;
+            let error = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::Follow(mut rows) => {
+                    reached_suffix = true;
+                    match case {
+                        0 => rows[5].queue[0].as_mut().unwrap().kind = NextTaskKind::Eval,
+                        1 => rows[6].pending_value = None,
+                        2 => rows[7].prospective_storage += 1,
+                        3 => rows[8].value = Some(true),
+                        4 => rows[10].phase = FollowPhase::DeliverShortRoot,
+                        5 => rows[11].gate = None,
+                        6 => rows[12].frame_count = 0,
+                        7 => rows[14].value = Some(false),
+                        8 => rows[14].delivered = None,
+                        _ => unreachable!(),
+                    }
+                }
+                CandidateFault::FollowCuts(_) => reached_cuts = true,
+                _ => {}
+            })
+            .unwrap_err();
+            assert!(reached_suffix);
+            assert!(!reached_cuts);
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 original following machine-task segment")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+        run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+    }
+
+    #[test]
+    fn original_short_cut_checker_rejects_terminal_effects_on_failed_storage() {
+        let retained = request(FunctionId(4));
+        for failed_cut in [true, false] {
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                if let CandidateFault::FollowCuts(mut rows) = view {
+                    reached = true;
+                    if failed_cut {
+                        rows[11].committed.delivered = Some(false);
+                    } else {
+                        rows[12].committed.delivered = None;
+                    }
+                }
+            })
+            .unwrap_err();
+            assert!(reached);
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 original following machine cut")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+        run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+    }
+
+    #[test]
+    fn original_following_cut_checker_rejects_mutated_axes_gates_and_foreign_state() {
+        use super::super::accounted_machine_follow::FollowPhase;
+        use super::super::accounted_machine_follow_cuts::{
+            FollowCombinedPhase, FollowCutDimension,
+        };
+        use super::super::accounted_machine_next::{NextGate, NextTaskKind};
+        for case in 0..14 {
+            let retained = request(FunctionId(2));
+            let foreign = request(FunctionId(2));
+            let foreign_owner = foreign.begin_attempt(WORK, STORAGE).unwrap();
+            let foreign_before = (
+                foreign.attempt_snapshot(),
+                foreign.attempt_storage_snapshot(),
+            );
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::FollowCuts(mut rows) = view else {
+                    return;
+                };
+                reached = true;
+                match case {
+                    0 => {
+                        rows.pop();
+                    }
+                    1 => rows.swap(14, 15),
+                    2 => rows[14] = rows[13],
+                    3 => rows[14].dimension = FollowCutDimension::Fuel,
+                    4 => rows[14].inclusive_min += 1,
+                    5 => rows[14].inclusive_max += 1,
+                    6 => rows[14].representative += 1,
+                    7 => {
+                        rows[14].failed_at =
+                            Some(FollowCombinedPhase::Follow(FollowPhase::ReturnFuel))
+                    }
+                    8 => rows[14].failed_gate = Some(NextGate::Fuel),
+                    9 => rows[14].failed_origin.as_mut().unwrap().start += 1,
+                    10 => {
+                        let origin = rows[14].failed_origin;
+                        rows[14].failed_expression = origin;
+                    }
+                    11 => rows[14].prospective += 1,
+                    12 => {
+                        rows[14].committed.queue[0].as_mut().unwrap().attempt_id =
+                            foreign_owner.identity()
+                    }
+                    13 => rows[14].committed.queue[2].as_mut().unwrap().kind = NextTaskKind::Invoke,
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(reached, "case {case} stopped before following cut checker");
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 original following machine cut")
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            assert_eq!(
+                (
+                    foreign.attempt_snapshot(),
+                    foreign.attempt_storage_snapshot()
+                ),
+                foreign_before
+            );
+            foreign_owner.finish_closed().unwrap();
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn following_cut_final_checker_has_exact_work_and_storage_edges() {
+        let retained = request(FunctionId(4));
+        run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        let paid_work = WORK - retained.attempt_snapshot().0;
+        let peak = retained.attempt_storage_snapshot().1;
+        let exact = request(FunctionId(4));
+        run_accounted_slice(&exact, paid_work, peak).unwrap();
+        assert_eq!(exact.attempt_snapshot().0, 0);
+        assert_eq!(exact.attempt_storage_snapshot().0, 0);
+        let short = request(FunctionId(4));
+        let owner = short.begin_attempt(paid_work - 1, peak).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut reached = false;
+        let failure = lower_accounted_with(&admitted, |view| {
+            if let CandidateFault::FollowCuts(_) = view {
+                reached = true;
+            }
+        })
+        .unwrap_err();
+        assert!(
+            reached,
+            "the one-unit-short control did not reach final cut checking"
+        );
+        assert_eq!(failure.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+        drop(admitted);
+        assert_eq!(owner.finish_closed().unwrap_err(), failure);
+        assert_eq!(short.attempt_storage_snapshot().0, 0);
+        let storage_short = request(FunctionId(4));
+        assert!(run_accounted_slice(&storage_short, WORK, peak - 1).is_err());
+        assert_eq!(storage_short.attempt_storage_snapshot().0, 0);
+    }
+    #[test]
+    fn first_root_commit_is_guarded_and_publication_precedes_continuing_drive() {
+        use super::super::accounted_machine_commit::CommitPhase;
+        use super::super::accounted_machine_next::{NextPayload, NextTaskKind};
+        for root in [FunctionId(2), FunctionId(3)] {
+            let retained = request(root);
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut proposed = None;
+            let mut consumed = false;
+            lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::CommitQueue(queue) => {
+                    let queued = queue[1].unwrap();
+                    let NextPayload::Commit(destination) = queued.payload else {
+                        panic!("missing local destination");
+                    };
+                    assert_eq!(queued.kind, NextTaskKind::Commit);
+                    assert_eq!(destination.function, root);
+                    assert_eq!(destination.frame, 0);
+                    assert_eq!(destination.origin.span, queued.origin);
+                    assert_eq!(destination.continuation_statement, 1);
+                    proposed = Some(destination);
+                }
+                CandidateFault::CommitRows(rows) => {
+                    let destination = proposed.unwrap();
+                    assert_eq!(rows[0].phase, CommitPhase::PopCommit);
+                    assert_eq!(rows[0].task.payload, NextPayload::Commit(destination));
+                    assert_eq!(rows[0].machine.queue_len, 1);
+                    assert_eq!(rows[1].phase, CommitPhase::TakeValue);
+                    assert_eq!(rows[1].machine.storage, 1152);
+                    assert_eq!(rows[2].prospective, Some(1200));
+                    assert_eq!(rows[3].phase, CommitPhase::PublishLocal);
+                    assert!(rows[3].slot_value.is_some());
+                    assert_eq!(rows[3].machine.storage, 1200);
+                    assert_eq!(rows[4].phase, CommitPhase::PopContinuingDrive);
+                    assert_eq!(rows[5].prospective, Some(9));
+                    if root == FunctionId(2) {
+                        assert_eq!(rows[6].phase, CommitPhase::QueueGotoDrive);
+                        assert_eq!(rows[6].machine.queue[0].unwrap().kind, NextTaskKind::Drive);
+                        assert_eq!(rows[6].machine.statement_cursor, 0);
+                    } else {
+                        assert_eq!(rows.len(), 6);
+                    }
+                    consumed = true;
+                }
+                _ => {}
+            })
+            .unwrap();
+            assert!(consumed);
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn queued_commit_corruption_poisoning_precedes_every_pop() {
+        use super::super::accounted_machine_commit_check;
+        use super::super::accounted_machine_next::NextPayload;
+        let canonical_local = |root| {
+            let retained = request(root);
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let local = accounted_machine_commit_check::derive(&admitted)
+                .unwrap()
+                .local;
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            local
+        };
+        let compute = canonical_local(FunctionId(2));
+        let trap = canonical_local(FunctionId(3));
+        assert_ne!(compute, trap);
+
+        for (root, foreign_local) in [(FunctionId(2), trap), (FunctionId(3), compute)] {
+            for case in 0..9 {
+                let retained = request(root);
+                let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+                let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+                let mut reached_guard = false;
+                let mut popped = false;
+                let failure = lower_accounted_with(&admitted, |view| match view {
+                    CandidateFault::CommitQueue(queue) => {
+                        reached_guard = true;
+                        let original = *queue;
+                        let task = queue[1].as_mut().unwrap();
+                        let NextPayload::Commit(mut destination) = task.payload else {
+                            panic!("missing local destination");
+                        };
+                        match case {
+                            0 => destination.origin.span.start += 1,
+                            1 => destination.frame += 1,
+                            2 => destination.local = foreign_local,
+                            3 => destination.continuation_statement += 1,
+                            4 => destination.continuation_block.0 += 1,
+                            5 => task.frame += 1,
+                            6 => task.origin.start += 1,
+                            7 | 8 => destination.local = foreign_local,
+                            _ => unreachable!(),
+                        }
+                        task.payload = NextPayload::Commit(destination);
+                        if case == 7 {
+                            queue.swap(0, 1);
+                        }
+                        if case == 8 {
+                            // An observed substitution poisons this attempt.
+                            // Restoring the queue cannot erase that failure.
+                            let original_error =
+                                accounted_machine_commit_check::validate(&admitted, queue, 1, 1)
+                                    .unwrap_err();
+                            *queue = original;
+                            let restored_error =
+                                accounted_machine_commit_check::validate(&admitted, queue, 1, 1)
+                                    .unwrap_err();
+                            assert_eq!(restored_error, original_error);
+                        }
+                    }
+                    CandidateFault::CommitRows(_) => popped = true,
+                    _ => {}
+                })
+                .unwrap_err();
+                assert!(reached_guard);
+                assert!(!popped);
+                assert_eq!(
+                    failure.kind,
+                    ErrorKind::Integrity("N1 independent Commit destination")
+                );
+                assert_eq!(owner.work(0).unwrap_err(), failure);
+                drop(admitted);
+                assert_eq!(owner.finish_closed().unwrap_err(), failure);
+                assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn post_commit_trace_is_independently_checked() {
+        for case in 0..6 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let failure = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::CommitRows(mut rows) = view else {
+                    return;
+                };
+                reached = true;
+                match case {
+                    0 => rows[2].prospective = Some(1199),
+                    1 => rows[3].slot_value = None,
+                    2 => rows[4].machine.queue_len = 1,
+                    3 => rows[5].machine.steps -= 1,
+                    4 => rows[6].block.0 += 1,
+                    5 => rows[6].machine.queue[0].as_mut().unwrap().operation = 1,
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(reached);
+            assert!(matches!(failure.kind, ErrorKind::Integrity(_)));
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn callee_cut_neighbors_preserve_exact_pre_gate_state() {
+        use super::super::accounted_machine_callee::{CalleePhase, CalleeValue};
+        use super::super::accounted_machine_callee_cuts::CalleeCutOutcome;
+        use super::super::accounted_machine_follow_cuts::FollowCutDimension;
+        use super::super::accounted_machine_next::{NextGate, NextTaskKind};
+        for (root, storage, queue, classes, row_phase) in [
+            (2, 1200, 6, 25, CalleePhase::ReserveRecord),
+            (3, 1200, 6, 25, CalleePhase::ReserveRecord),
+            (6, 952, 5, 22, CalleePhase::PublishValue),
+        ] {
+            let retained = request(FunctionId(root));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut seen = false;
+            lower_accounted_with(&admitted, |view| {
+                let CandidateFault::CalleeCuts(rows) = view else {
+                    return;
+                };
+                assert_eq!(rows.len(), classes);
+                let blocked = rows[rows.len() - 2];
+                assert_eq!(blocked.dimension, FollowCutDimension::WorkingStorage);
+                assert_eq!(blocked.inclusive_max, storage - 1);
+                let CalleeCutOutcome::Blocked {
+                    phase,
+                    gate,
+                    before,
+                    ..
+                } = blocked.outcome
+                else {
+                    panic!("expected the first failed storage gate");
+                };
+                assert_eq!(phase, row_phase);
+                assert_eq!(gate.kind, NextGate::Storage);
+                assert_eq!(gate.prospective, storage);
+                assert_eq!(before.queue_capacity, queue);
+                assert!(before.storage < storage);
+                let passing = rows.last().unwrap();
+                assert_eq!(passing.inclusive_min, storage);
+                let CalleeCutOutcome::Endpoint { phase, committed } = passing.outcome else {
+                    panic!("missing passing storage interval");
+                };
+                assert_eq!(committed.storage, storage);
+                assert_eq!(committed.frame_count, 1);
+                if root == 6 {
+                    assert!(matches!(phase, CalleePhase::WideTrap { computed, .. }
+                        if computed == i128::from(i64::MIN) - 1));
+                    assert_eq!(committed.values, [None; 2]);
+                    assert_eq!(committed.queue[0].unwrap().kind, NextTaskKind::Return);
+                    assert_eq!(before.values_len, 1);
+                    assert_eq!(before.storage, 904);
+                } else {
+                    assert_eq!(phase, CalleePhase::RetireFrame);
+                    assert!(matches!(
+                        committed.values[0],
+                        Some(CalleeValue::Record(_, _))
+                    ));
+                    assert_eq!(committed.queue[1].unwrap().kind, NextTaskKind::Commit);
+                    assert_eq!(before.values_len, 2);
+                    assert_eq!(before.storage, 1152);
+                }
+                seen = true;
+            })
+            .unwrap();
+            assert!(seen);
+            drop(admitted);
+            owner.finish_closed().unwrap();
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn independently_checked_callee_rejects_row_or_cut_substitutions() {
+        use super::super::accounted_machine_callee::CalleePhase;
+        use super::super::accounted_machine_callee_cuts::CalleeCutOutcome;
+        use super::super::accounted_machine_next::{NextPayload, NextTaskKind};
+        for case in 0..8 {
+            let retained = request(FunctionId(if case == 3 { 6 } else { 2 }));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut seen = false;
+            let failure = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::Callee(mut rows) if case < 4 => {
+                    seen = true;
+                    match case {
+                        0 => { rows.pop(); }
+                        1 => {
+                            let row = rows.iter_mut().find(|r| r.phase == CalleePhase::QueueRecord).unwrap();
+                            let task = row.after.queue.iter_mut().flatten()
+                                .find(|task| task.kind == NextTaskKind::Record).unwrap();
+                            let NextPayload::Record { fields, .. } = &mut task.payload else {
+                                panic!("record payload missing");
+                            };
+                            fields.swap(0, 1);
+                        }
+                        2 => rows.last_mut().unwrap().after.storage -= 1,
+                        3 => {
+                            let CalleePhase::WideTrap { computed, .. } = &mut rows.last_mut().unwrap().phase else {
+                                panic!("terminal trap missing");
+                            };
+                            *computed += 1;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                CandidateFault::CalleeCuts(mut rows) if case >= 4 => {
+                    seen = true;
+                    let end = rows.len() - 1;
+                    match case {
+                        4 => rows[end].inclusive_min -= 1,
+                        5 => rows[end - 1].outcome = rows[end].outcome,
+                        6 => {
+                            let CalleeCutOutcome::Blocked { before, .. } = &mut rows[end - 1].outcome else {
+                                panic!("missing failed cut");
+                            };
+                            before.values_len = 0;
+                        }
+                        7 => {
+                            let first = rows.iter().position(|row| row.dimension
+                                == super::super::accounted_machine_follow_cuts::FollowCutDimension::WorkingStorage).unwrap();
+                            rows[first + 1] = rows[first];
+                            let split = rows[first].inclusive_max / 2;
+                            rows[first].inclusive_max = split;
+                            rows[first + 1].inclusive_min = split + 1;
+                            rows[first + 1].representative = split + 1;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ => {}
+            }).unwrap_err();
+            assert!(seen);
+            assert!(matches!(failure.kind, ErrorKind::Integrity(_)));
+            if case == 7 {
+                assert_eq!(
+                    failure.kind,
+                    ErrorKind::Integrity("N1 nonmaximal callee machine cut")
+                );
+            }
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn commit_successor_uses_the_same_exact_attempt_allowances() {
+        let baseline = request(FunctionId(2));
+        run_accounted_slice(&baseline, WORK, STORAGE).unwrap();
+        let paid = WORK - baseline.attempt_snapshot().0;
+        let peak = baseline.attempt_storage_snapshot().1;
+        let exact = request(FunctionId(2));
+        run_accounted_slice(&exact, paid, peak).unwrap();
+        assert_eq!(exact.attempt_snapshot().0, 0);
+        assert_eq!(exact.attempt_storage_snapshot().0, 0);
+        let short_work = request(FunctionId(2));
+        let owner = short_work.begin_attempt(paid - 1, peak).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut reached = false;
+        let failure = lower_accounted_with(&admitted, |view| {
+            if let CandidateFault::CommitRows(_) = view {
+                reached = true;
+            }
+        })
+        .unwrap_err();
+        assert!(reached);
+        assert_eq!(failure.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+        drop(admitted);
+        assert_eq!(owner.finish_closed().unwrap_err(), failure);
+        assert_eq!(short_work.attempt_storage_snapshot().0, 0);
+
+        let short_storage = request(FunctionId(2));
+        let failure = run_accounted_slice(&short_storage, WORK, peak - 1).unwrap_err();
+        assert_eq!(
+            failure.kind,
+            ErrorKind::ConfiguredLimit("N1 attempt storage")
+        );
+        assert_eq!(short_storage.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn compute_first_selection_and_let_cuts_keep_committed_prefixes_distinct() {
+        use super::super::accounted_machine_first_next::FirstNextPhase;
+        use super::super::accounted_machine_follow_cuts::FollowCutDimension;
+        use super::super::accounted_machine_loop_entry::LoopEntryPhase;
+        use super::super::accounted_machine_next::{NextPayload, NextTaskKind};
+        use super::super::accounted_machine_post_commit_cuts::PostCommitCutOutcome;
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut observed = [false; 3];
+        lower_accounted_with(&admitted, |view| match view {
+            CandidateFault::LoopEntry(rows) => {
+                assert_eq!(rows.len(), 28);
+                assert_eq!(rows[0].origin.span, rows[0].task.origin);
+                assert_eq!(rows[22].after.pending_predicate, Some(true));
+                assert_eq!(rows[27].phase, LoopEntryPhase::QueueSelectedDrive);
+                assert_eq!(rows[27].after.block, BasicBlockId(2));
+                assert_eq!(rows[27].after.machine.steps, 13);
+                assert_eq!(rows[27].after.machine.storage, 1200);
+                observed[0] = true;
+            }
+            CandidateFault::FirstNext(rows) => {
+                let endpoint = rows.last().unwrap();
+                assert_eq!(endpoint.after.machine.machine.steps, 14);
+                assert_eq!(endpoint.after.machine.machine.storage, 1264);
+                assert!(
+                    matches!(endpoint.after.machine.machine.queue[1].unwrap().payload,
+                    NextPayload::Commit(destination) if destination.block == BasicBlockId(2)
+                        && destination.continuation_statement == 1)
+                );
+                assert_eq!(
+                    endpoint.after.machine.machine.queue[2].unwrap().kind,
+                    NextTaskKind::Eval
+                );
+                assert!(!rows.iter().any(|row| row.task.kind == NextTaskKind::Commit));
+                assert!(rows
+                    .iter()
+                    .any(|row| row.phase == FirstNextPhase::ReserveSlot));
+                observed[1] = true;
+            }
+            CandidateFault::PostCommitCuts(rows) => {
+                assert_eq!(rows.len(), 11);
+                let mut neighbors = [false; 4];
+                for row in rows.iter() {
+                    match (row.dimension, row.inclusive_min, row.outcome) {
+                        (
+                            FollowCutDimension::Fuel,
+                            8,
+                            PostCommitCutOutcome::BlockedCommit { before, .. },
+                        ) => {
+                            assert!(before.slot_value.is_some());
+                            assert_eq!(before.machine.queue_len, 0);
+                            neighbors[0] = true;
+                        }
+                        (
+                            FollowCutDimension::Fuel,
+                            13,
+                            PostCommitCutOutcome::BlockedFirstNext { before, .. },
+                        ) => {
+                            assert_eq!(before.machine.machine.queue_len, 0);
+                            assert_eq!(before.machine.machine.statement_cursor, 0);
+                            neighbors[1] = true;
+                        }
+                        (
+                            FollowCutDimension::WorkingStorage,
+                            1200,
+                            PostCommitCutOutcome::BlockedFirstNext { before, .. },
+                        ) => {
+                            assert_eq!(row.inclusive_max, 1263);
+                            assert_eq!(before.machine.machine.queue_len, 1);
+                            assert_eq!(before.machine.machine.slot_count, 1);
+                            assert_eq!(before.machine.machine.statement_cursor, 1);
+                            neighbors[2] = true;
+                        }
+                        (
+                            FollowCutDimension::WorkingStorage,
+                            1264,
+                            PostCommitCutOutcome::EndpointFirstNext(after),
+                        ) => {
+                            assert_eq!(after.machine.machine.queue_len, 3);
+                            assert_eq!(after.machine.machine.slot_count, 2);
+                            neighbors[3] = true;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(neighbors, [true; 4]);
+                observed[2] = true;
+            }
+            _ => {}
+        })
+        .unwrap();
+        assert_eq!(observed, [true; 3]);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn first_loop_and_let_checkers_reject_redirected_work_and_failed_snapshots() {
+        use super::super::accounted_machine_follow_cuts::FollowCutDimension;
+        use super::super::accounted_machine_post_commit_cuts::PostCommitCutOutcome;
+        for case in 0..7 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let failure = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::LoopEntry(mut rows) if case < 3 => {
+                    reached = true;
+                    match case {
+                        0 => rows[0].origin.span.start += 1,
+                        1 => rows[22].after.pending_predicate = Some(false),
+                        2 => rows[26].after.block = BasicBlockId(3),
+                        _ => unreachable!(),
+                    }
+                }
+                CandidateFault::FirstNext(mut rows) if (3..5).contains(&case) => {
+                    reached = true;
+                    if case == 3 {
+                        rows.last_mut()
+                            .unwrap()
+                            .after
+                            .machine
+                            .machine
+                            .queue
+                            .swap(1, 2);
+                    } else {
+                        rows.last_mut().unwrap().after.machine.machine.slot_count = 1;
+                    }
+                }
+                CandidateFault::PostCommitCuts(mut rows) if case >= 5 => {
+                    reached = true;
+                    if case == 5 {
+                        let wrong = rows
+                            .iter()
+                            .find(|row| {
+                                row.dimension == FollowCutDimension::Fuel && row.inclusive_min == 13
+                            })
+                            .unwrap()
+                            .outcome;
+                        rows.iter_mut()
+                            .find(|row| {
+                                row.dimension == FollowCutDimension::WorkingStorage
+                                    && row.inclusive_min == 1200
+                            })
+                            .unwrap()
+                            .outcome = wrong;
+                    } else {
+                        let blocked = rows
+                            .iter_mut()
+                            .find(|row| {
+                                row.dimension == FollowCutDimension::Fuel && row.inclusive_min == 13
+                            })
+                            .unwrap();
+                        let PostCommitCutOutcome::BlockedFirstNext { before, .. } =
+                            &mut blocked.outcome
+                        else {
+                            panic!("missing fuel stop");
+                        };
+                        before.machine.machine.statement_cursor = 1;
+                    }
+                }
+                _ => {}
+            })
+            .unwrap_err();
+            assert!(reached);
+            assert!(matches!(failure.kind, ErrorKind::Integrity(_)));
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn first_step_parameter_cut_distinguishes_retained_argument_and_transfer() {
+        use super::super::accounted_machine_callee::CalleeValue;
+        use super::super::accounted_machine_follow_cuts::FollowCutDimension;
+        use super::super::accounted_machine_next::{NextPayload, NextTaskKind};
+        use super::super::accounted_machine_step_entry::StepEntryPhase;
+        use super::super::accounted_machine_step_entry_cuts::StepEntryCutOutcome;
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut observed = [false; 2];
+        lower_accounted_with(&admitted, |view| match view {
+            CandidateFault::StepEntry(rows) => {
+                assert_eq!(rows.len(), 18);
+                let transfer = rows.iter().find(|r| r.phase == StepEntryPhase::TransferParameter).unwrap();
+                assert!(transfer.after.argument_completion);
+                assert_eq!(transfer.after.next.machine.machine.values[0], None);
+                assert!(matches!(transfer.after.frame.unwrap().parameter_value,
+                    Some(CalleeValue::Range(_, 10))));
+                let endpoint = rows.last().unwrap();
+                assert_eq!(endpoint.phase, StepEntryPhase::QueueDrive);
+                assert!(!endpoint.after.argument_completion);
+                assert_eq!(endpoint.after.frame.unwrap().frame, 2);
+                assert_eq!(endpoint.after.next.machine.machine.queue[2].unwrap().kind, NextTaskKind::Drive);
+                assert!(matches!(endpoint.after.next.machine.machine.queue[1].unwrap().payload,
+                    NextPayload::Commit(destination) if destination.local == endpoint.after.next.local));
+                observed[0] = true;
+            }
+            CandidateFault::StepEntryCuts(rows) => {
+                assert_eq!(rows.len(), 8);
+                let blocked = rows.iter().find(|r| r.dimension == FollowCutDimension::WorkingStorage
+                    && r.inclusive_min == 1264).unwrap();
+                assert_eq!(blocked.inclusive_max, 1327);
+                let StepEntryCutOutcome::Blocked { phase, gate, before, .. } = blocked.outcome else {
+                    panic!("expected parameter reservation cut");
+                };
+                assert_eq!(phase, StepEntryPhase::ReserveParameter);
+                assert_eq!(gate.prospective, 1328);
+                assert!(before.frame.is_none());
+                assert!(matches!(before.next.machine.machine.values[0], Some(CalleeValue::Range(_, 10))));
+                assert_eq!(before.next.machine.machine.steps, 17);
+                let passing = rows.last().unwrap();
+                assert_eq!(passing.inclusive_min, 1328);
+                let StepEntryCutOutcome::Endpoint(after) = passing.outcome else {
+                    panic!("expected committed parameter transfer");
+                };
+                assert_eq!(after.next.machine.machine.storage, 1328);
+                assert_eq!(after.next.machine.machine.values_len, 0);
+                assert!(matches!(after.frame.unwrap().parameter_value, Some(CalleeValue::Range(_, 10))));
+                observed[1] = true;
+            }
+            _ => {}
+        }).unwrap();
+        assert_eq!(observed, [true; 2]);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn first_step_entry_rejects_mutated_parameter_and_cut_order() {
+        use super::super::accounted_machine_step_entry::StepEntryPhase;
+        use super::super::accounted_machine_step_entry_cuts::StepEntryCutOutcome;
+        for case in 0..6 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let failure = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::StepEntry(mut rows) if case < 4 => {
+                    reached = true;
+                    let transfer = rows
+                        .iter_mut()
+                        .find(|row| row.phase == StepEntryPhase::TransferParameter)
+                        .unwrap();
+                    match case {
+                        0 => transfer.after.frame.as_mut().unwrap().frame = 1,
+                        1 => transfer.after.frame.as_mut().unwrap().parameter_value = None,
+                        2 => transfer.after.argument_completion = false,
+                        3 => transfer.after.next.machine.machine.queue.swap(0, 1),
+                        _ => unreachable!(),
+                    }
+                }
+                CandidateFault::StepEntryCuts(mut rows) if case >= 4 => {
+                    reached = true;
+                    let penultimate = rows.len() - 2;
+                    if case == 4 {
+                        rows[penultimate].inclusive_max += 1;
+                    } else {
+                        let StepEntryCutOutcome::Blocked { before, .. } =
+                            &mut rows[penultimate].outcome
+                        else {
+                            panic!("expected parameter cut");
+                        };
+                        before.next.machine.machine.values_len = 0;
+                    }
+                }
+                _ => {}
+            })
+            .unwrap_err();
+            assert!(reached);
+            assert!(matches!(failure.kind, ErrorKind::Integrity(_)));
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+    #[test]
+    fn first_step_return_delivers_word_thirteen_to_the_pending_scalar_commit() {
+        use super::super::accounted_machine_callee::CalleeValue;
+        use super::super::accounted_machine_next::NextTaskKind;
+        use super::super::accounted_machine_step_body::StepBodyPhase;
+
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut reached = false;
+        lower_accounted_with(&admitted, |view| {
+            let CandidateFault::StepBody(rows) = view else {
+                return;
+            };
+            reached = true;
+            assert_eq!(rows.len(), 28);
+            let initial = rows.first().unwrap().before;
+            let frame = initial.frame.unwrap();
+            assert_eq!(frame.frame, 2);
+            let Some(CalleeValue::Range(ty, 10)) = frame.parameter_value else {
+                panic!("expected the first step parameter");
+            };
+            let result = CalleeValue::Range(ty, 13);
+            let caller_queue = initial.next.machine.machine.queue;
+            assert_eq!(caller_queue[0].unwrap().kind, NextTaskKind::Drive);
+            assert_eq!(caller_queue[1].unwrap().kind, NextTaskKind::Commit);
+            for row in rows.iter() {
+                assert_eq!(row.after.next.machine.machine.queue[..2], caller_queue[..2]);
+            }
+            let returned = rows
+                .iter()
+                .find(|row| row.phase == StepBodyPhase::TakeReturn)
+                .unwrap();
+            assert_eq!(
+                (returned.task.kind, returned.task.frame),
+                (NextTaskKind::Return, 2)
+            );
+            assert_eq!(returned.after.frame, Some(frame));
+            assert_eq!(returned.after.next.machine.machine.held, Some(result));
+            let retired = rows.last().unwrap();
+            assert_eq!(retired.phase, StepBodyPhase::RetireFrame);
+            assert_eq!(retired.before.frame, Some(frame));
+            assert!(retired.after.frame.is_none());
+            let machine = retired.after.next.machine.machine;
+            assert_eq!((machine.frame_count, machine.queue_len), (1, 2));
+            assert_eq!((machine.steps, machine.storage), (21, 1264));
+            assert_eq!(machine.values, [Some(result), None]);
+        })
+        .unwrap();
+        assert!(reached);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn first_step_return_rejects_unrelated_custody_and_cannot_resume() {
+        use super::super::accounted_machine_callee::CalleeValue;
+        use super::super::accounted_machine_next::NextPayload;
+        use super::super::accounted_machine_step_body::StepBodyPhase;
+
+        for case in 0..9 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let failure = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::StepBody(mut rows) = view else {
+                    return;
+                };
+                reached = true;
+                let returned = rows
+                    .iter()
+                    .position(|row| row.phase == StepBodyPhase::TakeReturn)
+                    .unwrap();
+                let final_row = rows.len() - 1;
+                match case {
+                    0 => {
+                        rows[returned].before.next.machine.machine.queue[0]
+                            .as_mut()
+                            .unwrap()
+                            .frame = 1;
+                    }
+                    1 => rows[returned].before.frame.as_mut().unwrap().function = FunctionId(2),
+                    2 => rows[returned].task.frame = 0,
+                    3 => rows[returned].task.origin.start += 1,
+                    4 => {
+                        let held = &mut rows[returned].after.next.machine.machine.held;
+                        let Some(CalleeValue::Range(ty, 13)) = *held else {
+                            panic!("expected the lawful Return operand");
+                        };
+                        *held = Some(CalleeValue::Range(ty, 10));
+                    }
+                    5 => {
+                        let task = rows[final_row].after.next.machine.machine.queue[1]
+                            .as_mut()
+                            .unwrap();
+                        let NextPayload::Commit(mut destination) = task.payload else {
+                            panic!("expected the caller's scalar Commit");
+                        };
+                        destination.continuation_statement += 1;
+                        task.payload = NextPayload::Commit(destination);
+                    }
+                    6 => rows.swap(1, returned),
+                    7 => rows[returned + 1] = rows[returned],
+                    8 => rows[returned].task.operation ^= 1,
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(reached, "control {case} stopped before the Return checker");
+            assert_eq!(
+                failure.kind,
+                ErrorKind::Integrity("N1 original first step Return")
+            );
+            assert_eq!(owner.work(0).unwrap_err(), failure);
+            let resumed = lower_accounted_with(&admitted, |_| panic!("rejected attempt resumed"));
+            assert_eq!(resumed.unwrap_err(), failure);
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+    #[test]
+    fn first_reuse_cut_partitions_preserve_exact_fuel_neighbors_and_storage_boundary() {
+        use super::super::accounted_machine_callee::CalleeValue;
+        use super::super::accounted_machine_first_next::FirstNextSlot;
+        use super::super::accounted_machine_follow_cuts::FollowCutDimension;
+        use super::super::accounted_machine_next::{NextGate, NextTaskKind};
+        use super::super::accounted_machine_reuse_cuts::{ReuseCutOutcome, ReuseSegment};
+        use super::super::accounted_machine_reused_next::ReusePhase;
+        use super::super::accounted_machine_step_entry::StepEntryPhase;
+        use super::super::accounted_machine_step_entry_cuts::StepEntryCutOutcome;
+
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut prior_storage = false;
+        let mut let_cut = None;
+        let mut initializer_cut = None;
+        let mut reuse_partition = false;
+        lower_accounted_with(&admitted, |view| match view {
+            CandidateFault::StepEntryCuts(rows) => {
+                let failed = &rows[rows.len() - 2];
+                assert_eq!(failed.dimension, FollowCutDimension::WorkingStorage);
+                assert_eq!(failed.inclusive_max, 1327);
+                let StepEntryCutOutcome::Blocked {
+                    before,
+                    phase,
+                    gate,
+                    ..
+                } = failed.outcome
+                else {
+                    panic!("fuel and storage partitions lost the parameter reservation");
+                };
+                assert_eq!(phase, StepEntryPhase::ReserveParameter);
+                assert_eq!(gate.prospective, 1328);
+                assert!(matches!(
+                    before.next.machine.machine.values[0],
+                    Some(CalleeValue::Range(_, 10))
+                ));
+                assert!(before.frame.is_none());
+                let passed = rows.last().unwrap();
+                assert_eq!(passed.inclusive_min, 1328);
+                let StepEntryCutOutcome::Endpoint(after) = passed.outcome else {
+                    panic!("1,328-byte machine storage should permit parameter transfer");
+                };
+                assert!(matches!(
+                    after.frame.unwrap().parameter_value,
+                    Some(CalleeValue::Range(_, 10))
+                ));
+                prior_storage = true;
+            }
+            CandidateFault::ReusedNext(rows) => {
+                let (let_index, reused) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.phase == ReusePhase::LetFuel)
+                    .unwrap();
+                let before = reused.before.backedge.commit.machine;
+                assert_eq!(before.next.machine.machine.steps, 37);
+                assert_eq!(before.next.machine.machine.statement_cursor, 0);
+                assert_eq!(before.next.machine.machine.queue, [None; 6]);
+                assert_eq!(before.next.machine.machine.values_len, 0);
+                assert!(before.frame.is_none());
+                assert!(matches!(
+                    before.next.local_state,
+                    FirstNextSlot::Available(CalleeValue::Range(_, 13))
+                ));
+                assert!(reused.before.vacancy.is_none());
+                let_cut = Some(let_index);
+
+                let (initializer_index, initializer) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.phase == ReusePhase::InitializerFuel)
+                    .unwrap();
+                let before = initializer.before.backedge.commit.machine;
+                let old = initializer.before.vacancy.unwrap();
+                assert_eq!(old.occurrence, 1);
+                assert_eq!(old.local, before.next.local);
+                assert!(matches!(old.value, CalleeValue::Range(_, 13)));
+                assert_eq!(before.next.local_state, FirstNextSlot::Uninitialized);
+                assert_eq!(before.next.machine.machine.steps, 38);
+                assert_eq!(before.next.machine.machine.statement_cursor, 1);
+                assert_eq!(before.next.machine.machine.queue_len, 2);
+                assert_eq!(
+                    before.next.machine.machine.queue[0].unwrap().kind,
+                    NextTaskKind::Drive
+                );
+                assert_eq!(
+                    before.next.machine.machine.queue[1].unwrap().kind,
+                    NextTaskKind::Commit
+                );
+                assert!(before.next.machine.machine.queue[2..]
+                    .iter()
+                    .all(Option::is_none));
+                assert_eq!(before.next.machine.machine.values_len, 0);
+                assert!(before.frame.is_none());
+                assert_eq!(initializer.after.vacancy, Some(old));
+                assert_eq!(
+                    initializer
+                        .after
+                        .backedge
+                        .commit
+                        .machine
+                        .next
+                        .machine
+                        .machine
+                        .steps,
+                    39
+                );
+                assert_eq!(initializer_index, rows.len() - 1);
+                initializer_cut = Some(initializer_index);
+            }
+            CandidateFault::ReuseCuts(rows) => {
+                assert_eq!(rows.len(), 26);
+                for (allowance, expected_index) in [(37, let_cut), (38, initializer_cut)] {
+                    let cut = rows
+                        .iter()
+                        .find(|row| {
+                            row.dimension == FollowCutDimension::Fuel
+                                && row.inclusive_min == allowance
+                        })
+                        .unwrap();
+                    assert_eq!(cut.inclusive_max, allowance);
+                    assert_eq!(cut.representative, allowance);
+                    let ReuseCutOutcome::Blocked { point, gate } = cut.outcome else {
+                        panic!("fuel {allowance} should stop at the independently checked gate");
+                    };
+                    assert_eq!(point.segment, ReuseSegment::Reuse);
+                    assert_eq!(Some(point.row), expected_index);
+                    assert_eq!(gate.kind, NextGate::Fuel);
+                    assert_eq!(gate.prospective, allowance + 1);
+                }
+                let reached = rows
+                    .iter()
+                    .find(|row| {
+                        row.dimension == FollowCutDimension::Fuel && row.inclusive_min == 39
+                    })
+                    .unwrap();
+                let ReuseCutOutcome::Endpoint(point) = reached.outcome else {
+                    panic!("fuel 39 should reach the closed post-gate endpoint");
+                };
+                assert_eq!(point.segment, ReuseSegment::Reuse);
+                assert_eq!(Some(point.row), initializer_cut);
+                for dimension in [
+                    FollowCutDimension::CallDepth,
+                    FollowCutDimension::ExpressionDepth,
+                    FollowCutDimension::WorkingStorage,
+                ] {
+                    let mut extension = rows.iter().filter(|row| row.dimension == dimension);
+                    assert_eq!(extension.next().unwrap().outcome, reached.outcome);
+                    assert!(extension.next().is_none());
+                }
+                let storage = rows.last().unwrap();
+                assert_eq!(storage.dimension, FollowCutDimension::WorkingStorage);
+                assert_eq!(storage.inclusive_min, 1328);
+                assert_eq!(storage.outcome, reached.outcome);
+                reuse_partition = true;
+            }
+            _ => {}
+        })
+        .unwrap();
+        assert!(prior_storage && reuse_partition);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn first_reuse_cut_checker_rejects_partition_and_snapshot_substitution() {
+        use super::super::accounted_machine_follow_cuts::FollowCutDimension;
+        for case in 0..4 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let failure = lower_accounted_with(&admitted, |view| {
+                if let CandidateFault::ReuseCuts(mut rows) = view {
+                    reached = true;
+                    let at = rows
+                        .iter()
+                        .position(|row| {
+                            row.dimension == FollowCutDimension::Fuel && row.inclusive_min == 37
+                        })
+                        .unwrap();
+                    match case {
+                        0 => rows[at].inclusive_max = 38,
+                        1 => rows[at].outcome = rows[at + 1].outcome,
+                        2 => rows[at + 1].representative = 37,
+                        3 => rows.swap(at + 1, at + 2),
+                        _ => unreachable!(),
+                    }
+                }
+            })
+            .unwrap_err();
+            assert!(reached);
+            assert_eq!(failure.kind, ErrorKind::Integrity("N1 reuse machine cuts"));
+            let after_rejection = owner.remaining();
+            assert_eq!(lower_accounted(&admitted).unwrap_err(), failure);
+            assert_eq!(owner.remaining(), after_rejection);
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn first_reuse_cut_table_has_exact_accounted_allocation_and_final_check_edges() {
+        use super::super::accounted_machine_reuse_cuts::ReuseCut;
+
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut before_cuts = None;
+        let mut cut_bytes = None;
+        lower_accounted_with(&admitted, |view| match view {
+            CandidateFault::ReusedNext(_) => before_cuts = Some(owner.remaining().1),
+            CandidateFault::ReuseCuts(rows) => {
+                let bytes = std::mem::size_of::<ReuseCut>() * rows.len();
+                assert_eq!(before_cuts.unwrap() - owner.remaining().1, bytes);
+                cut_bytes = Some(bytes);
+            }
+            _ => {}
+        })
+        .unwrap();
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        let exact_work = WORK - retained.attempt_snapshot().0;
+        let final_live = STORAGE - before_cuts.unwrap() + cut_bytes.unwrap();
+        let exact_storage = retained.attempt_storage_snapshot().1;
+        // The earlier canonical transcript has a larger temporary peak.
+        // A global one-byte shortage therefore does not reach this table.
+        assert!(final_live < exact_storage);
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+
+        let exact = request(FunctionId(2));
+        run_accounted_slice(&exact, exact_work, exact_storage).unwrap();
+        assert_eq!(exact.attempt_snapshot().0, 0);
+        assert_eq!(exact.attempt_storage_snapshot().0, 0);
+        let short = request(FunctionId(2));
+        let owner = short.begin_attempt(exact_work - 1, exact_storage).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut reached_cut_check = false;
+        let failure = lower_accounted_with(&admitted, |view| {
+            reached_cut_check |= matches!(view, CandidateFault::FollowingCuts(_));
+        })
+        .unwrap_err();
+        assert!(reached_cut_check);
+        assert_eq!(failure.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+        drop(admitted);
+        assert_eq!(owner.finish_closed().unwrap_err(), failure);
+        assert_eq!(short.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn first_compute_backedge_preserves_local_and_queues_second_let() {
+        use super::super::accounted_machine_callee::CalleeValue;
+        use super::super::accounted_machine_first_backedge::BackedgePhase;
+        use super::super::accounted_machine_first_next::FirstNextSlot;
+        use super::super::accounted_machine_next::{NextPayload, NextTaskKind};
+
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut reached = false;
+        lower_accounted_with(&admitted, |view| {
+            let CandidateFault::Backedge(rows) = view else {
+                return;
+            };
+            reached = true;
+            let initial = rows.first().unwrap().before.commit;
+            let publication = initial.publication.unwrap();
+            assert!(matches!(publication.value, CalleeValue::Range(_, 13)));
+            assert_eq!(initial.machine.next.machine.machine.steps, 21);
+            let mut updates = rows
+                .iter()
+                .filter(|row| row.phase == BackedgePhase::PublishField);
+            for expected in [13, 63] {
+                let update = updates.next().unwrap();
+                let NextPayload::CommitField { local, field, .. } = update.task.payload else {
+                    panic!("expected a field destination");
+                };
+                assert_ne!(local, publication.local);
+                let (CalleeValue::Record(_, before), CalleeValue::Record(_, after)) = (
+                    update.before.commit.machine.next.machine.slot_value,
+                    update.after.commit.machine.next.machine.slot_value,
+                ) else {
+                    panic!("the record owner remains available across the update");
+                };
+                for (old, new) in before.into_iter().zip(after) {
+                    assert_eq!(old.0, new.0);
+                    assert_eq!(old.1, new.1);
+                    assert_eq!(new.2, if old.0 == field { expected } else { old.2 });
+                }
+            }
+            assert!(updates.next().is_none());
+            for row in rows.iter() {
+                assert_eq!(row.after.commit.publication, Some(publication));
+                assert_eq!(
+                    row.after.commit.machine.next.local_state,
+                    FirstNextSlot::Available(publication.value),
+                );
+            }
+            let endpoint = rows.last().unwrap();
+            assert_eq!(endpoint.phase, BackedgePhase::QueueSelectedDrive);
+            let state = endpoint.after.commit.machine.next.machine;
+            assert_eq!(state.block, publication.block);
+            assert_eq!(state.machine.statement_cursor, 0);
+            assert_eq!((state.machine.steps, state.machine.storage), (37, 1264));
+            assert_eq!((state.machine.queue_len, state.machine.values_len), (1, 0));
+            assert_eq!(state.machine.queue[0].unwrap().kind, NextTaskKind::Drive);
+        })
+        .unwrap();
+        assert!(reached);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn first_compute_backedge_rejects_mutated_updates_and_cannot_resume() {
+        use super::super::accounted_machine_first_backedge::BackedgePhase;
+        use super::super::accounted_machine_next::{NextPayload, NextTaskKind};
+
+        for case in 0..8 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let failure = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::Backedge(mut rows) = view else {
+                    return;
+                };
+                reached = true;
+                let update = rows
+                    .iter()
+                    .position(|row| row.phase == BackedgePhase::PublishField)
+                    .unwrap();
+                let decrement = rows
+                    .iter()
+                    .rposition(|row| row.phase == BackedgePhase::PublishField)
+                    .unwrap();
+                let backedge = rows
+                    .iter()
+                    .rposition(|row| row.phase == BackedgePhase::FollowGoto)
+                    .unwrap();
+                let commit = rows
+                    .iter()
+                    .position(|row| {
+                        row.phase == BackedgePhase::PopTask && row.task.kind == NextTaskKind::Commit
+                    })
+                    .unwrap();
+                match case {
+                    0 => rows[backedge].after.commit.machine.next.machine.block = BasicBlockId(2),
+                    1 => rows[update] = rows[update + 1],
+                    2 => rows[decrement] = rows[update],
+                    3 => {
+                        let wrong = rows[update].after.commit.machine.next.local;
+                        let NextPayload::CommitField { local, .. } = &mut rows[update].task.payload
+                        else {
+                            panic!("expected a field destination");
+                        };
+                        *local = wrong;
+                    }
+                    4 => {
+                        rows[backedge]
+                            .before
+                            .commit
+                            .machine
+                            .next
+                            .machine
+                            .machine
+                            .statement_cursor = 0;
+                    }
+                    5 => {
+                        let queue = &mut rows[commit]
+                            .before
+                            .commit
+                            .machine
+                            .next
+                            .machine
+                            .machine
+                            .queue;
+                        assert!(queue[0].is_some() && queue[1].is_some());
+                        queue.swap(0, 1);
+                    }
+                    6 => rows.swap(update, decrement),
+                    7 => {
+                        let endpoint = rows.last_mut().unwrap();
+                        let queued = &mut endpoint.after.commit.machine.next.machine.machine.queue;
+                        queued[0].as_mut().unwrap().attempt_id ^= 1;
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap_err();
+            assert!(
+                reached,
+                "control {case} stopped before the backedge checker"
+            );
+            assert_eq!(
+                failure.kind,
+                ErrorKind::Integrity("N1 original compute first backedge")
+            );
+            assert_eq!(owner.work(0).unwrap_err(), failure);
+            assert_eq!(
+                lower_accounted_with(&admitted, |_| panic!("rejected attempt resumed"))
+                    .unwrap_err(),
+                failure,
+            );
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn scalar_commit_consumes_the_checked_return_and_preserves_the_continuing_drive() {
+        use super::super::accounted_machine_callee::CalleeValue;
+        use super::super::accounted_machine_first_next::FirstNextSlot;
+        use super::super::accounted_machine_next::NextPayload;
+
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut pending = None;
+        let mut observed = false;
+        lower_accounted_with(&admitted, |view| match view {
+            CandidateFault::ScalarCommitQueue(queue, validate) => {
+                validate(queue).unwrap();
+                pending = Some((queue[0].unwrap(), queue[1].unwrap()));
+            }
+            CandidateFault::Backedge(rows) => {
+                let (drive, commit) = pending.unwrap();
+                let NextPayload::Commit(destination) = commit.payload else {
+                    panic!("expected the original scalar destination");
+                };
+                let previous = rows.first().unwrap().before.commit;
+                let publication = previous.publication.unwrap();
+                assert_eq!(publication.request_id, commit.request_id);
+                assert_eq!(publication.attempt_id, owner.identity());
+                assert_eq!(publication.root, FunctionId(2));
+                assert_eq!(publication.frame, 0);
+                assert_eq!(publication.local, destination.local);
+                assert_eq!(publication.block, destination.block);
+                assert_eq!(
+                    publication.operation,
+                    usize::try_from(commit.operation).unwrap()
+                );
+                assert_eq!(publication.origin, destination.origin);
+                assert_eq!(publication.occurrence, 1);
+                assert!(matches!(publication.value, CalleeValue::Range(_, 13)));
+                assert_eq!(
+                    previous.machine.next.local_state,
+                    FirstNextSlot::Available(publication.value)
+                );
+                assert!(previous.machine.frame.is_none());
+                let machine = previous.machine.next.machine.machine;
+                assert_eq!(machine.queue, [Some(drive), None, None, None, None, None]);
+                assert_eq!(machine.queue_len, 1);
+                assert_eq!(machine.values, [None; 2]);
+                assert_eq!(machine.values_len, 0);
+                assert_eq!(machine.held, None);
+                assert_eq!(
+                    (machine.statement_cursor, machine.steps, machine.storage),
+                    (1, 21, 1264)
+                );
+                observed = true;
+            }
+            _ => {}
+        })
+        .unwrap();
+        assert!(observed);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn scalar_commit_rejects_restored_or_redirected_live_queue_before_pop() {
+        use super::super::accounted_machine_next::NextPayload;
+
+        for case in 0..10 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached_guard = false;
+            let mut reached_backedge = false;
+            let failure = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::ScalarCommitQueue(queue, validate) => {
+                    reached_guard = true;
+                    let original = *queue;
+                    let task = queue[1].as_mut().unwrap();
+                    let NextPayload::Commit(mut destination) = task.payload else {
+                        panic!("expected scalar destination");
+                    };
+                    match case {
+                        0 => destination.frame = 2,
+                        1 | 9 => destination.local.0 ^= 1,
+                        2 => destination.origin.span.start += 1,
+                        3 => task.operation += 1,
+                        4 => task.expression = Some(task.origin),
+                        5 => destination.continuation_statement = 0,
+                        6 => destination.continuation_block.0 += 1,
+                        7 | 8 => {}
+                        _ => unreachable!(),
+                    }
+                    task.payload = NextPayload::Commit(destination);
+                    match case {
+                        7 => queue.swap(0, 1),
+                        8 => {
+                            // Exchange destination-bearing payloads while
+                            // retaining queue length and both task identities.
+                            let redirected = task.payload;
+                            queue[0].as_mut().unwrap().payload = redirected;
+                            queue[1].as_mut().unwrap().payload = NextPayload::None;
+                        }
+                        9 => {
+                            let failed = validate(queue).unwrap_err();
+                            *queue = original;
+                            assert_eq!(validate(queue).unwrap_err(), failed);
+                        }
+                        _ => {}
+                    }
+                }
+                CandidateFault::Backedge(_) => reached_backedge = true,
+                _ => {}
+            })
+            .unwrap_err();
+            assert!(
+                reached_guard,
+                "case {case} stopped before the scalar destination guard"
+            );
+            assert!(!reached_backedge, "case {case} resumed caller work");
+            assert_eq!(
+                failure.kind,
+                ErrorKind::Integrity("N1 independent scalar Commit destination")
+            );
+            assert_eq!(owner.work(0).unwrap_err(), failure);
+            let resumed = lower_accounted_with(&admitted, |_| panic!("rejected attempt resumed"));
+            assert_eq!(resumed.unwrap_err(), failure);
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+            run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        }
+    }
+    #[test]
+    fn reused_next_vacates_only_the_available_first_publication() {
+        use super::super::accounted_machine_callee::CalleeValue;
+        use super::super::accounted_machine_first_next::FirstNextSlot;
+        use super::super::accounted_machine_reused_next::ReusePhase;
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut checked = false;
+        lower_accounted_with(&admitted, |view| {
+            let CandidateFault::ReusedNext(rows) = view else {
+                return;
+            };
+            checked = true;
+            let at = rows
+                .iter()
+                .position(|row| row.phase == ReusePhase::ReusedLocalCut)
+                .unwrap();
+            let cut = rows[at];
+            let vacancy = rows[at + 1];
+            let old = cut.before.backedge.commit.publication.unwrap();
+            assert_eq!(old.request_id, owner.request_identity());
+            assert_eq!(old.attempt_id, owner.identity());
+            assert_eq!(old.occurrence, 1);
+            assert!(matches!(old.value, CalleeValue::Range(_, 13)));
+            assert_eq!(cut.after, cut.before);
+            assert_eq!(
+                cut.after.backedge.commit.machine.next.local_state,
+                FirstNextSlot::Available(old.value)
+            );
+            assert_eq!(cut.gate.unwrap().prospective, 1264);
+            assert!(rows[..=at].iter().all(|row| row.after.vacancy.is_none()));
+            assert_eq!(vacancy.phase, ReusePhase::VacateOld);
+            assert_eq!(vacancy.after.vacancy, Some(old));
+            assert_eq!(
+                vacancy.after.backedge.commit.machine.next.local_state,
+                FirstNextSlot::Uninitialized
+            );
+            assert_eq!(
+                vacancy.before.backedge.commit.machine.next.machine.machine,
+                vacancy.after.backedge.commit.machine.next.machine.machine
+            );
+            assert!(rows[at + 1..]
+                .iter()
+                .all(|row| row.after.vacancy == Some(old)));
+        })
+        .unwrap();
+        assert!(checked);
+        // A stale StepEntry can be reconstructed as data, but the attempt
+        // owns the one-shot claim for building the actual Return chronology.
+        let mut reached_return = false;
+        let duplicate = lower_accounted_with(&admitted, |view| {
+            reached_return |= matches!(view, CandidateFault::StepBody(_));
+        })
+        .unwrap_err();
+        assert!(!reached_return);
+        assert_eq!(
+            duplicate.kind,
+            ErrorKind::Integrity("N1 duplicate compute step body")
+        );
+        drop(admitted);
+        assert_eq!(owner.finish_closed().unwrap_err(), duplicate);
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        run_accounted_slice(&retained, WORK, STORAGE).unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn reused_next_checker_rejects_forged_vacancy_and_reordered_suffix() {
+        use super::super::accounted_machine_reused_next::ReusePhase;
+        for case in 0..8 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let failed = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::ReusedNext(mut rows) => {
+                    reached = true;
+                    let at = rows.iter().position(|row| row.phase == ReusePhase::VacateOld).unwrap();
+                    match case {
+                        0 => rows.swap(at - 1, at),
+                        1 => rows[at].after.vacancy = None,
+                        2 => rows[at].after.vacancy.as_mut().unwrap().attempt_id += 1,
+                        3 => rows[at].after.vacancy.as_mut().unwrap().occurrence = 2,
+                        4 => rows[at].after.vacancy.as_mut().unwrap().local = crate::hir::LocalId(0),
+                        5 => rows[at + 1] = rows[at],
+                        6 => rows.swap(at, at + 2),
+                        7 => {
+                            let last = rows.last_mut().unwrap();
+                            last.after.backedge.commit.machine.next.local_state = last.before.backedge.commit.publication
+                                .map(|old| super::super::accounted_machine_first_next::FirstNextSlot::Available(old.value))
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                CandidateFault::ReuseCuts(_) => panic!("rejected reuse reached cut computation"),
+                _ => {}
+            }).unwrap_err();
+            assert!(reached);
+            assert_eq!(
+                failed.kind,
+                ErrorKind::Integrity("N1 second compute next Let")
+            );
+            assert_eq!(lower_accounted(&admitted).unwrap_err(), failed);
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failed);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+    #[test]
+    fn second_compute_step_binds_successor_and_next_reuse() {
+        use super::super::accounted_machine_callee::CalleeValue;
+        use super::super::accounted_machine_first_next::FirstNextSlot;
+        use super::super::accounted_machine_follow_cuts::FollowCutDimension;
+        use super::super::accounted_machine_reuse_cuts::{ReuseCutOutcome, ReuseSegment};
+        use super::super::accounted_machine_reused_next::ReusePhase;
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut first = None;
+        let mut second = None;
+        let mut following = [None; 2];
+        lower_accounted_with(&admitted, |view| match view {
+            CandidateFault::ReusedNext(rows) => {
+                first = rows.last().unwrap().after.vacancy;
+                assert_eq!(first.unwrap().occurrence, 1);
+            }
+            CandidateFault::ReusedEntry(rows) => {
+                assert_eq!(rows.len(), 16);
+                assert_eq!(rows[0].before.next.machine.machine.steps, 39);
+                let frame = rows.last().unwrap().after.frame.unwrap();
+                assert_eq!(frame.frame, 3);
+                assert!(matches!(
+                    frame.parameter_value,
+                    Some(CalleeValue::Range(_, 13))
+                ));
+            }
+            CandidateFault::ReusedBody(rows) => {
+                let after = rows.last().unwrap().after;
+                let state = after.next.machine.machine;
+                assert!(after.frame.is_none());
+                assert_eq!((state.steps, state.storage, state.queue_len), (45, 1264, 2));
+                assert!(matches!(state.values[0], Some(CalleeValue::Range(_, 16))));
+            }
+            CandidateFault::ReusedCommit(rows) => {
+                let publish = rows.last().unwrap().after;
+                let id = publish.publication.unwrap();
+                assert_eq!(id.occurrence, 2);
+                assert_ne!(Some(id), first);
+                assert_eq!(
+                    publish.machine.next.local_state,
+                    FirstNextSlot::Available(id.value)
+                );
+                assert!(matches!(id.value, CalleeValue::Range(_, 16)));
+                second = Some(id);
+            }
+            CandidateFault::ReusedBackedge(rows) => {
+                let last = rows.last().unwrap().after.commit;
+                assert_eq!(last.publication, second);
+                assert_eq!(last.machine.next.machine.machine.steps, 61);
+                let CalleeValue::Record(_, fields) = last.machine.next.machine.slot_value else {
+                    panic!("caller record is live");
+                };
+                assert!(fields
+                    .iter()
+                    .any(|field| field.0 == crate::hir::FieldId(0) && field.2 == 16));
+                assert!(fields
+                    .iter()
+                    .any(|field| field.0 == crate::hir::FieldId(1) && field.2 == 62));
+            }
+            CandidateFault::FollowingReuse(rows) => {
+                let i = rows
+                    .iter()
+                    .position(|row| row.phase == ReusePhase::ReusedLocalCut)
+                    .unwrap();
+                assert_eq!(rows[i].before, rows[i].after);
+                assert_eq!(rows[i].after.vacancy, None);
+                assert_eq!(rows[i + 1].phase, ReusePhase::VacateOld);
+                assert_eq!(rows[i + 1].after.vacancy, second);
+                let let_gate = rows
+                    .iter()
+                    .position(|row| row.phase == ReusePhase::LetFuel)
+                    .unwrap();
+                following = [Some(let_gate), Some(rows.len() - 1)];
+                assert_eq!(
+                    rows[let_gate]
+                        .before
+                        .backedge
+                        .commit
+                        .machine
+                        .next
+                        .machine
+                        .machine
+                        .steps,
+                    61
+                );
+                let end = rows.last().unwrap().after;
+                assert_eq!(end.vacancy, second);
+                assert_eq!(end.backedge.commit.machine.next.machine.machine.steps, 63);
+            }
+            CandidateFault::FollowingCuts(rows) => {
+                assert_eq!(rows.len(), 28);
+                assert!(rows.iter().all(|row| row.prior_vacancy == first));
+                for (fuel, index) in [(61, following[0]), (62, following[1])] {
+                    let stop = rows
+                        .iter()
+                        .find(|r| {
+                            r.dimension == FollowCutDimension::Fuel && r.inclusive_min == fuel
+                        })
+                        .unwrap();
+                    let ReuseCutOutcome::Blocked { point, gate } = stop.outcome else {
+                        panic!("must stop at the original fuel gate");
+                    };
+                    assert_eq!((stop.inclusive_max, gate.prospective), (fuel, fuel + 1));
+                    assert_eq!(point.segment, ReuseSegment::Reuse);
+                    assert_eq!(Some(point.row), index);
+                }
+                let allowance = rows
+                    .iter()
+                    .find(|r| r.dimension == FollowCutDimension::Fuel && r.inclusive_min == 63)
+                    .unwrap();
+                assert!(matches!(allowance.outcome, ReuseCutOutcome::Endpoint(point)
+                    if point.segment == ReuseSegment::Reuse && Some(point.row) == following[1]));
+                assert_eq!(rows.last().unwrap().inclusive_min, 1328);
+            }
+            _ => {}
+        })
+        .unwrap();
+        assert!(second.is_some() && following.iter().all(Option::is_some));
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn second_compute_continuation_rejects_changed_tasks_publications_and_stop_states() {
+        use super::super::accounted_machine_first_backedge::BackedgePhase;
+        use super::super::accounted_machine_next::NextPayload;
+        use super::super::accounted_machine_reused_next::ReusePhase;
+        use super::super::accounted_machine_step_entry::ReusedEntryPop;
+
+        for case in 0..10 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut injected = false;
+            let mut restored_error = None;
+            let failure = lower_accounted_with(&admitted, |view| {
+                assert!(!injected, "rejection reached a later stage");
+                match view {
+                    CandidateFault::ReusedEntryQueue(phase, queue)
+                        if matches!(
+                            (case, phase),
+                            (0, ReusedEntryPop::Argument) | (1, ReusedEntryPop::Invoke)
+                        ) =>
+                    {
+                        let top = queue.iter_mut().rfind(|slot| slot.is_some()).unwrap();
+                        top.as_mut().unwrap().operation += 1;
+                        injected = true;
+                    }
+                    CandidateFault::ReusedEntry(mut rows) if case == 2 => {
+                        rows.last_mut().unwrap().after.frame.as_mut().unwrap().frame = 2;
+                        injected = true;
+                    }
+                    CandidateFault::ReusedBody(mut rows) if case == 3 => {
+                        let end = rows.last_mut().unwrap();
+                        end.after.next.machine.machine.queue.swap(0, 1);
+                        injected = true;
+                    }
+                    CandidateFault::ReusedCommitQueue(queue, probe) if case == 4 => {
+                        let saved = *queue;
+                        let NextPayload::Commit(destination) =
+                            &mut queue[1].as_mut().unwrap().payload
+                        else {
+                            panic!("scalar Commit")
+                        };
+                        destination.local = crate::hir::LocalId(0);
+                        let error = probe(queue).unwrap_err();
+                        *queue = saved;
+                        assert_eq!(probe(queue).unwrap_err(), error);
+                        restored_error = Some(error);
+                        injected = true;
+                    }
+                    CandidateFault::ReusedCommit(mut rows) if case == 5 || case == 6 => {
+                        let last = &mut rows.last_mut().unwrap().after.publication;
+                        if case == 5 {
+                            *last = None;
+                        } else {
+                            last.as_mut().unwrap().occurrence = 1;
+                        }
+                        injected = true;
+                    }
+                    CandidateFault::ReusedBackedge(mut rows) if case == 7 => {
+                        let jump = rows
+                            .iter_mut()
+                            .rev()
+                            .find(|row| row.phase == BackedgePhase::FollowGoto)
+                            .unwrap();
+                        jump.after.commit.machine.next.machine.block =
+                            jump.before.commit.machine.next.machine.block;
+                        injected = true;
+                    }
+                    CandidateFault::FollowingReuse(mut rows) if case == 8 => {
+                        let old = rows
+                            .iter_mut()
+                            .find(|row| row.phase == ReusePhase::VacateOld)
+                            .unwrap()
+                            .after
+                            .vacancy
+                            .as_mut()
+                            .unwrap();
+                        old.occurrence = 1;
+                        injected = true;
+                    }
+                    CandidateFault::FollowingCuts(mut rows) if case == 9 => {
+                        rows[0].outcome = rows[1].outcome;
+                        injected = true;
+                    }
+                    _ => {}
+                }
+            })
+            .unwrap_err();
+            assert!(injected);
+            assert!(matches!(failure.kind, ErrorKind::Integrity(_)));
+            if let Some(observed) = restored_error {
+                assert_eq!(observed, failure);
+            }
+            let balance = owner.remaining();
+            assert_eq!(lower_accounted(&admitted).unwrap_err(), failure);
+            assert_eq!(owner.remaining(), balance);
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlanFunction {
+    pub(super) id: FunctionId,
+    pub(super) entry: BasicBlockId,
+    pub(super) blocks: Vec<PlanBlock>,
+}
+/// Canonical CFG edge identity: approved function/block structural order,
+/// with a Branch's true edge before its false edge. Goto owns one edge.
+/// Dynamic selected-branch evidence must still prove the actual condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EdgeKind { Goto, BranchTrue, BranchFalse }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PlanEdge {
+    pub(super) id: u32,
+    pub(super) function: FunctionId,
+    pub(super) source: BasicBlockId,
+    pub(super) target: BasicBlockId,
+    pub(super) kind: EdgeKind,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlanRole { Entry, Statement, Terminator, Expression }
+
+/// The logical vectors in the machine schedule. A site may reserve more than
+/// one vector atomically; reserve(0) still owns a logical-storage cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum GeometryVector { Frames, Tasks, Values, FrameSlots, RecordFields, PublicFields }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VectorState { pub(super) length: u32, pub(super) capacity: u32 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ReserveComponent {
+    pub(super) vector: GeometryVector,
+    /// Distinguishes simultaneously live per-frame and per-record vectors.
+    pub(super) instance: u32,
+    pub(super) before: VectorState,
+    pub(super) after: VectorState,
+    pub(super) unit_bytes: u64,
+    pub(super) grows: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GeometryCut {
+    pub(super) operation: usize,
+    pub(super) occurrence: u32,
+    pub(super) cut_ordinal: u16,
+    pub(super) components: Vec<ReserveComponent>,
+    pub(super) current_bytes: u64,
+    pub(super) prospective_bytes: u64,
+    pub(super) live_frames_before: u32,
+    pub(super) live_tasks_before: u32,
+    pub(super) live_values_before: u32,
+    pub(super) limit: u64,
+    pub(super) succeeded: bool,
+    pub(super) retained: bool,
+    pub(super) publication: Publication,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Publication { Frame, Task, Value, FrameSlot, RecordField, PublicField, LookupOnly }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Transfer { Copy, Move }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlotRole { Parameter, Local, Expression, RecordBuild, CallArgument, CallResult, ReturnDelivery, TrapOperand, ControlValue }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlotValueKind { Bool, Range, State, WideSigned }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActivationSource { Current, Parent, Child }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GenerationRule { FirstForSemanticIdentity, NextForSemanticIdentity }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LifetimeExitKind { Vacant, Transferred, RetainedAtTerminal }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LifetimePath { Normal, RangeTrap, ConfiguredLimit, ForcedRhsControl }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LifetimeExit {
+    pub(super) path: LifetimePath,
+    pub(super) operation: usize,
+    pub(super) kind: LifetimeExitKind,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SlotSite {
+    pub(super) operation: usize,
+    pub(super) role: SlotRole,
+    pub(super) subject: u32,
+    pub(super) owner_function: FunctionId,
+    pub(super) value_kind: SlotValueKind,
+    pub(super) nominal_type: u32,
+    pub(super) activation: ActivationSource,
+    pub(super) generation: GenerationRule,
+    pub(super) color: u16,
+    /// Path-specific final state; terminal retention is not a vacancy.
+    pub(super) exits: Vec<LifetimeExit>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CutKind { Fuel, CallDepth, ExpressionDepth, LogicalStorage }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EventKind {
+    Cut, OpReached, OpSuspend, OpComplete, ActivationEnter, ActivationLeave,
+    SlotWrite, SlotTransfer, Branch, ShortCircuit, ReturnDeliver, RangeTrap, LimitStop, Terminal,
+}
+/// A template is operation-local; neither emitter may infer missing events from
+/// an aggregate count. Conditions distinguish normal, stop and trap prefixes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EventCondition { Always, OnSuccess, OnFailure, OnTrap, OnBranchTrue, OnBranchFalse, OnGrowth, OnCopy, OnMove }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlotAction { Reserve, Partial, Available, Vacate, InPlaceMutation }
+/// Exact FC6 suspension tags; CFG successors are completion targets, not
+/// fabricated suspended children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SuspensionReason { Child, Call, Control }
+/// Compile-time descriptions of event operands; emitters must lower these to
+/// direct operations, never interpret these nodes during native execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum EventOperand {
+    Constant(u64), WorkId, ParentWorkId, ChildWorkId, NextWorkId,
+    ContinuationOperation, ProducerOperation, NextOperation, ActivationId, ParentActivationId,
+    CurrentFuel, AttemptedFuel, CurrentStorage, AttemptedStorage, StorageHighWater, SelectedEdge, SelectedBlock,
+    PriorExpressionDepth, ExpressionDepth, PriorCallDepth, CallDepth, LoopIteration, ComputedLow, TrapLow, TrapHigh,
+    ValueBits { slot: u16, half: u8 }, SlotGeneration(u16), NextSlotGeneration(u16),
+    Pack32(Box<EventOperand>, Box<EventOperand>),
+    Pack16(Box<EventOperand>, Box<EventOperand>),
+    Pack32_16_16(Box<EventOperand>, Box<EventOperand>, Box<EventOperand>),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExitTarget { Continue(usize), Return, TrapUnwind, LimitUnwind }
+/// FA3's distinct normal successor forms. These are static expectations;
+/// an actual fresh work ID, open parent and selected edge require replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompletionTarget {
+    ResumeParent { parent_operation: u32 },
+    Fresh { relationship: ReachRelationship },
+    NoSuccessor,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompletionDisposition { Value, Control, NoValue, Terminal }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Completion {
+    pub(super) disposition: CompletionDisposition,
+    /// The 32-bit event field uses NONE32 when this is absent.
+    pub(super) result_slot: Option<u16>,
+    pub(super) target: CompletionTarget,
+}
+/// One selected first-failed cut's terminal suffix. Dynamic meter values,
+/// activation IDs and the open ancestry remain actual-state observations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LimitSuffix {
+    pub(super) operation: usize,
+    pub(super) cut: CutKind,
+    /// Static operation-local cut site, stable even when a preceding optional
+    /// OnGrowth cut is not emitted in this occurrence.
+    pub(super) cut_template_index: usize,
+    pub(super) storage_ordinal: Option<u16>,
+    pub(super) primary: u32,
+    pub(super) steps: Vec<TemplateStep>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TemplateStep {
+    pub(super) kind: EventKind,
+    pub(super) condition: EventCondition,
+    pub(super) cut: Option<CutKind>,
+    pub(super) child: Option<usize>,
+    /// Present only for OP_SUSPEND; the independent validator must match it
+    /// against the payload and the exact direct-operand or callee edge.
+    pub(super) suspension_reason: Option<SuspensionReason>,
+    /// Present only for OP_COMPLETE; independent validation must prove the
+    /// exact successor relation and pair it with the emitted payload.
+    pub(super) completion: Option<Completion>,
+    pub(super) source_slot: Option<u16>,
+    pub(super) destination_slot: Option<u16>,
+    pub(super) transfer: Option<Transfer>,
+    pub(super) slot_action: Option<SlotAction>,
+    pub(super) mask_before: u16,
+    pub(super) mask_after: u16,
+    /// Exact event activation association; entry and leave transitions may
+    /// refer to the parent or zero rather than the operation's child frame.
+    pub(super) activation: EventOperand,
+    pub(super) subject: EventOperand,
+    pub(super) payload0: EventOperand,
+    pub(super) payload1: EventOperand,
+    /// Index within the selected operation-local geometry cut's components;
+    /// it does not denote a global cut or event ordinal.
+    pub(super) growth_component: Option<u16>,
+    pub(super) success_target: ExitTarget,
+    pub(super) failure_target: ExitTarget,
+    pub(super) detail: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Responsibility { Generated, Primitive(&'static str) }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OperationFacts {
+    pub(super) fuel_charge: u8,
+    pub(super) structural_depth: u8,
+    pub(super) continuation: Option<usize>,
+    pub(super) slots: Vec<SlotSite>,
+    pub(super) template: Vec<TemplateStep>,
+    pub(super) responsibility: Responsibility,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Backend { DirectLlvm, RestrictedC }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Target { X86_64LinuxSysV }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativeMode { Unoptimized }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlanAssociation {
+    pub(super) fixture_sha256: [u8; 32],
+    pub(super) contract_sha256: [u8; 32],
+    pub(super) target: Target,
+    pub(super) backend: Backend,
+    pub(super) mode: NativeMode,
+    pub(super) schedule: [u64; 8],
+}
+
+/// Construct a candidate association from the retained approved executable,
+/// the exact frozen fixture, selected backend and sealed schema/schedule. The
+/// digest is not authority; plan validation and post-production byte binding
+/// remain separate mandatory gates.
+pub(super) fn proposed_association(plan: &NativePlanV1<'_>, backend: Backend)
+    -> Result<PlanAssociation, ExecutionError>
+{
+    use super::super::contract::Schema;
+    let contract = super::admit::admit(plan.fixture, plan.root)?;
+    contract.validate()?;
+    if contract.schema() != Schema::V1 || !std::ptr::eq(contract.executable, plan.executable) {
+        return Err(ExecutionError::integrity("N1 plan approval association"));
+    }
+    let schedule = contract.schedule();
+    let mut quantities = [0_u64; 8];
+    for (index, value) in schedule.quantities().take(8).enumerate() {
+        quantities[index] = u64::try_from(value).map_err(|_| relation_error())?;
+    }
+    if quantities != super::carrier::SCHEDULE { return Err(ExecutionError::integrity("N1 plan schedule")); }
+    let fixture_sha256 = super::sha256::digest(super::fixture::Fixture::frozen_bytes())
+        .ok_or_else(relation_error)?;
+    let (_, contract_sha256) = super::canonical::approved_contract_record(plan)?;
+    Ok(PlanAssociation { fixture_sha256, contract_sha256, target: Target::X86_64LinuxSysV,
+        backend, mode: NativeMode::Unoptimized, schedule: quantities })
+}
+
+/// Verify a caller-selected backend against a freshly re-extracted approval;
+/// never let a mutable proposed association select its own expected backend.
+/// This is one necessary check only, not a plan-validation seal.
+pub(super) fn check_selected_association(plan: &NativePlanV1<'_>, selected: Backend)
+    -> Result<(), ExecutionError> {
+    let expected = proposed_association(plan, selected)?;
+    if plan.association.as_ref() != Some(&expected) {
+        return Err(ExecutionError::integrity("N1 selected plan association"));
+    }
+    Ok(())
+}
+
+/// Attach the source-derived wide association and maxima as untrusted
+/// proposals, atomically after both have been derived. This does not create a
+/// validated plan or permit emission; full independent proof is still needed.
+pub(super) fn attach_wide_metadata_proposal(plan: &mut NativePlanV1<'_>, selected: Backend)
+    -> Result<(), ExecutionError> {
+    if plan.root.0 != 6 || plan.association.is_some() || plan.maxima.is_some() {
+        return Err(ExecutionError::integrity("N1 wide metadata proposal"));
+    }
+    let association = proposed_association(plan, selected)?;
+    let maxima = super::geometry::wide_maxima_proposal(plan).map_err(|_| relation_error())?;
+    plan.association = Some(association);
+    plan.maxima = Some(maxima);
+    Ok(())
+}
+
+/// Compose currently available necessary wide checks and serialize their
+/// proposed input. This is a source checkpoint only: it returns no seal and
+/// the digest is neither approval nor a product identity. In particular,
+/// these walks/allocations have not yet been charged to the one shared
+/// validation budget, and complete all-path/control/lifecycle, actual native
+/// replay and authenticated post-production binding are still absent.
+pub(super) fn check_wide_necessary_candidate(plan: &NativePlanV1<'_>, selected: Backend)
+    -> Result<(Vec<u8>, [u8; 32]), ExecutionError> {
+    if plan.root.0 != 6 { return Err(relation_error()); }
+    check_selected_association(plan, selected)?;
+    super::validate::fuel_charge_bindings(plan)?;
+    super::validate::wide_operation_fact_bindings(plan)?;
+    super::validate::wide_template_encoding(plan)?;
+    super::validate::wide_slot_site_records(plan)?;
+    super::validate::wide_slot_template_bindings(plan)?;
+    super::validate::wide_all_limit_suffixes(plan)?;
+    let _depth_sites = proposed_depth_update_sites(plan)?;
+    let expected = super::geometry::wide_maxima_proposal(plan).map_err(|_| relation_error())?;
+    if plan.maxima != Some(expected) { return Err(ExecutionError::integrity("N1 wide maxima proposal")); }
+    super::canonical::proposal(plan)
+}
+
+/// Inspect a wide candidate against the caller's retained original approval
+/// and independently selected root before the existing proposal checks. The
+/// FC6 static operation inventory is a necessary, closed-root check; it is
+/// not an occurrence bound, a sixteen-row fit proof, or an event envelope.
+/// Returned bytes describe only an unsealed candidate. In particular, this
+/// does not independently prove all-path liveness, overall maxima, producer custody,
+/// or charge these validation walks to a complete shared resource budget.
+pub(super) fn inspect_wide_retained_candidate(
+    plan: &NativePlanV1<'_>, retained: &super::super::contract::Contract<'_>,
+    expected_root: FunctionId, selected: Backend,
+) -> Result<(Vec<u8>, [u8; 32]), ExecutionError> {
+    if expected_root.0 != 6 { return Err(relation_error()); }
+    super::validate::structural_approval(plan, retained, expected_root)?;
+    let mut counts = [0_usize; 4];
+    for operation in &plan.operations {
+        let index = match operation.role {
+            PlanRole::Entry => 0, PlanRole::Statement => 1,
+            PlanRole::Terminator => 2, PlanRole::Expression => 3,
+        };
+        counts[index] = counts[index].checked_add(1).ok_or_else(relation_error)?;
+    }
+    if counts != [2, 0, 2, 4] { return Err(relation_error()); }
+    // Each is a necessary source-derived component. These checks are not a
+    // complete plan proof and their repeated work remains unbudgeted.
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    super::validate::fuel_charge_bindings(plan)?;
+    let independent_depth = super::validate::depth_update_sites(plan)?;
+    if independent_depth != proposed_depth_update_sites(plan)? { return Err(relation_error()); }
+    super::geometry::check_wide_nominal_capacity_maxima(plan, retained, expected_root)
+        .map_err(|_| relation_error())?;
+    super::geometry::check_wide_nominal_candidate_geometry(plan, retained, expected_root)
+        .map_err(|_| relation_error())?;
+    // Independently check the source-bound wide occupancy intervals against
+    // the proposed graph. This remains necessary-only and does not mint plan
+    // authority or establish complete budgeted validation.
+    let (sites, edges) = super::liveness::wide_interference(plan).map_err(|_| relation_error())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(sites.len())
+        .map_err(|_| relation_error())?;
+    keys.extend(sites.iter().map(|site| site.key));
+    let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
+    super::liveness::validate_wide_partial_retained(plan, retained, &sites, &edges, &colors)
+        .map_err(|_| relation_error())?;
+    check_wide_necessary_candidate(plan, selected)
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlanOperation {
+    pub(super) function: FunctionId,
+    pub(super) block: BasicBlockId,
+    pub(super) statement: usize,
+    pub(super) role: PlanRole,
+    /// Original contract-site identity; entries have no contract site.
+    pub(super) contract_site: Option<usize>,
+    pub(super) origin: crate::lexer::Span,
+    /// FC6 static origin identity: block MIR origin for non-entry operations,
+    /// FunctionBoundary for every Entry. This is not the dynamic task origin
+    /// at a failure; that is independently derived from the occurrence.
+    pub(super) origin_kind: crate::mir::OriginKind,
+    pub(super) expression: Option<TypedExpr>,
+    /// Ordered plan-operation indices for immediate expression children.
+    pub(super) children: Vec<usize>,
+    /// Absent until derived and independently checked. Never an emission grant.
+    pub(super) facts: Option<OperationFacts>,
+}
+/// Proposed exact static maxima; values cannot confer authority until they
+/// have been independently derived and checked against the approved MIR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StaticMaxima {
+    pub(super) frames: u32,
+    pub(super) tasks: u32,
+    pub(super) values: u32,
+    pub(super) slots: u32,
+    pub(super) events: u32,
+    pub(super) call_depth: u32,
+    pub(super) expression_depth: u32,
+    pub(super) loop_iterations: u32,
+}
+pub(super) struct NativePlanV1<'a> {
+    pub(super) fixture: &'a super::fixture::Fixture,
+    pub(super) executable: &'a CheckedExecutable,
+    pub(super) root: FunctionId,
+    pub(super) functions: Vec<PlanFunction>,
+    pub(super) edges: Vec<PlanEdge>,
+    pub(super) operations: Vec<PlanOperation>,
+    /// Proposed static FA3 relationships, including every selected CFG target.
+    /// The independent MIR validator and replay must check them before use.
+    pub(super) relationships: Vec<ReachRelationship>,
+    pub(super) geometry: Vec<GeometryCut>,
+    pub(super) limit_suffixes: Vec<LimitSuffix>,
+    pub(super) maxima: Option<StaticMaxima>,
+    /// Association facts are required before independent plan validation.
+    pub(super) association: Option<PlanAssociation>,
+}
+
+/// Detached FA8 prefix vocabulary. Optional Drive growth denotes the
+/// existing conditional cut; it is not a newly created carrier event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fa8PrefixStep {
+    FuelCut, Reached, OptionalContinuingDriveGrowth, LocalLookupCut, PriorNextVacancyAfterSuccessfulLookup,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fa8OccurrenceCase { First, Reused }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fa8PriorGeneration { Absent, ImmediatelyPreviousAvailable }
+
+/// A symbolic, uncolored source proposal. `PriorNextVacancyAfterSuccessfulLookup` applies only
+/// after the local lookup succeeds; it is the already-counted EV2 event.
+/// This fragment neither selects a carrier row nor supplies the preserved Let
+/// suffix, a dynamic work/generation identity, a stop record, or a plan seal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Fa8LetPrefixProposal {
+    pub(super) root: FunctionId,
+    pub(super) operation: usize,
+    pub(super) initializer: usize,
+    pub(super) local: crate::hir::LocalId,
+    pub(super) case: Fa8OccurrenceCase,
+    pub(super) prior: Fa8PriorGeneration,
+    pub(super) steps: [Option<Fa8PrefixStep>; 5],
+}
+
+/// Propose only the FA8-controlled prefix from the original compute closure.
+/// Its first/reuse case must later be derived from independently replayed
+/// occurrence and generation history. The incomplete suffix is untouched;
+/// the source walks and allocations are not yet charged to a shared budget.
+pub(super) fn propose_fa8_let_prefix(plan: &NativePlanV1<'_>, case: Fa8OccurrenceCase)
+    -> Result<Fa8LetPrefixProposal, ExecutionError> {
+    use crate::{hir::{ExprKind, FunctionId, LocalId}, mir::Statement};
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let shape = super::compute_plan::structure(plan).map_err(|_| relation_error())?;
+    let op = plan.operations.get(shape.next_let).ok_or_else(relation_error)?;
+    let function = plan.executable.function(plan.root)?;
+    let statement = function.block(op.block).statements().get(op.statement).ok_or_else(relation_error)?;
+    let Statement::Let { local, initializer, .. } = statement else { return Err(relation_error()); };
+    if plan.root != FunctionId(2) || *local != LocalId(1) || shape.step_call >= plan.operations.len()
+        || op.children.as_slice() != [shape.step_call]
+        || !matches!(&initializer.kind, ExprKind::Call { function, arguments }
+            if *function == FunctionId(1) && arguments.len() == 1)
+        || plan.operations[shape.step_call].expression.as_ref() != Some(initializer) { return Err(relation_error()); }
+    use Fa8PrefixStep as S;
+    let (prior, last) = match case {
+        Fa8OccurrenceCase::First => (Fa8PriorGeneration::Absent, None),
+        Fa8OccurrenceCase::Reused => (Fa8PriorGeneration::ImmediatelyPreviousAvailable, Some(S::PriorNextVacancyAfterSuccessfulLookup)),
+    };
+    Ok(Fa8LetPrefixProposal { root: plan.root, operation: shape.next_let, initializer: shape.step_call,
+        local: *local, case, prior, steps: [Some(S::FuelCut), Some(S::Reached),
+            Some(S::OptionalContinuingDriveGrowth), Some(S::LocalLookupCut), last] })
+}
+/// Intentionally has no constructor until the full geometry/event proof exists.
+/// Structural correspondence alone must not authorize an emitter.
+pub(super) struct ValidatedPlan<'p, 'a> { plan: &'p NativePlanV1<'a> }
+impl<'p, 'a> ValidatedPlan<'p, 'a> {
+    pub(super) fn plan(&self) -> &'p NativePlanV1<'a> { self.plan }
+
+    /// Identify the already validated depth gate to which a generated writer
+    /// must attach the FA4 successful-cut update. This lookup supplies no
+    /// runtime depth, value, or permission independent of the plan seal.
+    pub(super) fn depth_update_site(&self, operation: usize, template_index: usize)
+        -> Result<DepthUpdateSite, ExecutionError>
+    {
+        let site = proposed_depth_update_site(self.plan, operation)?.ok_or_else(relation_error)?;
+        if site.template_index != template_index { return Err(relation_error()); }
+        Ok(site)
+    }
+}
+
+/// A static FA4 association, not a semantic event and not a dynamic result.
+/// `header_offset` identifies the one existing header field updated after the
+/// corresponding actual depth cut succeeds. The emitter must use its actual
+/// local prospective depth, not this table or an independent expectation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DepthUpdateSite {
+    pub(super) operation: usize,
+    pub(super) template_index: usize,
+    pub(super) kind: CutKind,
+    pub(super) header_offset: u32,
+}
+
+/// Propose the unique FA4 update association for an original-MIR operation.
+/// This checks only necessary template shape; independent plan validation must
+/// still rederive it from the approved MIR, prove every dynamic occurrence,
+/// and verify the generated writer's actual success-branch ordering.
+pub(super) fn proposed_depth_update_site(plan: &NativePlanV1<'_>, operation: usize)
+    -> Result<Option<DepthUpdateSite>, ExecutionError>
+{
+    use EventOperand as O;
+    let op = plan.operations.get(operation).ok_or_else(relation_error)?;
+    let facts = op.facts.as_ref().ok_or_else(relation_error)?;
+    let expected = match op.role {
+        PlanRole::Entry => Some((CutKind::CallDepth, 84, 2, O::PriorCallDepth, O::CallDepth)),
+        PlanRole::Expression => Some((CutKind::ExpressionDepth, 92, 3,
+                                     O::PriorExpressionDepth, O::ExpressionDepth)),
+        PlanRole::Statement | PlanRole::Terminator => None,
+    };
+    let mut found = None;
+    for (index, step) in facts.template.iter().enumerate() {
+        if !matches!(step.cut, Some(CutKind::CallDepth | CutKind::ExpressionDepth)) { continue; }
+        let Some((kind, header_offset, subject, ref before, ref attempted)) = expected else {
+            return Err(relation_error());
+        };
+        // FC6/FA3 fix the applicable order: the selected operation's fuel
+        // cut, its reached record (also retained after failed fuel), then its
+        // call- or expression-depth cut. No depth update exists on the failed
+        // fuel path or before this depth gate's successful branch.
+        let fuel = facts.template.first().ok_or_else(relation_error)?;
+        let reached = facts.template.get(1).ok_or_else(relation_error)?;
+        if index != 2 || fuel.kind != EventKind::Cut || fuel.cut != Some(CutKind::Fuel)
+            || fuel.condition != EventCondition::Always || fuel.subject != O::Constant(1)
+            || fuel.payload0 != O::CurrentFuel || fuel.payload1 != O::AttemptedFuel
+            || fuel.success_target != ExitTarget::Continue(1) || fuel.failure_target != ExitTarget::Continue(1)
+            || reached.kind != EventKind::OpReached || reached.condition != EventCondition::Always
+            || reached.success_target != ExitTarget::Continue(2) || reached.failure_target != ExitTarget::LimitUnwind
+            || found.is_some() || step.kind != EventKind::Cut || step.cut != Some(kind)
+            || step.condition != EventCondition::Always || step.subject != O::Constant(subject)
+            || &step.payload0 != before || &step.payload1 != attempted
+            || step.child.is_some() || step.suspension_reason.is_some() || step.completion.is_some()
+            || step.source_slot.is_some() || step.destination_slot.is_some() || step.transfer.is_some()
+            || step.slot_action.is_some() || step.growth_component.is_some()
+            || step.mask_before != 0 || step.mask_after != 0 || step.detail != 0
+            || step.failure_target != ExitTarget::LimitUnwind
+            || index.checked_add(1).filter(|next| *next < facts.template.len())
+                .map(ExitTarget::Continue) != Some(step.success_target)
+        { return Err(relation_error()); }
+        found = Some(DepthUpdateSite { operation, template_index: index, kind, header_offset });
+    }
+    if expected.is_some() != found.is_some() { return Err(relation_error()); }
+    Ok(found)
+}
+
+/// Enumerate every expected update site in bounded canonical operation order.
+/// The result is a proposal only and must never substitute for positive plan
+/// validation or observations from an actual engine invocation.
+pub(super) fn proposed_depth_update_sites(plan: &NativePlanV1<'_>)
+    -> Result<Vec<DepthUpdateSite>, ExecutionError>
+{
+    super::validate::structural(plan)?;
+    // A depth writer is associated with a selected original-MIR occurrence,
+    // not just an operation-shaped template in an unrelated graph. These
+    // independently rederive both relationship and CFG edge identities.
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    if plan.operations.len() > 64 { return Err(relation_error()); }
+    let mut sites = Vec::new();
+    sites.try_reserve_exact(plan.operations.len()).map_err(|_| relation_error())?;
+    for operation in 0..plan.operations.len() {
+        if let Some(site) = proposed_depth_update_site(plan, operation)? { sites.push(site); }
+    }
+    Ok(sites)
+}
+
+/// Source-bound nominal reach order for the entire eight-operation wide
+/// closure. Relationship identities are proposals, never evidence that work
+/// ran or remained open; actual dynamic IDs and stop prefixes require replay.
+pub(super) fn wide_reach_proposal(plan: &NativePlanV1<'_>) -> Result<[ReachRelationship; 8], ExecutionError> {
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    super::validate::wide_neighbors(plan, 952, &book, published)?;
+    if !published || plan.root.0 != 6 || plan.operations.len() != 8 { return Err(relation_error()); }
+    let mut root_entries = plan.operations.iter().enumerate().filter(|(_, op)| op.function == plan.root && op.role == PlanRole::Entry);
+    let root = root_entries.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if root_entries.next().is_some() { return Err(relation_error()); }
+    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function == plan.root && op.role == PlanRole::Terminator);
+    let ret = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if returns.next().is_some() { return Err(relation_error()); }
+    let binary = *plan.operations[ret].children.first().ok_or_else(relation_error)?;
+    let [call, rhs] = plan.operations.get(binary).ok_or_else(relation_error)?.children.as_slice() else { return Err(relation_error()); };
+    let seed_entry = entry_operation(plan, FunctionId(5))?;
+    let mut seed_returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function == FunctionId(5) && op.role == PlanRole::Terminator);
+    let seed_ret = seed_returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if seed_returns.next().is_some() { return Err(relation_error()); }
+    let seed_value = *plan.operations[seed_ret].children.first().ok_or_else(relation_error)?;
+    let rows = [root_relationship(plan)?, contained_relationship(plan, root, root, ret, None)?,
+        operand_relationship(plan, ret, 0)?, operand_relationship(plan, binary, 0)?,
+        contained_relationship(plan, *call, *call, seed_entry, None)?,
+        contained_relationship(plan, seed_entry, seed_entry, seed_ret, None)?,
+        operand_relationship(plan, seed_ret, 0)?, operand_relationship(plan, binary, 1)?];
+    let expected = [root, ret, binary, *call, seed_entry, seed_ret, seed_value, *rhs];
+    for (index, (row, &operation)) in rows.iter().zip(expected.iter()).enumerate() {
+        if row.operation as usize != operation || !relationship_matches(plan, *row) ||
+            expected[..index].contains(&operation) { return Err(relation_error()); }
+    }
+    Ok(rows)
+}
+
+/// Source-bound proposal for the task context at an actual selected work
+/// occurrence. This is distinct from FC6's static operation origin: a
+/// statement task (and its expression tasks) uses the statement origin, and
+/// an Invoke's callee-entry cuts inherit the caller's task context. No work,
+/// active frame, terminal location or engine observation follows from this
+/// value alone; replay must establish the actual occurrence and parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ProposedTaskOrigin {
+    pub(super) frame: Option<(FunctionId, BasicBlockId)>,
+    pub(super) origin: crate::mir::Origin,
+    pub(super) expression: Option<crate::lexer::Span>,
+}
+
+pub(super) fn proposed_task_origin(plan: &NativePlanV1<'_>, operation: usize,
+    caller: Option<usize>) -> Result<ProposedTaskOrigin, ExecutionError>
+{
+    super::validate::relationships(plan)?;
+    let op = plan.operations.get(operation).ok_or_else(relation_error)?;
+    if op.role == PlanRole::Entry {
+        if op.function == plan.root {
+            if caller.is_some() { return Err(relation_error()); }
+            return Ok(ProposedTaskOrigin { frame: None,
+                origin: crate::mir::Origin { span: plan.executable.program.function(plan.root).span(),
+                    kind: crate::mir::OriginKind::FunctionBoundary }, expression: None });
+        }
+        let caller_index = caller.ok_or_else(relation_error)?;
+        let relation = contained_relationship(plan, caller_index, caller_index, operation, None)?;
+        if !plan.relationships.contains(&relation) { return Err(relation_error()); }
+        return proposed_task_origin(plan, caller_index, None);
+    }
+    if caller.is_some() { return Err(relation_error()); }
+    let function = plan.executable.function(op.function)?;
+    let (_, block) = function.blocks().find(|(id, _)| *id == op.block).ok_or_else(relation_error)?;
+    let origin = if let Some(statement) = block.statements().get(op.statement) {
+        let span = match statement {
+            Statement::Let { span, .. } | Statement::CopyFieldAssign { span, .. } => *span,
+            _ => return Err(relation_error()),
+        };
+        crate::mir::Origin { span, kind: crate::mir::OriginKind::Statement }
+    } else if op.statement == block.statements().len() {
+        plan.executable.origin(op.function, op.block)?
+    } else { return Err(relation_error()); };
+    Ok(ProposedTaskOrigin { frame: Some((op.function, op.block)), origin,
+        expression: if op.role == PlanRole::Expression {
+            Some(op.expression.as_ref().ok_or_else(relation_error)?.span)
+        } else { None } })
+}
+
+/// A pre-emission, noncircular product descriptor derived only from an opaque
+/// validated plan. It intentionally contains no generated-source, object, or
+/// executable digest: those bytes depend on the descriptor digest embedded by
+/// the emitter. A separate authenticated post-emission record must bind the
+/// descriptor digest to the actual source, object and linked executable, their
+/// producer commands and inspected identities before native entry is permitted.
+/// Merely constructing this descriptor grants no permission to execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProductEntry { Normal, ShortRhsControl }
+
+fn product_descriptor(root: FunctionId, plan_digest: &[u8; 32], selected: &PlanAssociation,
+    entry: ProductEntry) -> Result<(Vec<u8>, [u8; 32]), ExecutionError> {
+    if entry == ProductEntry::ShortRhsControl && root.0 != 4 { return Err(relation_error()); }
+    let mut writer = super::canonical::Writer::new();
+    writer.bytes(b"BWN1PRD1")?;
+    writer.u32(1)?;
+    writer.index(root.0)?;
+    writer.byte(match entry { ProductEntry::Normal => 1, ProductEntry::ShortRhsControl => 2 })?;
+    writer.bytes(plan_digest)?;
+    super::canonical::association(&mut writer, selected)?;
+    writer.finish()
+}
+
+pub(super) struct PlannedProduct<'p, 'a> {
+    plan: &'p NativePlanV1<'a>,
+    entry: ProductEntry,
+    record: Vec<u8>,
+    association: super::carrier::N1AssociationV1,
+}
+impl<'p, 'a> PlannedProduct<'p, 'a> {
+    pub(super) fn from_validated(validated: &ValidatedPlan<'p, 'a>) -> Result<Self, ExecutionError> {
+        Self::for_selected_entry(validated, ProductEntry::Normal)
+    }
+
+    /// The named short-RHS fault control has a separate generated entry in
+    /// the same selected backend product. Its descriptor must differ from the
+    /// normal entry; neither descriptor authenticates produced bytes by itself.
+    pub(super) fn for_selected_entry(validated: &ValidatedPlan<'p, 'a>, entry: ProductEntry)
+        -> Result<Self, ExecutionError> {
+        let plan = validated.plan();
+        if entry == ProductEntry::ShortRhsControl && plan.root.0 != 4 { return Err(relation_error()); }
+        let selected = plan.association.as_ref().ok_or_else(relation_error)?;
+        // ValidatedPlan must retain the real original approval; the plan's
+        // byte associations are checked independently during validation.
+        let (_, plan_digest) = super::canonical::proposal(plan)?;
+        let (record, product_digest) = product_descriptor(plan.root, &plan_digest, selected, entry)?;
+        let association = super::carrier::N1AssociationV1 {
+            fixture: selected.fixture_sha256,
+            plan: plan_digest,
+            product: product_digest,
+            contract: selected.contract_sha256,
+        };
+        Ok(Self { plan, entry, record, association })
+    }
+
+    /// Exact planned bytes and expected carrier fields; this is usable during
+    /// emission only, not as a substitute for post-emission authentication.
+    pub(super) fn for_plan(&self, validated: &ValidatedPlan<'p, 'a>)
+        -> Result<(&[u8], super::carrier::N1AssociationV1), ExecutionError>
+    {
+        if !std::ptr::eq(self.plan, validated.plan()) { return Err(relation_error()); }
+        Ok((&self.record, self.association))
+    }
+
+    /// Called by a named entry's emitter/coordinator to prevent a normal and
+    /// control entry from sharing an association under the same plan/backend.
+    pub(super) fn require_entry(&self, validated: &ValidatedPlan<'p, 'a>, entry: ProductEntry)
+        -> Result<(&[u8], super::carrier::N1AssociationV1), ExecutionError> {
+        if self.entry != entry { return Err(relation_error()); }
+        self.for_plan(validated)
+    }
+}
+
+/// Decompose the admitted structural closure. This alone does not prove N1
+/// readiness: only the future fully validated geometry/event plan may emit.
+pub(super) fn lower<'a>(fixture: &'a super::fixture::Fixture, contract: &super::super::contract::Contract<'a>) -> Result<NativePlanV1<'a>, ExecutionError> {
+    contract.validate()?;
+    let executable = contract.executable;
+    if !std::ptr::eq(executable, fixture.executable()) { return Err(ExecutionError::integrity("N1 fixture approval association")); }
+    let admitted = super::admit::admit(fixture, contract.entry())?;
+    if !contract.same_approval(&admitted) || contract.functions() != admitted.functions() ||
+        contract.sites() != admitted.sites() || contract.schedule() != admitted.schedule() {
+        return Err(ExecutionError::integrity("N1 plan admission association"));
+    }
+    let operation_count = contract.functions().len().checked_add(contract.sites().len())
+        .ok_or_else(|| ExecutionError::integrity("N1 plan operations"))?;
+    if operation_count > 64 || contract.functions().len() > 64 {
+        return Err(ExecutionError::integrity("N1 plan operations"));
+    }
+    let mut functions = Vec::new();
+    functions.try_reserve_exact(contract.functions().len())
+        .map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
+    let mut operations = Vec::new();
+    operations.try_reserve_exact(operation_count)
+        .map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
+    for &id in contract.functions() {
+        let f = executable.function(id)?;
+        if f.blocks().len() > 64 { return Err(ExecutionError::integrity("N1 plan blocks")); }
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(f.blocks().len())
+            .map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
+        operations.push(PlanOperation { function: id, block: f.entry(), statement: usize::MAX,
+            role: PlanRole::Entry, contract_site: None, origin: executable.program.function(id).span(),
+            origin_kind: crate::mir::OriginKind::FunctionBoundary, expression: None, children: Vec::new(), facts: None });
+        for (bid, block) in f.blocks() {
+            blocks.push(PlanBlock { id: bid, origin: executable.origin(id, bid)?,
+                statements: block.statements().to_vec(), terminator: block.terminator().clone() });
+        }
+        for site in contract.sites().iter().filter(|site| site.function == id) {
+            let role = match site.role {
+                super::super::contract::Role::Statement => PlanRole::Statement,
+                super::super::contract::Role::Terminator => PlanRole::Terminator,
+                super::super::contract::Role::Expression => PlanRole::Expression,
+            };
+            let expression = if role == PlanRole::Expression {
+                let (value, _) = contract.expressions().iter().find(|(_, ordinal)| *ordinal == site.ordinal)
+                    .ok_or_else(|| ExecutionError::integrity("N1 expression site"))?;
+                Some((**value).clone())
+            } else { None };
+            operations.push(PlanOperation { function: id, block: site.block,
+                statement: site.statement, role, contract_site: Some(site.ordinal), origin: site.origin,
+                origin_kind: executable.origin(id, site.block)?.kind, expression, children: Vec::new(), facts: None });
+        }
+        functions.push(PlanFunction { id, entry: f.entry(), blocks });
+    }
+    if operations.len() > 64 { return Err(ExecutionError::integrity("N1 plan operations")); }
+    for index in 0..operations.len() {
+        let mut next = index + 1;
+        let mut children = Vec::new();
+        children.try_reserve_exact(2).map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
+        if let Some(expr) = &operations[index].expression {
+            for child in direct_children(expr)? {
+                let actual = operations.get(next).ok_or_else(|| ExecutionError::integrity("N1 plan child"))?;
+                if actual.expression.as_ref() != Some(child) || actual.function != operations[index].function ||
+                    actual.block != operations[index].block || actual.statement != operations[index].statement {
+                    return Err(ExecutionError::integrity("N1 plan child correspondence"));
+                }
+                children.push(next);
+                next = next.checked_add(subtree_nodes(child, 0)?).ok_or_else(|| ExecutionError::integrity("N1 plan child overflow"))?;
+            }
+        } else if operations[index].role != PlanRole::Entry {
+            if let Some(candidate) = operations.get(next) {
+                if candidate.role == PlanRole::Expression && candidate.function == operations[index].function &&
+                    candidate.block == operations[index].block && candidate.statement == operations[index].statement {
+                    children.push(next);
+                }
+            }
+        }
+        operations[index].children = children;
+    }
+    let mut plan = NativePlanV1 { fixture, executable, root: contract.entry(), functions, edges: Vec::new(), operations,
+        relationships: Vec::new(), geometry: Vec::new(), limit_suffixes: Vec::new(), maxima: None, association: None };
+    plan.edges = edge_table(&plan)?;
+    plan.relationships = relationship_table(&plan)?;
+    Ok(plan)
+}
+
+/// This diagnostic owner retains the complete constructed prefix only while
+/// its original request and attempt are live. It is not a plan, seal, or replay
+/// claim. Its buffers die before the temporary storage scope reconciles them.
+struct AccountedStaticCandidate<'s, 'a> {
+    owner: &'s super::fixture::Attempt<'a>,
+    request_id: u64,
+    attempt_id: u64,
+    root: FunctionId,
+    functions: Vec<PlanFunction>,
+    operations: Vec<PlanOperation>,
+    edges: Vec<PlanEdge>,
+    relationships: Vec<ReachRelationship>,
+    facts: Vec<super::accounted_facts::ColorFreeFact>,
+    census: Option<super::accounted_census::NominalCensus>,
+    ordered: Option<super::accounted_occurrences::OrderedNominal>,
+    machine: Option<super::accounted_machine_prefix::MachineTaskPrefix>,
+    initial_cuts: Option<super::accounted_machine_cuts::InitialCutPartitions>,
+    next_machine: Option<super::accounted_machine_next::NextPrefix>,
+    next_cuts: Option<super::accounted_machine_next_cuts::NextCutPartitions>,
+    follow_machine: Option<super::accounted_machine_follow::FollowPrefix>,
+    follow_cuts: Option<super::accounted_machine_follow_cuts::FollowCutPartitions>,
+    callee_machine: Option<super::accounted_machine_callee::CalleePrefix>,
+    callee_cuts: Option<super::accounted_machine_callee_cuts::CalleeCutPartitions>,
+    commit_machine: Vec<super::accounted_machine_commit::CommitRow>,
+    loop_entry: Option<super::accounted_machine_loop_entry::LoopEntry>,
+    first_next: Option<super::accounted_machine_first_next::FirstNext>,
+    post_commit_cuts: Option<super::accounted_machine_post_commit_cuts::PostCommitCuts>,
+    step_entry: Option<super::accounted_machine_step_entry::StepEntry>,
+    step_entry_cuts: Option<super::accounted_machine_step_entry_cuts::StepEntryCuts>,
+    step_body: Option<super::accounted_machine_step_body::StepBody>,
+    scalar_commit: Option<super::accounted_machine_scalar_commit::ScalarCommit>,
+    backedge: Option<super::accounted_machine_first_backedge::Backedge>,
+    reused_next: Option<super::accounted_machine_reused_next::ReusedNext>,
+    reuse_cuts: Option<super::accounted_machine_reuse_cuts::ReuseCuts>,
+}
+impl AccountedStaticCandidate<'_, '_> {
+    fn require(
+        &self,
+        admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    ) -> Result<(), ExecutionError> {
+        let attempt = admitted.attempt();
+        // A wrong candidate is rejected locally, before touching either
+        // account. Equal source contents do not establish owner provenance.
+        if !std::ptr::eq(self.owner, attempt)
+            || self.request_id != attempt.request_identity()
+            || self.attempt_id != attempt.identity()
+            || self.root != attempt.root()
+            || admitted.contract().entry() != self.root
+        {
+            return Err(ExecutionError::integrity("N1 foreign static candidate"));
+        }
+        attempt.require_executable(admitted.contract().executable)
+    }
+}
+
+// A fault probe can mutate only the component that the next checker sees.
+// Later probes cannot invalidate an earlier checked dependency.
+// Mutation wrappers live in a sibling module. Their owner-bearing fields are
+// private there, and callbacks can access only Copy rows or narrow methods.
+use super::accounted_fault_view::{CensusFault, CoreFault, FaultRows, OrderedFault};
+type ScalarQueue = [Option<super::accounted_machine_next::NextTask>; 6];
+type ScalarQueueProbe<'c> = dyn FnMut(&ScalarQueue) -> Result<(), ExecutionError> + 'c;
+
+enum CandidateFault<'c> {
+    Core(CoreFault<'c>),
+    Edges(FaultRows<'c, PlanEdge>),
+    Relationships(FaultRows<'c, ReachRelationship>),
+    Facts(FaultRows<'c, super::accounted_facts::ColorFreeFact>),
+    Census(CensusFault<'c>),
+    Ordered(OrderedFault<'c>),
+    Machine(FaultRows<'c, super::accounted_machine_prefix::PrefixRow>),
+    InitialCuts(FaultRows<'c, super::accounted_machine_cuts::PrefixCutClass>),
+    NextMachine(FaultRows<'c, super::accounted_machine_next::NextRow>),
+    NextCuts(FaultRows<'c, super::accounted_machine_next_cuts::NextCutClass>),
+    Follow(FaultRows<'c, super::accounted_machine_follow::FollowRow>),
+    FollowCuts(FaultRows<'c, super::accounted_machine_follow_cuts::FollowCutClass>),
+    Callee(FaultRows<'c, super::accounted_machine_callee::CalleeRow>),
+    CalleeCuts(FaultRows<'c, super::accounted_machine_callee_cuts::CalleeCutClass>),
+    CommitQueue(&'c mut [Option<super::accounted_machine_next::NextTask>; 6]),
+    CommitRows(FaultRows<'c, super::accounted_machine_commit::CommitRow>),
+    LoopEntry(FaultRows<'c, super::accounted_machine_loop_entry::LoopEntryRow>),
+    FirstNext(FaultRows<'c, super::accounted_machine_first_next::FirstNextRow>),
+    PostCommitCuts(FaultRows<'c, super::accounted_machine_post_commit_cuts::PostCommitCut>),
+    StepEntry(FaultRows<'c, super::accounted_machine_step_entry::StepEntryRow>),
+    StepEntryCuts(FaultRows<'c, super::accounted_machine_step_entry_cuts::StepEntryCut>),
+    StepBody(FaultRows<'c, super::accounted_machine_step_body::StepBodyRow>),
+    Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
+    ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
+    ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
+    ReusedEntryQueue(
+        super::accounted_machine_step_entry::ReusedEntryPop,
+        &'c mut ScalarQueue,
+    ),
+    ReusedEntry(FaultRows<'c, super::accounted_machine_step_entry::StepEntryRow>),
+    ReusedBody(FaultRows<'c, super::accounted_machine_step_body::StepBodyRow>),
+    ReusedCommitQueue(&'c mut ScalarQueue, &'c mut ScalarQueueProbe<'c>),
+    ReusedCommit(FaultRows<'c, super::accounted_machine_scalar_commit::ScalarCommitRow>),
+    ReusedBackedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
+    FollowingReuse(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
+    FollowingCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
+    ScalarCommitQueue(&'c mut ScalarQueue, &'c mut ScalarQueueProbe<'c>),
+}
+
+/// Accounted construction of the original MIR core and its static CFG edges.
+/// The edge correspondence check runs while the core is live. Both are
+/// destroyed before the attempt closes.
+/// `AdmittedAttempt` is the only input; an arbitrary Contract cannot enter.
+pub(super) fn lower_accounted(
+    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+) -> Result<(), ExecutionError> {
+    lower_accounted_with(admitted, |_| {})
+}
+
+// The private fault hook changes only a still-owned diagnostic candidate.
+// Normal construction passes a no-op. It neither returns the candidate nor
+// grants a test driver plan, replay, or native authority.
+fn lower_accounted_with(
+    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    mut fault: impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    let contract = admitted.contract();
+    let executable = attempt.fixture().executable();
+    if !std::ptr::eq(executable, contract.executable) || contract.entry() != attempt.root() {
+        return Err(ExecutionError::integrity("N1 accounted plan association"));
+    }
+    // SAFETY: this closure returns only unit. Its functions, operations, edges,
+    // and nested Vec/Box owners are local; normal return drops them explicitly,
+    // and every `?` exit drops initialized locals before the closure returns.
+    // No owner or borrowed view of an allocation escapes to the caller.
+    unsafe {
+        attempt.with_temporary_scope(|local_cleanup| {
+            attempt.work(1)?;
+            let count = contract
+                .functions()
+                .len()
+                .checked_add(contract.sites().len())
+                .ok_or_else(|| {
+                    attempt.fail(ExecutionError::integrity("N1 accounted operation overflow"))
+                })?;
+            if count > 64 || contract.functions().len() > 64 {
+                return Err(attempt.fail(ExecutionError::integrity("N1 accounted operation bound")));
+            }
+            let mut functions = Vec::new();
+            local_cleanup.reserve_allocation(1)?;
+            attempt.reserve_vec(&mut functions, contract.functions().len(), local_cleanup)?;
+            let mut operations = Vec::new();
+            local_cleanup.reserve_allocation(1)?;
+            attempt.reserve_vec(&mut operations, count, local_cleanup)?;
+            for &id in contract.functions() {
+                attempt.work(1)?;
+                let f = function_accounted(attempt, executable, id)?;
+                if f.blocks().len() > 64 {
+                    return Err(attempt.fail(ExecutionError::integrity("N1 accounted block bound")));
+                }
+                let mut blocks = Vec::new();
+                local_cleanup.reserve_allocation(1)?;
+                attempt.reserve_vec(&mut blocks, f.blocks().len(), local_cleanup)?;
+                local_cleanup.reserve_allocation(1)?; // one owned operation element to destroy
+                operations.push(PlanOperation {
+                    function: id,
+                    block: f.entry(),
+                    statement: usize::MAX,
+                    role: PlanRole::Entry,
+                    contract_site: None,
+                    origin: executable.program.function(id).span(),
+                    origin_kind: crate::mir::OriginKind::FunctionBoundary,
+                    expression: None,
+                    children: Vec::new(),
+                    facts: None,
+                });
+                for (bid, block) in f.blocks() {
+                    attempt.work(1)?;
+                    let mut statements = Vec::new();
+                    if !block.statements().is_empty() {
+                        local_cleanup.reserve_allocation(1)?;
+                    }
+                    attempt.reserve_vec(
+                        &mut statements,
+                        block.statements().len(),
+                        local_cleanup,
+                    )?;
+                    for statement in block.statements() {
+                        statements.push(clone_statement_accounted(
+                            attempt,
+                            local_cleanup,
+                            statement,
+                        )?);
+                    }
+                    let terminator =
+                        clone_terminator_accounted(attempt, local_cleanup, block.terminator())?;
+                    local_cleanup.reserve_allocation(1)?; // one owned block element
+                    blocks.push(PlanBlock {
+                        id: bid,
+                        origin: origin_accounted(attempt, executable, id, bid)?,
+                        statements,
+                        terminator,
+                    });
+                }
+                for site in contract.sites() {
+                    attempt.work(1)?;
+                    if site.function != id {
+                        continue;
+                    }
+                    let role = match site.role {
+                        super::super::contract::Role::Statement => PlanRole::Statement,
+                        super::super::contract::Role::Terminator => PlanRole::Terminator,
+                        super::super::contract::Role::Expression => PlanRole::Expression,
+                    };
+                    let expression = if role == PlanRole::Expression {
+                        let mut found = None;
+                        for &(value, ordinal) in contract.expressions() {
+                            attempt.work(1)?;
+                            if ordinal == site.ordinal {
+                                found = Some(value);
+                                break;
+                            }
+                        }
+                        let value = found.ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 accounted expression site"))
+                        })?;
+                        Some(clone_expr_accounted(attempt, local_cleanup, value, 0)?)
+                    } else {
+                        None
+                    };
+                    local_cleanup.reserve_allocation(1)?; // one owned operation element
+                    operations.push(PlanOperation {
+                        function: id,
+                        block: site.block,
+                        statement: site.statement,
+                        role,
+                        contract_site: Some(site.ordinal),
+                        origin: site.origin,
+                        origin_kind: origin_accounted(attempt, executable, id, site.block)?.kind,
+                        expression,
+                        children: Vec::new(),
+                        facts: None,
+                    });
+                }
+                local_cleanup.reserve_allocation(1)?; // one owned function element
+                functions.push(PlanFunction {
+                    id,
+                    entry: f.entry(),
+                    blocks,
+                });
+            }
+            if operations.len() > 64 {
+                return Err(attempt.fail(ExecutionError::integrity("N1 accounted operation bound")));
+            }
+            for index in 0..operations.len() {
+                attempt.work(1)?;
+                let mut next = index.checked_add(1).ok_or_else(|| {
+                    attempt.fail(ExecutionError::integrity("N1 accounted child overflow"))
+                })?;
+                let mut children = Vec::new();
+                local_cleanup.reserve_allocation(1)?;
+                attempt.reserve_vec(&mut children, 2, local_cleanup)?;
+                if let Some(expr) = &operations[index].expression {
+                    for child in direct_children_accounted(attempt, expr)?
+                        .into_iter()
+                        .flatten()
+                    {
+                        attempt.work(1)?;
+                        let actual = operations.get(next).ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 accounted child"))
+                        })?;
+                        let same = match actual.expression.as_ref() {
+                            Some(expression) => same_expr_accounted(attempt, expression, child, 0)?,
+                            None => false,
+                        };
+                        if !same
+                            || actual.function != operations[index].function
+                            || actual.block != operations[index].block
+                            || actual.statement != operations[index].statement
+                        {
+                            return Err(attempt.fail(ExecutionError::integrity(
+                                "N1 accounted child correspondence",
+                            )));
+                        }
+                        children.push(next);
+                        next = next
+                            .checked_add(subtree_nodes_accounted(attempt, child, 0)?)
+                            .ok_or_else(|| {
+                                attempt
+                                    .fail(ExecutionError::integrity("N1 accounted child overflow"))
+                            })?;
+                    }
+                } else if operations[index].role != PlanRole::Entry {
+                    attempt.work(1)?;
+                    if let Some(candidate) = operations.get(next) {
+                        if candidate.role == PlanRole::Expression
+                            && candidate.function == operations[index].function
+                            && candidate.block == operations[index].block
+                            && candidate.statement == operations[index].statement
+                        {
+                            children.push(next);
+                        }
+                    }
+                }
+                operations[index].children = children;
+            }
+            let mut candidate = AccountedStaticCandidate {
+                owner: attempt,
+                request_id: attempt.request_identity(),
+                attempt_id: attempt.identity(),
+                root: attempt.root(),
+                functions,
+                operations,
+                edges: Vec::new(),
+                relationships: Vec::new(),
+                facts: Vec::new(),
+                census: None,
+                ordered: None,
+                machine: None,
+                initial_cuts: None,
+                next_machine: None,
+                next_cuts: None,
+                follow_machine: None,
+                follow_cuts: None,
+                callee_machine: None,
+                callee_cuts: None,
+                commit_machine: Vec::new(),
+                loop_entry: None,
+                first_next: None,
+                post_commit_cuts: None,
+                step_entry: None,
+                step_entry_cuts: None,
+                step_body: None,
+                scalar_commit: None,
+                backedge: None,
+                reused_next: None,
+                reuse_cuts: None,
+            };
+            let mut visible_operations = candidate.operations.len();
+            fault(CandidateFault::Core(CoreFault::new(
+                &mut candidate.functions,
+                &mut candidate.operations,
+                &mut candidate.request_id,
+                &mut visible_operations,
+            )));
+            candidate.require(admitted)?;
+            super::accounted_core_check::validate(
+                admitted,
+                &candidate.functions,
+                &candidate.operations[..visible_operations],
+            )?;
+            candidate.edges = edge_table_accounted(attempt, local_cleanup, &candidate.functions)?;
+            fault(CandidateFault::Edges(FaultRows::new(&mut candidate.edges)));
+            candidate.require(admitted)?;
+            validate_edges_accounted(admitted, &candidate.edges)?;
+            candidate.relationships = super::accounted_relations::build(
+                admitted,
+                &candidate.functions,
+                &candidate.operations,
+                local_cleanup,
+            )?;
+            fault(CandidateFault::Relationships(FaultRows::new(
+                &mut candidate.relationships,
+            )));
+            candidate.require(admitted)?;
+            super::accounted_relations::validate(
+                admitted,
+                &candidate.relationships,
+                &candidate.operations,
+                local_cleanup,
+            )?;
+            candidate.facts = super::accounted_facts::build(
+                admitted,
+                &candidate.functions,
+                &candidate.operations,
+                local_cleanup,
+            )?;
+            fault(CandidateFault::Facts(FaultRows::new(&mut candidate.facts)));
+            candidate.require(admitted)?;
+            super::accounted_facts::validate(admitted, &candidate.facts, local_cleanup)?;
+            candidate.census = Some(super::accounted_census::build(
+                admitted,
+                &candidate.functions,
+                &candidate.operations,
+                &candidate.facts,
+                local_cleanup,
+            )?);
+            if let Some(census) = candidate.census.as_mut() {
+                fault(CandidateFault::Census(CensusFault::new(census)));
+            }
+            candidate.require(admitted)?;
+            let census = candidate.census.as_ref().ok_or_else(|| {
+                attempt.fail(ExecutionError::integrity("N1 missing nominal census"))
+            })?;
+            super::accounted_census::validate(admitted, census, local_cleanup)?;
+            candidate.ordered = Some(super::accounted_occurrences::build(
+                admitted,
+                &candidate.facts,
+                census,
+                local_cleanup,
+            )?);
+            if let Some(ordered) = candidate.ordered.as_mut() {
+                fault(CandidateFault::Ordered(OrderedFault::new(ordered)));
+            }
+            candidate.require(admitted)?;
+            let ordered = candidate.ordered.as_ref().ok_or_else(|| {
+                attempt.fail(ExecutionError::integrity(
+                    "N1 missing ordered nominal occurrences",
+                ))
+            })?;
+            super::accounted_occurrences::validate(admitted, ordered, census, local_cleanup)?;
+            candidate.machine = Some(super::accounted_machine_prefix::build(
+                admitted,
+                &candidate.functions,
+                &candidate.facts,
+                ordered,
+                local_cleanup,
+            )?);
+            if let Some(machine) = candidate.machine.as_mut() {
+                fault(CandidateFault::Machine(FaultRows::new(&mut machine.rows)));
+            }
+            candidate.require(admitted)?;
+            let machine = candidate.machine.as_ref().ok_or_else(|| {
+                attempt.fail(ExecutionError::integrity(
+                    "N1 missing initial machine prefix",
+                ))
+            })?;
+            super::accounted_machine_prefix_check::validate(admitted, machine, local_cleanup)?;
+            candidate.initial_cuts = Some(super::accounted_machine_cuts::build(
+                admitted,
+                machine,
+                local_cleanup,
+            )?);
+            if let Some(cuts) = candidate.initial_cuts.as_mut() {
+                fault(CandidateFault::InitialCuts(FaultRows::new(&mut cuts.rows)));
+            }
+            candidate.require(admitted)?;
+            let cuts = candidate.initial_cuts.as_ref().ok_or_else(|| {
+                attempt.fail(ExecutionError::integrity(
+                    "N1 missing initial cut partitions",
+                ))
+            })?;
+            super::accounted_machine_cuts_check::validate(admitted, cuts, local_cleanup)?;
+            candidate.next_machine = Some(super::accounted_machine_next::build(
+                admitted,
+                machine,
+                cuts,
+                local_cleanup,
+            )?);
+            if let Some(next) = candidate.next_machine.as_mut() {
+                fault(CandidateFault::NextMachine(FaultRows::new(&mut next.rows)));
+            }
+            candidate.require(admitted)?;
+            let next = candidate.next_machine.as_ref().ok_or_else(|| {
+                attempt.fail(ExecutionError::integrity("N1 missing next machine segment"))
+            })?;
+            super::accounted_machine_next_check::validate(admitted, next, local_cleanup)?;
+            candidate.next_cuts = Some(super::accounted_machine_next_cuts::build(
+                admitted,
+                machine,
+                next,
+                local_cleanup,
+            )?);
+            if let Some(cuts) = candidate.next_cuts.as_mut() {
+                fault(CandidateFault::NextCuts(FaultRows::new(&mut cuts.rows)));
+            }
+            candidate.require(admitted)?;
+            let cuts = candidate.next_cuts.as_ref().ok_or_else(|| {
+                attempt.fail(ExecutionError::integrity(
+                    "N1 missing next machine cut partitions",
+                ))
+            })?;
+            super::accounted_machine_next_cuts_check::validate(admitted, cuts, local_cleanup)?;
+            candidate.follow_machine = Some(super::accounted_machine_follow::build(
+                admitted,
+                next,
+                local_cleanup,
+            )?);
+            if let Some(follow) = candidate.follow_machine.as_mut() {
+                fault(CandidateFault::Follow(FaultRows::new(&mut follow.rows)));
+            }
+            candidate.require(admitted)?;
+            let follow = candidate.follow_machine.as_ref().ok_or_else(|| {
+                attempt.fail(ExecutionError::integrity(
+                    "N1 missing following machine segment",
+                ))
+            })?;
+            super::accounted_machine_follow_check::validate(admitted, follow, local_cleanup)?;
+            candidate.follow_cuts = Some(super::accounted_machine_follow_cuts::build(
+                admitted,
+                machine,
+                next,
+                follow,
+                local_cleanup,
+            )?);
+            if let Some(cuts) = candidate.follow_cuts.as_mut() {
+                fault(CandidateFault::FollowCuts(FaultRows::new(&mut cuts.rows)));
+            }
+            candidate.require(admitted)?;
+            let cuts = candidate.follow_cuts.as_ref().ok_or_else(|| {
+                attempt.fail(ExecutionError::integrity(
+                    "N1 missing following machine cut partition",
+                ))
+            })?;
+            super::accounted_machine_follow_cuts_check::validate(admitted, cuts, local_cleanup)?;
+            if matches!(candidate.root.0, 2 | 3 | 6) {
+                let commit = if matches!(candidate.root.0, 2 | 3) {
+                    Some(super::accounted_machine_commit::propose(
+                        admitted,
+                        &candidate.functions,
+                        &candidate.operations,
+                    )?)
+                } else {
+                    None
+                };
+                candidate.callee_machine = Some(super::accounted_machine_callee::build(
+                    admitted,
+                    follow,
+                    commit.map(|(destination, _)| destination),
+                    local_cleanup,
+                )?);
+                let callee = candidate.callee_machine.as_mut().ok_or_else(|| {
+                    attempt.fail(ExecutionError::integrity(
+                        "N1 missing callee machine segment",
+                    ))
+                })?;
+                fault(CandidateFault::Callee(FaultRows::new(&mut callee.rows)));
+                super::accounted_machine_callee_check::validate(admitted, callee, local_cleanup)?;
+                candidate.callee_cuts = Some(super::accounted_machine_callee_cuts::build(
+                    admitted,
+                    cuts,
+                    callee,
+                    local_cleanup,
+                )?);
+                let callee_cuts = candidate.callee_cuts.as_mut().ok_or_else(|| {
+                    attempt.fail(ExecutionError::integrity("N1 missing callee cut partition"))
+                })?;
+                fault(CandidateFault::CalleeCuts(FaultRows::new(
+                    &mut callee_cuts.rows,
+                )));
+                super::accounted_machine_callee_cuts::validate(
+                    admitted,
+                    cuts,
+                    callee,
+                    callee_cuts,
+                    local_cleanup,
+                )?;
+                if let Some((_, drive)) = commit {
+                    attempt.work(1)?;
+                    let input = callee
+                        .rows
+                        .last()
+                        .ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 missing callee endpoint"))
+                        })?
+                        .after;
+                    let mut input = input;
+                    fault(CandidateFault::CommitQueue(&mut input.queue));
+                    candidate.commit_machine = super::accounted_machine_commit::consume(
+                        admitted,
+                        &input,
+                        drive,
+                        local_cleanup,
+                    )?;
+                    fault(CandidateFault::CommitRows(FaultRows::new(
+                        &mut candidate.commit_machine,
+                    )));
+                    super::accounted_machine_commit_check::validate_rows(
+                        admitted,
+                        &input,
+                        &candidate.commit_machine,
+                    )?;
+                    if candidate.root == FunctionId(2) {
+                        attempt.work(1)?;
+                        let endpoint = candidate.commit_machine.last().ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity(
+                                "N1 missing first Commit endpoint",
+                            ))
+                        })?;
+                        candidate.loop_entry = Some(super::accounted_machine_loop_entry::build(
+                            admitted,
+                            endpoint,
+                            &candidate.functions,
+                            &candidate.operations,
+                            local_cleanup,
+                        )?);
+                        let entry = candidate.loop_entry.as_mut().ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 missing compute loop entry"))
+                        })?;
+                        fault(CandidateFault::LoopEntry(FaultRows::new(&mut entry.rows)));
+                        super::accounted_machine_loop_entry::validate(
+                            admitted,
+                            entry,
+                            local_cleanup,
+                        )?;
+                        candidate.first_next = Some(super::accounted_machine_first_next::build(
+                            admitted,
+                            entry,
+                            &candidate.functions,
+                            &candidate.operations,
+                            local_cleanup,
+                        )?);
+                        let first = candidate.first_next.as_mut().ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 missing first next Let"))
+                        })?;
+                        fault(CandidateFault::FirstNext(FaultRows::new(&mut first.rows)));
+                        super::accounted_machine_first_next::validate(
+                            admitted,
+                            entry,
+                            first,
+                            local_cleanup,
+                        )?;
+                    }
+                    let loop_rows = candidate
+                        .loop_entry
+                        .as_ref()
+                        .map_or(&[][..], |entry| entry.rows.as_slice());
+                    let first_next_rows = candidate
+                        .first_next
+                        .as_ref()
+                        .map_or(&[][..], |first| first.rows.as_slice());
+                    candidate.post_commit_cuts =
+                        Some(super::accounted_machine_post_commit_cuts::build(
+                            admitted,
+                            callee_cuts,
+                            &candidate.commit_machine,
+                            loop_rows,
+                            first_next_rows,
+                            local_cleanup,
+                        )?);
+                    let post_cuts = candidate.post_commit_cuts.as_mut().ok_or_else(|| {
+                        attempt.fail(ExecutionError::integrity(
+                            "N1 missing post-Commit cut partition",
+                        ))
+                    })?;
+                    fault(CandidateFault::PostCommitCuts(FaultRows::new(
+                        &mut post_cuts.rows,
+                    )));
+                    super::accounted_machine_post_commit_cuts::validate(
+                        admitted,
+                        callee_cuts,
+                        &candidate.commit_machine,
+                        loop_rows,
+                        first_next_rows,
+                        post_cuts,
+                        local_cleanup,
+                    )?;
+                    if let Some(first) = candidate.first_next.as_ref() {
+                        candidate.step_entry = Some(super::accounted_machine_step_entry::build(
+                            admitted,
+                            first,
+                            &candidate.functions,
+                            &candidate.operations,
+                            local_cleanup,
+                        )?);
+                        let step = candidate.step_entry.as_mut().ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 missing first step entry"))
+                        })?;
+                        fault(CandidateFault::StepEntry(FaultRows::new(&mut step.rows)));
+                        super::accounted_machine_step_entry_check::validate(
+                            admitted,
+                            first,
+                            step,
+                            local_cleanup,
+                        )?;
+                        candidate.step_entry_cuts =
+                            Some(super::accounted_machine_step_entry_cuts::build(
+                                admitted,
+                                post_cuts,
+                                step,
+                                local_cleanup,
+                            )?);
+                        let step_cuts = candidate.step_entry_cuts.as_mut().ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity(
+                                "N1 missing step entry cut partition",
+                            ))
+                        })?;
+                        fault(CandidateFault::StepEntryCuts(FaultRows::new(
+                            &mut step_cuts.rows,
+                        )));
+                        super::accounted_machine_step_entry_cuts::validate(
+                            admitted,
+                            post_cuts,
+                            step,
+                            step_cuts,
+                            local_cleanup,
+                        )?;
+
+                        candidate.step_body = Some(super::accounted_machine_step_body::build(
+                            admitted,
+                            step,
+                            &candidate.functions,
+                            &candidate.operations,
+                            local_cleanup,
+                        )?);
+                        let body = candidate.step_body.as_mut().ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 missing step return"))
+                        })?;
+                        fault(CandidateFault::StepBody(FaultRows::new(&mut body.rows)));
+                        super::accounted_machine_step_body_check::validate(
+                            admitted,
+                            step,
+                            body,
+                            local_cleanup,
+                        )?;
+                        attempt.work(1)?;
+                        let mut queued = body
+                            .rows
+                            .last()
+                            .ok_or_else(|| {
+                                attempt
+                                    .fail(ExecutionError::integrity("N1 missing return endpoint"))
+                            })?
+                            .after;
+                        let snapshot = queued;
+                        let mut probe = |queue: &ScalarQueue| {
+                            let mut observed = snapshot;
+                            observed.next.machine.machine.queue = *queue;
+                            super::accounted_machine_scalar_commit::validate_destination(
+                                admitted, body, &observed,
+                            )
+                        };
+                        fault(CandidateFault::ScalarCommitQueue(
+                            &mut queued.next.machine.machine.queue,
+                            &mut probe,
+                        ));
+                        candidate.scalar_commit =
+                            Some(super::accounted_machine_scalar_commit::consume(
+                                admitted,
+                                body,
+                                &mut queued,
+                                local_cleanup,
+                            )?);
+                        let scalar = candidate.scalar_commit.as_ref().ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 missing scalar publication"))
+                        })?;
+                        candidate.backedge = Some(super::accounted_machine_first_backedge::build(
+                            admitted,
+                            scalar,
+                            &candidate.functions,
+                            &candidate.operations,
+                            local_cleanup,
+                        )?);
+                        let backedge = candidate.backedge.as_mut().ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 missing first backedge"))
+                        })?;
+                        fault(CandidateFault::Backedge(FaultRows::new(&mut backedge.rows)));
+                        super::accounted_machine_first_backedge_check::validate(
+                            admitted,
+                            scalar,
+                            backedge,
+                            local_cleanup,
+                        )?;
+                        candidate.reused_next = Some(super::accounted_machine_reused_next::build(
+                            admitted,
+                            backedge,
+                            &candidate.functions,
+                            &candidate.operations,
+                            local_cleanup,
+                        )?);
+                        let reuse = candidate.reused_next.as_mut().ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 missing second next Let"))
+                        })?;
+                        fault(CandidateFault::ReusedNext(FaultRows::new(&mut reuse.rows)));
+                        super::accounted_machine_reused_next::validate(
+                            admitted,
+                            backedge,
+                            reuse,
+                            local_cleanup,
+                        )?;
+                        let chronology = super::accounted_machine_reuse_cuts::ReuseChronology {
+                            body,
+                            commit: scalar,
+                            backedge,
+                            reuse,
+                        };
+                        candidate.reuse_cuts = Some(super::accounted_machine_reuse_cuts::build(
+                            admitted,
+                            step_cuts,
+                            &chronology,
+                            local_cleanup,
+                        )?);
+                        let reuse_cuts = candidate.reuse_cuts.as_mut().ok_or_else(|| {
+                            attempt
+                                .fail(ExecutionError::integrity("N1 missing reuse cut partition"))
+                        })?;
+                        fault(CandidateFault::ReuseCuts(FaultRows::new(
+                            &mut reuse_cuts.rows,
+                        )));
+                        super::accounted_machine_reuse_cuts::validate(
+                            admitted,
+                            step_cuts,
+                            &chronology,
+                            reuse_cuts,
+                            local_cleanup,
+                        )?;
+                        let mut second_entry = super::accounted_machine_step_entry::build_reused(
+                            admitted,
+                            reuse,
+                            step,
+                            &candidate.functions,
+                            &candidate.operations,
+                            local_cleanup,
+                            |phase, queue| fault(CandidateFault::ReusedEntryQueue(phase, queue)),
+                        )?;
+                        fault(CandidateFault::ReusedEntry(FaultRows::new(
+                            &mut second_entry.rows,
+                        )));
+                        super::accounted_machine_step_entry_check::validate_reused(
+                            admitted,
+                            reuse,
+                            step,
+                            &second_entry,
+                            local_cleanup,
+                        )?;
+                        let mut second_body = super::accounted_machine_step_body::build_reused(
+                            admitted,
+                            &second_entry,
+                            &candidate.functions,
+                            &candidate.operations,
+                            local_cleanup,
+                        )?;
+                        fault(CandidateFault::ReusedBody(FaultRows::new(
+                            &mut second_body.rows,
+                        )));
+                        super::accounted_machine_step_body_check::validate_reused(
+                            admitted,
+                            reuse,
+                            &second_entry,
+                            &second_body,
+                            local_cleanup,
+                        )?;
+                        attempt.work(1)?;
+                        let mut queued = second_body
+                            .rows
+                            .last()
+                            .ok_or_else(|| {
+                                attempt.fail(ExecutionError::integrity(
+                                    "N1 missing reused Return endpoint",
+                                ))
+                            })?
+                            .after;
+                        let snapshot = queued;
+                        let mut probe = |queue: &ScalarQueue| {
+                            let mut observed = snapshot;
+                            observed.next.machine.machine.queue = *queue;
+                            super::accounted_machine_scalar_commit::validate_reused_destination(
+                                admitted,
+                                reuse,
+                                &second_body,
+                                &observed,
+                            )
+                        };
+                        fault(CandidateFault::ReusedCommitQueue(
+                            &mut queued.next.machine.machine.queue,
+                            &mut probe,
+                        ));
+                        let mut second_scalar =
+                            super::accounted_machine_scalar_commit::consume_reused(
+                                admitted,
+                                reuse,
+                                &second_body,
+                                &mut queued,
+                                local_cleanup,
+                            )?;
+                        fault(CandidateFault::ReusedCommit(FaultRows::new(
+                            &mut second_scalar.rows,
+                        )));
+                        super::accounted_machine_scalar_commit::validate_publication(
+                            admitted,
+                            reuse,
+                            &second_body,
+                            &second_scalar,
+                            local_cleanup,
+                        )?;
+                        let mut second_backedge =
+                            super::accounted_machine_first_backedge::build_reused(
+                                admitted,
+                                &second_scalar,
+                                &candidate.functions,
+                                &candidate.operations,
+                                local_cleanup,
+                            )?;
+                        fault(CandidateFault::ReusedBackedge(FaultRows::new(
+                            &mut second_backedge.rows,
+                        )));
+                        super::accounted_machine_first_backedge_check::validate_reused(
+                            admitted,
+                            &second_scalar,
+                            &second_backedge,
+                            local_cleanup,
+                        )?;
+                        let mut third = super::accounted_machine_reused_next::build_after(
+                            admitted,
+                            &second_backedge,
+                            &candidate.functions,
+                            &candidate.operations,
+                            2,
+                            local_cleanup,
+                        )?;
+                        fault(CandidateFault::FollowingReuse(FaultRows::new(
+                            &mut third.rows,
+                        )));
+                        super::accounted_machine_reused_next::validate_after(
+                            admitted,
+                            &second_backedge,
+                            &third,
+                            2,
+                            local_cleanup,
+                        )?;
+                        let continuation = super::accounted_machine_reuse_cuts::ReuseChronology {
+                            body: &second_body,
+                            commit: &second_scalar,
+                            backedge: &second_backedge,
+                            reuse: &third,
+                        };
+                        let mut final_cuts = super::accounted_machine_reuse_cuts::build_reused(
+                            admitted,
+                            reuse_cuts,
+                            reuse,
+                            &second_entry,
+                            &continuation,
+                            local_cleanup,
+                        )?;
+                        fault(CandidateFault::FollowingCuts(FaultRows::new(
+                            &mut final_cuts.rows,
+                        )));
+                        super::accounted_machine_reuse_cuts::validate_reused(
+                            admitted,
+                            reuse_cuts,
+                            reuse,
+                            &second_entry,
+                            &continuation,
+                            &final_cuts,
+                            local_cleanup,
+                        )?;
+                    }
+                }
+            }
+            drop(candidate);
+            Ok(())
+        })
+    }
+}
+
+/// Reproduce the canonical lookup's complete uniqueness scan, charging each
+/// source function actually visited. There is no separately unmetered probe.
+fn function_accounted<'a>(attempt: &super::fixture::Attempt<'_>,
+    executable: &'a CheckedExecutable, id: FunctionId) -> Result<&'a crate::mir::MirFunction, ExecutionError>
+{
+    let mut found = None;
+    for function in executable.mir.functions() {
+        attempt.work(1)?;
+        if function.function() != id { continue; }
+        if found.is_some() {
+            return Err(attempt.fail(ExecutionError::integrity("duplicate canonical MIR function")));
+        }
+        found = Some(function);
+    }
+    found.ok_or_else(|| attempt.fail(ExecutionError::integrity("canonical ordinary MIR function is missing")))
+}
+
+/// Mirror CheckedExecutable::origin's first-match scans with a charge for
+/// every visited function and block, including failed lookups.
+fn origin_accounted(attempt: &super::fixture::Attempt<'_>,
+    executable: &CheckedExecutable, id: FunctionId, block: BasicBlockId)
+    -> Result<Origin, ExecutionError>
+{
+    let mut selected = None;
+    for (index, function) in executable.mir.functions().iter().enumerate() {
+        attempt.work(1)?;
+        if function.function() == id { selected = Some((index, function)); break; }
+    }
+    let (index, function) = selected.ok_or_else(|| attempt.fail(ExecutionError::integrity("origin function missing")))?;
+    let mut position = None;
+    for (n, (candidate, _)) in function.blocks().enumerate() {
+        attempt.work(1)?;
+        if candidate == block { position = Some(n); break; }
+    }
+    let position = position.ok_or_else(|| attempt.fail(ExecutionError::integrity("origin block missing")))?;
+    attempt.work(1)?;
+    executable.origins.get(index).and_then(|origins| origins.get(position)).copied()
+        .ok_or_else(|| attempt.fail(ExecutionError::integrity("lowering origin missing")))
+}
+
+fn same_expr_accounted(attempt: &super::fixture::Attempt<'_>, left: &TypedExpr,
+    right: &TypedExpr, depth: usize) -> Result<bool, ExecutionError>
+{
+    attempt.work(1)?;
+    if depth >= 64 { return Err(attempt.fail(ExecutionError::integrity("N1 accounted comparison depth"))); }
+    if left.ty != right.ty || left.span != right.span { return Ok(false); }
+    let same = match (&left.kind, &right.kind) {
+        (hir::ExprKind::BoolLiteral(a), hir::ExprKind::BoolLiteral(b)) => a == b,
+        (hir::ExprKind::IntegerLiteral(a), hir::ExprKind::IntegerLiteral(b)) => a == b,
+        (hir::ExprKind::FormedRangeLiteral(a), hir::ExprKind::FormedRangeLiteral(b)) => a == b,
+        (hir::ExprKind::Parameter(a), hir::ExprKind::Parameter(b)) => a == b,
+        (hir::ExprKind::Local(a), hir::ExprKind::Local(b)) => a == b,
+        (hir::ExprKind::CopyFieldRead { owner:a, record:ar, field:af },
+         hir::ExprKind::CopyFieldRead { owner:b, record:br, field:bf }) => a == b && ar == br && af == bf,
+        (hir::ExprKind::RecordConstruct { record:ar, fields:a },
+         hir::ExprKind::RecordConstruct { record:br, fields:b }) => {
+            if ar != br || a.len() != b.len() { return Ok(false); }
+            for (af,bf) in a.iter().zip(b) {
+                attempt.work(1)?;
+                if af.field != bf.field || af.span != bf.span ||
+                    !same_expr_accounted(attempt, &af.value, &bf.value, depth + 1)? { return Ok(false); }
+            }
+            true
+        },
+        (hir::ExprKind::Call { function:af, arguments:a },
+         hir::ExprKind::Call { function:bf, arguments:b }) => {
+            if af != bf || a.len() != b.len() { return Ok(false); }
+            for (ae,be) in a.iter().zip(b) {
+                if !same_expr_accounted(attempt, ae, be, depth + 1)? { return Ok(false); }
+            }
+            true
+        },
+        (hir::ExprKind::Binary { op:ao, left:al, right:ar },
+         hir::ExprKind::Binary { op:bo, left:bl, right:br }) => ao == bo &&
+             same_expr_accounted(attempt, al, bl, depth + 1)? &&
+             same_expr_accounted(attempt, ar, br, depth + 1)?,
+        _ => false,
+    };
+    Ok(same)
+}
+
+fn direct_children_accounted<'a>(attempt: &super::fixture::Attempt<'_>, expr: &'a TypedExpr)
+    -> Result<[Option<&'a TypedExpr>; 2], ExecutionError>
+{
+    attempt.work(1)?;
+    match &expr.kind {
+        hir::ExprKind::RecordConstruct { fields, .. } if fields.len() <= 2 => {
+            attempt.work(fields.len())?;
+            Ok([fields.first().map(|f| &f.value), fields.get(1).map(|f| &f.value)])
+        },
+        hir::ExprKind::Call { arguments, .. } if arguments.len() <= 2 => {
+            attempt.work(arguments.len())?;
+            Ok([arguments.first(), arguments.get(1)])
+        },
+        hir::ExprKind::Binary { left, right, .. } => Ok([Some(left.as_ref()), Some(right.as_ref())]),
+        hir::ExprKind::RecordConstruct { .. } | hir::ExprKind::Call { .. } =>
+            Err(attempt.fail(ExecutionError::integrity("N1 accounted child bound"))),
+        _ => Ok([None, None]),
+    }
+}
+
+fn subtree_nodes_accounted(attempt: &super::fixture::Attempt<'_>, expr: &TypedExpr, depth: usize)
+    -> Result<usize, ExecutionError>
+{
+    attempt.work(1)?;
+    if depth >= 64 { return Err(attempt.fail(ExecutionError::integrity("N1 accounted child bound"))); }
+    let mut count = 1usize;
+    for child in direct_children_accounted(attempt, expr)?.into_iter().flatten() {
+        count = count.checked_add(subtree_nodes_accounted(attempt, child, depth + 1)?)
+            .ok_or_else(|| attempt.fail(ExecutionError::integrity("N1 accounted child overflow")))?;
+        if count > 64 { return Err(attempt.fail(ExecutionError::integrity("N1 accounted child bound"))); }
+    }
+    Ok(count)
+}
+
+fn clone_expr_accounted(attempt: &super::fixture::Attempt<'_>,
+    cleanup: &mut super::fixture::CleanupScope<'_, '_>, expr: &TypedExpr, depth: usize)
+    -> Result<TypedExpr, ExecutionError>
+{
+    attempt.work(1)?;
+    cleanup.reserve_allocation(1)?; // one expression node's destructor
+    #[cfg(test)]
+    ACCOUNTED_CLONE_VISITS.with(|visits| visits.set(visits.get() + 1));
+    if depth >= 64 { return Err(attempt.fail(ExecutionError::integrity("N1 accounted clone depth"))); }
+    let kind = match &expr.kind {
+        hir::ExprKind::BoolLiteral(value) => hir::ExprKind::BoolLiteral(*value),
+        hir::ExprKind::IntegerLiteral(value) => hir::ExprKind::IntegerLiteral(*value),
+        hir::ExprKind::FormedRangeLiteral(value) => hir::ExprKind::FormedRangeLiteral(*value),
+        hir::ExprKind::Parameter(id) => hir::ExprKind::Parameter(*id),
+        hir::ExprKind::Local(id) => hir::ExprKind::Local(*id),
+        hir::ExprKind::CopyFieldRead { owner, record, field } =>
+            hir::ExprKind::CopyFieldRead { owner: *owner, record: *record, field: *field },
+        hir::ExprKind::RecordConstruct { record, fields } if fields.len() <= 2 => {
+            let mut cloned = Vec::new();
+            if !fields.is_empty() { cleanup.reserve_allocation(1)?; }
+            attempt.reserve_vec(&mut cloned, fields.len(), cleanup)?;
+            for field in fields {
+                attempt.work(1)?;
+                cloned.push(hir::RecordFieldInit { field: field.field,
+                    value: clone_expr_accounted(attempt, cleanup, &field.value, depth + 1)?, span: field.span });
+            }
+            hir::ExprKind::RecordConstruct { record: *record, fields: cloned }
+        },
+        hir::ExprKind::Call { function, arguments } if arguments.len() <= 2 => {
+            let mut cloned = Vec::new();
+            if !arguments.is_empty() { cleanup.reserve_allocation(1)?; }
+            attempt.reserve_vec(&mut cloned, arguments.len(), cleanup)?;
+            for arg in arguments { cloned.push(clone_expr_accounted(attempt, cleanup, arg, depth + 1)?); }
+            hir::ExprKind::Call { function: *function, arguments: cloned }
+        },
+        hir::ExprKind::Binary { op, left, right } => {
+            let left_value = clone_expr_accounted(attempt, cleanup, left, depth + 1)?;
+            cleanup.reserve_allocation(1)?;
+            let left = attempt.try_box(left_value, cleanup)?;
+            let right_value = clone_expr_accounted(attempt, cleanup, right, depth + 1)?;
+            cleanup.reserve_allocation(1)?;
+            let right = attempt.try_box(right_value, cleanup)?;
+            hir::ExprKind::Binary { op: *op, left, right }
+        },
+        _ => return Err(attempt.fail(ExecutionError::integrity("N1 accounted clone shape"))),
+    };
+    Ok(TypedExpr { kind, ty: expr.ty, span: expr.span })
+}
+
+#[cfg(test)]
+thread_local! {
+    static ACCOUNTED_CLONE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn clone_statement_accounted(attempt: &super::fixture::Attempt<'_>,
+    cleanup: &mut super::fixture::CleanupScope<'_, '_>, statement: &Statement)
+    -> Result<Statement, ExecutionError>
+{
+    attempt.work(1)?;
+    cleanup.reserve_allocation(1)?; // one MIR statement element
+    match statement {
+        Statement::Let { local, initializer, span } => Ok(Statement::Let {
+            local: *local, initializer: clone_expr_accounted(attempt, cleanup, initializer, 0)?, span: *span }),
+        Statement::CopyFieldAssign { owner, record, field, owner_span, field_span, value, span } =>
+            Ok(Statement::CopyFieldAssign { owner: *owner, record: *record, field: *field,
+                owner_span: *owner_span, field_span: *field_span,
+                value: clone_expr_accounted(attempt, cleanup, value, 0)?, span: *span }),
+        _ => Err(attempt.fail(ExecutionError::integrity("N1 accounted statement shape"))),
+    }
+}
+
+fn clone_terminator_accounted(attempt: &super::fixture::Attempt<'_>,
+    cleanup: &mut super::fixture::CleanupScope<'_, '_>, term: &Terminator)
+    -> Result<Terminator, ExecutionError>
+{
+    attempt.work(1)?;
+    cleanup.reserve_allocation(1)?; // one MIR terminator element
+    match term {
+        Terminator::Goto { target } => Ok(Terminator::Goto { target: *target }),
+        Terminator::Branch { condition, then_target, else_target } => Ok(Terminator::Branch {
+            condition: clone_expr_accounted(attempt, cleanup, condition, 0)?,
+            then_target: *then_target, else_target: *else_target }),
+        Terminator::Return { value } => Ok(Terminator::Return {
+            value: clone_expr_accounted(attempt, cleanup, value, 0)? }),
+        _ => Err(attempt.fail(ExecutionError::integrity("N1 accounted terminator shape"))),
+    }
+}
+
+fn direct_children(expr: &TypedExpr) -> Result<Vec<&TypedExpr>, ExecutionError> {
+    let mut children = Vec::new();
+    children.try_reserve_exact(2).map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
+    match &expr.kind {
+        hir::ExprKind::RecordConstruct { fields, .. } => {
+            if fields.len() > 2 { return Err(ExecutionError::integrity("N1 plan child bound")); }
+            children.extend(fields.iter().map(|field| &field.value));
+        },
+        hir::ExprKind::Call { arguments, .. } => {
+            if arguments.len() > 2 { return Err(ExecutionError::integrity("N1 plan child bound")); }
+            children.extend(arguments.iter());
+        },
+        hir::ExprKind::Binary { left, right, .. } => {
+            children.push(left.as_ref()); children.push(right.as_ref());
+        },
+        _ => (),
+    }
+    Ok(children)
+}
+fn subtree_nodes(expr: &TypedExpr, depth: usize) -> Result<usize, ExecutionError> {
+    if depth >= 64 { return Err(ExecutionError::integrity("N1 plan child bound")); }
+    let mut count = 1_usize;
+    for child in direct_children(expr)? {
+        count = count.checked_add(subtree_nodes(child, depth + 1)?)
+            .ok_or_else(|| ExecutionError::integrity("N1 plan child overflow"))?;
+        if count > 64 { return Err(ExecutionError::integrity("N1 plan child bound")); }
+    }
+    Ok(count)
+}
+
+/// FA3's static half of an `OP_REACHED` relationship. Dynamic work IDs are
+/// supplied by the generated execution and independently checked by replay.
+/// These records are proposals from the plan, never a validation seal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReachRelationship {
+    pub(super) operation: u32,
+    pub(super) parent_operation: u32,
+    pub(super) operand_ordinal: u16,
+    pub(super) parent_operand_arity: u16,
+    pub(super) continuation_operation: u32,
+    pub(super) producer_operation: u32,
+    /// The CFG target selected by the producer, when this relationship is a
+    /// Goto/Branch successor. Dynamic branch selection is independently checked.
+    pub(super) selected_target: Option<BasicBlockId>,
+}
+const NO_OPERATION: u32 = u32::MAX;
+const NO_OPERAND: u16 = u16::MAX;
+
+fn relation_error() -> ExecutionError { ExecutionError::integrity("N1 plan reach relationship") }
+
+/// Proposal only: this deterministic order must be independently reconstructed
+/// from the original approved MIR before the plan can be sealed.
+pub(super) fn edge_table(plan: &NativePlanV1<'_>) -> Result<Vec<PlanEdge>, ExecutionError> {
+    let mut edges = Vec::new();
+    edges
+        .try_reserve_exact(MAX_CFG_EDGES)
+        .map_err(|_| relation_error())?;
+    fill_cfg_edges(&plan.functions, &mut edges, || Ok(()))?;
+    Ok(edges)
+}
+
+// Nine admitted terminators, at most two edges each.
+const MAX_CFG_EDGES: usize = 18;
+
+fn fill_cfg_edges(
+    functions: &[PlanFunction],
+    edges: &mut Vec<PlanEdge>,
+    mut charge: impl FnMut() -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    for function in functions {
+        charge()?;
+        for block in &function.blocks {
+            charge()?;
+            let mut add = |target: BasicBlockId, kind: EdgeKind| -> Result<(), ExecutionError> {
+                charge()?;
+                if edges.len() >= MAX_CFG_EDGES || edges.len() >= edges.capacity() {
+                    return Err(relation_error());
+                }
+                let mut found = false;
+                for target_block in &function.blocks {
+                    charge()?;
+                    if target_block.id == target {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err(relation_error());
+                }
+                edges.push(PlanEdge { id: u32::try_from(edges.len()).map_err(|_| relation_error())?,
+                    function: function.id, source: block.id, target, kind });
+                Ok(())
+            };
+            match &block.terminator {
+                Terminator::Goto { target } => add(*target, EdgeKind::Goto)?,
+                Terminator::Branch { then_target, else_target, .. } => {
+                    add(*then_target, EdgeKind::BranchTrue)?;
+                    add(*else_target, EdgeKind::BranchFalse)?;
+                },
+                Terminator::Return { .. } => (),
+                _ => return Err(relation_error()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn edge_table_accounted(
+    attempt: &super::fixture::Attempt<'_>,
+    cleanup: &mut super::fixture::CleanupScope<'_, '_>,
+    functions: &[PlanFunction],
+) -> Result<Vec<PlanEdge>, ExecutionError> {
+    cleanup.require_attempt(attempt)?;
+    let mut count = 0usize;
+    for function in functions {
+        attempt.work(1)?;
+        for block in &function.blocks {
+            attempt.work(1)?;
+            let outgoing = match &block.terminator {
+                Terminator::Goto { .. } => 1,
+                Terminator::Branch { .. } => 2,
+                Terminator::Return { .. } => 0,
+                _ => return Err(relation_error()),
+            };
+            count = count
+                .checked_add(outgoing)
+                .filter(|&len| len <= MAX_CFG_EDGES)
+                .ok_or_else(relation_error)?;
+        }
+    }
+
+    let mut edges = Vec::new();
+    if count != 0 {
+        // Copy rows require one release for the entire allocated buffer.
+        cleanup.reserve_allocation(1)?;
+        attempt.reserve_vec(&mut edges, count, cleanup)?;
+    }
+    fill_cfg_edges(functions, &mut edges, || attempt.work(1))?;
+    Ok(edges)
+}
+
+/// Check the proposed rows in original MIR order, using the admitted
+/// contract's closure and a cursor that needs no expected-table allocation.
+fn validate_edges_accounted(
+    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    edges: &[PlanEdge],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    let mismatch = || {
+        attempt.fail(ExecutionError::integrity(
+            "N1 accounted CFG edge correspondence",
+        ))
+    };
+    let contract = admitted.contract();
+    let mut cursor = 0;
+    for &function in contract.functions() {
+        attempt.work(1)?;
+        let original = function_accounted(attempt, contract.executable, function)?;
+        let blocks = original.blocks();
+        let block_count = blocks.len();
+        for (source, block) in blocks {
+            attempt.work(1)?;
+            let mut compare =
+                |target: BasicBlockId, kind: EdgeKind| -> Result<(), ExecutionError> {
+                    attempt.work(1)?;
+                    if cursor >= MAX_CFG_EDGES || target.0 >= block_count {
+                        return Err(mismatch());
+                    }
+                    let expected = PlanEdge {
+                        id: cursor as u32,
+                        function,
+                        source,
+                        target,
+                        kind,
+                    };
+                    if edges.get(cursor) != Some(&expected) {
+                        return Err(mismatch());
+                    }
+                    cursor += 1;
+                    Ok(())
+                };
+            match block.terminator() {
+                Terminator::Goto { target } => compare(*target, EdgeKind::Goto)?,
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    compare(*then_target, EdgeKind::BranchTrue)?;
+                    compare(*else_target, EdgeKind::BranchFalse)?;
+                }
+                Terminator::Return { .. } => (),
+                _ => return Err(mismatch()),
+            }
+        }
+    }
+    attempt.work(1)?;
+    if cursor != edges.len() {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// Return the proposed edge for an already observed branch result. This does
+/// not validate that the Bool was actually observed or select an edge itself.
+pub(super) fn selected_branch_edge(plan: &NativePlanV1<'_>, function: FunctionId,
+    source: BasicBlockId, actual: bool) -> Result<PlanEdge, ExecutionError>
+{
+    let kind = if actual { EdgeKind::BranchTrue } else { EdgeKind::BranchFalse };
+    let mut rows = plan.edges.iter().copied().filter(|edge|
+        edge.function == function && edge.source == source && edge.kind == kind);
+    let edge = rows.next().ok_or_else(relation_error)?;
+    if rows.next().is_some() { return Err(relation_error()); }
+    Ok(edge)
+}
+
+pub(super) fn goto_edge(plan: &NativePlanV1<'_>, function: FunctionId,
+    source: BasicBlockId) -> Result<PlanEdge, ExecutionError>
+{
+    let mut rows = plan.edges.iter().copied().filter(|edge|
+        edge.function == function && edge.source == source && edge.kind == EdgeKind::Goto);
+    let edge = rows.next().ok_or_else(relation_error)?;
+    if rows.next().is_some() { return Err(relation_error()); }
+    Ok(edge)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BranchBinding {
+    pub(super) condition_color: u16,
+    pub(super) if_true: PlanEdge,
+    pub(super) if_false: PlanEdge,
+}
+/// Select an original-MIR Branch's exact observed Bool slot and CFG edges.
+/// Only an independently validated plan may reach this emitter-facing helper;
+/// actual runtime Bool, selected edge, and event bytes remain replay checks.
+pub(super) fn branch_event_binding(validated: &ValidatedPlan<'_, '_>, operation: usize,
+    template_index: usize) -> Result<BranchBinding, ExecutionError>
+{
+    let plan = validated.plan();
+    let op = plan.operations.get(operation).ok_or_else(relation_error)?;
+    if op.role != PlanRole::Terminator || op.children.len() != 1 { return Err(relation_error()); }
+    let function = plan.executable.function(op.function)?;
+    let (_, block) = function.blocks().find(|(id, _)| *id == op.block).ok_or_else(relation_error)?;
+    let Terminator::Branch { condition, then_target, else_target } = block.terminator() else { return Err(relation_error()); };
+    let child = *op.children.first().ok_or_else(relation_error)?;
+    let child_op = plan.operations.get(child).ok_or_else(relation_error)?;
+    if child_op.expression.as_ref() != Some(condition) || operand_relationship(plan, operation, 0)?.operation as usize != child {
+        return Err(relation_error());
+    }
+    let child_facts = child_op.facts.as_ref().ok_or_else(relation_error)?;
+    let mut sites = child_facts.slots.iter().filter(|slot| slot.operation == child &&
+        slot.role == SlotRole::ControlValue && slot.value_kind == SlotValueKind::Bool &&
+        slot.nominal_type == 0xffff_fffe && slot.color < 16);
+    let condition_color = sites.next().map(|slot| slot.color).ok_or_else(relation_error)?;
+    if sites.next().is_some() { return Err(relation_error()); }
+    let step = op.facts.as_ref().and_then(|facts| facts.template.get(template_index)).ok_or_else(relation_error)?;
+    if step.kind != EventKind::Branch || step.subject != EventOperand::SelectedEdge ||
+        step.payload0 != (EventOperand::ValueBits { slot: condition_color, half: 0 }) ||
+        step.payload1 != EventOperand::SelectedBlock { return Err(relation_error()); }
+    let if_true = selected_branch_edge(plan, op.function, op.block, true)?;
+    let if_false = selected_branch_edge(plan, op.function, op.block, false)?;
+    if if_true.target != *then_target || if_false.target != *else_target || if_true.id == if_false.id {
+        return Err(relation_error());
+    }
+    Ok(BranchBinding { condition_color, if_true, if_false })
+}
+fn operation_id(plan: &NativePlanV1<'_>, index: usize) -> Result<u32, ExecutionError> {
+    if plan.operations.len() > 64 || plan.operations.get(index).is_none() {
+        return Err(relation_error());
+    }
+    u32::try_from(index).map_err(|_| relation_error())
+}
+fn entry_operation(plan: &NativePlanV1<'_>, function: FunctionId) -> Result<usize, ExecutionError> {
+    let mut matches = plan.operations.iter().enumerate()
+        .filter(|(_, op)| op.function == function && op.role == PlanRole::Entry);
+    let first = matches.next().map(|(index, _)| index).ok_or_else(relation_error)?;
+    if matches.next().is_some() { return Err(relation_error()); }
+    Ok(first)
+}
+fn block_first(plan: &NativePlanV1<'_>, function: FunctionId, block: BasicBlockId) -> Result<usize, ExecutionError> {
+    let block = plan.functions.iter().find(|item| item.id == function)
+        .and_then(|item| item.blocks.iter().find(|item| item.id == block)).ok_or_else(relation_error)?;
+    let role = if block.statements.is_empty() { PlanRole::Terminator } else { PlanRole::Statement };
+    let mut matches = plan.operations.iter().enumerate().filter(|(_, op)|
+        op.function == function && op.block == block.id && op.statement == 0 && op.role == role);
+    let first = matches.next().map(|(index, _)| index).ok_or_else(relation_error)?;
+    if matches.next().is_some() { return Err(relation_error()); }
+    Ok(first)
+}
+
+pub(super) fn root_relationship(plan: &NativePlanV1<'_>) -> Result<ReachRelationship, ExecutionError> {
+    let operation = operation_id(plan, entry_operation(plan, plan.root)?)?;
+    Ok(ReachRelationship { operation, parent_operation: NO_OPERATION,
+        operand_ordinal: NO_OPERAND, parent_operand_arity: 0,
+        continuation_operation: NO_OPERATION, producer_operation: NO_OPERATION, selected_target: None })
+}
+
+/// A direct operand is indexed in MIR written order, including a skipped
+/// operand in the parent's complete arity. No task-stack order is consulted.
+pub(super) fn operand_relationship(plan: &NativePlanV1<'_>, parent: usize, ordinal: usize)
+    -> Result<ReachRelationship, ExecutionError>
+{
+    let parent_id = operation_id(plan, parent)?;
+    let operation = plan.operations.get(parent).ok_or_else(relation_error)?;
+    let arity = match operation.role {
+        PlanRole::Entry => 0,
+        PlanRole::Statement => 1,
+        PlanRole::Terminator => {
+            let block = plan.functions.iter().find(|f| f.id == operation.function)
+                .and_then(|f| f.blocks.iter().find(|b| b.id == operation.block)).ok_or_else(relation_error)?;
+            match &block.terminator { Terminator::Goto { .. } => 0,
+                Terminator::Branch { .. } | Terminator::Return { .. } => 1,
+                _ => return Err(relation_error()) }
+        },
+        PlanRole::Expression => {
+            let expression = operation.expression.as_ref().ok_or_else(relation_error)?;
+            match &expression.kind {
+                hir::ExprKind::RecordConstruct { fields, .. } => fields.len(),
+                hir::ExprKind::Call { arguments, .. } => arguments.len(),
+                hir::ExprKind::Binary { .. } => 2,
+                hir::ExprKind::BoolLiteral(_) | hir::ExprKind::IntegerLiteral(_) |
+                hir::ExprKind::FormedRangeLiteral(_) | hir::ExprKind::Parameter(_) |
+                hir::ExprKind::Local(_) | hir::ExprKind::CopyFieldRead { .. } => 0,
+                _ => return Err(relation_error()),
+            }
+        },
+    };
+    if arity > 2 || operation.children.len() != arity || ordinal >= arity {
+        return Err(relation_error());
+    }
+    let child = *operation.children.get(ordinal).ok_or_else(relation_error)?;
+    let child_id = operation_id(plan, child)?;
+    let child_op = plan.operations.get(child).ok_or_else(relation_error)?;
+    if child_op.role != PlanRole::Expression || child_op.function != operation.function ||
+        child_op.block != operation.block || child_op.statement != operation.statement {
+        return Err(relation_error());
+    }
+    Ok(ReachRelationship { operation: child_id, parent_operation: parent_id,
+        operand_ordinal: u16::try_from(ordinal).map_err(|_| relation_error())?,
+        parent_operand_arity: u16::try_from(arity).map_err(|_| relation_error())?,
+        continuation_operation: parent_id, producer_operation: parent_id, selected_target: None })
+}
+
+/// Derive first-body, sequential, CFG-target, or callee-entry containment.
+/// `selected_target` must be the replay-validated actual Branch edge when the
+/// producer is a Branch; passing an arbitrary edge here proves nothing about
+/// the branch's observed Bool. Original-MIR correspondence and the dynamic
+/// selected edge require independent validation before any seal can be made.
+pub(super) fn contained_relationship(plan: &NativePlanV1<'_>, parent: usize,
+    producer: usize, child: usize, selected_target: Option<BasicBlockId>)
+    -> Result<ReachRelationship, ExecutionError>
+{
+    let parent_id = operation_id(plan, parent)?;
+    let producer_id = operation_id(plan, producer)?;
+    let child_id = operation_id(plan, child)?;
+    let parent_op = &plan.operations[parent];
+    let producer_op = &plan.operations[producer];
+    let child_op = &plan.operations[child];
+    if parent_op.role == PlanRole::Expression && parent == producer {
+        let expression = parent_op.expression.as_ref().ok_or_else(relation_error)?;
+        let hir::ExprKind::Call { function, .. } = &expression.kind else { return Err(relation_error()); };
+        if selected_target.is_some() || child_op.role != PlanRole::Entry || child_op.function != *function ||
+            entry_operation(plan, *function)? != child { return Err(relation_error()); }
+    } else {
+        if parent_op.role != PlanRole::Entry || entry_operation(plan, parent_op.function)? != parent ||
+            producer_op.function != parent_op.function || child_op.function != parent_op.function {
+            return Err(relation_error());
+        }
+        let expected = match producer_op.role {
+            PlanRole::Entry if producer == parent && selected_target.is_none() => {
+                let function = plan.functions.iter().find(|f| f.id == parent_op.function).ok_or_else(relation_error)?;
+                block_first(plan, function.id, function.entry)?
+            },
+            PlanRole::Statement if selected_target.is_none() => {
+                let block = plan.functions.iter().find(|f| f.id == producer_op.function)
+                    .and_then(|f| f.blocks.iter().find(|b| b.id == producer_op.block)).ok_or_else(relation_error)?;
+                if producer_op.statement >= block.statements.len() { return Err(relation_error()); }
+                let next = producer_op.statement.checked_add(1).ok_or_else(relation_error)?;
+                let role = if next < block.statements.len() { PlanRole::Statement } else { PlanRole::Terminator };
+                let mut matches = plan.operations.iter().enumerate().filter(|(_, op)|
+                    op.function == producer_op.function && op.block == producer_op.block && op.statement == next && op.role == role);
+                let first = matches.next().map(|(index, _)| index).ok_or_else(relation_error)?;
+                if matches.next().is_some() { return Err(relation_error()); }
+                first
+            },
+            PlanRole::Terminator => {
+                let block = plan.functions.iter().find(|f| f.id == producer_op.function)
+                    .and_then(|f| f.blocks.iter().find(|b| b.id == producer_op.block)).ok_or_else(relation_error)?;
+                let target = match &block.terminator {
+                    Terminator::Goto { target } if selected_target.is_none() || selected_target == Some(*target) => *target,
+                    Terminator::Branch { then_target, else_target, .. } => {
+                        let target = selected_target.ok_or_else(relation_error)?;
+                        if target != *then_target && target != *else_target { return Err(relation_error()); }
+                        target
+                    },
+                    _ => return Err(relation_error()),
+                };
+                block_first(plan, producer_op.function, target)?
+            },
+            _ => return Err(relation_error()),
+        };
+        if expected != child { return Err(relation_error()); }
+    }
+    Ok(ReachRelationship { operation: child_id, parent_operation: parent_id,
+        operand_ordinal: NO_OPERAND, parent_operand_arity: 0,
+        continuation_operation: parent_id, producer_operation: producer_id, selected_target })
+}
+
+/// Enumerate the bounded static relationships of every admitted operation.
+/// The upper bound 128 exceeds the admitted maximum of 73: one root, up to
+/// 23 expression operands, three first-body edges, five sequential edges,
+/// eighteen branch/Goto edges, and 23 call-entry edges. A distinct independently
+/// derived table and complete occurrence proof remain mandatory for validation.
+pub(super) fn relationship_table(plan: &NativePlanV1<'_>) -> Result<Vec<ReachRelationship>, ExecutionError> {
+    const LIMIT: usize = 128;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(LIMIT).map_err(|_| relation_error())?;
+    fn add(rows: &mut Vec<ReachRelationship>, row: ReachRelationship) -> Result<(), ExecutionError> {
+        if rows.len() >= LIMIT || rows.contains(&row) { return Err(relation_error()); }
+        rows.push(row);
+        Ok(())
+    }
+    add(&mut rows, root_relationship(plan)?)?;
+    for (index, operation) in plan.operations.iter().enumerate() {
+        for ordinal in 0..operation.children.len() {
+            add(&mut rows, operand_relationship(plan, index, ordinal)?)?;
+        }
+        match operation.role {
+            PlanRole::Entry => {
+                let function = plan.functions.iter().find(|f| f.id == operation.function).ok_or_else(relation_error)?;
+                let first = block_first(plan, function.id, function.entry)?;
+                add(&mut rows, contained_relationship(plan, index, index, first, None)?)?;
+            },
+            PlanRole::Statement => {
+                let parent = entry_operation(plan, operation.function)?;
+                let block = plan.functions.iter().find(|f| f.id == operation.function)
+                    .and_then(|f| f.blocks.iter().find(|b| b.id == operation.block)).ok_or_else(relation_error)?;
+                let next = operation.statement.checked_add(1).ok_or_else(relation_error)?;
+                let role = if next < block.statements.len() { PlanRole::Statement } else { PlanRole::Terminator };
+                let mut matches = plan.operations.iter().enumerate().filter(|(_, op)|
+                    op.function == operation.function && op.block == operation.block && op.statement == next && op.role == role);
+                let child = matches.next().map(|(n, _)| n).ok_or_else(relation_error)?;
+                if matches.next().is_some() { return Err(relation_error()); }
+                add(&mut rows, contained_relationship(plan, parent, index, child, None)?)?;
+            },
+            PlanRole::Terminator => {
+                let parent = entry_operation(plan, operation.function)?;
+                let block = plan.functions.iter().find(|f| f.id == operation.function)
+                    .and_then(|f| f.blocks.iter().find(|b| b.id == operation.block)).ok_or_else(relation_error)?;
+                let targets: &[BasicBlockId] = match &block.terminator {
+                    Terminator::Goto { target } => std::slice::from_ref(target),
+                    Terminator::Branch { then_target, else_target, .. } => {
+                        for target in [*then_target, *else_target] {
+                            let child = block_first(plan, operation.function, target)?;
+                            add(&mut rows, contained_relationship(plan, parent, index, child, Some(target))?)?;
+                        }
+                        &[]
+                    },
+                    Terminator::Return { .. } => &[],
+                    _ => return Err(relation_error()),
+                };
+                for &target in targets {
+                    let child = block_first(plan, operation.function, target)?;
+                    add(&mut rows, contained_relationship(plan, parent, index, child, Some(target))?)?;
+                }
+            },
+            PlanRole::Expression => {
+                if let Some(TypedExpr { kind: hir::ExprKind::Call { function, .. }, .. }) = &operation.expression {
+                    let child = entry_operation(plan, *function)?;
+                    add(&mut rows, contained_relationship(plan, index, index, child, None)?)?;
+                }
+            },
+        }
+    }
+    Ok(rows)
+}
+
+/// Re-derive a particular proposed row and require exact membership. This
+/// guards lowering against a substituted table row; it does not independently
+/// prove original-MIR correspondence, plan sealing, or actual branch choice.
+pub(super) fn relationship_matches(plan: &NativePlanV1<'_>, row: ReachRelationship) -> bool {
+    if plan.relationships.iter().filter(|candidate| **candidate == row).count() != 1 {
+        return false;
+    }
+    let proposed = if row.parent_operation == NO_OPERATION {
+        root_relationship(plan)
+    } else if row.operand_ordinal != NO_OPERAND {
+        operand_relationship(plan, row.parent_operation as usize, usize::from(row.operand_ordinal))
+    } else {
+        contained_relationship(plan, row.parent_operation as usize, row.producer_operation as usize,
+            row.operation as usize, row.selected_target)
+    };
+    matches!(proposed, Ok(expected) if expected == row)
+}
+
+/// Necessary FA3 static completion check for one previously selected incoming
+/// reach relationship. This cannot establish a dynamic parent is still open,
+/// a fresh work ID exists, a Bool selected this edge, or the result slot and
+/// disposition match the operation's semantic execution; independent replay
+/// and the complete plan validator must prove all of those facts.
+pub(super) fn completion_matches(plan: &NativePlanV1<'_>, operation: usize,
+    incoming: ReachRelationship, completion: Completion) -> bool
+{
+    let Ok(operation_id) = operation_id(plan, operation) else { return false; };
+    if incoming.operation != operation_id || !relationship_matches(plan, incoming) ||
+        completion.result_slot.is_some_and(|slot| slot >= 16) { return false; }
+    match completion.target {
+        CompletionTarget::ResumeParent { parent_operation } => parent_operation != NO_OPERATION &&
+            parent_operation == incoming.parent_operation,
+        CompletionTarget::Fresh { relationship } => {
+            relationship_matches(plan, relationship) &&
+                relationship.producer_operation == operation_id &&
+                relationship.parent_operation != NO_OPERATION &&
+                relationship.parent_operation == incoming.parent_operation &&
+                relationship.operand_ordinal == NO_OPERAND && relationship.parent_operand_arity == 0
+        },
+        CompletionTarget::NoSuccessor => incoming.parent_operation == NO_OPERATION &&
+            root_relationship(plan).is_ok_and(|root| root == incoming),
+    }
+}
+
+/// Derive the lawful `short` left-literal template directly from the approved
+/// And operand and independently modeled short liveness. This only fills that
+/// one operation; all other templates, limits, dynamic histories and the
+/// independent complete plan proof remain prerequisites for a seal.
+fn template_base(kind: EventKind, condition: EventCondition, subject: EventOperand,
+                 payload0: EventOperand, payload1: EventOperand) -> TemplateStep {
+    TemplateStep { kind, condition, cut: None, child: None, suspension_reason: None,
+        completion: None, source_slot: None, destination_slot: None, transfer: None,
+        slot_action: None, mask_before: 0, mask_after: 0, activation: EventOperand::ActivationId, subject, payload0, payload1,
+        growth_component: None, success_target: ExitTarget::Return,
+        failure_target: ExitTarget::Return, detail: 0 }
+}
+fn pack32(left: EventOperand, right: EventOperand) -> EventOperand {
+    EventOperand::Pack32(Box::new(left), Box::new(right))
+}
+fn finish_template(template: &mut [TemplateStep]) {
+    let len = template.len();
+    for index in 0..len {
+        let next = if index + 1 == len { ExitTarget::Return } else { ExitTarget::Continue(index + 1) };
+        template[index].success_target = next;
+        template[index].failure_target = if template[index].kind == EventKind::Cut { ExitTarget::LimitUnwind } else { next };
+    }
+    // FA3 records selected work even when its preceding fuel cut fails.
+    if len >= 2 && template[0].cut == Some(CutKind::Fuel) && template[1].kind == EventKind::OpReached {
+        template[0].failure_target = ExitTarget::Continue(1);
+        template[1].failure_target = ExitTarget::LimitUnwind;
+    }
+}
+
+pub(super) fn populate_short_left_literal(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    if plan.root.0 != 4 { return Err(relation_error()); }
+    let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| op.function == plan.root &&
+        matches!(op.expression.as_ref().map(|expr| &expr.kind),
+            Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let and = matches.next().map(|(index, _)| index).ok_or_else(relation_error)?;
+    if matches.next().is_some() { return Err(relation_error()); }
+    let reach = operand_relationship(plan, and, 0)?;
+    let literal = usize::try_from(reach.operation).map_err(|_| relation_error())?;
+    let operation = plan.operations.get(literal).ok_or_else(relation_error)?;
+    if !matches!(operation.expression.as_ref().map(|expr| &expr.kind), Some(ExprKind::BoolLiteral(false))) ||
+        !operation.children.is_empty() || reach.parent_operand_arity != 2 || operation.facts.is_some() {
+        return Err(relation_error());
+    }
+    let function = operation.function;
+    let color = {
+        let proof = super::liveness::validate_short_liveness(plan).map_err(|_| relation_error())?;
+        let mut sites = proof.sites().iter().zip(proof.colors()).filter(|(site, _)|
+            site.key.operation as usize == literal && site.key.within_operation == 0 &&
+            site.role == super::liveness::SiteRole::ControlValue);
+        let color = *sites.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+        if sites.next().is_some() { return Err(relation_error()); }
+        color
+    };
+    let subject = u32::try_from(literal).map_err(|_| relation_error())?;
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(2).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::Normal, operation: and, kind: LifetimeExitKind::Vacant });
+    exits.push(LifetimeExit { path: LifetimePath::ForcedRhsControl, operation: and, kind: LifetimeExitKind::Vacant });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: literal, role: SlotRole::ControlValue, subject,
+        owner_function: function, value_kind: SlotValueKind::Bool, nominal_type: 0xffff_fffe,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color, exits });
+    let mut template = Vec::new();
+    template.try_reserve_exact(7).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    // Work was selected even if its fuel cut fails. The cut may precede this
+    // record, but failure cannot suppress the selected work's FA3 identity.
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(2))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(color)),
+            Box::new(EventOperand::Constant(9)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(subject)), EventOperand::Constant(0xffff_fffe)));
+    reserve.destination_slot = Some(color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(color) | (3_u64 << 16)),
+        EventOperand::Constant(0), EventOperand::Constant(0));
+    available.destination_slot = Some(color); available.slot_action = Some(SlotAction::Available); template.push(available);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(reach.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
+        target: CompletionTarget::ResumeParent { parent_operation: reach.parent_operation } });
+    template.push(complete);
+    finish_template(&mut template);
+    plan.operations[literal].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 2,
+        continuation: Some(and), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Derive the normal `short` And operation's eleven-step EV2 template. The
+/// deliberate unlawful-RHS control remains a separate fault path, not a
+/// justification for authorizing a reached RHS in the normal plan.
+pub(super) fn populate_short_and(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    if plan.root.0 != 4 { return Err(relation_error()); }
+    let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| op.function == plan.root &&
+        matches!(op.expression.as_ref().map(|expr| &expr.kind),
+            Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let and = matches.next().map(|(index, _)| index).ok_or_else(relation_error)?;
+    if matches.next().is_some() { return Err(relation_error()); }
+    let operation = &plan.operations[and];
+    if operation.facts.is_some() || operation.children.len() != 2 { return Err(relation_error()); }
+    let function = operation.function;
+    let lhs = operation.children[0];
+    let rhs = operation.children[1];
+    if !matches!(plan.operations.get(lhs).and_then(|op| op.expression.as_ref()).map(|expr| &expr.kind),
+        Some(ExprKind::BoolLiteral(false))) || !matches!(plan.operations.get(rhs)
+            .and_then(|op| op.expression.as_ref()).map(|expr| &expr.kind),
+            Some(ExprKind::Binary { op: BinaryOp::Equal, .. })) { return Err(relation_error()); }
+    let mut parents = plan.relationships.iter().filter(|row| row.operation as usize == and &&
+        row.operand_ordinal != NO_OPERAND);
+    let incoming = *parents.next().ok_or_else(relation_error)?;
+    if parents.next().is_some() || incoming.parent_operand_arity != 1 || incoming.operand_ordinal != 0 ||
+        !relationship_matches(plan, incoming) { return Err(relation_error()); }
+    let return_op = incoming.parent_operation as usize;
+    if plan.operations.get(return_op).map(|op| op.role) != Some(PlanRole::Terminator) { return Err(relation_error()); }
+    let left = operand_relationship(plan, and, 0)?;
+    let right = operand_relationship(plan, and, 1)?;
+    if left.operation as usize != lhs || right.operation as usize != rhs || left.parent_operand_arity != 2 {
+        return Err(relation_error());
+    }
+    let (control_color, result_color) = {
+        let proof = super::liveness::validate_short_liveness(plan).map_err(|_| relation_error())?;
+        let color = |operation: usize, role: super::liveness::SiteRole| -> Result<u16, ExecutionError> {
+            let mut rows = proof.sites().iter().zip(proof.colors()).filter(|(site, _)|
+                site.key.operation as usize == operation && site.key.within_operation == 0 && site.role == role);
+            let value = *rows.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+            if rows.next().is_some() { return Err(relation_error()); }
+            Ok(value)
+        };
+        (color(lhs, super::liveness::SiteRole::ControlValue)?,
+         color(and, super::liveness::SiteRole::Expression)?)
+    };
+    let geometry_limits = super::geometry::ShortLimits { fuel: 4, call_depth: 2, expression_depth: 2, storage: 544 };
+    let (book, outcome, _) = super::geometry::short_trace(plan, geometry_limits).map_err(|_| relation_error())?;
+    if outcome != super::geometry::ShortOutcome::ReturnedFalse ||
+        book.rows().iter().filter(|cut| cut.operation == and && cut.publication == Publication::Task &&
+            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 ||
+        book.rows().iter().filter(|cut| cut.operation == and && cut.publication == Publication::Value).count() != 1 {
+        return Err(relation_error());
+    }
+    let and_id = u32::try_from(and).map_err(|_| relation_error())?;
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::Normal, operation: return_op, kind: LifetimeExitKind::Vacant });
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: and, role: SlotRole::Expression, subject: and_id,
+        owner_function: function, value_kind: SlotValueKind::Bool, nominal_type: 0xffff_fffe,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: result_color, exits });
+    let mut template = Vec::new(); template.try_reserve_exact(11).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(left.operation))),
+        pack32(EventOperand::Constant(u64::from(and_id)), EventOperand::Constant(3)));
+    suspend.child = Some(lhs); suspend.suspension_reason = Some(SuspensionReason::Control); template.push(suspend);
+    let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnBranchFalse,
+        EventOperand::Constant(u64::from(control_color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+    vacate.source_slot = Some(control_color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    template.push(template_base(EventKind::ShortCircuit, EventCondition::OnBranchFalse,
+        EventOperand::Constant(u64::from(right.operation)), EventOperand::Constant(0),
+        EventOperand::Constant(u64::from(incoming.parent_operation))));
+    let mut storage = template_base(EventKind::Cut, EventCondition::OnBranchFalse, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(3)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(and_id)), EventOperand::Constant(0xffff_fffe)));
+    reserve.destination_slot = Some(result_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)),
+        EventOperand::Constant(0), EventOperand::Constant(0));
+    available.destination_slot = Some(result_color); available.slot_action = Some(SlotAction::Available); template.push(available);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete);
+    finish_template(&mut template);
+    plan.operations[and].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
+        continuation: Some(return_op), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Describe the structurally admitted And→RHS suspension directly from the
+/// approved MIR. The fixed false operand never takes this edge lawfully; this
+/// structural descriptor is not a claim that the right child was reached or
+/// a normal-plan template entry.
+pub(super) fn short_rhs_structural_suspend(validated: &ValidatedPlan<'_, '_>, and: usize)
+    -> Result<TemplateStep, ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    let plan = validated.plan();
+    if plan.root.0 != 4 { return Err(relation_error()); }
+    let operation = plan.operations.get(and).ok_or_else(relation_error)?;
+    let Some(ExprKind::Binary { op: BinaryOp::And, left, right }) = operation.expression.as_ref().map(|e| &e.kind)
+        else { return Err(relation_error()); };
+    if !matches!(&left.kind, ExprKind::BoolLiteral(false)) || !matches!(&right.kind, ExprKind::Binary { op: BinaryOp::Equal, .. }) ||
+        operation.children.len() != 2 { return Err(relation_error()); }
+    let relationship = operand_relationship(plan, and, 1)?;
+    if relationship.parent_operand_arity != 2 || relationship.operand_ordinal != 1 ||
+        !relationship_matches(plan, relationship) { return Err(relation_error()); }
+    let rhs = usize::try_from(relationship.operation).map_err(|_| relation_error())?;
+    if operation.children[1] != rhs { return Err(relation_error()); }
+    let mut step = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relationship.operation))),
+        pack32(EventOperand::Constant(u64::try_from(and).map_err(|_| relation_error())?), EventOperand::Constant(3)));
+    step.child = Some(rhs); step.suspension_reason = Some(SuspensionReason::Control);
+    Ok(step)
+}
+
+/// Bind that otherwise skipped edge specifically to the independently named
+/// short-RHS negative-control product. The generated control must retain its
+/// actual false operand, reached events and terminal trap; local validation
+/// must reject the unlawful RHS transition at the short-circuit/work guard.
+pub(super) fn short_rhs_fault_suspend<'p, 'a>(validated: &ValidatedPlan<'p, 'a>,
+    product: &PlannedProduct<'p, 'a>, and: usize) -> Result<TemplateStep, ExecutionError> {
+    product.require_entry(validated, ProductEntry::ShortRhsControl)?;
+    let geometry = super::geometry::short_forced_rhs(validated.plan()).map_err(|_| relation_error())?;
+    super::validate::short_forced_rhs_geometry(validated.plan(), &geometry)?;
+    short_rhs_structural_suspend(validated, and)
+}
+
+/// Derive the selected `short` root-entry occurrence. Its completion is late:
+/// the entry remains open while its contained body runs and only completes
+/// after the root return/delivery path. It has no fake suspension for Drive.
+pub(super) fn populate_short_root_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    if plan.root.0 != 4 { return Err(relation_error()); }
+    let root = root_relationship(plan)?;
+    let entry = root.operation as usize;
+    if plan.operations[entry].facts.is_some() || root.parent_operation != NO_OPERATION {
+        return Err(relation_error());
+    }
+    let limits = super::geometry::ShortLimits { fuel: 4, call_depth: 2, expression_depth: 2, storage: 544 };
+    let (book, outcome, _) = super::geometry::short_trace(plan, limits).map_err(|_| relation_error())?;
+    if outcome != super::geometry::ShortOutcome::ReturnedFalse ||
+        book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Frame).count() != 1 ||
+        book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Task &&
+            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 {
+        return Err(relation_error());
+    }
+    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
+        EventOperand::PriorCallDepth, EventOperand::CallDepth);
+    depth.cut = Some(CutKind::CallDepth); template.push(depth);
+    let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
+    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(plan.root.0 as u64), EventOperand::Constant(u64::from(NO_OPERATION))),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
+            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))))));
+    let mut drive = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    drive.cut = Some(CutKind::LogicalStorage); drive.growth_component = Some(0); template.push(drive);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(4), EventOperand::Constant(u64::from(NO_OPERATION))),
+        pack32(EventOperand::Constant(0), EventOperand::Constant(u64::from(NO_OPERATION))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Terminal, result_slot: None,
+        target: CompletionTarget::NoSuccessor });
+    template.push(complete);
+    finish_template(&mut template);
+    // Before root ACT_ENTER no activation exists; the event itself names the
+    // newly entered activation in subject and its parent zero in activation.
+    for step in &mut template[..5] { step.activation = EventOperand::Constant(0); }
+    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: None, slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Derive the successful root Return template for `short`. Its final TERMINAL
+/// is owned by this Return, but the resumed root entry's completion may be
+/// interleaved after this operation's OP_COMPLETE and before that terminal.
+/// Full dynamic ordering and all failed-cut suffixes remain replay obligations.
+pub(super) fn populate_short_root_return(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    if plan.root.0 != 4 { return Err(relation_error()); }
+    let entry = entry_operation(plan, plan.root)?;
+    let function = plan.functions.iter().find(|f| f.id == plan.root).ok_or_else(relation_error)?;
+    let ret = block_first(plan, function.id, function.entry)?;
+    let operation = &plan.operations[ret];
+    if operation.role != PlanRole::Terminator || operation.facts.is_some() || operation.children.len() != 1 {
+        return Err(relation_error());
+    }
+    let and = operation.children[0];
+    if !matches!(plan.operations.get(and).and_then(|op| op.expression.as_ref()).map(|expr| &expr.kind),
+        Some(ExprKind::Binary { op: BinaryOp::And, .. })) { return Err(relation_error()); }
+    let incoming = contained_relationship(plan, entry, entry, ret, None)?;
+    let operand = operand_relationship(plan, ret, 0)?;
+    if !relationship_matches(plan, incoming) || operand.operation as usize != and { return Err(relation_error()); }
+    let (source_color, delivery_color) = {
+        let proof = super::liveness::validate_short_liveness(plan).map_err(|_| relation_error())?;
+        let color = |operation: usize, role: super::liveness::SiteRole| -> Result<u16, ExecutionError> {
+            let mut rows = proof.sites().iter().zip(proof.colors()).filter(|(site, _)|
+                site.key.operation as usize == operation && site.key.within_operation == 0 && site.role == role);
+            let value = *rows.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+            if rows.next().is_some() { return Err(relation_error()); }
+            Ok(value)
+        };
+        (color(and, super::liveness::SiteRole::Expression)?,
+         color(ret, super::liveness::SiteRole::ReturnDelivery)?)
+    };
+    if source_color == delivery_color { return Err(relation_error()); }
+    let limits = super::geometry::ShortLimits { fuel: 4, call_depth: 2, expression_depth: 2, storage: 544 };
+    let (book, outcome, _) = super::geometry::short_trace(plan, limits).map_err(|_| relation_error())?;
+    if outcome != super::geometry::ShortOutcome::ReturnedFalse ||
+        book.rows().iter().filter(|cut| cut.operation == ret && cut.publication == Publication::Task &&
+            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 ||
+        book.rows().iter().filter(|cut| cut.operation == ret && cut.publication == Publication::Value).count() != 1 {
+        return Err(relation_error());
+    }
+    let ret_id = u32::try_from(ret).map_err(|_| relation_error())?;
+    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::Normal, operation: ret, kind: LifetimeExitKind::RetainedAtTerminal });
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: ret, role: SlotRole::ReturnDelivery, subject: ret_id,
+        owner_function: plan.root, value_kind: SlotValueKind::Bool, nominal_type: 0xffff_fffe,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: delivery_color, exits });
+    let mut template = Vec::new(); template.try_reserve_exact(12).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(operand.operation))),
+        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(1)));
+    suspend.child = Some(and); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(delivery_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(delivery_color)),
+            Box::new(EventOperand::Constant(7)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(0xffff_fffe)));
+    reserve.destination_slot = Some(delivery_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(source_color) | (u64::from(delivery_color) << 16)),
+        pack32(EventOperand::SlotGeneration(source_color), EventOperand::SlotGeneration(delivery_color)),
+        pack32(EventOperand::ActivationId, EventOperand::Constant(1)));
+    transfer.source_slot = Some(source_color); transfer.destination_slot = Some(delivery_color);
+    transfer.transfer = Some(Transfer::Copy); template.push(transfer);
+    let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(source_color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+    vacate.source_slot = Some(source_color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    template.push(template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(u64::from(NO_OPERATION))),
+        pack32(EventOperand::Constant(u64::from(delivery_color)), EventOperand::Constant(1))));
+    template.push(template_base(EventKind::ReturnDeliver, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(delivery_color)), EventOperand::Constant(0), EventOperand::Constant(0)));
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(delivery_color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(delivery_color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete);
+    template.push(template_base(EventKind::Terminal, EventCondition::OnSuccess, EventOperand::Constant(2),
+        EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    finish_template(&mut template);
+    template[8].activation = EventOperand::Constant(0); // root LEAVE names its parent
+    plan.operations[ret].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: Some(entry), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+fn short_color_at(plan: &NativePlanV1<'_>, operation: usize, within: u16, role: super::liveness::SiteRole)
+    -> Result<u16, ExecutionError>
+{
+    let proof = super::liveness::validate_short_liveness(plan).map_err(|_| relation_error())?;
+    let mut sites = proof.sites().iter().zip(proof.colors()).filter(|(site, _)|
+        site.key.operation as usize == operation && site.key.within_operation == within && site.role == role);
+    let color = *sites.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+    if sites.next().is_some() { return Err(relation_error()); }
+    Ok(color)
+}
+fn short_color(plan: &NativePlanV1<'_>, operation: usize, role: super::liveness::SiteRole)
+    -> Result<u16, ExecutionError>
+{
+    short_color_at(plan, operation, 0, role)
+}
+
+/// Build one already-MIR-identified scalar leaf. The caller independently
+/// selects whether the result is a literal or an actual parameter-slot copy;
+/// no peer value or runtime expected-state reconstruction is used.
+fn scalar_leaf_template(plan: &NativePlanV1<'_>, operation: usize, role: SlotRole, color: u16,
+    nominal: u32, depth: u8, parent: usize, exit: usize, path: LifetimePath,
+    value: Option<i64>, source_color: Option<u16>)
+    -> Result<OperationFacts, ExecutionError>
+{
+    if color >= 16 || source_color.is_some_and(|source| source >= 16 || source == color) ||
+        value.is_some() == source_color.is_some() { return Err(relation_error()); }
+    let op = plan.operations.get(operation).ok_or_else(relation_error)?;
+    let incoming = plan.relationships.iter().copied().find(|row| row.operation as usize == operation &&
+        row.parent_operation as usize == parent && row.operand_ordinal != NO_OPERAND).ok_or_else(relation_error)?;
+    if !relationship_matches(plan, incoming) { return Err(relation_error()); }
+    let op_id = u32::try_from(operation).map_err(|_| relation_error())?;
+    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path, operation: exit, kind: LifetimeExitKind::Vacant });
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation, role, subject: op_id, owner_function: op.function,
+        value_kind: SlotValueKind::Range, nominal_type: nominal, activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity, color, exits });
+    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
+            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth_cut = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth_cut.cut = Some(CutKind::ExpressionDepth); template.push(depth_cut);
+    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    let role_tag = match role { SlotRole::Expression => 3, SlotRole::CallArgument => 5,
+        _ => return Err(relation_error()) };
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(color)),
+            Box::new(EventOperand::Constant(role_tag)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(op_id)), EventOperand::Constant(u64::from(nominal))));
+    reserve.destination_slot = Some(color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    if let Some(literal) = value {
+        let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (3_u64 << 16)),
+            EventOperand::Constant(literal as u64), EventOperand::Constant(0));
+        available.destination_slot = Some(color); available.slot_action = Some(SlotAction::Available); template.push(available);
+    } else if let Some(source) = source_color {
+        let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+            EventOperand::Constant(u64::from(source) | (u64::from(color) << 16)),
+            pack32(EventOperand::SlotGeneration(source), EventOperand::SlotGeneration(color)),
+            pack32(EventOperand::ActivationId, EventOperand::Constant(1)));
+        transfer.source_slot = Some(source); transfer.destination_slot = Some(color);
+        transfer.transfer = Some(Transfer::Copy); template.push(transfer);
+    } else { return Err(relation_error()); }
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete); finish_template(&mut template);
+    Ok(OperationFacts { fuel_charge: 1, structural_depth: depth, continuation: Some(parent),
+        slots, template, responsibility: Responsibility::Generated })
+}
+
+/// Derive argument, parameter-read, and raw-subtraction-operand templates for
+/// the deliberately forced RHS. Merely constructing these does not legalize
+/// reaching the skipped equality or permit a semantic comparison.
+pub(super) fn populate_short_forced_leaves(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let forced_geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
+    super::validate::short_forced_rhs_geometry(plan, &forced_geometry)?;
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
+        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if ands.next().is_some() { return Err(relation_error()); }
+    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
+    let call = *plan.operations[equality].children.first().ok_or_else(relation_error)?;
+    let argument = *plan.operations[call].children.first().ok_or_else(relation_error)?;
+    if !matches!(plan.operations[argument].expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Range(crate::hir::RangeTypeId(0)) && matches!(&expr.kind, ExprKind::FormedRangeLiteral(999))) {
+        return Err(relation_error());
+    }
+    let step_entry = entry_operation(plan, crate::hir::FunctionId(1))?;
+    let mut step_returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 1 && op.role == PlanRole::Terminator);
+    let step_return = step_returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if step_returns.next().is_some() { return Err(relation_error()); }
+    let binary = *plan.operations[step_return].children.first().ok_or_else(relation_error)?;
+    let step_binary = plan.operations.get(binary).ok_or_else(relation_error)?;
+    if !matches!(step_binary.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })) ||
+        step_binary.children.len() != 2 { return Err(relation_error()); }
+    let parameter = step_binary.children[0]; let raw = step_binary.children[1];
+    if !matches!(plan.operations[parameter].expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Range(crate::hir::RangeTypeId(0)) && matches!(&expr.kind, ExprKind::Parameter(id) if id.0 == 0)) ||
+        !matches!(plan.operations[raw].expression.as_ref(), Some(expr)
+            if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(-3))) ||
+        [argument, parameter, raw].iter().any(|index| plan.operations[*index].facts.is_some()) {
+        return Err(relation_error());
+    }
+    let argument_color = short_color(plan, argument, super::liveness::SiteRole::CallArgument)?;
+    let parameter_color = short_color(plan, step_entry, super::liveness::SiteRole::Parameter)?;
+    let read_color = short_color(plan, parameter, super::liveness::SiteRole::Expression)?;
+    let raw_color = short_color(plan, raw, super::liveness::SiteRole::Expression)?;
+    let argument_facts = scalar_leaf_template(plan, argument, SlotRole::CallArgument, argument_color, 0,
+        4, call, step_entry, LifetimePath::ForcedRhsControl, Some(999), None)?;
+    let parameter_facts = scalar_leaf_template(plan, parameter, SlotRole::Expression, read_color, 0,
+        2, binary, binary, LifetimePath::ForcedRhsControl, None, Some(parameter_color))?;
+    let raw_facts = scalar_leaf_template(plan, raw, SlotRole::Expression, raw_color, 0xffff_fffd,
+        2, binary, binary, LifetimePath::ForcedRhsControl, Some(-3), None)?;
+    plan.operations[argument].facts = Some(argument_facts);
+    plan.operations[parameter].facts = Some(parameter_facts);
+    plan.operations[raw].facts = Some(raw_facts);
+    Ok(())
+}
+
+/// Proposed one-argument Call template for the deliberately started short RHS.
+/// Its call-result color is designated for the callee, but no carrier result
+/// generation exists unless the callee's successful Return reserves it.
+pub(super) fn populate_short_forced_call(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
+    super::validate::short_forced_rhs_geometry(plan, &geometry)?;
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
+        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if ands.next().is_some() { return Err(relation_error()); }
+    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
+    let call = *plan.operations[equality].children.first().ok_or_else(relation_error)?;
+    let op = plan.operations.get(call).ok_or_else(relation_error)?;
+    if op.facts.is_some() || op.children.len() != 1 || !matches!(op.expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Range(crate::hir::RangeTypeId(0)) &&
+            matches!(&expr.kind, ExprKind::Call { function, arguments } if function.0 == 1 && arguments.len() == 1)) {
+        return Err(relation_error());
+    }
+    let argument = op.children[0];
+    let step_entry = entry_operation(plan, crate::hir::FunctionId(1))?;
+    let incoming = operand_relationship(plan, equality, 0)?;
+    let argument_rel = operand_relationship(plan, call, 0)?;
+    let callee = contained_relationship(plan, call, call, step_entry, None)?;
+    if incoming.operation as usize != call || argument_rel.operation as usize != argument ||
+        !relationship_matches(plan, callee) { return Err(relation_error()); }
+    let color = short_color(plan, call, super::liveness::SiteRole::CallResult)?;
+    let call_id = u32::try_from(call).map_err(|_| relation_error())?;
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: call, role: SlotRole::CallResult, subject: call_id,
+        owner_function: op.function, value_kind: SlotValueKind::Range, nominal_type: 0,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color, exits: Vec::new() });
+    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
+            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    let mut arg_suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(argument_rel.operation))),
+        pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(1)));
+    arg_suspend.child = Some(argument); arg_suspend.suspension_reason = Some(SuspensionReason::Child); template.push(arg_suspend);
+    let mut call_suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(callee.operation))),
+        pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(2)));
+    call_suspend.child = Some(step_entry); call_suspend.suspension_reason = Some(SuspensionReason::Call); template.push(call_suspend);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete); finish_template(&mut template);
+    plan.operations[call].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 3,
+        continuation: Some(equality), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Proposed one-parameter Step entry for the unlawful short-RHS control.
+/// The call-result index is designated here; the carrier result generation is
+/// reserved only by a successful Return, which this fault case never reaches.
+pub(super) fn populate_short_forced_step_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
+    super::validate::short_forced_rhs_geometry(plan, &geometry)?;
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
+        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if ands.next().is_some() { return Err(relation_error()); }
+    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
+    let call = *plan.operations[equality].children.first().ok_or_else(relation_error)?;
+    let argument = *plan.operations[call].children.first().ok_or_else(relation_error)?;
+    let entry = entry_operation(plan, crate::hir::FunctionId(1))?;
+    if plan.operations[entry].facts.is_some() { return Err(relation_error()); }
+    let incoming = contained_relationship(plan, call, call, entry, None)?;
+    if !relationship_matches(plan, incoming) { return Err(relation_error()); }
+    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 1 && op.role == PlanRole::Terminator);
+    let step_return = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if returns.next().is_some() { return Err(relation_error()); }
+    let binary = *plan.operations[step_return].children.first().ok_or_else(relation_error)?;
+    let result_color = short_color(plan, call, super::liveness::SiteRole::CallResult)?;
+    let arg_color = short_color(plan, argument, super::liveness::SiteRole::CallArgument)?;
+    let param_color = short_color(plan, entry, super::liveness::SiteRole::Parameter)?;
+    if arg_color == param_color || result_color == param_color { return Err(relation_error()); }
+    let mut exits = Vec::new(); exits.try_reserve_exact(2).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::Normal, operation: step_return, kind: LifetimeExitKind::Vacant });
+    exits.push(LifetimeExit { path: LifetimePath::ForcedRhsControl, operation: binary, kind: LifetimeExitKind::RetainedAtTerminal });
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: entry, role: SlotRole::Parameter, subject: 0,
+        owner_function: crate::hir::FunctionId(1), value_kind: SlotValueKind::Range,
+        nominal_type: 0, activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: param_color, exits });
+    let call_id = u32::try_from(call).map_err(|_| relation_error())?;
+    let mut template = Vec::new(); template.try_reserve_exact(9).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
+        EventOperand::PriorCallDepth, EventOperand::CallDepth);
+    depth.cut = Some(CutKind::CallDepth); template.push(depth);
+    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(call_id))),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(call_id))),
+            Box::new(EventOperand::Constant(1)), Box::new(EventOperand::Constant(u64::from(result_color))))));
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(param_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(param_color)),
+            Box::new(EventOperand::Constant(1)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(0), EventOperand::Constant(0)));
+    reserve.destination_slot = Some(param_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(arg_color) | (u64::from(param_color) << 16)),
+        pack32(EventOperand::SlotGeneration(arg_color), EventOperand::SlotGeneration(param_color)),
+        pack32(EventOperand::ActivationId, EventOperand::Constant(1)));
+    transfer.source_slot = Some(arg_color); transfer.destination_slot = Some(param_color);
+    transfer.transfer = Some(Transfer::Copy); template.push(transfer);
+    let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(arg_color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+    vacate.source_slot = Some(arg_color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(call_id))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent { parent_operation: call_id } });
+    template.push(complete); finish_template(&mut template);
+    for step in &mut template[..5] { step.activation = EventOperand::ParentActivationId; }
+    template[7].activation = EventOperand::ParentActivationId; // caller argument vacancy
+    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: Some(call), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Proposed Step subtraction template for the forced short-RHS control.
+/// Both normal and trap branches are represented, but the exact control's
+/// approved operands produce the trap. The wide operand comes from actual
+/// generated i128 arithmetic, not the ledger or a peer engine.
+pub(super) fn populate_short_forced_step_binary(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
+    super::validate::short_forced_rhs_geometry(plan, &geometry)?;
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
+        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if ands.next().is_some() { return Err(relation_error()); }
+    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
+    let call = *plan.operations[equality].children.first().ok_or_else(relation_error)?;
+    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 1 && op.role == PlanRole::Terminator);
+    let step_return = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if returns.next().is_some() { return Err(relation_error()); }
+    let binary = *plan.operations[step_return].children.first().ok_or_else(relation_error)?;
+    let op = plan.operations.get(binary).ok_or_else(relation_error)?;
+    if op.facts.is_some() || op.children.len() != 2 || !matches!(op.expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Range(crate::hir::RangeTypeId(0)) && matches!(&expr.kind,
+            ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(relation_error()); }
+    let left = op.children[0]; let right = op.children[1];
+    let incoming = operand_relationship(plan, step_return, 0)?;
+    let left_rel = operand_relationship(plan, binary, 0)?;
+    let right_rel = operand_relationship(plan, binary, 1)?;
+    if incoming.operation as usize != binary || left_rel.operation as usize != left || right_rel.operation as usize != right {
+        return Err(relation_error());
+    }
+    let left_color = short_color(plan, left, super::liveness::SiteRole::Expression)?;
+    let right_color = short_color(plan, right, super::liveness::SiteRole::Expression)?;
+    let result_color = short_color(plan, binary, super::liveness::SiteRole::Expression)?;
+    let trap_color = short_color_at(plan, binary, 1, super::liveness::SiteRole::TrapOperand)?;
+    if left_color == right_color || trap_color == left_color || trap_color == right_color {
+        return Err(relation_error());
+    }
+    let binary_id = u32::try_from(binary).map_err(|_| relation_error())?;
+    let mut result_exits = Vec::new(); result_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    result_exits.push(LifetimeExit { path: LifetimePath::Normal, operation: step_return, kind: LifetimeExitKind::Vacant });
+    let mut trap_exits = Vec::new(); trap_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    trap_exits.push(LifetimeExit { path: LifetimePath::ForcedRhsControl, operation: binary, kind: LifetimeExitKind::RetainedAtTerminal });
+    let mut slots = Vec::new(); slots.try_reserve_exact(2).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: binary, role: SlotRole::Expression, subject: binary_id,
+        owner_function: op.function, value_kind: SlotValueKind::Range, nominal_type: 0,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: result_color, exits: result_exits });
+    slots.push(SlotSite { operation: binary, role: SlotRole::TrapOperand, subject: binary_id,
+        owner_function: op.function, value_kind: SlotValueKind::WideSigned, nominal_type: 0,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: trap_color, exits: trap_exits });
+    let mut template = Vec::new(); template.try_reserve_exact(21).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
+            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+    for _ in 0..2 {
+        let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+            EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+        task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    }
+    for (child, relation) in [(left, left_rel), (right, right_rel)] {
+        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
+            pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(1)));
+        suspend.child = Some(child); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    }
+    let mut trap_reserve = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(trap_color)),
+            Box::new(EventOperand::Constant(8)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(0)));
+    trap_reserve.destination_slot = Some(trap_color); trap_reserve.slot_action = Some(SlotAction::Reserve); template.push(trap_reserve);
+    let mut trap_available = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_color) | (3_u64 << 16)), EventOperand::TrapLow, EventOperand::TrapHigh);
+    trap_available.destination_slot = Some(trap_color); trap_available.slot_action = Some(SlotAction::Available); template.push(trap_available);
+    // Machine binary consumption pops right before left; EV2 preserves both
+    // distinct vacancies in that order on the trap path.
+    for color in [right_color, left_color] {
+        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    }
+    let mut trap = template_base(EventKind::RangeTrap, EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_color)), EventOperand::TrapLow, EventOperand::TrapHigh);
+    trap.source_slot = Some(trap_color); template.push(trap);
+    for (activation, ancestor) in [(EventOperand::ActivationId, step_return), (EventOperand::ParentActivationId, call)] {
+        template.push(template_base(EventKind::ActivationLeave, EventCondition::OnTrap, activation,
+            pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(ancestor as u64)),
+            pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(2))));
+    }
+    template.push(template_base(EventKind::Terminal, EventCondition::OnTrap, EventOperand::Constant(3),
+        EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    let trap_terminal = template.len() - 1;
+    for color in [right_color, left_color] {
+        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    }
+    let mut result_cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    result_cut.cut = Some(CutKind::LogicalStorage); template.push(result_cut);
+    let mut result_reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(3)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(0)));
+    result_reserve.destination_slot = Some(result_color); result_reserve.slot_action = Some(SlotAction::Reserve); template.push(result_reserve);
+    let mut result_available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)), EventOperand::ComputedLow, EventOperand::Constant(0));
+    result_available.destination_slot = Some(result_color); result_available.slot_action = Some(SlotAction::Available); template.push(result_available);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete); finish_template(&mut template);
+    template[trap_terminal].success_target = ExitTarget::TrapUnwind;
+    template[trap_terminal].failure_target = ExitTarget::TrapUnwind;
+    template[12].activation = EventOperand::ParentActivationId; // Step leave's parent
+    template[13].activation = EventOperand::Constant(0); // root leave's parent
+    plan.operations[binary].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
+        continuation: Some(step_return), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Proposed Step Return template. In the designated forced-RHS row the
+/// subtraction traps, so this work remains suspended and emits no completion;
+/// the successful branch is retained to lower the original MIR faithfully.
+pub(super) fn populate_short_forced_step_return(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
+    super::validate::short_forced_rhs_geometry(plan, &geometry)?;
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
+        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if ands.next().is_some() { return Err(relation_error()); }
+    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
+    let call = *plan.operations[equality].children.first().ok_or_else(relation_error)?;
+    let step_entry = entry_operation(plan, crate::hir::FunctionId(1))?;
+    let function = plan.functions.iter().find(|f| f.id.0 == 1).ok_or_else(relation_error)?;
+    let ret = block_first(plan, function.id, function.entry)?;
+    if plan.operations[ret].role != PlanRole::Terminator || plan.operations[ret].facts.is_some() ||
+        plan.operations[ret].children.len() != 1 { return Err(relation_error()); }
+    let binary = plan.operations[ret].children[0];
+    let incoming = contained_relationship(plan, step_entry, step_entry, ret, None)?;
+    let operand = operand_relationship(plan, ret, 0)?;
+    if !relationship_matches(plan, incoming) || operand.operation as usize != binary { return Err(relation_error()); }
+    let source_color = short_color(plan, binary, super::liveness::SiteRole::Expression)?;
+    let result_color = short_color(plan, call, super::liveness::SiteRole::CallResult)?;
+    let parameter_color = short_color(plan, step_entry, super::liveness::SiteRole::Parameter)?;
+    if source_color == result_color || parameter_color == result_color { return Err(relation_error()); }
+    let ret_id = u32::try_from(ret).map_err(|_| relation_error())?;
+    let call_id = u32::try_from(call).map_err(|_| relation_error())?;
+    let mut template = Vec::new(); template.try_reserve_exact(11).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(operand.operation))),
+        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(1)));
+    suspend.child = Some(binary); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(6)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(0)));
+    reserve.destination_slot = Some(result_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(source_color) | (u64::from(result_color) << 16)),
+        pack32(EventOperand::SlotGeneration(source_color), EventOperand::SlotGeneration(result_color)),
+        pack32(EventOperand::ParentActivationId, EventOperand::Constant(1)));
+    transfer.source_slot = Some(source_color); transfer.destination_slot = Some(result_color);
+    transfer.transfer = Some(Transfer::Copy); template.push(transfer);
+    for color in [source_color, parameter_color] {
+        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    }
+    template.push(template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(u64::from(call_id))),
+        pack32(EventOperand::Constant(u64::from(result_color)), EventOperand::Constant(1))));
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete); finish_template(&mut template);
+    template[5].activation = EventOperand::ParentActivationId; // caller's result generation
+    template[9].activation = EventOperand::ParentActivationId; // Step leave's parent
+    plan.operations[ret].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: Some(step_entry), slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Proposed structural templates for the direct RHS equality and its nested
+/// zero. The required fault control reaches the equality but its Step call
+/// traps before zero is reached; normal `short` reaches neither operation.
+pub(super) fn populate_short_forced_equality(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
+    super::validate::short_forced_rhs_geometry(plan, &geometry)?;
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
+        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if ands.next().is_some() { return Err(relation_error()); }
+    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
+    let op = plan.operations.get(equality).ok_or_else(relation_error)?;
+    if op.facts.is_some() || op.children.len() != 2 || !matches!(op.expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Bool && matches!(&expr.kind, ExprKind::Binary { op: BinaryOp::Equal, .. })) {
+        return Err(relation_error());
+    }
+    let call = op.children[0]; let zero = op.children[1];
+    if plan.operations[zero].facts.is_some() || !matches!(plan.operations[zero].expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(0))) { return Err(relation_error()); }
+    let incoming = operand_relationship(plan, and, 1)?;
+    let left = operand_relationship(plan, equality, 0)?;
+    let right = operand_relationship(plan, equality, 1)?;
+    if incoming.operation as usize != equality || left.operation as usize != call || right.operation as usize != zero {
+        return Err(relation_error());
+    }
+    let left_color = short_color(plan, call, super::liveness::SiteRole::CallResult)?;
+    let right_color = short_color(plan, zero, super::liveness::SiteRole::Expression)?;
+    let result_color = short_color(plan, equality, super::liveness::SiteRole::Expression)?;
+    if left_color == right_color { return Err(relation_error()); }
+    let zero_facts = scalar_leaf_template(plan, zero, SlotRole::Expression, right_color, 0xffff_fffd,
+        3, equality, equality, LifetimePath::ForcedRhsControl, Some(0), None)?;
+    let eq_id = u32::try_from(equality).map_err(|_| relation_error())?;
+    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::ForcedRhsControl, operation: and, kind: LifetimeExitKind::Vacant });
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: equality, role: SlotRole::Expression, subject: eq_id,
+        owner_function: op.function, value_kind: SlotValueKind::Bool, nominal_type: 0xffff_fffe,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: result_color, exits });
+    let mut template = Vec::new(); template.try_reserve_exact(13).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
+            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+    for _ in 0..2 {
+        let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+            EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+        task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    }
+    for (child, relation) in [(call, left), (zero, right)] {
+        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
+            pack32(EventOperand::Constant(u64::from(eq_id)), EventOperand::Constant(1)));
+        suspend.child = Some(child); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    }
+    for color in [right_color, left_color] {
+        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    }
+    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(3)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(eq_id)), EventOperand::Constant(0xffff_fffe)));
+    reserve.destination_slot = Some(result_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)), EventOperand::ComputedLow, EventOperand::Constant(0));
+    available.destination_slot = Some(result_color); available.slot_action = Some(SlotAction::Available); template.push(available);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete); finish_template(&mut template);
+    let facts = OperationFacts { fuel_charge: 1, structural_depth: 2,
+        continuation: Some(and), slots, template, responsibility: Responsibility::Generated };
+    plan.operations[zero].facts = Some(zero_facts);
+    plan.operations[equality].facts = Some(facts);
+    Ok(())
+}
+
+/// Propose the three required short-lhs first-failure suffixes. Each retains
+/// the actual meter operands and one live root activation; planned suffixes
+/// neither alter semantic execution nor authorize incomplete operation paths.
+pub(super) fn populate_short_neighbor_suffixes(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    if !plan.limit_suffixes.is_empty() { return Err(relation_error()); }
+    super::validate::short_template_linkage(plan)?;
+    let scenarios = super::geometry::short_scenarios(plan).map_err(|_| relation_error())?;
+    super::validate::short_scenarios(plan, &scenarios)?;
+    let nominal = scenarios.iter().find(|row| row.case == super::geometry::ShortCase::Nominal)
+        .ok_or_else(relation_error)?;
+    if plan.geometry != nominal.cuts { return Err(relation_error()); }
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function == plan.root &&
+        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if ands.next().is_some() { return Err(relation_error()); }
+    let lhs = *plan.operations[and].children.first().ok_or_else(relation_error)?;
+    let lhs_id = u32::try_from(lhs).map_err(|_| relation_error())?;
+    let and_id = u32::try_from(and).map_err(|_| relation_error())?;
+    let input = [
+        (CutKind::Fuel, None, 4_u32, EventOperand::CurrentFuel, EventOperand::AttemptedFuel),
+        (CutKind::ExpressionDepth, None, 6_u32, EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth),
+        (CutKind::LogicalStorage, Some(0_u16), 7_u32, EventOperand::CurrentStorage, EventOperand::AttemptedStorage),
+    ];
+    let mut suffixes = Vec::new(); suffixes.try_reserve_exact(input.len()).map_err(|_| relation_error())?;
+    for (cut, storage_ordinal, primary, before, after) in input {
+        let cut_tag = match cut { CutKind::Fuel => 1, CutKind::CallDepth => 2,
+            CutKind::ExpressionDepth => 3, CutKind::LogicalStorage => 4 };
+        let mut steps = Vec::new(); steps.try_reserve_exact(3).map_err(|_| relation_error())?;
+        let mut stopped = template_base(EventKind::LimitStop, EventCondition::OnFailure,
+            EventOperand::Constant(cut_tag), before, after);
+        stopped.cut = Some(cut); steps.push(stopped);
+        steps.push(template_base(EventKind::ActivationLeave, EventCondition::OnFailure, EventOperand::ActivationId,
+            pack32(EventOperand::Constant(u64::from(lhs_id)), EventOperand::Constant(u64::from(and_id))),
+            pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(3))));
+        steps.push(template_base(EventKind::Terminal, EventCondition::OnFailure, EventOperand::Constant(u64::from(primary)),
+            EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+        steps[1].activation = EventOperand::Constant(0); // root LEAVE's parent
+        steps[0].success_target = ExitTarget::Continue(1);
+        steps[1].success_target = ExitTarget::Continue(2);
+        steps[2].success_target = ExitTarget::LimitUnwind;
+        for step in &mut steps { step.failure_target = ExitTarget::LimitUnwind; }
+        let template = &plan.operations[lhs].facts.as_ref().ok_or_else(relation_error)?.template;
+        let mut sites = template.iter().enumerate().filter(|(_, step)| step.kind == EventKind::Cut && step.cut == Some(cut));
+        let cut_template_index = sites.next().map(|(index, _)| index).ok_or_else(relation_error)?;
+        if sites.next().is_some() { return Err(relation_error()); }
+        suffixes.push(LimitSuffix { operation: lhs, cut, cut_template_index, storage_ordinal, primary, steps });
+    }
+    plan.limit_suffixes = suffixes;
+    Ok(())
+}
+
+/// Expand every short-closure cut into its bounded first-failure suffix. The
+/// activation leaves are derived from static FA3 ancestry and whether the cut
+/// precedes activation entry; actual failed cuts and dynamic work/activation
+/// IDs must still be independently validated from each invocation's history.
+pub(super) fn populate_short_all_suffixes(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    super::validate::short_limit_suffixes(plan)?;
+    if plan.root.0 != 4 { return Err(relation_error()); }
+    populate_two_frame_suffixes(plan, crate::hir::FunctionId(1))
+}
+
+/// Shared bounded derivation for a proven two-function, nonrecursive root.
+/// Callers must first validate the particular original-MIR closure and all
+/// event templates; this helper does not prove those prerequisites itself.
+fn populate_two_frame_suffixes(plan: &mut NativePlanV1<'_>, callee: FunctionId) -> Result<(), ExecutionError> {
+    super::validate::relationships(plan)?;
+    if plan.functions.len() != 2 || plan.operations.len() > 64 || callee == plan.root {
+        return Err(relation_error());
+    }
+    let root_entry = entry_operation(plan, plan.root)?;
+    let step_entry = entry_operation(plan, callee)?;
+    let mut count = 0usize;
+    for operation in &plan.operations {
+        let facts = operation.facts.as_ref().ok_or_else(relation_error)?;
+        count = count.checked_add(facts.template.iter().filter(|step| step.kind == EventKind::Cut).count())
+            .ok_or_else(relation_error)?;
+    }
+    if count == 0 || count > 16_384 { return Err(relation_error()); }
+    let mut result = Vec::new(); result.try_reserve_exact(count).map_err(|_| relation_error())?;
+    for (operation, op) in plan.operations.iter().enumerate() {
+        let facts = op.facts.as_ref().ok_or_else(relation_error)?;
+        let enter_index = if op.role == PlanRole::Entry {
+            let mut positions = facts.template.iter().enumerate().filter(|(_, step)| step.kind == EventKind::ActivationEnter);
+            let first = positions.next().map(|(index, _)| index).ok_or_else(relation_error)?;
+            if positions.next().is_some() { return Err(relation_error()); }
+            Some(first)
+        } else { None };
+        let mut ancestors = [usize::MAX; 64];
+        let mut ancestor_count = 0usize;
+        let mut cursor = operation;
+        loop {
+            let mut rows = plan.relationships.iter().filter(|row| row.operation as usize == cursor);
+            let first = *rows.next().ok_or_else(relation_error)?;
+            if rows.any(|row| row.parent_operation != first.parent_operation) { return Err(relation_error()); }
+            if first.parent_operation == NO_OPERATION { break; }
+            let parent = first.parent_operation as usize;
+            if ancestor_count >= ancestors.len() || ancestors[..ancestor_count].contains(&parent) {
+                return Err(relation_error());
+            }
+            ancestors[ancestor_count] = parent; ancestor_count += 1; cursor = parent;
+        }
+        if cursor != root_entry { return Err(relation_error()); }
+        for (site, cut_step) in facts.template.iter().enumerate().filter(|(_, step)| step.kind == EventKind::Cut) {
+            let cut = cut_step.cut.ok_or_else(relation_error)?;
+            let (tag, primary, before, after) = match cut {
+                CutKind::Fuel => (1_u64, 4_u32, EventOperand::CurrentFuel, EventOperand::AttemptedFuel),
+                CutKind::CallDepth => (2, 5, EventOperand::PriorCallDepth, EventOperand::CallDepth),
+                CutKind::ExpressionDepth => (3, 6, EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth),
+                CutKind::LogicalStorage => (4, 7, EventOperand::CurrentStorage, EventOperand::AttemptedStorage),
+            };
+            let before_enter = enter_index.is_some_and(|position| site < position);
+            let in_root = op.function == plan.root;
+            let in_step = op.function == callee;
+            if !in_root && !in_step { return Err(relation_error()); }
+            let root_live = !(operation == root_entry && before_enter);
+            let step_live = in_step && !(operation == step_entry && before_enter);
+            let mut steps = Vec::new(); steps.try_reserve_exact(4).map_err(|_| relation_error())?;
+            let mut stop = template_base(EventKind::LimitStop, EventCondition::OnFailure,
+                EventOperand::Constant(tag), before, after);
+            if operation == root_entry && before_enter { stop.activation = EventOperand::Constant(0); }
+            if operation == step_entry && before_enter { stop.activation = EventOperand::ParentActivationId; }
+            stop.cut = Some(cut); steps.push(stop);
+            if step_live {
+                let ancestor = ancestors[..ancestor_count].iter().copied()
+                    .find(|index| plan.operations[*index].function == op.function)
+                    .map(|index| u32::try_from(index).map_err(|_| relation_error())).transpose()?.unwrap_or(NO_OPERATION);
+                let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnFailure, EventOperand::ActivationId,
+                    pack32(EventOperand::Constant(operation as u64), EventOperand::Constant(u64::from(ancestor))),
+                    pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(3)));
+                leave.activation = EventOperand::ParentActivationId;
+                steps.push(leave);
+            }
+            if root_live {
+                let ancestor = ancestors[..ancestor_count].iter().copied()
+                    .find(|index| plan.operations[*index].function == plan.root)
+                    .map(|index| u32::try_from(index).map_err(|_| relation_error())).transpose()?.unwrap_or(NO_OPERATION);
+                let leaving = if in_step { EventOperand::ParentActivationId } else { EventOperand::ActivationId };
+                let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnFailure, leaving,
+                    pack32(EventOperand::Constant(operation as u64), EventOperand::Constant(u64::from(ancestor))),
+                    pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(3)));
+                leave.activation = EventOperand::Constant(0);
+                steps.push(leave);
+            }
+            let mut terminal = template_base(EventKind::Terminal, EventCondition::OnFailure, EventOperand::Constant(u64::from(primary)),
+                EventOperand::CurrentFuel, EventOperand::StorageHighWater);
+            if operation == root_entry && before_enter { terminal.activation = EventOperand::Constant(0); }
+            if operation == step_entry && before_enter { terminal.activation = EventOperand::ParentActivationId; }
+            steps.push(terminal);
+            let length = steps.len();
+            for (index, step) in steps.iter_mut().enumerate() {
+                step.success_target = if index + 1 < length { ExitTarget::Continue(index + 1) } else { ExitTarget::LimitUnwind };
+                step.failure_target = ExitTarget::LimitUnwind;
+            }
+            let storage_ordinal = if cut == CutKind::LogicalStorage {
+                let mut previous = 0usize;
+                let mut optional = false;
+                for step in &facts.template[..site] {
+                    if step.kind == EventKind::Cut && step.cut == Some(CutKind::LogicalStorage) {
+                        previous = previous.checked_add(1).ok_or_else(relation_error)?;
+                        optional |= step.condition == EventCondition::OnGrowth;
+                    }
+                }
+                if optional { None } else { Some(u16::try_from(previous).map_err(|_| relation_error())?) }
+            } else { None };
+            result.push(LimitSuffix { operation, cut, cut_template_index: site, storage_ordinal, primary, steps });
+        }
+    }
+    if result.len() != count { return Err(relation_error()); }
+    plan.limit_suffixes = result;
+    Ok(())
+}
+
+/// Populate the currently modeled normal and forced-RHS `short` operation
+/// templates and fixed neighbor cuts. This is a proposal builder only: the
+/// remaining whole-plan occurrence, liveness, full configured-limit suffix,
+/// generated-responsibility, association and seal proofs must all succeed
+/// independently before any emitter may consume a ValidatedPlan.
+pub(super) fn populate_short_proposal(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    if plan.root.0 != 4 || plan.operations.iter().any(|op| op.facts.is_some()) ||
+        !plan.geometry.is_empty() || !plan.limit_suffixes.is_empty() {
+        return Err(relation_error());
+    }
+    populate_short_root_entry(plan)?;
+    populate_short_root_return(plan)?;
+    populate_short_and(plan)?;
+    populate_short_left_literal(plan)?;
+    populate_short_forced_leaves(plan)?;
+    populate_short_forced_call(plan)?;
+    populate_short_forced_step_entry(plan)?;
+    populate_short_forced_step_binary(plan)?;
+    populate_short_forced_step_return(plan)?;
+    populate_short_forced_equality(plan)?;
+    super::geometry::populate_short_geometry(plan).map_err(|_| relation_error())?;
+    populate_short_neighbor_suffixes(plan)?;
+    super::validate::template_linkage(plan)?;
+    super::validate::geometry_arithmetic(plan)?;
+    super::validate::scalar_pairings(plan)?;
+    super::validate::short_limit_suffixes(plan)?;
+    populate_short_all_suffixes(plan)?;
+    super::validate::short_all_limit_suffixes(plan)?;
+    Ok(())
+}
+
+fn wide_color_at(plan: &NativePlanV1<'_>, operation: usize, within: u16, role: super::liveness::SiteRole)
+    -> Result<u16, ExecutionError>
+{
+    let proof = super::liveness::validate_wide_liveness(plan).map_err(|_| relation_error())?;
+    let mut sites = proof.sites().iter().zip(proof.colors()).filter(|(site, _)|
+        site.key.operation as usize == operation && site.key.within_operation == within && site.role == role);
+    let color = *sites.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+    if sites.next().is_some() { return Err(relation_error()); }
+    Ok(color)
+}
+
+/// The wide root entry emits the same ABI transitions as short's root entry,
+/// with independently derived wide geometry and original-MIR identities.
+pub(super) fn populate_wide_root_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    if plan.root.0 != 6 { return Err(relation_error()); }
+    let root = root_relationship(plan)?;
+    let entry = root.operation as usize;
+    if plan.operations[entry].facts.is_some() { return Err(relation_error()); }
+    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    super::validate::wide_neighbors(plan, 952, &book, published)?;
+    if !published || book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Frame).count() != 1 ||
+        book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Task &&
+            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 {
+        return Err(relation_error());
+    }
+    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
+        EventOperand::PriorCallDepth, EventOperand::CallDepth);
+    depth.cut = Some(CutKind::CallDepth); template.push(depth);
+    let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
+    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(plan.root.0 as u64), EventOperand::Constant(u64::from(NO_OPERATION))),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
+            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))))));
+    let mut drive = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    drive.cut = Some(CutKind::LogicalStorage); drive.growth_component = Some(0); template.push(drive);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(4), EventOperand::Constant(u64::from(NO_OPERATION))),
+        pack32(EventOperand::Constant(0), EventOperand::Constant(u64::from(NO_OPERATION))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Terminal, result_slot: None,
+        target: CompletionTarget::NoSuccessor });
+    template.push(complete); finish_template(&mut template);
+    for step in &mut template[..5] { step.activation = EventOperand::Constant(0); }
+    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: None, slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Derive the seed's formed MIN literal and the root Binary's raw 1 literal.
+/// The latter's publication cut distinguishes the fixed 951/952 neighbors.
+pub(super) fn populate_wide_literals(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    if plan.root.0 != 6 { return Err(relation_error()); }
+    let (lower, lower_published) = super::geometry::wide_neighbors(plan, 951).map_err(|_| relation_error())?;
+    let (upper, upper_published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    super::validate::wide_neighbors(plan, 951, &lower, lower_published)?;
+    super::validate::wide_neighbors(plan, 952, &upper, upper_published)?;
+    if lower_published || !upper_published || lower.current() != 904 || upper.current() != 952 { return Err(relation_error()); }
+    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 6 && op.role == PlanRole::Terminator);
+    let root_return = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if returns.next().is_some() { return Err(relation_error()); }
+    let binary = *plan.operations[root_return].children.first().ok_or_else(relation_error)?;
+    let binary_op = plan.operations.get(binary).ok_or_else(relation_error)?;
+    if binary_op.children.len() != 2 || !matches!(binary_op.expression.as_ref().map(|e| &e.kind),
+        Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(relation_error()); }
+    let raw = binary_op.children[1];
+    let mut seeds = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 5 && op.role == PlanRole::Terminator);
+    let seed_return = seeds.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if seeds.next().is_some() { return Err(relation_error()); }
+    let formed = *plan.operations[seed_return].children.first().ok_or_else(relation_error)?;
+    if plan.operations[raw].facts.is_some() || plan.operations[formed].facts.is_some() ||
+        !matches!(plan.operations[raw].expression.as_ref(), Some(expr)
+            if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(1))) ||
+        !matches!(plan.operations[formed].expression.as_ref(), Some(expr)
+            if expr.ty == ExprType::Range(crate::hir::RangeTypeId(2)) &&
+                matches!(&expr.kind, ExprKind::FormedRangeLiteral(value) if *value == i64::MIN)) {
+        return Err(relation_error());
+    }
+    let raw_color = wide_color_at(plan, raw, 0, super::liveness::SiteRole::Expression)?;
+    let formed_color = wide_color_at(plan, formed, 0, super::liveness::SiteRole::Expression)?;
+    let raw_facts = scalar_leaf_template(plan, raw, SlotRole::Expression, raw_color, 0xffff_fffd,
+        2, binary, binary, LifetimePath::RangeTrap, Some(1), None)?;
+    let formed_facts = scalar_leaf_template(plan, formed, SlotRole::Expression, formed_color, 2,
+        1, seed_return, seed_return, LifetimePath::RangeTrap, Some(i64::MIN), None)?;
+    plan.operations[raw].facts = Some(raw_facts);
+    plan.operations[formed].facts = Some(formed_facts);
+    Ok(())
+}
+
+/// Derive the zero-argument wide_seed Call. Its result color is designated
+/// while the callee runs; the Return owns the actual result reservation.
+pub(super) fn populate_wide_call(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    super::validate::wide_neighbors(plan, 952, &book, published)?;
+    if plan.root.0 != 6 || !published { return Err(relation_error()); }
+    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 6 && op.role == PlanRole::Terminator);
+    let ret = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if returns.next().is_some() { return Err(relation_error()); }
+    let binary = *plan.operations[ret].children.first().ok_or_else(relation_error)?;
+    let binary_op = plan.operations.get(binary).ok_or_else(relation_error)?;
+    if binary_op.children.len() != 2 || !matches!(binary_op.expression.as_ref().map(|e| &e.kind),
+        Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(relation_error()); }
+    let call = binary_op.children[0];
+    let op = plan.operations.get(call).ok_or_else(relation_error)?;
+    if op.facts.is_some() || !op.children.is_empty() || !matches!(op.expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Range(crate::hir::RangeTypeId(2)) &&
+            matches!(&expr.kind, ExprKind::Call { function, arguments } if function.0 == 5 && arguments.is_empty())) {
+        return Err(relation_error());
+    }
+    let entry = entry_operation(plan, crate::hir::FunctionId(5))?;
+    let incoming = operand_relationship(plan, binary, 0)?;
+    let callee = contained_relationship(plan, call, call, entry, None)?;
+    if incoming.operation as usize != call || !relationship_matches(plan, callee) { return Err(relation_error()); }
+    let color = wide_color_at(plan, call, 0, super::liveness::SiteRole::CallResult)?;
+    let call_id = u32::try_from(call).map_err(|_| relation_error())?;
+    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: binary, kind: LifetimeExitKind::Vacant });
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: call, role: SlotRole::CallResult, subject: call_id,
+        owner_function: op.function, value_kind: SlotValueKind::Range, nominal_type: 2,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color, exits });
+    let mut template = Vec::new(); template.try_reserve_exact(5).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
+            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(callee.operation))),
+        pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(2)));
+    suspend.child = Some(entry); suspend.suspension_reason = Some(SuspensionReason::Call); template.push(suspend);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete); finish_template(&mut template);
+    plan.operations[call].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 2,
+        continuation: Some(binary), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Zero-parameter wide_seed entry. Its first Drive does not grow Task storage
+/// in the approved wide trace; no callee frame exists until ACT_ENTER.
+pub(super) fn populate_wide_seed_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    super::validate::wide_neighbors(plan, 952, &book, published)?;
+    if plan.root.0 != 6 || !published { return Err(relation_error()); }
+    let mut binaries = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 6 &&
+        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })));
+    let binary = binaries.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if binaries.next().is_some() { return Err(relation_error()); }
+    let call = *plan.operations[binary].children.first().ok_or_else(relation_error)?;
+    let entry = entry_operation(plan, crate::hir::FunctionId(5))?;
+    if plan.operations[entry].facts.is_some() { return Err(relation_error()); }
+    let incoming = contained_relationship(plan, call, call, entry, None)?;
+    if !relationship_matches(plan, incoming) || book.rows().iter().any(|cut|
+        cut.operation == entry && cut.publication == Publication::Task && cut.components.iter().any(|part| part.grows)) {
+        return Err(relation_error());
+    }
+    let result_color = wide_color_at(plan, call, 0, super::liveness::SiteRole::CallResult)?;
+    let call_id = u32::try_from(call).map_err(|_| relation_error())?;
+    let mut template = Vec::new(); template.try_reserve_exact(6).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
+        EventOperand::PriorCallDepth, EventOperand::CallDepth);
+    depth.cut = Some(CutKind::CallDepth); template.push(depth);
+    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(5), EventOperand::Constant(u64::from(call_id))),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(call_id))),
+            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(result_color))))));
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(call_id))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent { parent_operation: call_id } });
+    template.push(complete); finish_template(&mut template);
+    for step in &mut template[..5] { step.activation = EventOperand::ParentActivationId; }
+    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: Some(call), slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Successful wide_seed Return: copy its actual MIN value into the caller's
+/// designated CallResult generation before retiring the callee activation.
+pub(super) fn populate_wide_seed_return(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    super::validate::wide_neighbors(plan, 952, &book, published)?;
+    if plan.root.0 != 6 || !published { return Err(relation_error()); }
+    let mut binaries = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 6 &&
+        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })));
+    let binary = binaries.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if binaries.next().is_some() { return Err(relation_error()); }
+    let call = *plan.operations[binary].children.first().ok_or_else(relation_error)?;
+    let entry = entry_operation(plan, crate::hir::FunctionId(5))?;
+    let function = plan.functions.iter().find(|f| f.id.0 == 5).ok_or_else(relation_error)?;
+    let ret = block_first(plan, function.id, function.entry)?;
+    if plan.operations[ret].role != PlanRole::Terminator || plan.operations[ret].facts.is_some() ||
+        plan.operations[ret].children.len() != 1 { return Err(relation_error()); }
+    let formed = plan.operations[ret].children[0];
+    let incoming = contained_relationship(plan, entry, entry, ret, None)?;
+    let operand = operand_relationship(plan, ret, 0)?;
+    if !relationship_matches(plan, incoming) || operand.operation as usize != formed { return Err(relation_error()); }
+    let source_color = wide_color_at(plan, formed, 0, super::liveness::SiteRole::Expression)?;
+    let result_color = wide_color_at(plan, call, 0, super::liveness::SiteRole::CallResult)?;
+    if source_color == result_color { return Err(relation_error()); }
+    let ret_id = u32::try_from(ret).map_err(|_| relation_error())?;
+    let call_id = u32::try_from(call).map_err(|_| relation_error())?;
+    let mut template = Vec::new(); template.try_reserve_exact(10).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(operand.operation))),
+        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(1)));
+    suspend.child = Some(formed); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(6)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(2)));
+    reserve.activation = EventOperand::ParentActivationId;
+    reserve.destination_slot = Some(result_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(source_color) | (u64::from(result_color) << 16)),
+        pack32(EventOperand::SlotGeneration(source_color), EventOperand::SlotGeneration(result_color)),
+        pack32(EventOperand::ParentActivationId, EventOperand::Constant(1)));
+    transfer.source_slot = Some(source_color); transfer.destination_slot = Some(result_color);
+    transfer.transfer = Some(Transfer::Copy); template.push(transfer);
+    let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(source_color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+    vacate.source_slot = Some(source_color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(u64::from(call_id))),
+        pack32(EventOperand::Constant(u64::from(result_color)), EventOperand::Constant(1)));
+    leave.activation = EventOperand::ParentActivationId; template.push(leave);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete); finish_template(&mut template);
+    plan.operations[ret].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: Some(entry), slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Root Return retains the actual Range result only on the successful path;
+/// the approved MIN-1 path leaves this operation suspended and delivers none.
+pub(super) fn populate_wide_root_return(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    super::validate::wide_neighbors(plan, 952, &book, published)?;
+    if plan.root.0 != 6 || !published { return Err(relation_error()); }
+    let entry = entry_operation(plan, plan.root)?;
+    let function = plan.functions.iter().find(|f| f.id == plan.root).ok_or_else(relation_error)?;
+    let ret = block_first(plan, function.id, function.entry)?;
+    if plan.operations[ret].role != PlanRole::Terminator || plan.operations[ret].facts.is_some() ||
+        plan.operations[ret].children.len() != 1 { return Err(relation_error()); }
+    let binary = plan.operations[ret].children[0];
+    if !matches!(plan.operations.get(binary).and_then(|op| op.expression.as_ref()).map(|e| &e.kind),
+        Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(relation_error()); }
+    let incoming = contained_relationship(plan, entry, entry, ret, None)?;
+    let operand = operand_relationship(plan, ret, 0)?;
+    if !relationship_matches(plan, incoming) || operand.operation as usize != binary { return Err(relation_error()); }
+    let source_color = wide_color_at(plan, binary, 0, super::liveness::SiteRole::Expression)?;
+    let delivery_color = wide_color_at(plan, ret, 0, super::liveness::SiteRole::ReturnDelivery)?;
+    if source_color == delivery_color { return Err(relation_error()); }
+    let ret_id = u32::try_from(ret).map_err(|_| relation_error())?;
+    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::Normal, operation: ret, kind: LifetimeExitKind::RetainedAtTerminal });
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: ret, role: SlotRole::ReturnDelivery, subject: ret_id,
+        owner_function: plan.root, value_kind: SlotValueKind::Range, nominal_type: 2,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: delivery_color, exits });
+    let mut template = Vec::new(); template.try_reserve_exact(12).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(operand.operation))),
+        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(1)));
+    suspend.child = Some(binary); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(delivery_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(delivery_color)),
+            Box::new(EventOperand::Constant(7)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(2)));
+    reserve.destination_slot = Some(delivery_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(source_color) | (u64::from(delivery_color) << 16)),
+        pack32(EventOperand::SlotGeneration(source_color), EventOperand::SlotGeneration(delivery_color)),
+        pack32(EventOperand::ActivationId, EventOperand::Constant(1)));
+    transfer.source_slot = Some(source_color); transfer.destination_slot = Some(delivery_color);
+    transfer.transfer = Some(Transfer::Copy); template.push(transfer);
+    let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(source_color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+    vacate.source_slot = Some(source_color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(u64::from(NO_OPERATION))),
+        pack32(EventOperand::Constant(u64::from(delivery_color)), EventOperand::Constant(1)));
+    leave.activation = EventOperand::Constant(0); template.push(leave);
+    template.push(template_base(EventKind::ReturnDeliver, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(delivery_color)), EventOperand::ValueBits { slot: delivery_color, half: 0 },
+        EventOperand::Constant(0)));
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(delivery_color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(delivery_color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete);
+    template.push(template_base(EventKind::Terminal, EventCondition::OnSuccess, EventOperand::Constant(2),
+        EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    finish_template(&mut template);
+    plan.operations[ret].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: Some(entry), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Derive the wide subtraction's trapping and successful alternatives. Its
+/// 951 prefix suspends after both child relations and never emits completion;
+/// the 952 path resumes and emits exactly the one-activation trap suffix.
+pub(super) fn populate_wide_binary(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    let (lower, lower_published) = super::geometry::wide_neighbors(plan, 951).map_err(|_| relation_error())?;
+    let (upper, upper_published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    super::validate::wide_neighbors(plan, 951, &lower, lower_published)?;
+    super::validate::wide_neighbors(plan, 952, &upper, upper_published)?;
+    if plan.root.0 != 6 || lower_published || !upper_published || lower.current() != 904 || upper.current() != 952 {
+        return Err(relation_error());
+    }
+    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 6 && op.role == PlanRole::Terminator);
+    let ret = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
+    if returns.next().is_some() { return Err(relation_error()); }
+    let binary = *plan.operations[ret].children.first().ok_or_else(relation_error)?;
+    let op = plan.operations.get(binary).ok_or_else(relation_error)?;
+    if op.facts.is_some() || op.children.len() != 2 || !matches!(op.expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Range(crate::hir::RangeTypeId(2)) && matches!(&expr.kind,
+            ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(relation_error()); }
+    let left = op.children[0]; let right = op.children[1];
+    let incoming = operand_relationship(plan, ret, 0)?;
+    let left_rel = operand_relationship(plan, binary, 0)?;
+    let right_rel = operand_relationship(plan, binary, 1)?;
+    if incoming.operation as usize != binary || left_rel.operation as usize != left || right_rel.operation as usize != right {
+        return Err(relation_error());
+    }
+    let left_color = wide_color_at(plan, left, 0, super::liveness::SiteRole::CallResult)?;
+    let right_color = wide_color_at(plan, right, 0, super::liveness::SiteRole::Expression)?;
+    let result_color = wide_color_at(plan, binary, 0, super::liveness::SiteRole::Expression)?;
+    let trap_color = wide_color_at(plan, binary, 1, super::liveness::SiteRole::TrapOperand)?;
+    if left_color == right_color || trap_color == left_color || trap_color == right_color { return Err(relation_error()); }
+    let binary_id = u32::try_from(binary).map_err(|_| relation_error())?;
+    let mut result_exits = Vec::new(); result_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    result_exits.push(LifetimeExit { path: LifetimePath::Normal, operation: ret, kind: LifetimeExitKind::Vacant });
+    let mut trap_exits = Vec::new(); trap_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    trap_exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: binary, kind: LifetimeExitKind::RetainedAtTerminal });
+    let mut slots = Vec::new(); slots.try_reserve_exact(2).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: binary, role: SlotRole::Expression, subject: binary_id,
+        owner_function: op.function, value_kind: SlotValueKind::Range, nominal_type: 2,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: result_color, exits: result_exits });
+    slots.push(SlotSite { operation: binary, role: SlotRole::TrapOperand, subject: binary_id,
+        owner_function: op.function, value_kind: SlotValueKind::WideSigned, nominal_type: 2,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: trap_color, exits: trap_exits });
+    let mut template = Vec::new(); template.try_reserve_exact(20).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
+            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+    for _ in 0..2 {
+        let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+            EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+        task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    }
+    for (child, relation) in [(left, left_rel), (right, right_rel)] {
+        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
+            pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(1)));
+        suspend.child = Some(child); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    }
+    let mut reserve_trap = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(trap_color)),
+            Box::new(EventOperand::Constant(8)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(2)));
+    reserve_trap.destination_slot = Some(trap_color); reserve_trap.slot_action = Some(SlotAction::Reserve); template.push(reserve_trap);
+    let mut trap_value = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_color) | (3_u64 << 16)), EventOperand::TrapLow, EventOperand::TrapHigh);
+    trap_value.destination_slot = Some(trap_color); trap_value.slot_action = Some(SlotAction::Available); template.push(trap_value);
+    for color in [right_color, left_color] {
+        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    }
+    let mut trap = template_base(EventKind::RangeTrap, EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_color)), EventOperand::TrapLow, EventOperand::TrapHigh);
+    trap.source_slot = Some(trap_color); template.push(trap);
+    template.push(template_base(EventKind::ActivationLeave, EventCondition::OnTrap, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(ret as u64)),
+        pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(2))));
+    template.push(template_base(EventKind::Terminal, EventCondition::OnTrap, EventOperand::Constant(3),
+        EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    let trap_terminal = template.len() - 1;
+    for color in [right_color, left_color] {
+        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+    }
+    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    let mut reserve_result = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(3)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(2)));
+    reserve_result.destination_slot = Some(result_color); reserve_result.slot_action = Some(SlotAction::Reserve); template.push(reserve_result);
+    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)), EventOperand::ComputedLow, EventOperand::Constant(0));
+    available.destination_slot = Some(result_color); available.slot_action = Some(SlotAction::Available); template.push(available);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete); finish_template(&mut template);
+    template[trap_terminal].success_target = ExitTarget::TrapUnwind;
+    template[trap_terminal].failure_target = ExitTarget::TrapUnwind;
+    template[12].activation = EventOperand::Constant(0); // root LEAVE's parent
+    plan.operations[binary].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
+        continuation: Some(ret), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Build the full structural wide closure's proposed templates and the fixed
+/// 951/952 geometry. This remains non-authorizing until complete independently
+/// validated occurrence, slot, suffix and association proofs exist.
+pub(super) fn populate_wide_proposal(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    if plan.root.0 != 6 || plan.operations.iter().any(|op| op.facts.is_some()) ||
+        !plan.geometry.is_empty() || !plan.limit_suffixes.is_empty() { return Err(relation_error()); }
+    populate_wide_root_entry(plan)?;
+    populate_wide_root_return(plan)?;
+    populate_wide_binary(plan)?;
+    populate_wide_call(plan)?;
+    populate_wide_seed_entry(plan)?;
+    populate_wide_seed_return(plan)?;
+    populate_wide_literals(plan)?;
+    super::geometry::populate_wide_geometry(plan).map_err(|_| relation_error())?;
+    super::validate::wide_binary_shape(plan)?;
+    super::validate::template_linkage(plan)?;
+    super::validate::geometry_arithmetic(plan)?;
+    super::validate::scalar_pairings(plan)?;
+    populate_two_frame_suffixes(plan, crate::hir::FunctionId(5))?;
+    super::validate::wide_all_limit_suffixes(plan)?;
+    Ok(())
+}
+
+/// Source-bound inventory of the `trap` closure. This is a structural
+/// proposal only: no color, occurrence, cut, dynamic activation, or plan
+/// authority follows from it. Those require independent complete validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TrapStructure {
+    pub(super) root_entry: usize,
+    pub(super) seed_entry: usize,
+    pub(super) step_entry: usize,
+    pub(super) initial_let: usize,
+    pub(super) seed_call: usize,
+    pub(super) assignment: usize,
+    pub(super) assigned_value: usize,
+    pub(super) root_return: usize,
+    pub(super) step_call: usize,
+    pub(super) call_argument: usize,
+    pub(super) seed_return: usize,
+    pub(super) seed_record: usize,
+    pub(super) step_return: usize,
+    pub(super) step_binary: usize,
+}
+
+/// Propose only `compute`'s root entry from its approved MIR and source-bound
+/// seed prefix. This is not a validated plan: the remaining operations,
+/// configured-limit paths, occurrences, liveness and independent full-plan
+/// proof must be completed before emission may be authorized.
+pub(super) fn populate_compute_root_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    let shape = super::compute_plan::structure(plan).map_err(|_| relation_error())?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let root = root_relationship(plan)?;
+    let entry = root.operation as usize;
+    if entry != shape.root_entry || root.parent_operation != NO_OPERATION || plan.operations[entry].facts.is_some() {
+        return Err(relation_error());
+    }
+    let book = super::compute_plan::seed_prefix_geometry(plan).map_err(|_| relation_error())?;
+    if book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Frame).count() != 1 ||
+        book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Task &&
+            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 {
+        return Err(relation_error());
+    }
+    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
+        EventOperand::PriorCallDepth, EventOperand::CallDepth);
+    depth.cut = Some(CutKind::CallDepth); template.push(depth);
+    let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
+    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(plan.root.0 as u64), EventOperand::Constant(u64::from(NO_OPERATION))),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
+            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))))));
+    let mut drive = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    drive.cut = Some(CutKind::LogicalStorage); drive.growth_component = Some(0); template.push(drive);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(4), EventOperand::Constant(u64::from(NO_OPERATION))),
+        pack32(EventOperand::Constant(0), EventOperand::Constant(u64::from(NO_OPERATION))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Terminal, result_slot: None,
+        target: CompletionTarget::NoSuccessor });
+    template.push(complete); finish_template(&mut template);
+    for step in &mut template[..5] { step.activation = EventOperand::Constant(0); }
+    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: None, slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Propose only the root Entry occurrence for `trap`. This does not validate
+/// the remaining 17 operations, establish lifetimes, or create a plan seal.
+pub(super) fn populate_trap_root_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    let shape = trap_structure(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let root = root_relationship(plan)?;
+    let entry = root.operation as usize;
+    if entry != shape.root_entry || plan.operations[entry].facts.is_some() { return Err(relation_error()); }
+    let (lower, lower_completed) = super::geometry::trap_neighbors(plan, 1_263).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1_263, &lower, lower_completed)?;
+    let (book, reached_trap) = super::geometry::trap_neighbors(plan, 1_264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1_264, &book, reached_trap)?;
+    if !reached_trap || book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Frame).count() != 1 ||
+        book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Task &&
+            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 {
+        return Err(relation_error());
+    }
+    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
+        EventOperand::PriorCallDepth, EventOperand::CallDepth);
+    depth.cut = Some(CutKind::CallDepth); template.push(depth);
+    let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
+    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(plan.root.0 as u64), EventOperand::Constant(u64::from(NO_OPERATION))),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
+            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))))));
+    let mut drive = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    drive.cut = Some(CutKind::LogicalStorage); drive.growth_component = Some(0); template.push(drive);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(4), EventOperand::Constant(u64::from(NO_OPERATION))),
+        pack32(EventOperand::Constant(0), EventOperand::Constant(u64::from(NO_OPERATION))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Terminal, result_slot: None,
+        target: CompletionTarget::NoSuccessor });
+    template.push(complete); finish_template(&mut template);
+    for step in &mut template[..5] { step.activation = EventOperand::Constant(0); }
+    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: None, slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Nominal trap field assignment and its literal RHS, without an all-path
+/// plan seal. The field write consumes the still-live RHS bits directly.
+pub(super) fn populate_trap_assignment(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{hir::{ExprKind, ExprType, RangeTypeId}, mir::Statement};
+    let shape = trap_structure(plan)?;
+    super::validate::relationships(plan)?; super::validate::edges(plan)?;
+    let op = plan.operations.get(shape.assignment).ok_or_else(relation_error)?;
+    let rhs = plan.operations.get(shape.assigned_value).ok_or_else(relation_error)?;
+    if op.facts.is_some() || rhs.facts.is_some() || !rhs.children.is_empty() || !matches!(rhs.expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Range(RangeTypeId(0)) && matches!(&expr.kind, ExprKind::FormedRangeLiteral(11))) {
+        return Err(relation_error());
+    }
+    let block = plan.executable.function(op.function)?.block(op.block);
+    let Statement::CopyFieldAssign { owner, record, field, value, .. } = block.statements().get(op.statement).ok_or_else(relation_error)?
+        else { return Err(relation_error()); };
+    let Statement::Let { local, .. } = block.statements().first().ok_or_else(relation_error)? else { return Err(relation_error()); };
+    if owner != local || record.0 != 0 || field.0 != 0 || rhs.expression.as_ref() != Some(value) { return Err(relation_error()); }
+    let incoming = contained_relationship(plan,shape.root_entry,shape.initial_let,shape.assignment,None)?;
+    let next = contained_relationship(plan,shape.root_entry,shape.assignment,shape.root_return,None)?;
+    let child = operand_relationship(plan,shape.assignment,0)?;
+    if child.operation as usize != shape.assigned_value || [incoming,next,child].iter().any(|row| !relationship_matches(plan,*row)) {
+        return Err(relation_error());
+    }
+    let (book, terminal) = super::geometry::trap_neighbors(plan,1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan,1264,&book,terminal)?;
+    if !terminal || book.rows().iter().any(|cut| cut.operation == shape.assignment && cut.publication == Publication::Task)
+        || book.rows().iter().filter(|cut| cut.operation == shape.assignment && cut.publication == Publication::LookupOnly).count()!=1
+        || book.rows().iter().filter(|cut| cut.operation == shape.assigned_value && cut.publication == Publication::Value).count()!=1
+    { return Err(relation_error()); }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
+    let mut keys=Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    keys.extend(sites.iter().map(|site| site.key));
+    let colors=super::liveness::color(&keys,&edges).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    let color = |operation,role| -> Result<u16,ExecutionError> {
+        let mut rows=sites.iter().zip(&colors).filter(|(site,_)| site.key.operation as usize == operation
+            && site.key.within_operation == 0 && site.role == role);
+        let color=*rows.next().map(|(_,color)| color).ok_or_else(relation_error)?;
+        if rows.next().is_some() { return Err(relation_error()); } Ok(color)
+    };
+    let owner_color=color(shape.initial_let,super::liveness::SiteRole::Local)?;
+    let rhs_color=color(shape.assigned_value,super::liveness::SiteRole::Expression)?;
+    if owner_color==rhs_color { return Err(relation_error()); }
+    let rhs_facts=scalar_leaf_template(plan,shape.assigned_value,SlotRole::Expression,rhs_color,0,1,
+        shape.assignment,shape.assignment,LifetimePath::RangeTrap,Some(11),None)?;
+    let number=u32::try_from(shape.assignment).map_err(|_| relation_error())?;
+    let mut template=Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
+    let mut fuel=template_base(EventKind::Cut,EventCondition::Always,EventOperand::Constant(1),EventOperand::CurrentFuel,EventOperand::AttemptedFuel);
+    fuel.cut=Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached,EventCondition::Always,EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation,EventOperand::ProducerOperation)));
+    let mut suspend=template_base(EventKind::OpSuspend,EventCondition::OnSuccess,EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId,EventOperand::Constant(u64::from(child.operation))),
+        pack32(EventOperand::Constant(u64::from(number)),EventOperand::Constant(1)));
+    suspend.child=Some(shape.assigned_value); suspend.suspension_reason=Some(SuspensionReason::Child); template.push(suspend);
+    let mut lookup=template_base(EventKind::Cut,EventCondition::OnSuccess,EventOperand::Constant(4),EventOperand::CurrentStorage,EventOperand::AttemptedStorage);
+    lookup.cut=Some(CutKind::LogicalStorage); template.push(lookup);
+    let mut write=template_base(EventKind::SlotWrite,EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(owner_color)|(3u64<<16)),EventOperand::ValueBits { slot:rhs_color,half:0 },
+        EventOperand::ValueBits { slot:owner_color,half:1 });
+    write.source_slot=Some(rhs_color); write.destination_slot=Some(owner_color); write.slot_action=Some(SlotAction::InPlaceMutation);
+    write.mask_before=3; write.mask_after=3; write.detail=0; template.push(write);
+    let mut vacate=template_base(EventKind::SlotWrite,EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(rhs_color)|(4u64<<16)),EventOperand::Constant(0),EventOperand::Constant(0));
+    vacate.source_slot=Some(rhs_color); vacate.slot_action=Some(SlotAction::Vacate); template.push(vacate);
+    let mut complete=template_base(EventKind::OpComplete,EventCondition::OnSuccess,EventOperand::WorkId,
+        pack32(EventOperand::Constant(3),EventOperand::Constant(u64::from(NO_OPERATION))),
+        pack32(EventOperand::NextWorkId,EventOperand::Constant(u64::from(next.operation))));
+    complete.completion=Some(Completion { disposition:CompletionDisposition::NoValue,result_slot:None,target:CompletionTarget::Fresh { relationship:next } });
+    template.push(complete); finish_template(&mut template);
+    plan.operations[shape.assigned_value].facts=Some(rhs_facts);
+    plan.operations[shape.assignment].facts=Some(OperationFacts { fuel_charge:1,structural_depth:0,
+        continuation:Some(shape.root_entry),slots:Vec::new(),template,responsibility:Responsibility::Generated });
+    Ok(())
+}
+
+/// Propose the three scalar leaves reached after the root's assignment in
+/// the nominal `trap` trace. This is not an all-path lifetime proof, an
+/// independent template validator, or permission to emit native code.
+pub(super) fn populate_trap_nominal_leaves(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType, RangeTypeId}};
+    let shape = trap_structure(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let argument = shape.call_argument;
+    let binary = plan.operations.get(shape.step_binary).ok_or_else(relation_error)?;
+    let [parameter, raw] = binary.children.as_slice() else { return Err(relation_error()); };
+    let (parameter, raw) = (*parameter, *raw);
+    if !matches!(binary.expression.as_ref().map(|expr| &expr.kind),
+        Some(ExprKind::Binary { op: BinaryOp::Subtract, .. }))
+        || !matches!(plan.operations.get(argument).and_then(|op| op.expression.as_ref()), Some(expr)
+            if expr.ty == ExprType::Range(RangeTypeId(0)) && matches!(&expr.kind, ExprKind::FormedRangeLiteral(999)))
+        || !matches!(plan.operations.get(parameter).and_then(|op| op.expression.as_ref()), Some(expr)
+            if expr.ty == ExprType::Range(RangeTypeId(0)) && matches!(&expr.kind, ExprKind::Parameter(id) if id.0 == 0))
+        || !matches!(plan.operations.get(raw).and_then(|op| op.expression.as_ref()), Some(expr)
+            if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(-3)))
+        || [argument, parameter, raw].iter().any(|&index|
+            plan.operations.get(index).map_or(true, |op| op.facts.is_some() || !op.children.is_empty()))
+    { return Err(relation_error()); }
+    let argument_rel = operand_relationship(plan, shape.step_call, 0)?;
+    let left_rel = operand_relationship(plan, shape.step_binary, 0)?;
+    let right_rel = operand_relationship(plan, shape.step_binary, 1)?;
+    if argument_rel.operation as usize != argument || left_rel.operation as usize != parameter
+        || right_rel.operation as usize != raw
+        || [argument_rel, left_rel, right_rel].iter().any(|row| !relationship_matches(plan, *row))
+    { return Err(relation_error()); }
+    let (book, reaches_trap) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, reaches_trap)?;
+    if !reaches_trap || [argument, parameter, raw].iter().any(|&operation|
+        book.rows().iter().filter(|cut| cut.operation == operation && cut.publication == Publication::Value).count() != 1)
+    { return Err(relation_error()); }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
+    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    keys.extend(sites.iter().map(|site| site.key));
+    let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors)
+        .map_err(|_| relation_error())?;
+    let color = |operation, role| -> Result<u16, ExecutionError> {
+        let mut found = sites.iter().zip(&colors).filter(|(site, _)|
+            site.key.operation as usize == operation && site.key.within_operation == 0 && site.role == role);
+        let selected = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+        if found.next().is_some() { return Err(relation_error()); }
+        Ok(selected)
+    };
+    let argument_color = color(argument, super::liveness::SiteRole::CallArgument)?;
+    let parameter_color = color(shape.step_entry, super::liveness::SiteRole::Parameter)?;
+    let read_color = color(parameter, super::liveness::SiteRole::Expression)?;
+    let raw_color = color(raw, super::liveness::SiteRole::Expression)?;
+    if argument_color == parameter_color || parameter_color == read_color || read_color == raw_color {
+        return Err(relation_error());
+    }
+    // The literal, the actual parameter Copy and the raw signed operand are
+    // each published once. The parameter itself remains live at the trap.
+    let arg_facts = scalar_leaf_template(plan, argument, SlotRole::CallArgument, argument_color,
+        0, 2, shape.step_call, shape.step_entry, LifetimePath::RangeTrap, Some(999), None)?;
+    let read_facts = scalar_leaf_template(plan, parameter, SlotRole::Expression, read_color,
+        0, 2, shape.step_binary, shape.step_binary, LifetimePath::RangeTrap, None, Some(parameter_color))?;
+    let raw_facts = scalar_leaf_template(plan, raw, SlotRole::Expression, raw_color,
+        0xffff_fffd, 2, shape.step_binary, shape.step_binary, LifetimePath::RangeTrap, Some(-3), None)?;
+    plan.operations[argument].facts = Some(arg_facts);
+    plan.operations[parameter].facts = Some(read_facts);
+    plan.operations[raw].facts = Some(raw_facts);
+    Ok(())
+}
+
+/// Propose the nominal trap's one-argument step call and callee entry.
+/// The successful-return completion templates are conditional: in the
+/// nominal trap these operations remain on the abandoned terminal chain.
+/// This source-derived fragment is not an all-path proof or a plan seal.
+pub(super) fn populate_trap_step_call_and_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::hir::{ExprKind, ExprType, RangeTypeId, ParameterType, ValueType};
+    let shape = trap_structure(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let call = plan.operations.get(shape.step_call).ok_or_else(relation_error)?;
+    let entry = plan.operations.get(shape.step_entry).ok_or_else(relation_error)?;
+    if call.facts.is_some() || entry.facts.is_some() || call.children.as_slice() != [shape.call_argument]
+        || !matches!(call.expression.as_ref(), Some(expr) if expr.ty == ExprType::Range(RangeTypeId(0))
+            && matches!(&expr.kind, ExprKind::Call { function, arguments } if function.0 == 1 && arguments.len() == 1
+                && plan.operations.get(shape.call_argument).and_then(|op| op.expression.as_ref()) == arguments.first()))
+        || entry.function.0 != 1 || entry.role != PlanRole::Entry { return Err(relation_error()); }
+    let parameter = plan.executable.program.parameters().first().ok_or_else(relation_error)?;
+    if parameter.id.0 != 0 || parameter.function != entry.function
+        || parameter.ty != ParameterType::Value(ValueType::Range(RangeTypeId(0))) { return Err(relation_error()); }
+    let incoming = operand_relationship(plan, shape.root_return, 0)?;
+    let argument = operand_relationship(plan, shape.step_call, 0)?;
+    let callee = contained_relationship(plan, shape.step_call, shape.step_call, shape.step_entry, None)?;
+    if incoming.operation as usize != shape.step_call || argument.operation as usize != shape.call_argument
+        || [incoming, argument, callee].iter().any(|row| !relationship_matches(plan, *row)) { return Err(relation_error()); }
+    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal || book.rows().iter().any(|cut| (cut.operation == shape.step_call || cut.operation == shape.step_entry)
+            && cut.publication == Publication::Task)
+        || book.rows().iter().filter(|cut| cut.operation == shape.step_entry && cut.publication == Publication::Frame).count() != 1 {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
+    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    keys.extend(sites.iter().map(|site| site.key));
+    let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    let color = |operation, role| -> Result<u16, ExecutionError> {
+        let mut found = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == operation
+            && site.key.within_operation == 0 && site.role == role);
+        let selected = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+        if found.next().is_some() { return Err(relation_error()); } Ok(selected)
+    };
+    let result = color(shape.step_call, super::liveness::SiteRole::CallResult)?;
+    let arg = color(shape.call_argument, super::liveness::SiteRole::CallArgument)?;
+    let param = color(shape.step_entry, super::liveness::SiteRole::Parameter)?;
+    if arg == param || result == param || result == arg { return Err(relation_error()); }
+    let call_id = u32::try_from(shape.step_call).map_err(|_| relation_error())?;
+    let mut call_slots = Vec::new(); call_slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    call_slots.push(SlotSite { operation: shape.step_call, role: SlotRole::CallResult, subject: call_id,
+        owner_function: call.function, value_kind: SlotValueKind::Range, nominal_type: 0,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: result, exits: Vec::new() });
+    let mut call_steps = Vec::new(); call_steps.try_reserve_exact(6).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); call_steps.push(fuel);
+    call_steps.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
+            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3), EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); call_steps.push(depth);
+    for (child, relation, reason, tag) in [(shape.call_argument, argument, SuspensionReason::Child, 1),
+        (shape.step_entry, callee, SuspensionReason::Call, 2)] {
+        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
+            pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(tag)));
+        suspend.child = Some(child); suspend.suspension_reason = Some(reason); call_steps.push(suspend);
+    }
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    call_steps.push(complete); finish_template(&mut call_steps);
+    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: shape.step_binary, kind: LifetimeExitKind::RetainedAtTerminal });
+    let mut param_slots = Vec::new(); param_slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    param_slots.push(SlotSite { operation: shape.step_entry, role: SlotRole::Parameter, subject: 0,
+        owner_function: entry.function, value_kind: SlotValueKind::Range, nominal_type: 0,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity, color: param, exits });
+    let mut steps = Vec::new(); steps.try_reserve_exact(9).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); steps.push(fuel);
+    steps.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2), EventOperand::PriorCallDepth, EventOperand::CallDepth);
+    depth.cut = Some(CutKind::CallDepth); steps.push(depth);
+    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); steps.push(storage);
+    steps.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(call_id))),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(call_id))), Box::new(EventOperand::Constant(1)), Box::new(EventOperand::Constant(u64::from(result))))));
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(param) | (1u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(param)), Box::new(EventOperand::Constant(1)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(0), EventOperand::Constant(0)));
+    reserve.destination_slot = Some(param); reserve.slot_action = Some(SlotAction::Reserve); steps.push(reserve);
+    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(arg) | (u64::from(param) << 16)),
+        pack32(EventOperand::SlotGeneration(arg), EventOperand::SlotGeneration(param)), pack32(EventOperand::ActivationId, EventOperand::Constant(1)));
+    transfer.source_slot = Some(arg); transfer.destination_slot = Some(param); transfer.transfer = Some(Transfer::Copy); steps.push(transfer);
+    let mut vacancy = template_base(EventKind::SlotWrite, EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(arg) | (4u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+    vacancy.source_slot = Some(arg); vacancy.slot_action = Some(SlotAction::Vacate); steps.push(vacancy);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(call_id))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result),
+        target: CompletionTarget::ResumeParent { parent_operation: call_id } });
+    steps.push(complete); finish_template(&mut steps);
+    for step in &mut steps[..5] { step.activation = EventOperand::ParentActivationId; }
+    steps[7].activation = EventOperand::ParentActivationId;
+    plan.operations[shape.step_call].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
+        continuation: Some(shape.root_return), slots: call_slots, template: call_steps, responsibility: Responsibility::Generated });
+    plan.operations[shape.step_entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: Some(shape.step_call), slots: param_slots, template: steps, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Propose the first nominal trap Let. Its retained-local exit is nominal;
+/// colors use the partial structural held-color graph, which does not prove
+/// all paths or authorize a plan seal.
+pub(super) fn populate_trap_initial_let(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::mir::Statement;
+    let shape = trap_structure(plan)?;
+    super::validate::relationships(plan)?; super::validate::edges(plan)?;
+    let op = plan.operations.get(shape.initial_let).ok_or_else(relation_error)?;
+    if op.facts.is_some() { return Err(relation_error()); }
+    let block = plan.executable.function(op.function)?.block(op.block);
+    let Statement::Let { local, .. } = block.statements().get(op.statement).ok_or_else(relation_error)?
+        else { return Err(relation_error()); };
+    let subject = u32::try_from(local.0).map_err(|_| relation_error())?;
+    let number = u32::try_from(shape.initial_let).map_err(|_| relation_error())?;
+    let child = operand_relationship(plan, shape.initial_let, 0)?;
+    let incoming = contained_relationship(plan, shape.root_entry, shape.root_entry, shape.initial_let, None)?;
+    let next = contained_relationship(plan, shape.root_entry, shape.initial_let, shape.assignment, None)?;
+    if child.operation as usize != shape.seed_call || !relationship_matches(plan, child)
+        || !relationship_matches(plan, incoming) || !relationship_matches(plan, next) { return Err(relation_error()); }
+    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal || book.rows().iter().filter(|cut| cut.operation == shape.initial_let && cut.publication == Publication::Task).count() != 2
+        || book.rows().iter().filter(|cut| cut.operation == shape.initial_let && cut.publication == Publication::FrameSlot).count() != 2
+    { return Err(relation_error()); }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
+    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    keys.extend(sites.iter().map(|site| site.key));
+    let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    let color = |operation, role| -> Result<u16, ExecutionError> {
+        let mut rows = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == operation
+            && site.key.within_operation == 0 && site.role == role);
+        let color = *rows.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+        if rows.next().is_some() { return Err(relation_error()); } Ok(color)
+    };
+    let source = color(shape.seed_call, super::liveness::SiteRole::CallResult)?;
+    let destination = color(shape.initial_let, super::liveness::SiteRole::Local)?;
+    if source == destination { return Err(relation_error()); }
+    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: shape.step_binary, kind: LifetimeExitKind::RetainedAtTerminal });
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: shape.initial_let, role: SlotRole::Local, subject, owner_function: op.function,
+        value_kind: SlotValueKind::State, nominal_type: 0x8000_0000, activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity, color: destination, exits });
+    let mut template = Vec::new(); template.try_reserve_exact(10).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut lookup = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    lookup.cut = Some(CutKind::LogicalStorage); template.push(lookup);
+    for _ in 0..2 {
+        let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+        task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    }
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(child.operation))),
+        pack32(EventOperand::Constant(u64::from(number)), EventOperand::Constant(1)));
+    suspend.child = Some(shape.seed_call); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(destination)|(1u64<<16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(destination)), Box::new(EventOperand::Constant(2)),Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(subject)), EventOperand::Constant(0x8000_0000)));
+    reserve.destination_slot = Some(destination); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let mut publish = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    publish.cut = Some(CutKind::LogicalStorage); template.push(publish);
+    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnMove,
+        EventOperand::Constant(u64::from(source)|(u64::from(destination)<<16)),
+        pack32(EventOperand::SlotGeneration(source),EventOperand::SlotGeneration(destination)),
+        pack32(EventOperand::ActivationId,EventOperand::Constant(2)));
+    transfer.source_slot = Some(source); transfer.destination_slot = Some(destination); transfer.transfer = Some(Transfer::Move); template.push(transfer);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(3),EventOperand::Constant(u64::from(NO_OPERATION))),
+        pack32(EventOperand::NextWorkId,EventOperand::Constant(u64::from(next.operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::NoValue, result_slot: None, target: CompletionTarget::Fresh { relationship: next } });
+    template.push(complete); finish_template(&mut template);
+    plan.operations[shape.initial_let].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: Some(shape.root_entry), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Propose only the nominal trap path's zero-argument seed Call. The exclusive
+/// index hold is not a carrier RESERVE or a completed all-path proof.
+pub(super) fn populate_trap_seed_call(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::hir::{ExprKind, ExprType};
+    let shape = trap_structure(plan)?;
+    super::validate::relationships(plan)?; super::validate::edges(plan)?;
+    let op = plan.operations.get(shape.seed_call).ok_or_else(relation_error)?;
+    if op.facts.is_some() || !op.children.is_empty() || !matches!(op.expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Record(crate::hir::RecordId(0)) && matches!(&expr.kind,
+            ExprKind::Call { function, arguments } if function.0 == 0 && arguments.is_empty())) {
+        return Err(relation_error());
+    }
+    let incoming = operand_relationship(plan, shape.initial_let, 0)?;
+    let callee = contained_relationship(plan, shape.seed_call, shape.seed_call, shape.seed_entry, None)?;
+    if incoming.operation as usize != shape.seed_call || !relationship_matches(plan, incoming)
+        || !relationship_matches(plan, callee) { return Err(relation_error()); }
+    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal || book.rows().iter().any(|cut| cut.operation == shape.seed_call && cut.publication == Publication::Task) {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
+    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    keys.extend(sites.iter().map(|site| site.key));
+    let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    let mut found = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == shape.seed_call
+        && site.key.within_operation == 0 && site.role == super::liveness::SiteRole::CallResult);
+    let color = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+    if found.next().is_some() { return Err(relation_error()); }
+    let call = u32::try_from(shape.seed_call).map_err(|_| relation_error())?;
+    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: shape.initial_let, kind: LifetimeExitKind::Transferred });
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: shape.seed_call, role: SlotRole::CallResult, subject: call,
+        owner_function: op.function, value_kind: SlotValueKind::State, nominal_type: 0x8000_0000,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity, color, exits });
+    let mut template = Vec::new(); template.try_reserve_exact(5).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
+            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(callee.operation))),
+        pack32(EventOperand::Constant(u64::from(call)), EventOperand::Constant(2)));
+    suspend.child = Some(shape.seed_entry); suspend.suspension_reason = Some(SuspensionReason::Call); template.push(suspend);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete); finish_template(&mut template);
+    plan.operations[shape.seed_call].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
+        continuation: Some(shape.initial_let), slots, template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Propose only the nominal trap path's zero-parameter seed Entry template.
+/// Its color comes from the partial structural held-color graph, not a
+/// complete all-path liveness proof; no emission or seal follows.
+pub(super) fn populate_trap_seed_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    let shape = trap_structure(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let (book, reached_trap) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, reached_trap)?;
+    if !reached_trap || plan.operations[shape.seed_entry].facts.is_some() { return Err(relation_error()); }
+    let incoming = contained_relationship(plan, shape.seed_call, shape.seed_call, shape.seed_entry, None)?;
+    if !relationship_matches(plan, incoming) || book.rows().iter().filter(|cut|
+        cut.operation == shape.seed_entry && cut.publication == Publication::Frame).count() != 1
+        || book.rows().iter().any(|cut| cut.operation == shape.seed_entry && cut.publication == Publication::Task)
+    { return Err(relation_error()); }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
+    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    keys.extend(sites.iter().map(|site| site.key));
+    let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    let mut found = sites.iter().zip(&colors).filter(|(site, _)|
+        site.key.operation as usize == shape.seed_call && site.role == super::liveness::SiteRole::CallResult);
+    let color = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+    if found.next().is_some() { return Err(relation_error()); }
+    let call_id = u32::try_from(shape.seed_call).map_err(|_| relation_error())?;
+    let mut template = Vec::new(); template.try_reserve_exact(6).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
+        EventOperand::PriorCallDepth, EventOperand::CallDepth);
+    depth.cut = Some(CutKind::CallDepth); template.push(depth);
+    let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
+    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(0), EventOperand::Constant(u64::from(call_id))),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(call_id))),
+            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(color))))));
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(call_id))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
+        target: CompletionTarget::ResumeParent { parent_operation: call_id } });
+    template.push(complete); finish_template(&mut template);
+    for step in &mut template[..5] { step.activation = EventOperand::ParentActivationId; }
+    plan.operations[shape.seed_entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: Some(shape.seed_call), slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Propose the nominal trap path's seed Return only. The State result moves
+/// from its record-build generation into the caller's CallResult generation;
+/// colors use the partial structural held-color graph, not an all-path proof
+/// or plan seal. The lifecycle exits remain nominal-path proposals.
+pub(super) fn populate_trap_seed_return(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    let shape = trap_structure(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal || plan.operations[shape.seed_return].facts.is_some() { return Err(relation_error()); }
+    let incoming = contained_relationship(plan, shape.seed_entry, shape.seed_entry, shape.seed_return, None)?;
+    let child = operand_relationship(plan, shape.seed_return, 0)?;
+    if !relationship_matches(plan, incoming) || !relationship_matches(plan, child)
+        || child.operation as usize != shape.seed_record
+        || book.rows().iter().filter(|cut| cut.operation == shape.seed_return && cut.publication == Publication::Task).count() != 1
+        || book.rows().iter().filter(|cut| cut.operation == shape.seed_return && cut.publication == Publication::Value).count() != 1
+    { return Err(relation_error()); }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
+    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    keys.extend(sites.iter().map(|site| site.key));
+    let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    let color = |operation, role| -> Result<u16, ExecutionError> {
+        let mut rows = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == operation && site.role == role);
+        let found = *rows.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+        if rows.next().is_some() { return Err(relation_error()); }
+        Ok(found)
+    };
+    let source = color(shape.seed_record, super::liveness::SiteRole::RecordBuild)?;
+    let result = color(shape.seed_call, super::liveness::SiteRole::CallResult)?;
+    if source == result { return Err(relation_error()); }
+    let ret = u32::try_from(shape.seed_return).map_err(|_| relation_error())?;
+    let call = u32::try_from(shape.seed_call).map_err(|_| relation_error())?;
+    let mut template = Vec::new(); template.try_reserve_exact(9).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(child.operation))),
+        pack32(EventOperand::Constant(u64::from(ret)), EventOperand::Constant(1)));
+    suspend.child = Some(shape.seed_record); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result) | (1_u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result)),
+            Box::new(EventOperand::Constant(6)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(call)), EventOperand::Constant(0x8000_0000)));
+    reserve.activation = EventOperand::ParentActivationId; reserve.destination_slot = Some(result);
+    reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnMove,
+        EventOperand::Constant(u64::from(source) | (u64::from(result) << 16)),
+        pack32(EventOperand::SlotGeneration(source), EventOperand::SlotGeneration(result)),
+        pack32(EventOperand::ParentActivationId, EventOperand::Constant(2)));
+    transfer.source_slot = Some(source); transfer.destination_slot = Some(result); transfer.transfer = Some(Transfer::Move);
+    template.push(transfer);
+    let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(u64::from(ret)), EventOperand::Constant(u64::from(call))),
+        pack32(EventOperand::Constant(u64::from(result)), EventOperand::Constant(1)));
+    leave.activation = EventOperand::ParentActivationId; template.push(leave);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result),
+        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+    template.push(complete); finish_template(&mut template);
+    plan.operations[shape.seed_return].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: Some(shape.seed_entry), slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Nominal `trap` proposal for the seed constructor. The colors use the
+/// partial structural held-color graph; the full validator must prove all
+/// configured-stop/control paths before this template can be sealed.
+/// Each partial observes a Copy from its still-available source and is
+/// immediately followed by the vacancy of that exact source (FA6).
+/// Construct only the two nominal trap seed literals. This is a provisional
+/// fragment; nominal liveness is not the required complete all-path seal.
+pub(super) fn populate_trap_seed_literals_fa6(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::hir::{ExprKind, ExprType, RangeTypeId};
+    let shape = trap_structure(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let record = plan.operations.get(shape.seed_record).ok_or_else(relation_error)?;
+    let [left, right] = record.children.as_slice() else { return Err(relation_error()); };
+    let children = [*left, *right];
+    let ExprKind::RecordConstruct { fields, .. } = &record.expression.as_ref().ok_or_else(relation_error)?.kind
+        else { return Err(relation_error()); };
+    if fields.len() != 2 || fields[0].field.0 != 1 || fields[1].field.0 != 0 { return Err(relation_error()); }
+    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal { return Err(relation_error()); }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
+    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    keys.extend(sites.iter().map(|site| site.key));
+    let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    let mut results = Vec::new(); results.try_reserve_exact(2).map_err(|_| relation_error())?;
+    for (ordinal, (index, nominal, literal)) in [(children[0], 1u32, 64i64), (children[1], 0, 10)].into_iter().enumerate() {
+        let op = plan.operations.get(index).ok_or_else(relation_error)?;
+        let range_id = usize::try_from(nominal).map_err(|_| relation_error())?;
+        if op.facts.is_some() || !op.children.is_empty() || op.expression.as_ref() != Some(&fields[ordinal].value)
+            || !matches!(op.expression.as_ref(), Some(expr) if expr.ty == ExprType::Range(RangeTypeId(range_id))
+                && matches!(&expr.kind, ExprKind::FormedRangeLiteral(value) if *value == literal))
+            || book.rows().iter().filter(|cut| cut.operation == index && cut.publication == Publication::Value).count() != 1
+        { return Err(relation_error()); }
+        let relation = operand_relationship(plan, shape.seed_record, ordinal)?;
+        if relation.operation as usize != index || !relationship_matches(plan, relation) { return Err(relation_error()); }
+        let mut found = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == index
+            && site.key.within_operation == 0 && site.role == super::liveness::SiteRole::Expression);
+        let color = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+        if found.next().is_some() { return Err(relation_error()); }
+        results.push((index, scalar_leaf_template(plan, index, SlotRole::Expression, color, nominal,
+            2, shape.seed_record, shape.seed_record, LifetimePath::RangeTrap, Some(literal), None)?));
+    }
+    for (index, facts) in results { plan.operations[index].facts = Some(facts); }
+    Ok(())
+}
+
+pub(super) fn populate_trap_seed_record(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    use crate::hir::{ExprKind, ExprType};
+    let shape = trap_structure(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let record = plan.operations.get(shape.seed_record).ok_or_else(relation_error)?;
+    if record.facts.is_some() { return Err(relation_error()); }
+    let [left, x] = record.children.as_slice() else { return Err(relation_error()); };
+    let (left, x) = (*left, *x);
+    let expression = record.expression.as_ref().ok_or_else(relation_error)?;
+    let ExprKind::RecordConstruct { record: record_id, fields } = &expression.kind else { return Err(relation_error()); };
+    if record_id.0 != 0 || fields.len() != 2 || fields[0].field.0 != 1 || fields[1].field.0 != 0
+        || fields[0].value.ty != ExprType::Range(crate::hir::RangeTypeId(1))
+        || fields[1].value.ty != ExprType::Range(crate::hir::RangeTypeId(0))
+        || plan.operations.get(left).and_then(|op| op.expression.as_ref()) != Some(&fields[0].value)
+        || plan.operations.get(x).and_then(|op| op.expression.as_ref()) != Some(&fields[1].value)
+    { return Err(relation_error()); }
+    let incoming = operand_relationship(plan, shape.seed_return, 0)?;
+    let left_relation = operand_relationship(plan, shape.seed_record, 0)?;
+    let x_relation = operand_relationship(plan, shape.seed_record, 1)?;
+    if incoming.operation as usize != shape.seed_record || left_relation.operation as usize != left
+        || x_relation.operation as usize != x || !relationship_matches(plan, incoming)
+        || !relationship_matches(plan, left_relation) || !relationship_matches(plan, x_relation)
+    { return Err(relation_error()); }
+    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal || book.rows().iter().filter(|cut| cut.operation == shape.seed_record && cut.publication == Publication::Task).count() != 2
+        || book.rows().iter().filter(|cut| cut.operation == shape.seed_record && cut.publication == Publication::PublicField).count() != 1
+        || book.rows().iter().filter(|cut| cut.operation == shape.seed_record && cut.publication == Publication::Value).count() != 1
+    { return Err(relation_error()); }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
+    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    keys.extend(sites.iter().map(|site| site.key));
+    let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    let color = |operation, role| -> Result<u16, ExecutionError> {
+        let mut found = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == operation && site.role == role);
+        let selected = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+        if found.next().is_some() { return Err(relation_error()); }
+        Ok(selected)
+    };
+    let builder = color(shape.seed_record, super::liveness::SiteRole::RecordBuild)?;
+    let left_color = color(left, super::liveness::SiteRole::Expression)?;
+    let x_color = color(x, super::liveness::SiteRole::Expression)?;
+    if builder == left_color || builder == x_color || left_color == x_color { return Err(relation_error()); }
+    let operation = u32::try_from(shape.seed_record).map_err(|_| relation_error())?;
+    let parent = u32::try_from(shape.seed_return).map_err(|_| relation_error())?;
+    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: shape.seed_return, kind: LifetimeExitKind::Transferred });
+    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite { operation: shape.seed_record, role: SlotRole::RecordBuild, subject: operation,
+        owner_function: record.function, value_kind: SlotValueKind::State, nominal_type: 0x8000_0000,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity, color: builder, exits });
+    let mut steps = Vec::new(); steps.try_reserve_exact(16).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
+        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); steps.push(fuel);
+    steps.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(0)),
+            Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); steps.push(depth);
+    for _ in 0..2 {
+        let mut cut = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
+            EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+        cut.cut = Some(CutKind::LogicalStorage); cut.growth_component = Some(0); steps.push(cut);
+    }
+    for (child, relation) in [(left, left_relation), (x, x_relation)] {
+        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
+            pack32(EventOperand::Constant(u64::from(operation)), EventOperand::Constant(1)));
+        suspend.child = Some(child); suspend.suspension_reason = Some(SuspensionReason::Child); steps.push(suspend);
+    }
+    let mut field_reserve = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    field_reserve.cut = Some(CutKind::LogicalStorage); steps.push(field_reserve);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(builder) | (1u64 << 16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(builder)),
+            Box::new(EventOperand::Constant(4)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(operation)), EventOperand::Constant(0x8000_0000)));
+    reserve.destination_slot = Some(builder); reserve.slot_action = Some(SlotAction::Reserve); steps.push(reserve);
+    for (field, source, before, after) in [(1u32, left_color, 0u16, 2u16), (0u32, x_color, 2u16, 3u16)] {
+        let mut partial = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(builder) | (2u64 << 16)),
+            if field == 1 { EventOperand::Constant(0) } else { EventOperand::ValueBits { slot: source, half: 0 } },
+            if field == 1 { EventOperand::ValueBits { slot: source, half: 0 } } else { EventOperand::ValueBits { slot: builder, half: 1 } });
+        partial.source_slot = Some(source); partial.destination_slot = Some(builder); partial.slot_action = Some(SlotAction::Partial);
+        partial.mask_before = before; partial.mask_after = after; partial.detail = field; steps.push(partial);
+        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(source) | (4u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
+        vacate.source_slot = Some(source); vacate.slot_action = Some(SlotAction::Vacate); steps.push(vacate);
+    }
+    let mut publish = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
+        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    publish.cut = Some(CutKind::LogicalStorage); steps.push(publish);
+    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(builder) | (3u64 << 16)),
+        EventOperand::ValueBits { slot: builder, half: 0 }, EventOperand::ValueBits { slot: builder, half: 1 });
+    available.destination_slot = Some(builder); available.slot_action = Some(SlotAction::Available);
+    available.mask_before = 3; available.mask_after = 3; steps.push(available);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(builder))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(parent))));
+    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(builder),
+        target: CompletionTarget::ResumeParent { parent_operation: parent } }); steps.push(complete);
+    if steps.len() != 16 { return Err(relation_error()); }
+    finish_template(&mut steps);
+    plan.operations[shape.seed_record].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
+        continuation: Some(shape.seed_return), slots, template: steps, responsibility: Responsibility::Generated });
+    Ok(())
+}
+
+/// Recheck the independently validated nominal trap fragments assembled
+/// below. This does not inspect the missing operation templates, all-path
+/// liveness, complete replay, association, or any executable product; it
+/// cannot construct a `ValidatedPlan` or authorize native execution.
+pub(super) fn check_trap_nominal_fragments(plan: &NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    super::validate::trap_root_entry_shape(plan)?;
+    super::validate::trap_assignment_pair_bindings(plan)?;
+    super::validate::trap_nominal_leaves(plan)?;
+    super::validate::trap_step_call_and_entry(plan)?;
+    super::validate::trap_seed_literals_fa6(plan)?;
+    super::validate::trap_seed_record_fa6(plan)?;
+    super::validate::trap_seed_entry_and_return(plan)?;
+    Ok(())
+}
+
+/// Assemble only the nominal trap fragments for which independent necessary
+/// checks exist. The step return, root return, step binary, configured stops,
+/// all-path liveness, replay, and the plan seal remain
+/// separate unfinished obligations. On failure restore the initially empty
+/// fact slots so a rejected partial proposal is not mistaken for success.
+pub(super) fn populate_trap_nominal_fragments(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    trap_structure(plan)?;
+    if plan.operations.iter().any(|operation| operation.facts.is_some()) {
+        return Err(relation_error());
+    }
+    let result = (|| {
+        populate_trap_root_entry(plan)?;
+        populate_trap_seed_call(plan)?;
+        populate_trap_initial_let(plan)?;
+        populate_trap_assignment(plan)?;
+        populate_trap_nominal_leaves(plan)?;
+        populate_trap_step_call_and_entry(plan)?;
+        populate_trap_seed_literals_fa6(plan)?;
+        populate_trap_seed_record(plan)?;
+        populate_trap_seed_entry(plan)?;
+        populate_trap_seed_return(plan)?;
+        check_trap_nominal_fragments(plan)
+    })();
+    if result.is_err() {
+        for operation in &mut plan.operations { operation.facts = None; }
+    }
+    result
+}
+
+/// Source-bound structural proposal for the three remaining trap operations.
+/// This owns proposed facts separately from `NativePlanV1`: it cannot populate
+/// a plan or create an emission grant. Its coloring input has passed only the
+/// *necessary* structural checks below, not the outstanding all-path proof.
+pub(super) struct TrapTailProposal {
+    pub(super) root_return: (usize, OperationFacts),
+    pub(super) step_return: (usize, OperationFacts),
+    pub(super) binary: (usize, OperationFacts),
+}
+
+/// Derive the structural success and range-trap alternatives directly from
+/// the original MIR, the independently checked nominal geometry, and a
+/// separately supplied, necessary-only graph/color proposal. No observed
+/// event, peer output, or fixed trapping value supplies an event. The caller
+/// must not install these facts until the complete graph, first-failure
+/// suffixes, existing 15 operations, and dynamic replay are independently
+/// checked together; in particular the present nominal 26-edge colors are
+/// not accepted by this structural-color guard.
+pub(super) fn propose_trap_tail(
+    plan: &NativePlanV1<'_>,
+    sites: &[super::liveness::Site], edges: &[(u16, u16)], colors: &[u16],
+) -> Result<TrapTailProposal, ExecutionError> {
+    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType, RangeTypeId}};
+    use super::liveness::SiteRole;
+    super::validate::structural(plan)?;
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    super::liveness::validate_trap_structural_colors(plan, sites, edges, colors)
+        .map_err(|_| relation_error())?;
+    let shape = trap_structure(plan)?;
+    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal { return Err(relation_error()); }
+    let binary = plan.operations.get(shape.step_binary).ok_or_else(relation_error)?;
+    let [left, right] = binary.children.as_slice() else { return Err(relation_error()); };
+    let (left, right) = (*left, *right);
+    if !matches!(binary.expression.as_ref(), Some(expr) if expr.ty == ExprType::Range(RangeTypeId(0))
+        && matches!(&expr.kind, ExprKind::Binary { op: BinaryOp::Subtract, .. }))
+        || plan.operations.get(shape.step_return).map(|op| op.children.as_slice()) != Some(&[shape.step_binary][..])
+        || plan.operations.get(shape.root_return).map(|op| op.children.as_slice()) != Some(&[shape.step_call][..])
+    { return Err(relation_error()); }
+    let root_in = contained_relationship(plan, shape.root_entry, shape.assignment, shape.root_return, None)?;
+    let root_child = operand_relationship(plan, shape.root_return, 0)?;
+    let step_in = contained_relationship(plan, shape.step_entry, shape.step_entry, shape.step_return, None)?;
+    let step_child = operand_relationship(plan, shape.step_return, 0)?;
+    let left_rel = operand_relationship(plan, shape.step_binary, 0)?;
+    let right_rel = operand_relationship(plan, shape.step_binary, 1)?;
+    if root_child.operation as usize != shape.step_call || step_child.operation as usize != shape.step_binary
+        || left_rel.operation as usize != left || right_rel.operation as usize != right
+        || [root_in, root_child, step_in, step_child, left_rel, right_rel]
+            .iter().any(|row| !relationship_matches(plan, *row)) { return Err(relation_error()); }
+    let pick = |operation: usize, role: SiteRole, within: u16| -> Result<u16, ExecutionError> {
+        let mut found = sites.iter().zip(colors).filter(|(site, _)|
+            site.key.operation as usize == operation && site.key.within_operation == within && site.role == role);
+        let value = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
+        if found.next().is_some() || value >= 16 { return Err(relation_error()); }
+        Ok(value)
+    };
+    let local = pick(shape.initial_let, SiteRole::Local, 0)?;
+    let call_result = pick(shape.step_call, SiteRole::CallResult, 0)?;
+    let parameter = pick(shape.step_entry, SiteRole::Parameter, 0)?;
+    let lhs = pick(left, SiteRole::Expression, 0)?;
+    let rhs = pick(right, SiteRole::Expression, 0)?;
+    let result = pick(shape.step_binary, SiteRole::Expression, 0)?;
+    let trap_slot = pick(shape.step_binary, SiteRole::TrapOperand, 1)?;
+    let delivery = pick(shape.root_return, SiteRole::ReturnDelivery, 0)?;
+    if lhs == rhs || trap_slot == lhs || trap_slot == rhs || result == call_result
+        || parameter == call_result || delivery == call_result || delivery == local {
+        return Err(relation_error());
+    }
+    let rid = u32::try_from(shape.root_return).map_err(|_| relation_error())?;
+    let sid = u32::try_from(shape.step_return).map_err(|_| relation_error())?;
+    let bid = u32::try_from(shape.step_binary).map_err(|_| relation_error())?;
+    let cid = u32::try_from(shape.step_call).map_err(|_| relation_error())?;
+    let mut result_exits = Vec::new(); result_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    result_exits.push(LifetimeExit { path: LifetimePath::Normal, operation: shape.step_return, kind: LifetimeExitKind::Vacant });
+    let mut trap_exits = Vec::new(); trap_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    trap_exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: shape.step_binary, kind: LifetimeExitKind::RetainedAtTerminal });
+    let mut binary_slots = Vec::new(); binary_slots.try_reserve_exact(2).map_err(|_| relation_error())?;
+    binary_slots.push(SlotSite { operation: shape.step_binary, role: SlotRole::Expression, subject: bid,
+        owner_function: binary.function, value_kind: SlotValueKind::Range, nominal_type: 0,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: result, exits: result_exits });
+    binary_slots.push(SlotSite { operation: shape.step_binary, role: SlotRole::TrapOperand, subject: bid,
+        owner_function: binary.function, value_kind: SlotValueKind::WideSigned, nominal_type: 0,
+        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
+        color: trap_slot, exits: trap_exits });
+    let mut b = Vec::new(); b.try_reserve_exact(21).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
+    fuel.cut = Some(CutKind::Fuel); b.push(fuel);
+    b.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
+        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(u64::from(step_child.operand_ordinal))), Box::new(EventOperand::Constant(u64::from(step_child.parent_operand_arity)))),
+        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3), EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
+    depth.cut = Some(CutKind::ExpressionDepth); b.push(depth);
+    for _ in 0..2 { let mut cut = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); cut.cut = Some(CutKind::LogicalStorage); cut.growth_component = Some(0); b.push(cut); }
+    for (child, relation) in [(left, left_rel), (right, right_rel)] {
+        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
+            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
+            pack32(EventOperand::Constant(u64::from(bid)), EventOperand::Constant(1)));
+        suspend.child = Some(child); suspend.suspension_reason = Some(SuspensionReason::Child); b.push(suspend);
+    }
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnTrap, EventOperand::Constant(u64::from(trap_slot)|(1u64<<16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(trap_slot)), Box::new(EventOperand::Constant(8)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(bid)), EventOperand::Constant(0)));
+    reserve.destination_slot = Some(trap_slot); reserve.slot_action = Some(SlotAction::Reserve); b.push(reserve);
+    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnTrap, EventOperand::Constant(u64::from(trap_slot)|(3u64<<16)), EventOperand::TrapLow, EventOperand::TrapHigh);
+    available.destination_slot = Some(trap_slot); available.slot_action = Some(SlotAction::Available); b.push(available);
+    for color in [rhs, lhs] { let mut vacancy = template_base(EventKind::SlotWrite, EventCondition::OnTrap, EventOperand::Constant(u64::from(color)|(4u64<<16)), EventOperand::Constant(0), EventOperand::Constant(0)); vacancy.source_slot = Some(color); vacancy.slot_action = Some(SlotAction::Vacate); b.push(vacancy); }
+    let mut trap = template_base(EventKind::RangeTrap, EventCondition::OnTrap, EventOperand::Constant(u64::from(trap_slot)), EventOperand::TrapLow, EventOperand::TrapHigh);
+    trap.source_slot = Some(trap_slot); b.push(trap);
+    let mut leave_step = template_base(EventKind::ActivationLeave, EventCondition::OnTrap, EventOperand::ActivationId,
+        pack32(EventOperand::Constant(u64::from(bid)), EventOperand::Constant(u64::from(sid))), pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(2)));
+    leave_step.activation = EventOperand::ParentActivationId; b.push(leave_step);
+    let mut leave_root = template_base(EventKind::ActivationLeave, EventCondition::OnTrap, EventOperand::ParentActivationId,
+        pack32(EventOperand::Constant(u64::from(bid)), EventOperand::Constant(u64::from(cid))), pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(2)));
+    leave_root.activation = EventOperand::Constant(0); b.push(leave_root);
+    b.push(template_base(EventKind::Terminal, EventCondition::OnTrap, EventOperand::Constant(3), EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    let trap_terminal = b.len() - 1;
+    for color in [rhs, lhs] { let mut vacancy = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(color)|(4u64<<16)), EventOperand::Constant(0), EventOperand::Constant(0)); vacancy.source_slot = Some(color); vacancy.slot_action = Some(SlotAction::Vacate); b.push(vacancy); }
+    let mut result_cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    result_cut.cut = Some(CutKind::LogicalStorage); b.push(result_cut);
+    let mut result_reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(result)|(1u64<<16)),
+        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result)), Box::new(EventOperand::Constant(3)), Box::new(EventOperand::Constant(1))),
+        pack32(EventOperand::Constant(u64::from(bid)), EventOperand::Constant(0)));
+    result_reserve.destination_slot = Some(result); result_reserve.slot_action = Some(SlotAction::Reserve); b.push(result_reserve);
+    let mut result_available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(result)|(3u64<<16)), EventOperand::ComputedLow, EventOperand::Constant(0));
+    result_available.destination_slot = Some(result); result_available.slot_action = Some(SlotAction::Available); b.push(result_available);
+    let mut binary_complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
+        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result))),
+        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(sid))));
+    binary_complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result), target: CompletionTarget::ResumeParent { parent_operation: sid } }); b.push(binary_complete);
+    if b.len() != 21 { return Err(relation_error()); }
+    finish_template(&mut b); b[trap_terminal].success_target = ExitTarget::TrapUnwind; b[trap_terminal].failure_target = ExitTarget::TrapUnwind;
+    let binary_facts = OperationFacts { fuel_charge: 1, structural_depth: 1, continuation: Some(shape.step_return), slots: binary_slots, template: b, responsibility: Responsibility::Generated };
+
+    let mut s = Vec::new(); s.try_reserve_exact(11).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel); fuel.cut = Some(CutKind::Fuel); s.push(fuel);
+    s.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId, EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))), pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); s.push(task);
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId, pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(step_child.operation))), pack32(EventOperand::Constant(u64::from(sid)), EventOperand::Constant(1))); suspend.child = Some(shape.step_binary); suspend.suspension_reason = Some(SuspensionReason::Child); s.push(suspend);
+    let mut cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); cut.cut = Some(CutKind::LogicalStorage); s.push(cut);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(call_result)|(1u64<<16)), EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(call_result)), Box::new(EventOperand::Constant(6)), Box::new(EventOperand::Constant(1))), pack32(EventOperand::Constant(u64::from(cid)), EventOperand::Constant(0))); reserve.destination_slot = Some(call_result); reserve.slot_action = Some(SlotAction::Reserve); reserve.activation = EventOperand::ParentActivationId; s.push(reserve);
+    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy, EventOperand::Constant(u64::from(result)|(u64::from(call_result)<<16)), pack32(EventOperand::SlotGeneration(result), EventOperand::SlotGeneration(call_result)), pack32(EventOperand::ParentActivationId, EventOperand::Constant(1))); transfer.source_slot = Some(result); transfer.destination_slot = Some(call_result); transfer.transfer = Some(Transfer::Copy); s.push(transfer);
+    for color in [result, parameter] { let mut vacancy = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(color)|(4u64<<16)), EventOperand::Constant(0), EventOperand::Constant(0)); vacancy.source_slot = Some(color); vacancy.slot_action = Some(SlotAction::Vacate); s.push(vacancy); }
+    let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId, pack32(EventOperand::Constant(u64::from(sid)), EventOperand::Constant(u64::from(cid))), pack32(EventOperand::Constant(u64::from(call_result)), EventOperand::Constant(1))); leave.activation = EventOperand::ParentActivationId; s.push(leave);
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId, pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(call_result))), pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(step_in.parent_operation)))); complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(call_result), target: CompletionTarget::ResumeParent { parent_operation: step_in.parent_operation } }); s.push(complete);
+    if s.len() != 11 { return Err(relation_error()); } finish_template(&mut s);
+    let step_facts = OperationFacts { fuel_charge: 1, structural_depth: 0, continuation: Some(shape.step_entry), slots: Vec::new(), template: s, responsibility: Responsibility::Generated };
+
+    let mut delivery_exits = Vec::new(); delivery_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    delivery_exits.push(LifetimeExit { path: LifetimePath::Normal, operation: shape.root_return, kind: LifetimeExitKind::RetainedAtTerminal });
+    let mut delivery_slots = Vec::new(); delivery_slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    delivery_slots.push(SlotSite { operation: shape.root_return, role: SlotRole::ReturnDelivery, subject: rid, owner_function: plan.root,
+        value_kind: SlotValueKind::Range, nominal_type: 0, activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity, color: delivery,
+        exits: delivery_exits });
+    let mut r = Vec::new(); r.try_reserve_exact(13).map_err(|_| relation_error())?;
+    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel); fuel.cut = Some(CutKind::Fuel); r.push(fuel);
+    r.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId, EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))), pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); r.push(task);
+    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId, pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(root_child.operation))), pack32(EventOperand::Constant(u64::from(rid)), EventOperand::Constant(1))); suspend.child = Some(shape.step_call); suspend.suspension_reason = Some(SuspensionReason::Child); r.push(suspend);
+    let mut cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); cut.cut = Some(CutKind::LogicalStorage); r.push(cut);
+    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(delivery)|(1u64<<16)), EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(delivery)), Box::new(EventOperand::Constant(7)), Box::new(EventOperand::Constant(1))), pack32(EventOperand::Constant(u64::from(rid)), EventOperand::Constant(0))); reserve.destination_slot = Some(delivery); reserve.slot_action = Some(SlotAction::Reserve); r.push(reserve);
+    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy, EventOperand::Constant(u64::from(call_result)|(u64::from(delivery)<<16)), pack32(EventOperand::SlotGeneration(call_result), EventOperand::SlotGeneration(delivery)), pack32(EventOperand::ActivationId, EventOperand::Constant(1))); transfer.source_slot = Some(call_result); transfer.destination_slot = Some(delivery); transfer.transfer = Some(Transfer::Copy); r.push(transfer);
+    for (color, condition) in [(call_result, EventCondition::OnCopy), (local, EventCondition::OnSuccess)] { let mut vacancy = template_base(EventKind::SlotWrite, condition, EventOperand::Constant(u64::from(color)|(4u64<<16)), EventOperand::Constant(0), EventOperand::Constant(0)); vacancy.source_slot = Some(color); vacancy.slot_action = Some(SlotAction::Vacate); r.push(vacancy); }
+    let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId, pack32(EventOperand::Constant(u64::from(rid)), EventOperand::Constant(u64::from(NO_OPERATION))), pack32(EventOperand::Constant(u64::from(delivery)), EventOperand::Constant(1))); leave.activation = EventOperand::Constant(0); r.push(leave);
+    r.push(template_base(EventKind::ReturnDeliver, EventCondition::OnSuccess, EventOperand::Constant(u64::from(delivery)), EventOperand::ValueBits { slot: delivery, half: 0 }, EventOperand::Constant(0)));
+    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId, pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(delivery))), pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(root_in.parent_operation)))); complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(delivery), target: CompletionTarget::ResumeParent { parent_operation: root_in.parent_operation } }); r.push(complete);
+    r.push(template_base(EventKind::Terminal, EventCondition::OnSuccess, EventOperand::Constant(2), EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    if r.len() != 13 { return Err(relation_error()); } finish_template(&mut r);
+    let root_facts = OperationFacts { fuel_charge: 1, structural_depth: 0, continuation: Some(shape.root_entry), slots: delivery_slots, template: r, responsibility: Responsibility::Generated };
+    Ok(TrapTailProposal { root_return: (shape.root_return, root_facts), step_return: (shape.step_return, step_facts), binary: (shape.step_binary, binary_facts) })
+}
+
+pub(super) fn trap_structure(plan: &NativePlanV1<'_>) -> Result<TrapStructure, ExecutionError> {
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    super::validate::structural(plan)?;
+    if plan.root != FunctionId(3) || plan.functions.len() != 3 || plan.operations.len() != 18 ||
+        ![0, 1, 3].iter().all(|&id| plan.functions.iter().filter(|f| f.id == FunctionId(id)).count() == 1) {
+        return Err(relation_error());
+    }
+    let unique = |function: FunctionId, block: BasicBlockId, statement: usize, role: PlanRole|
+        -> Result<usize, ExecutionError> {
+        let mut found = plan.operations.iter().enumerate().filter(|(_, op)|
+            op.function == function && op.block == block && op.statement == statement && op.role == role);
+        let first = found.next().map(|(index, _)| index).ok_or_else(relation_error)?;
+        if found.next().is_some() { return Err(relation_error()); }
+        Ok(first)
+    };
+    let one_block = |function: FunctionId| -> Result<(BasicBlockId, &crate::mir::BasicBlock), ExecutionError> {
+        let function = plan.executable.function(function).map_err(|_| relation_error())?;
+        let mut blocks = function.blocks();
+        let first = blocks.next().ok_or_else(relation_error)?;
+        if blocks.next().is_some() { return Err(relation_error()); }
+        Ok(first)
+    };
+    let (root_block, root) = one_block(FunctionId(3))?;
+    let [Statement::Let { local, initializer, .. }, Statement::CopyFieldAssign { owner, value, .. }] = root.statements() else {
+        return Err(relation_error());
+    };
+    if local != owner || !matches!(&initializer.kind, ExprKind::Call { function, arguments }
+        if *function == FunctionId(0) && arguments.is_empty()) ||
+        !matches!(&value.kind, ExprKind::FormedRangeLiteral(11)) { return Err(relation_error()); }
+    let Terminator::Return { value: returned } = root.terminator() else { return Err(relation_error()); };
+    if !matches!(&returned.kind, ExprKind::Call { function, arguments } if *function == FunctionId(1) &&
+        arguments.len() == 1 && matches!(&arguments[0].kind, ExprKind::FormedRangeLiteral(999))) {
+        return Err(relation_error());
+    }
+    let initial_let = unique(FunctionId(3), root_block, 0, PlanRole::Statement)?;
+    let assignment = unique(FunctionId(3), root_block, 1, PlanRole::Statement)?;
+    let root_return = unique(FunctionId(3), root_block, 2, PlanRole::Terminator)?;
+    let child = |parent: usize, expected: &crate::hir::TypedExpr| -> Result<usize, ExecutionError> {
+        let node = plan.operations.get(parent).ok_or_else(relation_error)?;
+        let [index] = node.children.as_slice() else { return Err(relation_error()); };
+        if plan.operations.get(*index).and_then(|op| op.expression.as_ref()) != Some(expected) {
+            return Err(relation_error());
+        }
+        Ok(*index)
+    };
+    let seed_call = child(initial_let, initializer)?;
+    let assigned_value = child(assignment, value)?;
+    let step_call = child(root_return, returned)?;
+    let ExprKind::Call { arguments, .. } = &returned.kind else { return Err(relation_error()); };
+    let call_argument = child(step_call, &arguments[0])?;
+    let (seed_block, seed) = one_block(FunctionId(0))?;
+    let Terminator::Return { value: seed_value } = seed.terminator() else { return Err(relation_error()); };
+    if !seed.statements().is_empty() || !matches!(&seed_value.kind, ExprKind::RecordConstruct { fields, .. }
+        if fields.len() == 2 && matches!(&fields[0].value.kind, ExprKind::FormedRangeLiteral(64)) &&
+        matches!(&fields[1].value.kind, ExprKind::FormedRangeLiteral(10))) { return Err(relation_error()); }
+    let seed_return = unique(FunctionId(0), seed_block, 0, PlanRole::Terminator)?;
+    let seed_record = child(seed_return, seed_value)?;
+    let (step_block, step) = one_block(FunctionId(1))?;
+    let Terminator::Return { value: step_value } = step.terminator() else { return Err(relation_error()); };
+    if !step.statements().is_empty() || !matches!(&step_value.kind, ExprKind::Binary { op: BinaryOp::Subtract, left, right }
+        if matches!(&left.kind, ExprKind::Parameter(id) if id.0 == 0) && matches!(&right.kind, ExprKind::IntegerLiteral(-3))) {
+        return Err(relation_error());
+    }
+    let step_return = unique(FunctionId(1), step_block, 0, PlanRole::Terminator)?;
+    let step_binary = child(step_return, step_value)?;
+    Ok(TrapStructure { root_entry: entry_operation(plan, FunctionId(3))?,
+        seed_entry: entry_operation(plan, FunctionId(0))?, step_entry: entry_operation(plan, FunctionId(1))?,
+        initial_let, seed_call, assignment, assigned_value, root_return, step_call, call_argument,
+        seed_return, seed_record, step_return, step_binary })
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+    use super::super::{admit, fixture::Fixture};
+
+    #[test]
+    fn fa8_symbolic_prefix_is_source_bound_and_does_not_construct_suffix() {
+        use super::super::validate;
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("compute").unwrap();
+        let retained = admit::admit(&fixture, root).unwrap();
+        let plan = lower(&fixture, &retained).unwrap();
+        let first = propose_fa8_let_prefix(&plan, Fa8OccurrenceCase::First).unwrap();
+        let reused = propose_fa8_let_prefix(&plan, Fa8OccurrenceCase::Reused).unwrap();
+        assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::First, &first).is_ok());
+        assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::Reused, &reused).is_ok());
+        assert!(plan.operations.iter().all(|operation| operation.facts.is_none()));
+        assert!(first.steps[4].is_none());
+        assert_eq!(reused.steps[4], Some(Fa8PrefixStep::PriorNextVacancyAfterSuccessfulLookup));
+        assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::First, &reused).is_err());
+        assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::Reused, &first).is_err());
+        for mutation in 0..8 {
+            let mut changed = reused;
+            match mutation {
+                0 => changed.steps.swap(3, 4), // vacancy before lookup
+                1 => changed.steps[4] = None,  // missing prior vacancy
+                2 => changed.steps[2] = Some(Fa8PrefixStep::PriorNextVacancyAfterSuccessfulLookup), // duplicate
+                3 => changed.prior = Fa8PriorGeneration::Absent,
+                4 => changed.operation = changed.initializer,
+                5 => changed.initializer = changed.operation,
+                6 => changed.local = crate::hir::LocalId(0),
+                _ => changed.root = FunctionId(3),
+            }
+            assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::Reused, &changed).is_err());
+            assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::Reused, &reused).is_ok());
+        }
+        let other = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let other_approval = admit::admit(&other, root).unwrap();
+        assert!(validate::fa8_let_prefix(&plan, &other_approval, root, Fa8OccurrenceCase::Reused, &reused).is_err());
+        assert!(plan.operations.iter().all(|operation| operation.facts.is_none()));
+    }
+
+    #[test]
+    fn retained_wide_candidate_rejects_crossed_approval_root_and_structure() {
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("wide_trap").unwrap();
+        let retained = admit::admit(&fixture, root).unwrap();
+        let mut plan = lower(&fixture, &retained).unwrap();
+        populate_wide_proposal(&mut plan).unwrap();
+        attach_wide_metadata_proposal(&mut plan, Backend::DirectLlvm).unwrap();
+        let baseline = inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).unwrap();
+        assert_eq!(baseline, check_wide_necessary_candidate(&plan, Backend::DirectLlvm).unwrap());
+        assert!(inspect_wide_retained_candidate(&plan, &retained, root, Backend::RestrictedC).is_err());
+        let other_root = fixture.executable().entry("short").unwrap();
+        let other_contract = admit::admit(&fixture, other_root).unwrap();
+        assert!(inspect_wide_retained_candidate(&plan, &retained, other_root, Backend::DirectLlvm).is_err());
+        assert!(inspect_wide_retained_candidate(&plan, &other_contract, root, Backend::DirectLlvm).is_err());
+        // Byte-identical source from another checked executable does not carry
+        // the original retained approval capability for this candidate.
+        let other_fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let other_approval = admit::admit(&other_fixture, root).unwrap();
+        assert!(inspect_wide_retained_candidate(&plan, &other_approval, root, Backend::DirectLlvm).is_err());
+        let original_role = plan.operations[0].role;
+        plan.operations[0].role = PlanRole::Statement;
+        assert!(inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).is_err());
+        plan.operations[0].role = original_role;
+        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).unwrap(), baseline);
+    }
+
+    #[test]
+    fn retained_wide_candidate_rejects_named_relationship_edge_fuel_and_depth_mutations() {
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("wide_trap").unwrap();
+        let retained = admit::admit(&fixture, root).unwrap();
+        let mut plan = lower(&fixture, &retained).unwrap();
+        populate_wide_proposal(&mut plan).unwrap();
+        attach_wide_metadata_proposal(&mut plan, Backend::DirectLlvm).unwrap();
+        let baseline = inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).unwrap();
+        let selected = Backend::DirectLlvm;
+
+        // Change a relation only; original MIR/approval remains unchanged.
+        let original_relation = plan.relationships[0];
+        plan.relationships[0].operand_ordinal ^= 1;
+        assert!(super::super::validate::structural_approval(&plan, &retained, root).is_ok());
+        assert!(super::super::validate::relationships(&plan).is_err());
+        assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
+        plan.relationships[0] = original_relation;
+        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+
+        // The approved wide closure has no CFG edges; a fabricated Goto
+        // cannot be hidden by a structurally intact source or relation table.
+        let function = plan.functions[0].id;
+        let block = plan.functions[0].entry;
+        plan.edges.push(PlanEdge { id: 0, function, source: block, target: block, kind: EdgeKind::Goto });
+        assert!(super::super::validate::structural_approval(&plan, &retained, root).is_ok());
+        assert!(super::super::validate::relationships(&plan).is_ok());
+        assert!(super::super::validate::edges(&plan).is_err());
+        assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
+        plan.edges.pop();
+        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+
+        let entry = plan.operations.iter().position(|operation| operation.role == PlanRole::Entry).unwrap();
+        let original_charge = plan.operations[entry].facts.as_ref().unwrap().fuel_charge;
+        plan.operations[entry].facts.as_mut().unwrap().fuel_charge = 2;
+        assert!(super::super::validate::relationships(&plan).is_ok());
+        assert!(super::super::validate::edges(&plan).is_ok());
+        assert!(super::super::validate::fuel_charge_bindings(&plan).is_err());
+        assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
+        plan.operations[entry].facts.as_mut().unwrap().fuel_charge = original_charge;
+        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+
+        let original_operand = plan.operations[entry].facts.as_ref().unwrap().template[2].payload0.clone();
+        plan.operations[entry].facts.as_mut().unwrap().template[2].payload0 = EventOperand::CurrentFuel;
+        assert!(super::super::validate::fuel_charge_bindings(&plan).is_ok());
+        assert!(super::super::validate::depth_update_sites(&plan).is_err());
+        assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
+        plan.operations[entry].facts.as_mut().unwrap().template[2].payload0 = original_operand;
+        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+
+        // Alter only the proposed retained-capacity maximum after the source,
+        // relation, edge, fuel and depth checks remain independently valid.
+        let original_maxima = plan.maxima.unwrap();
+        let mut wrong_maxima = original_maxima;
+        wrong_maxima.values += 1;
+        plan.maxima = Some(wrong_maxima);
+        assert!(super::super::validate::depth_update_sites(&plan).is_ok());
+        assert!(super::super::geometry::check_wide_nominal_capacity_maxima(&plan, &retained, root).is_err());
+        assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
+        plan.maxima = Some(original_maxima);
+        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+
+        // Corrupt only the stored nominal table; the separate source-derived
+        // capacity check must pass before the exact-table guard rejects it.
+        let original_cut = plan.geometry[0].clone();
+        plan.geometry[0].occurrence += 1;
+        assert!(super::super::geometry::check_wide_nominal_capacity_maxima(&plan, &retained, root).is_ok());
+        assert!(super::super::geometry::check_wide_nominal_candidate_geometry(&plan, &retained, root).is_err());
+        assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
+        plan.geometry[0] = original_cut;
+        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+    }
+
+    #[test]
+    fn trap_tail_is_source_bound_and_cannot_mutate_plan_or_accept_nominal_colors() {
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("trap").unwrap();
+        let contract = admit::admit(&fixture, root).unwrap();
+        let plan = lower(&fixture, &contract).unwrap();
+        let shape = trap_structure(&plan).unwrap();
+        let (sites, edges) = super::super::liveness::trap_structural_success_interference(&plan).unwrap();
+        let keys: Vec<_> = sites.iter().map(|site| site.key).collect();
+        let colors = super::super::liveness::color(&keys, &edges).unwrap();
+        let tail = propose_trap_tail(&plan, &sites, &edges, &colors).unwrap();
+        assert_eq!((tail.root_return.0, tail.step_return.0, tail.binary.0),
+            (shape.root_return, shape.step_return, shape.step_binary));
+        assert!(plan.operations.iter().all(|op| op.facts.is_none()));
+        for facts in [&tail.root_return.1, &tail.step_return.1, &tail.binary.1] {
+            assert!(facts.template.iter().filter(|step| step.kind == EventKind::OpComplete)
+                .all(|step| step.condition == EventCondition::OnSuccess));
+        }
+        let binary = &tail.binary.1.template;
+        assert_eq!(binary.iter().filter(|step| step.kind == EventKind::ActivationLeave && step.condition == EventCondition::OnTrap).count(), 2);
+        assert_eq!(binary.iter().filter(|step| step.kind == EventKind::RangeTrap && step.condition == EventCondition::OnTrap).count(), 1);
+        let root = &tail.root_return.1.template;
+        assert_eq!(root.iter().filter(|step| step.slot_action == Some(SlotAction::Vacate)).count(), 2);
+        assert!(root.iter().any(|step| step.kind == EventKind::ReturnDeliver && step.condition == EventCondition::OnSuccess));
+        let mut missing = edges.clone(); missing.pop();
+        assert!(propose_trap_tail(&plan, &sites, &missing, &colors).is_err());
+        let mut wrong = colors.clone(); wrong[0] = 1;
+        assert!(propose_trap_tail(&plan, &sites, &edges, &wrong).is_err());
+        let (nominal_sites, nominal_edges) = super::super::liveness::trap_nominal_lifetime_graph(&plan).unwrap();
+        let nominal_keys: Vec<_> = nominal_sites.iter().map(|site| site.key).collect();
+        let nominal_colors = super::super::liveness::color(&nominal_keys, &nominal_edges).unwrap();
+        assert!(propose_trap_tail(&plan, &nominal_sites, &nominal_edges, &nominal_colors).is_err());
+    }
+
+    #[test]
+    fn partial_trap_fragments_and_detached_tail_share_held_color_proposal() {
+        use super::super::liveness::{self, SiteRole};
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("trap").unwrap();
+        let contract = admit::admit(&fixture, root).unwrap();
+        let mut plan = lower(&fixture, &contract).unwrap();
+        let shape = trap_structure(&plan).unwrap();
+        populate_trap_nominal_fragments(&mut plan).unwrap();
+        let (sites, edges) = liveness::trap_structural_success_interference(&plan).unwrap();
+        let keys: Vec<_> = sites.iter().map(|site| site.key).collect();
+        let colors = liveness::color(&keys, &edges).unwrap();
+        assert!(liveness::trap_fragment_colors_match(&plan, &sites, &colors).unwrap() > 0);
+        let tail = propose_trap_tail(&plan, &sites, &edges, &colors).unwrap();
+        let step_color = plan.operations[shape.step_call].facts.as_ref().unwrap().slots[0].color;
+        let return_transfer = tail.step_return.1.template.iter().find(|step|
+            step.kind == EventKind::SlotTransfer).unwrap();
+        assert_eq!(return_transfer.destination_slot, Some(step_color));
+        assert!(plan.operations[shape.root_return].facts.is_none());
+        assert!(plan.operations[shape.step_return].facts.is_none());
+        assert!(plan.operations[shape.step_binary].facts.is_none());
+
+        // A producer cannot assign a constructor child the seed call's held
+        // index, even though that future call-result generation is not yet
+        // reserved. The independent fragment guard must reject the mutation.
+        let [first, _] = plan.operations[shape.seed_record].children.as_slice() else { panic!("constructor children") };
+        let first = *first;
+        let seed_color = plan.operations[shape.seed_call].facts.as_ref().unwrap().slots[0].color;
+        let child = plan.operations[first].facts.as_mut().unwrap();
+        assert_ne!(child.slots[0].color, seed_color);
+        child.slots[0].color = seed_color;
+        assert!(check_trap_nominal_fragments(&plan).is_err());
+        assert!(liveness::trap_fragment_colors_match(&plan, &sites, &colors).is_err());
+
+        // The index on entry is a hold only; the seed generation is reserved
+        // at the successful Return publication rather than on entry.
+        let entry = &plan.operations[shape.seed_entry].facts.as_ref().unwrap().template;
+        assert!(!entry.iter().any(|step| step.slot_action == Some(SlotAction::Reserve)));
+        let ret = &plan.operations[shape.seed_return].facts.as_ref().unwrap().template;
+        assert!(ret.iter().any(|step| step.slot_action == Some(SlotAction::Reserve)
+            && step.destination_slot == Some(seed_color)));
+        assert!(sites.iter().any(|site| site.key.operation as usize == first
+            && site.role == SiteRole::Expression));
+    }
+
+    #[test]
+    fn assembled_nominal_trap_fragments_remain_partial_and_reject_mutation() {
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("trap").unwrap();
+        let contract = admit::admit(&fixture, root).unwrap();
+        let mut plan = lower(&fixture, &contract).unwrap();
+        let shape = trap_structure(&plan).unwrap();
+        populate_trap_nominal_fragments(&mut plan).unwrap();
+        assert_eq!(plan.operations.iter().filter(|operation| operation.facts.is_some()).count(), 15);
+        for missing in [shape.root_return, shape.step_return, shape.step_binary] {
+            assert!(plan.operations[missing].facts.is_none());
+        }
+        assert!(check_trap_nominal_fragments(&plan).is_ok());
+        // A repeated assembly is rejected without erasing existing proposals.
+        assert!(populate_trap_nominal_fragments(&mut plan).is_err());
+        assert!(check_trap_nominal_fragments(&plan).is_ok());
+        let original = plan.operations[shape.assignment].facts.clone().unwrap();
+        plan.operations[shape.assignment].facts.as_mut().unwrap().template[5].source_slot = None;
+        assert!(check_trap_nominal_fragments(&plan).is_err());
+        plan.operations[shape.assignment].facts = Some(original);
+        let original = plan.operations[shape.seed_record].facts.clone().unwrap();
+        let record = plan.operations[shape.seed_record].facts.as_mut().unwrap();
+        let partial = record.template.iter_mut().find(|step| step.slot_action == Some(SlotAction::Partial)).unwrap();
+        partial.mask_after = 1;
+        assert!(check_trap_nominal_fragments(&plan).is_err());
+        plan.operations[shape.seed_record].facts = Some(original);
+        assert!(check_trap_nominal_fragments(&plan).is_ok());
+        let original = plan.operations[shape.root_entry].facts.clone().unwrap();
+        plan.operations[shape.root_entry].facts.as_mut().unwrap().template[2].subject = EventOperand::Constant(3);
+        assert!(check_trap_nominal_fragments(&plan).is_err());
+        plan.operations[shape.root_entry].facts = Some(original);
+        let original = plan.operations[shape.seed_return].facts.clone().unwrap();
+        plan.operations[shape.seed_return].facts.as_mut().unwrap().template[6].transfer = Some(Transfer::Copy);
+        assert!(check_trap_nominal_fragments(&plan).is_err());
+        plan.operations[shape.seed_return].facts = Some(original);
+        assert!(check_trap_nominal_fragments(&plan).is_ok());
+        // These templates describe the success alternative only. A nominal
+        // trap abandons both ancestors; complete replay must enforce FA5.
+        for operation in [shape.step_call, shape.step_entry] {
+            let facts = plan.operations[operation].facts.as_ref().unwrap();
+            let complete = facts.template.last().unwrap();
+            assert_eq!((complete.kind, complete.condition), (EventKind::OpComplete, EventCondition::OnSuccess));
+        }
+        let original = plan.operations[shape.step_call].facts.clone().unwrap();
+        plan.operations[shape.step_call].facts.as_mut().unwrap().template.last_mut().unwrap().condition = EventCondition::Always;
+        assert!(check_trap_nominal_fragments(&plan).is_err());
+        plan.operations[shape.step_call].facts = Some(original);
+        assert!(check_trap_nominal_fragments(&plan).is_ok());
+    }
+
+    #[test]
+    fn trap_nominal_step_proposal_preserves_call_and_parameter_copy() {
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("trap").unwrap();
+        let contract = admit::admit(&fixture, root).unwrap();
+        let mut plan = lower(&fixture, &contract).unwrap();
+        let shape = trap_structure(&plan).unwrap();
+        populate_trap_step_call_and_entry(&mut plan).unwrap();
+        let call = plan.operations[shape.step_call].facts.as_ref().unwrap();
+        let entry = plan.operations[shape.step_entry].facts.as_ref().unwrap();
+        assert_eq!((call.template.len(), entry.template.len()), (6, 9));
+        assert_eq!((call.template[3].child, call.template[4].child), (Some(shape.call_argument), Some(shape.step_entry)));
+        assert_eq!((call.template[3].suspension_reason, call.template[4].suspension_reason),
+            (Some(SuspensionReason::Child), Some(SuspensionReason::Call)));
+        assert_eq!(entry.template[6].transfer, Some(Transfer::Copy));
+        assert_ne!(entry.template[6].source_slot, entry.template[6].destination_slot);
+        assert_eq!(entry.template[6].source_slot, entry.template[7].source_slot);
+        assert_eq!(entry.template[7].activation, EventOperand::ParentActivationId);
+        assert_eq!(entry.slots[0].exits, [LifetimeExit { path: LifetimePath::RangeTrap,
+            operation: shape.step_binary, kind: LifetimeExitKind::RetainedAtTerminal }]);
+        assert!(populate_trap_step_call_and_entry(&mut plan).is_err());
+    }
+
+    #[test]
+    fn trap_nominal_leaf_proposals_preserve_original_producer_links() {
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("trap").unwrap();
+        let contract = admit::admit(&fixture, root).unwrap();
+        let mut plan = lower(&fixture, &contract).unwrap();
+        let shape = trap_structure(&plan).unwrap();
+        let binary_children = plan.operations[shape.step_binary].children.clone();
+        let [parameter, raw] = binary_children.as_slice() else { panic!("wrong binary arity"); };
+        populate_trap_nominal_leaves(&mut plan).unwrap();
+        let argument = plan.operations[shape.call_argument].facts.as_ref().unwrap();
+        let read = plan.operations[*parameter].facts.as_ref().unwrap();
+        let literal = plan.operations[*raw].facts.as_ref().unwrap();
+        assert_eq!(argument.continuation, Some(shape.step_call));
+        assert_eq!(read.continuation, Some(shape.step_binary));
+        assert_eq!(literal.continuation, Some(shape.step_binary));
+        assert_eq!((argument.structural_depth, read.structural_depth, literal.structural_depth), (2, 2, 2));
+        assert_eq!(argument.slots[0].role, SlotRole::CallArgument);
+        assert_eq!(read.slots[0].role, SlotRole::Expression);
+        assert_eq!(literal.slots[0].nominal_type, 0xffff_fffd);
+        assert_eq!(read.template[5].kind, EventKind::SlotTransfer);
+        assert_eq!(read.template[5].transfer, Some(Transfer::Copy));
+        assert_ne!(read.template[5].source_slot, read.template[5].destination_slot);
+        assert_eq!(argument.template[5].payload0, EventOperand::Constant(999));
+        assert_eq!(literal.template[5].payload0, EventOperand::Constant((-3_i64) as u64));
+        assert!(populate_trap_nominal_leaves(&mut plan).is_err());
+    }
+
+    #[test]
+    fn distinct_named_entries_have_distinct_non_authorizing_descriptors() {
+        let association = PlanAssociation { fixture_sha256: [1; 32], contract_sha256: [2; 32],
+            target: Target::X86_64LinuxSysV, backend: Backend::RestrictedC,
+            mode: NativeMode::Unoptimized, schedule: super::super::carrier::SCHEDULE };
+        let (normal, normal_hash) = product_descriptor(FunctionId(4), &[3; 32], &association, ProductEntry::Normal).unwrap();
+        let (control, control_hash) = product_descriptor(FunctionId(4), &[3; 32], &association, ProductEntry::ShortRhsControl).unwrap();
+        assert_ne!(normal, control);
+        assert_ne!(normal_hash, control_hash);
+        assert!(product_descriptor(FunctionId(6), &[3; 32], &association, ProductEntry::ShortRhsControl).is_err());
+    }
+}

@@ -1,0 +1,121 @@
+name: BED-038 N1
+
+on:
+  pull_request:
+    branches: [staging]
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full immutable candidate commit SHA on the N1 implementation branch
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  n1:
+    name: Candidate identity and N1 gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout the literal candidate commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Create isolated host orchestration output root
+        id: output_roots
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          # Host paths and container paths are different namespaces. These are
+          # host orchestration records only, not proof of container custody.
+          if [[ ! -e /work && ! -L /work ]]; then
+            sudo -n /usr/bin/install -d -m 0755 -o 0 -g 0 /work
+          fi
+          [[ -d /work && ! -L /work && "$(/usr/bin/stat -c %u:%g /work)" == 0:0 ]] || { echo 'unsafe host /work' >&2; exit 1; }
+          mode=$(/usr/bin/stat -c %a /work)
+          [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#022) == 0 )) || { echo 'writable host /work' >&2; exit 1; }
+          [[ ! -e /work/n1 && ! -L /work/n1 ]] || { echo 'host output root already exists' >&2; exit 1; }
+          sudo -n /usr/bin/install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /work/n1
+          [[ "$(/usr/bin/readlink -e /work/n1)" == /work/n1 && -O /work/n1 ]] || exit 1
+          mkdir -m 0700 /work/n1/orchestration /work/n1/orchestration/evidence
+          printf '%s\n' 'host output: /work/n1/orchestration; container /work/n1 and /work/target are separately verified named-volume mounts' > /work/n1/orchestration/evidence/namespaces.txt
+      - name: Record and check the candidate
+        env:
+          N1_CANDIDATE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate }}
+          N1_EVENT: ${{ github.event_name }}
+          N1_DISPATCH_REF: ${{ github.ref }}
+          N1_PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          N1_PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          N1_PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          N1_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$N1_CANDIDATE" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid explicit candidate identity' >&2; exit 1; }
+          case "$N1_EVENT" in
+            pull_request)
+              [[ "$N1_PR_HEAD_REPOSITORY" == "$GITHUB_REPOSITORY" && "$N1_PR_HEAD_REF" == bed-038-n1-implementation && "$N1_PR_BASE_REF" == staging && "$N1_PR_BASE_SHA" == fb67a7608ab75d9b6721e91b58dbf61e8edaace1 ]] || { echo 'PR head or base does not match the selected candidate scope' >&2; exit 1; }
+              ;;
+            workflow_dispatch)
+              [[ "$N1_DISPATCH_REF" == refs/heads/bed-038-n1-implementation ]] || { echo 'dispatch ref is not the implementation branch' >&2; exit 1; }
+              ;;
+            *) echo 'unexpected event' >&2; exit 1 ;;
+          esac
+          [[ "$(git rev-parse HEAD)" == "$N1_CANDIDATE" && "$(git rev-parse refs/remotes/origin/bed-038-n1-implementation)" == "$N1_CANDIDATE" && "$(git rev-parse refs/remotes/origin/staging)" == fb67a7608ab75d9b6721e91b58dbf61e8edaace1 ]] || { echo 'checkout, fetched branch or staging drift' >&2; exit 1; }
+          candidate_tree="$(git rev-parse "$N1_CANDIDATE^{tree}")"
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ && "$GITHUB_JOB" == n1 && "$GITHUB_REPOSITORY" == gregkrsak/bowfin ]] || { echo 'invalid run identity' >&2; exit 1; }
+          printf 'candidate_commit=%s\ncandidate_tree=%s\nbaseline_commit=%s\nbaseline_tree=%s\nevent=%s\nrepository=%s\nrun_id=%s\nrun_attempt=%s\njob=%s\nartifact=%s\n' \
+            "$N1_CANDIDATE" "$candidate_tree" fb67a7608ab75d9b6721e91b58dbf61e8edaace1 c9e5047eaec9430698cd7a82c1d05205d729994f \
+            "$N1_EVENT" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" bed-038-n1-gate-evidence \
+            > "/work/n1/orchestration/evidence/identity.txt"
+          python3 tools/bed-038-n1/verify-source.py "$GITHUB_WORKSPACE" "$N1_CANDIDATE" "$candidate_tree" > "/work/n1/orchestration/evidence/source-check.json"
+          python3 -B tools/bed-038-n1/make-source-manifest.py "$GITHUB_WORKSPACE" "$N1_CANDIDATE" "$candidate_tree" /work/n1/orchestration/evidence/source-manifest.tsv > /work/n1/orchestration/evidence/source-manifest.identity
+      - name: Prepare the actual read-only candidate checkout
+        env:
+          N1_CANDIDATE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate_tree="$(git rev-parse "$N1_CANDIDATE^{tree}")"
+          tools/bed-038-n1/prepare-fa1-chroot-checkout.sh "$GITHUB_WORKSPACE" "$N1_CANDIDATE" "$candidate_tree"
+      - name: Enforce unfinished custody and execution gates
+        shell: bash
+        run: |
+          echo 'INCOMPLETE: runtime checkout association and continuous custody, material projection, final inspection and native evidence gates are unproved.' >&2
+          exit 1
+      - name: Acquire and authenticate only selected N1 material
+        shell: bash
+        run: /work/n1/runtime-root/work/bowfin/tools/bed-038-n1/acquire-host.sh
+      - name: Apply selected OCI layer in the same checkout root
+        shell: bash
+        run: /work/n1/runtime-root/work/bowfin/tools/bed-038-n1/run-fa1-oci-bootstrap.sh
+      - name: Prepare selected-root runtime mounts
+        shell: bash
+        run: /work/n1/runtime-root/work/bowfin/tools/bed-038-n1/prepare-fa1-runtime-mounts.sh
+      - name: Stage selected payloads
+        shell: bash
+        run: /work/n1/runtime-root/work/bowfin/tools/bed-038-n1/stage-fa1-materials.sh
+      - name: Observe selected-base deb projection
+        shell: bash
+        run: /work/n1/runtime-root/work/bowfin/tools/bed-038-n1/run-fa1-deb-projection.sh
+      - name: Observe selected installer
+        shell: bash
+        run: /work/n1/runtime-root/work/bowfin/tools/bed-038-n1/run-fa1-provision.sh
+      - name: Enforce remaining projection and entry gates
+        shell: bash
+        run: |
+          echo 'INCOMPLETE: selected-root projection, runtime continuity, final inspection and native-entry gates are unproved.' >&2
+          exit 1
+      - name: Retain gate evidence
+        if: always() && steps.output_roots.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bed-038-n1-gate-evidence
+          path: /work/n1/orchestration/evidence/
+          if-no-files-found: warn
+          retention-days: 30

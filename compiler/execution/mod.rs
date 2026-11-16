@@ -7,6 +7,10 @@ mod audit;
 pub mod contract;
 mod domain;
 mod machine;
+mod native;
+#[cfg(test)]
+#[allow(unused_imports)] // Each separate integration target uses exactly one.
+pub(crate) use native::test_gate::{emit as n1_emit_test, matrix as n1_matrix_test};
 mod render;
 
 pub use crate::bounded::{AdmissionLimits, ResourceFailure, ResourceKind};
@@ -273,33 +277,56 @@ impl CheckedExecutable {
         Ok(ordinary.id)
     }
     fn function(&self, id: FunctionId) -> Result<&mir::MirFunction, ExecutionError> {
-        let mut found = self.mir.functions().iter().filter(|f| f.function() == id);
-        let f = found.next().ok_or_else(|| {
-            ExecutionError::integrity("canonical ordinary MIR function is missing")
-        })?;
-        if found.next().is_some() {
-            return Err(ExecutionError::integrity(
-                "duplicate canonical MIR function",
-            ));
+        self.function_with_work(id, || Ok(()))
+    }
+    fn function_with_work(
+        &self,
+        id: FunctionId,
+        mut visit: impl FnMut() -> Result<(), ExecutionError>,
+    ) -> Result<&mir::MirFunction, ExecutionError> {
+        let mut found = None;
+        for function in self.mir.functions() {
+            visit()?;
+            if function.function() == id {
+                if found.is_some() {
+                    return Err(ExecutionError::integrity(
+                        "duplicate canonical MIR function",
+                    ));
+                }
+                found = Some(function);
+            }
         }
-        Ok(f)
+        found.ok_or_else(|| ExecutionError::integrity("canonical ordinary MIR function is missing"))
     }
     fn origin(&self, id: FunctionId, block: mir::BasicBlockId) -> Result<Origin, ExecutionError> {
-        let index = self
-            .mir
-            .functions()
-            .iter()
-            .position(|f| f.function() == id)
-            .ok_or_else(|| ExecutionError::integrity("origin function missing"))?;
-        let position = self.mir.functions()[index]
-            .blocks()
-            .position(|(b, _)| b == block)
-            .ok_or_else(|| ExecutionError::integrity("origin block missing"))?;
-        self.origins
-            .get(index)
-            .and_then(|v| v.get(position))
-            .copied()
-            .ok_or_else(|| ExecutionError::integrity("lowering origin missing"))
+        self.origin_with_work(id, block, || Ok(()))
+    }
+    fn origin_with_work(
+        &self,
+        id: FunctionId,
+        block: mir::BasicBlockId,
+        mut visit: impl FnMut() -> Result<(), ExecutionError>,
+    ) -> Result<Origin, ExecutionError> {
+        for (index, function) in self.mir.functions().iter().enumerate() {
+            visit()?;
+            if function.function() != id {
+                continue;
+            }
+            for (position, (candidate, _)) in function.blocks().enumerate() {
+                visit()?;
+                if candidate == block {
+                    visit()?;
+                    return self
+                        .origins
+                        .get(index)
+                        .and_then(|rows| rows.get(position))
+                        .copied()
+                        .ok_or_else(|| ExecutionError::integrity("lowering origin missing"));
+                }
+            }
+            return Err(ExecutionError::integrity("origin block missing"));
+        }
+        Err(ExecutionError::integrity("origin function missing"))
     }
     fn validate(&self) -> Result<(), ExecutionError> {
         self.approval.schema.validate()?;
@@ -811,6 +838,28 @@ fn checked_entry(
     ENTRY_CHECKS.with(|count| count.set(count.get() + 1));
     limits.validate()?;
     executable.validate()?;
+    checked_entry_after_validation(executable, entry)
+}
+
+// Only the immutable N1 Fixture may use this after its constructor has
+// completed seal_in_domain, which calls CheckedExecutable::validate before
+// returning. The Fixture has no mutable executable accessor or replacement.
+#[cfg(test)]
+fn checked_entry_from_prepared_fixture(
+    executable: &CheckedExecutable,
+    entry: FunctionId,
+    limits: ExecutionLimits,
+    attempt: &native::Attempt<'_>,
+) -> Result<(), ExecutionError> {
+    attempt.work(1)?;
+    limits.validate().map_err(|e| attempt.fail(e.into()))?;
+    checked_entry_after_validation(executable, entry).map_err(|e| attempt.fail(e))
+}
+
+fn checked_entry_after_validation(
+    executable: &CheckedExecutable,
+    entry: FunctionId,
+) -> Result<(), ExecutionError> {
     let f = executable
         .program
         .functions()
@@ -1610,6 +1659,7 @@ mod result_authority_tests {
 thread_local! {
     static ENTRY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MACHINE_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MACHINE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1618,9 +1668,20 @@ fn record_machine_start() {
 }
 
 #[cfg(test)]
+fn record_machine_step() {
+    MACHINE_STEPS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
 pub(crate) fn reset_execution_observations() {
     ENTRY_CHECKS.with(|count| count.set(0));
     MACHINE_STARTS.with(|count| count.set(0));
+    MACHINE_STEPS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn machine_steps() -> usize {
+    MACHINE_STEPS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

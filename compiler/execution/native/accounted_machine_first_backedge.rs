@@ -1,0 +1,846 @@
+//! The closed diagnostic compute path after scalar publication, through the
+//! following loop-header selection. The published local stays available.
+
+use super::super::{CheckedExecutable, ExecutionError};
+use super::accounted_machine_callee::{CalleeGate, CalleeState, CalleeValue};
+use super::accounted_machine_first_backedge_check::{
+    check_field_destination, check_reused_field_destination, FieldCommitStage,
+};
+use super::accounted_machine_first_next::FirstNextSlot;
+use super::accounted_machine_loop_entry::LoopEntryState;
+use super::accounted_machine_next::{NextGate, NextPayload, NextTask, NextTaskKind};
+use super::accounted_machine_scalar_commit::{LocalPublication, ScalarCommit, ScalarCommitState};
+use super::admit::AdmittedAttempt;
+use super::fixture::{Attempt, CleanupScope};
+use super::plan::{PlanBlock, PlanFunction, PlanOperation, PlanRole};
+use crate::ast::BinaryOp;
+use crate::hir::{ExprKind, ExprType, FieldId, FunctionId, LocalId, Place, RecordId, TypedExpr};
+use crate::lexer::Span;
+use crate::mir::{BasicBlockId, Origin, OriginKind, Statement, Terminator};
+
+const ROWS: usize = 109;
+
+fn mismatch() -> ExecutionError {
+    ExecutionError::integrity("N1 first compute backedge")
+}
+
+fn require(attempt: &Attempt<'_>, check: impl FnOnce() -> bool) -> Result<(), ExecutionError> {
+    attempt.work(1)?;
+    if check() {
+        Ok(())
+    } else {
+        Err(mismatch())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackedgePhase {
+    PopTask,
+    Fuel,
+    Depth,
+    QueueTask,
+    AdvanceCursor,
+    CopyValue,
+    PublishValue,
+    TakeRight,
+    TakeLeft,
+    Compare,
+    Subtract,
+    PublishPredicate,
+    TakePredicate,
+    SelectBlock,
+    QueueSelectedDrive,
+    TakeCommit,
+    ReserveCommit,
+    PublishField,
+    FollowGoto,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BackedgeState {
+    pub(super) commit: ScalarCommitState,
+}
+
+impl BackedgeState {
+    fn loop_state(&self) -> &LoopEntryState {
+        &self.commit.machine.next.machine
+    }
+
+    fn machine(&self) -> &CalleeState {
+        &self.loop_state().machine
+    }
+
+    fn loop_state_mut(&mut self) -> &mut LoopEntryState {
+        &mut self.commit.machine.next.machine
+    }
+
+    fn machine_mut(&mut self) -> &mut CalleeState {
+        &mut self.loop_state_mut().machine
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BackedgeRow {
+    pub(super) phase: BackedgePhase,
+    pub(super) task: NextTask,
+    pub(super) origin: Origin,
+    pub(super) before: BackedgeState,
+    pub(super) after: BackedgeState,
+    pub(super) gate: Option<CalleeGate>,
+}
+
+pub(super) struct Backedge {
+    request_id: u64,
+    attempt_id: u64,
+    root: FunctionId,
+    executable: *const CheckedExecutable,
+    pub(super) rows: Vec<BackedgeRow>,
+}
+
+impl Backedge {
+    pub(super) fn require(&self, admitted: &AdmittedAttempt<'_, '_>) -> Result<(), ExecutionError> {
+        let attempt = admitted.attempt();
+        if self.request_id != attempt.request_identity()
+            || self.attempt_id != attempt.identity()
+            || self.root != attempt.root()
+            || !std::ptr::eq(self.executable, admitted.contract().executable)
+        {
+            return Err(ExecutionError::integrity(
+                "N1 foreign first compute backedge",
+            ));
+        }
+        attempt.work(1)
+    }
+}
+
+fn block<'a>(
+    attempt: &Attempt<'_>,
+    function: &'a PlanFunction,
+    id: BasicBlockId,
+) -> Result<&'a PlanBlock, ExecutionError> {
+    let mut found = None;
+    for block in &function.blocks {
+        attempt.work(1)?;
+        if block.id == id {
+            require(attempt, || found.replace(block).is_none())?;
+        }
+    }
+    found.ok_or_else(mismatch)
+}
+
+struct Producer<'a, 'r, 's> {
+    admitted: &'a AdmittedAttempt<'s, 'r>,
+    operations: &'a [PlanOperation],
+    owner: LocalId,
+    reused: Option<LocalPublication>,
+    state: BackedgeState,
+    origin: Origin,
+    block: BasicBlockId,
+    statement: usize,
+    rows: Vec<BackedgeRow>,
+}
+
+impl<'a, 'r, 's> Producer<'a, 'r, 's> {
+    fn attempt(&self) -> &'r Attempt<'s> {
+        self.admitted.attempt()
+    }
+
+    fn row(
+        &mut self,
+        phase: BackedgePhase,
+        task: NextTask,
+        after: BackedgeState,
+        gate: Option<CalleeGate>,
+    ) -> Result<(), ExecutionError> {
+        require(self.attempt(), || self.rows.len() < self.rows.capacity())?;
+        self.rows.push(BackedgeRow {
+            phase,
+            task,
+            origin: self.origin,
+            before: self.state,
+            after,
+            gate,
+        });
+        self.state = after;
+        Ok(())
+    }
+
+    fn source_operation(&self, role: PlanRole, span: Span) -> Result<u32, ExecutionError> {
+        let attempt = self.attempt();
+        let mut found = None;
+        for (index, operation) in self.operations.iter().enumerate() {
+            attempt.work(1)?;
+            if operation.function != attempt.root() {
+                continue;
+            }
+            attempt.work(1)?;
+            if operation.block != self.block {
+                continue;
+            }
+            attempt.work(1)?;
+            if operation.statement != self.statement {
+                continue;
+            }
+            attempt.work(1)?;
+            if operation.role != role {
+                continue;
+            }
+            attempt.work(1)?;
+            if operation.origin == span {
+                require(attempt, || found.replace(index).is_none())?;
+            }
+        }
+        u32::try_from(found.ok_or_else(mismatch)?).map_err(|_| mismatch())
+    }
+
+    fn task(
+        &self,
+        kind: NextTaskKind,
+        role: PlanRole,
+        expr: Option<&TypedExpr>,
+        depth: u8,
+        payload: NextPayload,
+    ) -> Result<NextTask, ExecutionError> {
+        let expression = expr.map(|expr| expr.span);
+        let attempt = self.attempt();
+        Ok(NextTask {
+            request_id: attempt.request_identity(),
+            attempt_id: attempt.identity(),
+            root: attempt.root(),
+            kind,
+            frame: 0,
+            operation: self.source_operation(role, expression.unwrap_or(self.origin.span))?,
+            nominal_ordinal: None,
+            origin: self.origin.span,
+            expression,
+            depth,
+            payload,
+        })
+    }
+
+    fn pop(&mut self, task: NextTask) -> Result<(), ExecutionError> {
+        self.attempt().work(1)?;
+        let mut after = self.state;
+        let machine = after.machine_mut();
+        machine.queue_len = machine.queue_len.checked_sub(1).ok_or_else(mismatch)?;
+        let slot = machine
+            .queue
+            .get_mut(usize::from(machine.queue_len))
+            .ok_or_else(mismatch)?;
+        require(self.attempt(), || {
+            *slot == Some(task) && task.origin == self.origin.span
+        })?;
+        *slot = None;
+        self.row(BackedgePhase::PopTask, task, after, None)
+    }
+
+    fn top(&self) -> Result<NextTask, ExecutionError> {
+        self.attempt().work(1)?;
+        let machine = self.state.machine();
+        let top = machine.queue_len.checked_sub(1).ok_or_else(mismatch)?;
+        machine
+            .queue
+            .get(usize::from(top))
+            .copied()
+            .flatten()
+            .ok_or_else(mismatch)
+    }
+
+    fn queue(
+        &mut self,
+        phase: BackedgePhase,
+        task: NextTask,
+        child: NextTask,
+    ) -> Result<(), ExecutionError> {
+        let mut after = self.state;
+        let machine = after.machine_mut();
+        require(self.attempt(), || {
+            machine.queue_len < machine.queue_capacity
+        })?;
+        let slot = machine
+            .queue
+            .get_mut(usize::from(machine.queue_len))
+            .ok_or_else(mismatch)?;
+        require(self.attempt(), || slot.is_none())?;
+        *slot = Some(child);
+        machine.queue_len = machine.queue_len.checked_add(1).ok_or_else(mismatch)?;
+        self.row(phase, task, after, None)
+    }
+
+    fn fuel(&mut self, task: NextTask) -> Result<(), ExecutionError> {
+        self.attempt().work(1)?;
+        let mut after = self.state;
+        let machine = after.machine_mut();
+        machine.steps = machine
+            .steps
+            .checked_add(self.admitted.contract().schema().fuel_unit())
+            .ok_or_else(mismatch)?;
+        let prospective = machine.steps;
+        self.row(
+            BackedgePhase::Fuel,
+            task,
+            after,
+            Some(CalleeGate {
+                kind: NextGate::Fuel,
+                prospective,
+            }),
+        )
+    }
+
+    fn drive(
+        &mut self,
+        source: &PlanBlock,
+        statement: usize,
+        origin: Origin,
+    ) -> Result<NextTask, ExecutionError> {
+        let task = self.top()?;
+        require(self.attempt(), || {
+            let state = self.state.loop_state();
+            state.block == source.id
+                && usize::from(state.machine.statement_cursor) == statement
+                && state.machine.queue_len == 1
+                && task.kind == NextTaskKind::Drive
+                && task.request_id == self.attempt().request_identity()
+                && task.attempt_id == self.attempt().identity()
+                && task.root == self.attempt().root()
+                && task.frame == 0
+        })?;
+        self.pop(task)?;
+        self.block = source.id;
+        self.statement = statement;
+        self.origin = origin;
+        self.fuel(task)?;
+        Ok(task)
+    }
+
+    fn begin_eval(&mut self, task: NextTask) -> Result<(), ExecutionError> {
+        self.pop(task)?;
+        self.fuel(task)?;
+        self.row(
+            BackedgePhase::Depth,
+            task,
+            self.state,
+            Some(CalleeGate {
+                kind: NextGate::ExpressionDepth,
+                prospective: u64::from(task.depth),
+            }),
+        )
+    }
+
+    fn eval_task(&self, expr: &TypedExpr, depth: u8) -> Result<NextTask, ExecutionError> {
+        self.task(
+            NextTaskKind::Eval,
+            PlanRole::Expression,
+            Some(expr),
+            depth,
+            NextPayload::None,
+        )
+    }
+
+    fn publish_value(&mut self, task: NextTask, value: CalleeValue) -> Result<(), ExecutionError> {
+        self.attempt().work(1)?;
+        let mut after = self.state;
+        let machine = after.machine_mut();
+        require(self.attempt(), || {
+            machine.values_len < machine.values_capacity
+                && (machine.held.is_none() || machine.held == Some(value))
+        })?;
+        let slot = machine
+            .values
+            .get_mut(usize::from(machine.values_len))
+            .ok_or_else(mismatch)?;
+        require(self.attempt(), || slot.is_none())?;
+        *slot = Some(value);
+        machine.values_len = machine.values_len.checked_add(1).ok_or_else(mismatch)?;
+        machine.held = None;
+        let prospective = machine.storage;
+        self.row(
+            BackedgePhase::PublishValue,
+            task,
+            after,
+            Some(CalleeGate {
+                kind: NextGate::Storage,
+                prospective,
+            }),
+        )
+    }
+
+    fn leaf(&mut self, task: NextTask, expr: &TypedExpr) -> Result<(), ExecutionError> {
+        self.begin_eval(task)?;
+        self.attempt().work(1)?;
+        let value = match expr.kind {
+            ExprKind::Local(local) => {
+                let publication = self.state.commit.publication.ok_or_else(mismatch)?;
+                require(self.attempt(), || {
+                    local == publication.local
+                        && self.state.commit.machine.next.local_state
+                            == FirstNextSlot::Available(publication.value)
+                })?;
+                publication.value
+            }
+            ExprKind::CopyFieldRead {
+                owner,
+                record,
+                field,
+            } => {
+                require(self.attempt(), || owner == Place::Local(self.owner))?;
+                let CalleeValue::Record(record_id, fields) = self.state.loop_state().slot_value
+                else {
+                    return Err(mismatch());
+                };
+                require(self.attempt(), || record == record_id)?;
+                let mut found = None;
+                for (id, ty, number) in fields {
+                    self.attempt().work(1)?;
+                    if id == field {
+                        require(self.attempt(), || {
+                            found.replace(CalleeValue::Range(ty, number)).is_none()
+                        })?;
+                    }
+                }
+                found.ok_or_else(mismatch)?
+            }
+            ExprKind::IntegerLiteral(number) => {
+                require(self.attempt(), || expr.ty == ExprType::IntegerLiteral)?;
+                return self.publish_value(task, CalleeValue::Raw(number));
+            }
+            _ => return Err(mismatch()),
+        };
+        let CalleeValue::Range(ty, _) = value else {
+            return Err(mismatch());
+        };
+        require(self.attempt(), || expr.ty == ExprType::Range(ty))?;
+        let mut after = self.state;
+        require(self.attempt(), || after.machine().held.is_none())?;
+        after.machine_mut().held = Some(value);
+        self.row(BackedgePhase::CopyValue, task, after, None)?;
+        self.publish_value(task, value)
+    }
+
+    fn take_value(
+        &mut self,
+        phase: BackedgePhase,
+        task: NextTask,
+    ) -> Result<CalleeValue, ExecutionError> {
+        self.attempt().work(1)?;
+        let mut after = self.state;
+        let machine = after.machine_mut();
+        machine.values_len = machine.values_len.checked_sub(1).ok_or_else(mismatch)?;
+        let value = machine
+            .values
+            .get_mut(usize::from(machine.values_len))
+            .and_then(Option::take)
+            .ok_or_else(mismatch)?;
+        let destination = if phase == BackedgePhase::TakeLeft {
+            &mut machine.left_operand
+        } else {
+            &mut machine.held
+        };
+        require(self.attempt(), || destination.replace(value).is_none())?;
+        self.row(phase, task, after, None)?;
+        Ok(value)
+    }
+
+    fn binary_operands(
+        &mut self,
+        eval: NextTask,
+        expr: &TypedExpr,
+        expected: BinaryOp,
+    ) -> Result<(NextTask, i64, i64), ExecutionError> {
+        self.begin_eval(eval)?;
+        self.attempt().work(1)?;
+        let ExprKind::Binary {
+            op,
+            ref left,
+            ref right,
+        } = expr.kind
+        else {
+            return Err(mismatch());
+        };
+        require(self.attempt(), || op == expected)?;
+        let binary = NextTask {
+            kind: NextTaskKind::Binary,
+            depth: 0,
+            payload: NextPayload::Binary { op, ty: expr.ty },
+            ..eval
+        };
+        let depth = eval.depth.checked_add(1).ok_or_else(mismatch)?;
+        let lhs = self.eval_task(left, depth)?;
+        let rhs = self.eval_task(right, depth)?;
+        self.queue(BackedgePhase::QueueTask, eval, binary)?;
+        self.queue(BackedgePhase::QueueTask, eval, rhs)?;
+        self.queue(BackedgePhase::QueueTask, eval, lhs)?;
+        self.leaf(lhs, left)?;
+        self.leaf(rhs, right)?;
+        self.pop(binary)?;
+        let rhs = self.take_value(BackedgePhase::TakeRight, binary)?;
+        let lhs = self.take_value(BackedgePhase::TakeLeft, binary)?;
+        fn number(value: CalleeValue) -> Result<i64, ExecutionError> {
+            match value {
+                CalleeValue::Range(_, scalar) | CalleeValue::Raw(scalar) => Ok(scalar),
+                CalleeValue::Record(_, _) => Err(mismatch()),
+            }
+        }
+        self.attempt().work(1)?;
+        Ok((binary, number(lhs)?, number(rhs)?))
+    }
+
+    fn branch(&mut self, source: &PlanBlock) -> Result<BasicBlockId, ExecutionError> {
+        let statement = source.statements.len();
+        self.attempt().work(1)?;
+        let Terminator::Branch {
+            condition,
+            then_target,
+            else_target,
+        } = &source.terminator
+        else {
+            return Err(mismatch());
+        };
+        require(self.attempt(), || {
+            then_target != else_target && condition.ty == ExprType::Bool
+        })?;
+        let drive = self.drive(source, statement, source.origin)?;
+        let select = self.task(
+            NextTaskKind::Select,
+            PlanRole::Terminator,
+            None,
+            0,
+            NextPayload::Select {
+                then_target: *then_target,
+                else_target: *else_target,
+            },
+        )?;
+        let eval = self.eval_task(condition, 1)?;
+        self.queue(BackedgePhase::QueueTask, drive, select)?;
+        self.queue(BackedgePhase::QueueTask, drive, eval)?;
+        let (binary, left, right) = self.binary_operands(eval, condition, BinaryOp::LessEqual)?;
+        self.attempt().work(1)?;
+        let predicate = left <= right;
+        let mut after = self.state;
+        let ls = after.loop_state_mut();
+        require(self.attempt(), || {
+            ls.pending_predicate.is_none() && ls.predicate.is_none()
+        })?;
+        ls.machine.held = None;
+        ls.machine.left_operand = None;
+        ls.pending_predicate = Some(predicate);
+        self.row(BackedgePhase::Compare, binary, after, None)?;
+        let ls = after.loop_state_mut();
+        require(self.attempt(), || {
+            ls.machine.values_len == 0 && ls.machine.values_capacity > 0
+        })?;
+        ls.predicate = ls.pending_predicate.take();
+        ls.machine.values_len = 1;
+        let prospective = ls.machine.storage;
+        self.row(
+            BackedgePhase::PublishPredicate,
+            binary,
+            after,
+            Some(CalleeGate {
+                kind: NextGate::Storage,
+                prospective,
+            }),
+        )?;
+        self.pop(select)?;
+        self.attempt().work(1)?;
+        let mut after = self.state;
+        let ls = after.loop_state_mut();
+        let selected = ls.predicate.take().ok_or_else(mismatch)?;
+        ls.machine.values_len = ls.machine.values_len.checked_sub(1).ok_or_else(mismatch)?;
+        ls.pending_predicate = Some(selected);
+        self.row(BackedgePhase::TakePredicate, select, after, None)?;
+        let ls = after.loop_state_mut();
+        self.attempt().work(1)?;
+        let selected = ls.pending_predicate.take().ok_or_else(mismatch)?;
+        let target = if selected { *then_target } else { *else_target };
+        ls.block = target;
+        ls.machine.statement_cursor = 0;
+        self.row(BackedgePhase::SelectBlock, select, after, None)?;
+        let next = NextTask {
+            kind: NextTaskKind::Drive,
+            payload: NextPayload::None,
+            ..select
+        };
+        self.queue(BackedgePhase::QueueSelectedDrive, select, next)?;
+        Ok(target)
+    }
+
+    fn subtract(&mut self, eval: NextTask, expr: &TypedExpr) -> Result<(), ExecutionError> {
+        let (binary, left, right) = self.binary_operands(eval, expr, BinaryOp::Subtract)?;
+        self.attempt().work(1)?;
+        let ExprType::Range(ty) = expr.ty else {
+            return Err(mismatch());
+        };
+        let range = self
+            .admitted
+            .contract()
+            .executable
+            .program
+            .ranges()
+            .get(ty.0)
+            .ok_or_else(mismatch)?;
+        self.attempt().work(1)?;
+        let number = i128::from(left) - i128::from(right);
+        require(self.attempt(), || {
+            range.id == ty && number >= i128::from(range.min) && number <= i128::from(range.max)
+        })?;
+        let value = CalleeValue::Range(ty, i64::try_from(number).map_err(|_| mismatch())?);
+        let mut after = self.state;
+        let machine = after.machine_mut();
+        machine.left_operand = None;
+        machine.held = Some(value);
+        self.row(BackedgePhase::Subtract, binary, after, None)?;
+        self.publish_value(binary, value)
+    }
+
+    fn field_assignment(
+        &mut self,
+        source: &PlanBlock,
+        stage: FieldCommitStage,
+    ) -> Result<(), ExecutionError> {
+        self.attempt().work(1)?;
+        let [Statement::CopyFieldAssign {
+            owner,
+            record,
+            field,
+            value,
+            span,
+            ..
+        }] = source.statements.as_slice()
+        else {
+            return Err(mismatch());
+        };
+        require(self.attempt(), || *owner == self.owner)?;
+        let drive = self.drive(
+            source,
+            0,
+            Origin {
+                span: *span,
+                kind: OriginKind::Statement,
+            },
+        )?;
+        self.attempt().work(1)?;
+        let mut after = self.state;
+        let machine = after.machine_mut();
+        machine.statement_cursor = machine
+            .statement_cursor
+            .checked_add(1)
+            .ok_or_else(mismatch)?;
+        self.row(BackedgePhase::AdvanceCursor, drive, after, None)?;
+        let continuing = self.task(
+            NextTaskKind::Drive,
+            PlanRole::Statement,
+            None,
+            0,
+            NextPayload::None,
+        )?;
+        let commit = NextTask {
+            kind: NextTaskKind::Commit,
+            payload: NextPayload::CommitField {
+                frame: 0,
+                local: *owner,
+                record: *record,
+                field: *field,
+                block: source.id,
+                statement: 0,
+            },
+            ..continuing
+        };
+        let eval = self.eval_task(value, 1)?;
+        self.queue(BackedgePhase::QueueTask, drive, continuing)?;
+        self.queue(BackedgePhase::QueueTask, drive, commit)?;
+        self.queue(BackedgePhase::QueueTask, drive, eval)?;
+        match stage {
+            FieldCommitStage::InnerThen => self.leaf(eval, value)?,
+            FieldCommitStage::LoopJoin => self.subtract(eval, value)?,
+        }
+        if let Some(publication) = self.reused {
+            check_reused_field_destination(self.admitted, &self.state, stage, publication)?;
+        } else {
+            check_field_destination(self.admitted, &self.state, stage)?;
+        }
+        self.pop(commit)?;
+        let value = self.take_value(BackedgePhase::TakeCommit, commit)?;
+        self.publish_field(commit, *record, *field, value)
+    }
+
+    fn publish_field(
+        &mut self,
+        task: NextTask,
+        record: RecordId,
+        field: FieldId,
+        value: CalleeValue,
+    ) -> Result<(), ExecutionError> {
+        let CalleeValue::Range(ty, value) = value else {
+            return Err(mismatch());
+        };
+        let prospective = self.state.machine().storage;
+        self.row(
+            BackedgePhase::ReserveCommit,
+            task,
+            self.state,
+            Some(CalleeGate {
+                kind: NextGate::Storage,
+                prospective,
+            }),
+        )?;
+        self.attempt().work(1)?;
+        let mut after = self.state;
+        let ls = after.loop_state_mut();
+        let CalleeValue::Record(record_id, mut fields) = ls.slot_value else {
+            return Err(mismatch());
+        };
+        require(self.attempt(), || record_id == record)?;
+        let mut replaced = false;
+        for (id, field_ty, number) in &mut fields {
+            self.attempt().work(1)?;
+            if *id == field {
+                require(self.attempt(), || *field_ty == ty && !replaced)?;
+                *number = value;
+                replaced = true;
+            }
+        }
+        require(self.attempt(), || replaced)?;
+        ls.slot_value = CalleeValue::Record(record_id, fields);
+        ls.machine.held = None;
+        self.row(BackedgePhase::PublishField, task, after, None)
+    }
+
+    fn goto(&mut self, source: &PlanBlock) -> Result<BasicBlockId, ExecutionError> {
+        self.attempt().work(1)?;
+        let Terminator::Goto { target } = source.terminator else {
+            return Err(mismatch());
+        };
+        let drive = self.drive(source, source.statements.len(), source.origin)?;
+        let continuing = self.task(
+            NextTaskKind::Drive,
+            PlanRole::Terminator,
+            None,
+            0,
+            NextPayload::None,
+        )?;
+        self.attempt().work(1)?;
+        let mut after = self.state;
+        let ls = after.loop_state_mut();
+        ls.block = target;
+        ls.machine.statement_cursor = 0;
+        self.row(BackedgePhase::FollowGoto, drive, after, None)?;
+        self.queue(BackedgePhase::QueueTask, drive, continuing)?;
+        Ok(target)
+    }
+}
+
+pub(super) fn build(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    functions: &[PlanFunction],
+    operations: &[PlanOperation],
+    cleanup: &mut CleanupScope<'_, '_>,
+) -> Result<Backedge, ExecutionError> {
+    build_mode(admitted, scalar, functions, operations, cleanup, false)
+}
+
+pub(super) fn build_reused(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    functions: &[PlanFunction],
+    operations: &[PlanOperation],
+    cleanup: &mut CleanupScope<'_, '_>,
+) -> Result<Backedge, ExecutionError> {
+    build_mode(admitted, scalar, functions, operations, cleanup, true)
+}
+
+fn build_mode(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    functions: &[PlanFunction],
+    operations: &[PlanOperation],
+    cleanup: &mut CleanupScope<'_, '_>,
+    reused: bool,
+) -> Result<Backedge, ExecutionError> {
+    scalar.require(admitted)?;
+    cleanup.require_attempt(admitted.attempt())?;
+    build_inner(admitted, scalar, functions, operations, cleanup, reused)
+        .map_err(|error| admitted.attempt().fail(error))
+}
+
+fn build_inner(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    functions: &[PlanFunction],
+    operations: &[PlanOperation],
+    cleanup: &mut CleanupScope<'_, '_>,
+    reused: bool,
+) -> Result<Backedge, ExecutionError> {
+    let attempt = admitted.attempt();
+    let root = attempt.root();
+    let mut function = None;
+    for candidate in functions {
+        attempt.work(1)?;
+        if candidate.id == root {
+            require(attempt, || function.replace(candidate).is_none())?;
+        }
+    }
+    let function = function.ok_or_else(mismatch)?;
+    let entry = block(attempt, function, function.entry)?;
+    attempt.work(1)?;
+    let [Statement::Let { local: owner, .. }] = entry.statements.as_slice() else {
+        return Err(mismatch());
+    };
+    attempt.work(1)?;
+    let Terminator::Goto { target: header } = entry.terminator else {
+        return Err(mismatch());
+    };
+    let header = block(attempt, function, header)?;
+    attempt.work(1)?;
+    let Terminator::Branch {
+        then_target: body, ..
+    } = header.terminator
+    else {
+        return Err(mismatch());
+    };
+    let body = block(attempt, function, body)?;
+    attempt.work(1)?;
+    let Terminator::Branch { then_target, .. } = body.terminator else {
+        return Err(mismatch());
+    };
+    let state = BackedgeState {
+        commit: scalar.rows.last().ok_or_else(mismatch)?.after,
+    };
+    let publication = state.commit.publication.ok_or_else(mismatch)?;
+    require(attempt, || {
+        publication.occurrence == if reused { 2 } else { 1 }
+    })?;
+    let mut producer = Producer {
+        admitted,
+        operations,
+        owner: *owner,
+        reused: reused.then_some(publication),
+        state,
+        origin: publication.origin,
+        block: body.id,
+        statement: body.statements.len(),
+        rows: Vec::new(),
+    };
+    cleanup.reserve_allocation(1)?;
+    attempt.reserve_vec(&mut producer.rows, ROWS, cleanup)?;
+    let selected = producer.branch(body)?;
+    require(attempt, || selected == then_target)?;
+    let arm = block(attempt, function, selected)?;
+    producer.field_assignment(arm, FieldCommitStage::InnerThen)?;
+    let join = block(attempt, function, producer.goto(arm)?)?;
+    producer.field_assignment(join, FieldCommitStage::LoopJoin)?;
+    let backedge = producer.goto(join)?;
+    require(attempt, || backedge == header.id)?;
+    let selected = producer.branch(header)?;
+    require(attempt, || {
+        selected == body.id && producer.rows.len() == ROWS
+    })?;
+    Ok(Backedge {
+        request_id: attempt.request_identity(),
+        attempt_id: attempt.identity(),
+        root,
+        executable: admitted.contract().executable,
+        rows: producer.rows,
+    })
+}

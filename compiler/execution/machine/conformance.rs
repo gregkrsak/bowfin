@@ -8,6 +8,8 @@ thread_local! {
 }
 mod authority;
 mod compare;
+#[cfg(test)]
+pub(in crate::execution) mod n1;
 pub(super) mod replay;
 #[cfg(test)]
 mod sentinel_tests;
@@ -143,6 +145,28 @@ pub(super) enum Part {
     TrustedRetained,
     Task,
     Initializer,
+    #[cfg(test)]
+    N1Marker,
+    #[cfg(test)]
+    N1Builder,
+    #[cfg(test)]
+    N1Pending,
+    #[cfg(test)]
+    N1ValueCut,
+    #[cfg(test)]
+    N1QueuePush,
+    #[cfg(test)]
+    N1QueueEnd,
+    #[cfg(test)]
+    N1TaskOriginA,
+    #[cfg(test)]
+    N1TaskOriginB,
+    #[cfg(test)]
+    N1SlotTransition,
+    #[cfg(test)]
+    N1SlotBefore,
+    #[cfg(test)]
+    N1SlotAfter,
 }
 pub(super) const ABSENT: u64 = u64::MAX;
 pub(super) struct Capture {
@@ -219,6 +243,8 @@ impl Capture {
                     .map(|(value, ordinal)| (*value as *const TypedExpr as usize, *ordinal)),
             );
         }
+        #[cfg(test)]
+        n1::mark_capture(&mut capture);
         capture
     }
     pub(super) fn fail(&mut self, reason: Incomplete) {
@@ -624,6 +650,8 @@ impl Machine<'_> {
     }
     pub(super) fn observe_action(&self, task: &Task<'_>) {
         if let Some(c) = self.observation.borrow_mut().as_mut() {
+            #[cfg(test)]
+            n1::record_task_origin(c, &self.n1_observation_failed, task);
             c.push(Record::Executing);
             c.task(task);
         }
@@ -734,6 +762,8 @@ impl Machine<'_> {
             if !c.spend() {
                 return;
             }
+            #[cfg(test)]
+            n1::record_task_origin(c, &self.n1_observation_failed, task);
             c.task(task);
         }
         if let Some(s) = &self.resources {

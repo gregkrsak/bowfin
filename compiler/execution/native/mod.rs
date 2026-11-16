@@ -1,0 +1,119 @@
+//! Private BED-038 Stage N1 construction lifecycle.
+//!
+//! The ordinary library compiles the retained fixture and its accounting owner.
+//! Structural admission, partial plan construction and replay remain test-only.
+mod fixture;
+mod sha256;
+
+#[cfg(test)]
+mod accounted_census;
+#[cfg(test)]
+mod accounted_core_check;
+#[cfg(test)]
+mod accounted_facts;
+#[cfg(test)]
+mod accounted_fault_view;
+#[cfg(test)]
+mod accounted_machine_callee;
+#[cfg(test)]
+mod accounted_machine_callee_check;
+#[cfg(test)]
+mod accounted_machine_callee_cuts;
+#[cfg(test)]
+mod accounted_machine_commit;
+#[cfg(test)]
+mod accounted_machine_commit_check;
+#[cfg(test)]
+mod accounted_machine_cuts;
+#[cfg(test)]
+mod accounted_machine_cuts_check;
+#[cfg(test)]
+mod accounted_machine_first_backedge;
+#[cfg(test)]
+mod accounted_machine_first_backedge_check;
+#[cfg(test)]
+mod accounted_machine_first_next;
+#[cfg(test)]
+mod accounted_machine_follow;
+#[cfg(test)]
+mod accounted_machine_follow_check;
+#[cfg(test)]
+mod accounted_machine_follow_cuts;
+#[cfg(test)]
+mod accounted_machine_follow_cuts_check;
+#[cfg(test)]
+mod accounted_machine_loop_entry;
+#[cfg(test)]
+mod accounted_machine_next;
+#[cfg(test)]
+mod accounted_machine_next_check;
+#[cfg(test)]
+mod accounted_machine_next_cuts;
+#[cfg(test)]
+mod accounted_machine_next_cuts_check;
+#[cfg(test)]
+mod accounted_machine_post_commit_cuts;
+#[cfg(test)]
+mod accounted_machine_prefix;
+#[cfg(test)]
+mod accounted_machine_prefix_check;
+#[cfg(test)]
+mod accounted_machine_reuse_cuts;
+#[cfg(test)]
+mod accounted_machine_reused_next;
+#[cfg(test)]
+mod accounted_machine_scalar_commit;
+#[cfg(test)]
+mod accounted_machine_step_body;
+#[cfg(test)]
+mod accounted_machine_step_body_check;
+#[cfg(test)]
+mod accounted_machine_step_entry;
+#[cfg(test)]
+mod accounted_machine_step_entry_check;
+#[cfg(test)]
+mod accounted_machine_step_entry_cuts;
+#[cfg(test)]
+mod accounted_occurrences;
+#[cfg(test)]
+mod accounted_relations;
+#[cfg(test)]
+mod admit;
+#[cfg(test)]
+use fixture::run_accounted_slice;
+#[cfg(test)]
+pub(in crate::execution) use fixture::{Attempt, CleanupScope};
+#[cfg(test)]
+mod admission;
+#[cfg(test)]
+mod c;
+#[cfg(test)]
+mod canonical;
+#[cfg(test)]
+pub(super) mod carrier;
+#[cfg(test)]
+mod compute_plan;
+#[cfg(test)]
+pub(super) mod events;
+#[cfg(test)]
+mod fixture_test;
+#[cfg(test)]
+mod geometry;
+#[cfg(test)]
+mod liveness;
+#[cfg(test)]
+mod llvm;
+#[cfg(test)]
+mod plan;
+#[cfg(test)]
+mod product;
+#[cfg(test)]
+mod short;
+#[cfg(test)]
+pub(crate) mod test_gate;
+#[cfg(test)]
+mod validate;
+#[cfg(test)]
+pub(super) mod view;
+#[cfg(test)]
+mod wide;

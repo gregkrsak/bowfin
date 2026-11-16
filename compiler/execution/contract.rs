@@ -58,14 +58,24 @@ impl Schedule {
         machine::compatibility_schedule()
     }
     pub(crate) fn validate(self) -> Result<(), ExecutionError> {
-        if self != Self::reference() {
-            return Err(ExecutionError::integrity(
+        self.validate_with(|actual, expected| Ok(actual == expected))
+    }
+    fn validate_with(
+        &self,
+        equal: impl FnOnce(&Self, &Self) -> Result<bool, ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        if equal(self, &Self::reference())? {
+            Ok(())
+        } else {
+            Err(ExecutionError::integrity(
                 "execution compatibility schedule mismatch",
-            ));
+            ))
         }
-        Ok(())
     }
     pub fn quantities(&self) -> impl Iterator<Item = usize> + '_ {
+        self.quantity_rows().copied()
+    }
+    fn quantity_rows(&self) -> impl Iterator<Item = &usize> {
         self.machine
             .iter()
             .chain(&self.cleanup)
@@ -75,7 +85,6 @@ impl Schedule {
             .chain(&self.observation)
             .chain(&self.comparison)
             .chain(&self.extraction)
-            .copied()
     }
 }
 
@@ -139,6 +148,76 @@ pub struct Contract<'a> {
     expressions: Vec<(&'a TypedExpr, usize)>,
     limits: Limits,
 }
+
+// Extraction's existing local limits remain intact. Native N1 additionally
+// debits its owner for the actual visits and allocations in this path.
+trait ExtractionMeter {
+    fn entry(&self, executable: &CheckedExecutable, entry: FunctionId) -> Result<(), ExecutionError>;
+    fn work(&self, amount: usize) -> Result<(), ExecutionError>;
+    fn same_schedule(
+        &self,
+        actual: &Schedule,
+        expected: &Schedule,
+    ) -> Result<bool, ExecutionError> {
+        Ok(actual == expected)
+    }
+    fn reserve<T>(&mut self, vector: &mut Vec<T>, additional: usize, label: &'static str)
+        -> Result<(), ExecutionError>;
+    fn validate_executable(&self, executable: &CheckedExecutable) -> Result<(), ExecutionError>;
+}
+struct OrdinaryExtraction;
+impl ExtractionMeter for OrdinaryExtraction {
+    fn entry(&self, executable: &CheckedExecutable, entry: FunctionId) -> Result<(), ExecutionError> {
+        checked_entry(executable, entry, ExecutionLimits::default())
+    }
+    fn work(&self, _: usize) -> Result<(), ExecutionError> { Ok(()) }
+    fn reserve<T>(&mut self, vector: &mut Vec<T>, additional: usize, label: &'static str)
+        -> Result<(), ExecutionError> {
+        vector.try_reserve_exact(additional).map_err(|_| ExecutionError::new(ErrorKind::Host(label), START))
+    }
+    fn validate_executable(&self, executable: &CheckedExecutable) -> Result<(), ExecutionError> {
+        executable.validate()
+    }
+}
+
+#[cfg(test)]
+struct NativeExtraction<'s, 'f, 'c, 'd> {
+    attempt: &'s super::native::Attempt<'f>,
+    cleanup: &'c mut super::native::CleanupScope<'d, 'f>,
+}
+#[cfg(test)]
+impl ExtractionMeter for NativeExtraction<'_, '_, '_, '_> {
+    fn entry(&self, executable: &CheckedExecutable, entry: FunctionId) -> Result<(), ExecutionError> {
+        super::checked_entry_from_prepared_fixture(executable, entry, ExecutionLimits::default(), self.attempt)
+    }
+    fn work(&self, amount: usize) -> Result<(), ExecutionError> { self.attempt.work(amount) }
+    fn same_schedule(
+        &self,
+        actual: &Schedule,
+        expected: &Schedule,
+    ) -> Result<bool, ExecutionError> {
+        for (actual, expected) in actual.quantity_rows().zip(expected.quantity_rows()) {
+            self.work(1)?;
+            if actual != expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn reserve<T>(&mut self, vector: &mut Vec<T>, additional: usize, _: &'static str)
+        -> Result<(), ExecutionError> {
+        // All Contract vectors contain Copy elements. One charged release per
+        // allocation is reserved before the allocator sees the request.
+        self.cleanup.reserve_allocation(1)?;
+        self.attempt.reserve_vec(vector, additional, self.cleanup)
+    }
+    fn validate_executable(&self, executable: &CheckedExecutable) -> Result<(), ExecutionError> {
+        // Fixture::prepare calls seal_in_domain, which validates this exact
+        // executable before retaining it. No mutable accessor exists.
+        self.attempt.require_executable(executable)?;
+        self.attempt.work(1)
+    }
+}
 pub(super) fn compatibility_shapes() -> [usize; 4] {
     [
         size_of::<Site>(),
@@ -153,8 +232,32 @@ impl<'a> Contract<'a> {
         entry: FunctionId,
         limits: Limits,
     ) -> Result<Self, ExecutionError> {
+        Self::extract_with(executable, entry, limits, &mut OrdinaryExtraction)
+    }
+    #[cfg(test)]
+    pub(in crate::execution) fn extract_for_native(
+        executable: &'a CheckedExecutable,
+        entry: FunctionId,
+        limits: Limits,
+        attempt: &super::native::Attempt<'a>,
+        cleanup: &mut super::native::CleanupScope<'_, 'a>,
+    ) -> Result<Self, ExecutionError> {
+        cleanup.require_attempt(attempt)?;
+        attempt.require_executable(executable)?;
+        if entry != attempt.root() {
+            return Err(ExecutionError::integrity("N1 contract attempt association"));
+        }
+        Self::extract_with(executable, entry, limits, &mut NativeExtraction { attempt, cleanup })
+            .map_err(|error| attempt.fail(error))
+    }
+    fn extract_with<M: ExtractionMeter>(
+        executable: &'a CheckedExecutable,
+        entry: FunctionId,
+        limits: Limits,
+        meter: &mut M,
+    ) -> Result<Self, ExecutionError> {
         // Preserve the original canonical/approval and public-entry boundaries.
-        checked_entry(executable, entry, ExecutionLimits::default())?;
+        meter.entry(executable, entry)?;
         if limits.nodes == 0
             || limits.nodes > 65_536
             || limits.work == 0
@@ -164,12 +267,19 @@ impl<'a> Contract<'a> {
         {
             return Err(ResourceFailure::limit("contract extraction override", START).into());
         }
-        let units = executable.approval.schedule.extraction;
+        let units = &executable.approval.schedule.extraction;
+        let mut row_units = 0;
+        for unit in &units[..3] {
+            meter.work(1)?;
+            row_units += unit;
+        }
+        meter.work(1)?;
+        let contract_units = units[3];
         let bytes = limits
             .nodes
-            .checked_mul(units[..3].iter().sum())
+            .checked_mul(row_units)
             .and_then(|n| n.checked_mul(2))
-            .and_then(|n| n.checked_add(2 * units[3]))
+            .and_then(|n| n.checked_add(2 * contract_units))
             .ok_or_else(|| ExecutionError::integrity("contract storage overflow"))?;
         if bytes > limits.storage {
             return Err(ResourceFailure::limit("contract extraction storage", START).into());
@@ -184,42 +294,37 @@ impl<'a> Contract<'a> {
             expressions: Vec::new(),
             limits,
         };
-        contract
-            .functions
-            .try_reserve_exact(limits.nodes)
-            .map_err(|_| {
-                ExecutionError::new(ErrorKind::Host("contract closure allocation"), START)
-            })?;
-        contract
-            .sites
-            .try_reserve_exact(limits.nodes)
-            .map_err(|_| ExecutionError::new(ErrorKind::Host("contract site allocation"), START))?;
-        contract
-            .expressions
-            .try_reserve_exact(limits.nodes)
-            .map_err(|_| {
-                ExecutionError::new(ErrorKind::Host("contract operand index allocation"), START)
-            })?;
+        meter.reserve(&mut contract.functions, limits.nodes, "contract closure allocation")?;
+        meter.reserve(&mut contract.sites, limits.nodes, "contract site allocation")?;
+        meter.reserve(&mut contract.expressions, limits.nodes, "contract operand index allocation")?;
         contract.functions.push(entry);
         let mut work = limits.work;
         let mut cursor = 0;
         // One visited entry per canonical function, even with recursive calls.
         while cursor < contract.functions.len() {
+            meter.work(1)?;
             let function = contract.functions[cursor];
-            let definition = executable.function(function)?;
+            let definition = executable.function_with_work(function, || meter.work(1))?;
             for (block, body) in definition.blocks() {
+                meter.work(1)?;
                 for (index, statement) in body.statements().iter().enumerate() {
-                    let span = statement_span(statement);
-                    contract.add(function, block, index, Role::Statement, span, &mut work)?;
+                    contract.add(
+                        (function, block),
+                        index,
+                        Role::Statement,
+                        || statement_span(statement),
+                        &mut work,
+                        meter,
+                    )?;
                     match statement {
                         Statement::CallNoValue {
                             function: callee,
                             arguments,
                             ..
                         } => {
-                            contract.call(*callee, &mut work)?;
+                            contract.call(*callee, &mut work, meter)?;
                             for argument in arguments {
-                                contract.expression(function, block, index, argument, &mut work)?;
+                                contract.expression(function, block, index, argument, &mut work, meter)?;
                             }
                         }
                         Statement::Let {
@@ -230,14 +335,23 @@ impl<'a> Contract<'a> {
                         | Statement::CopyFieldAssign { value, .. }
                         | Statement::CopyReferenceFieldAssign { value, .. }
                         | Statement::DerefAssign { value, .. } => {
-                            contract.expression(function, block, index, value, &mut work)?;
+                            contract.expression(function, block, index, value, &mut work, meter)?;
                         }
                         Statement::BindResult { .. } => {}
                     }
                 }
                 let index = body.statements().len();
-                let origin = executable.origin(function, block)?.span;
-                contract.add(function, block, index, Role::Terminator, origin, &mut work)?;
+                let origin = executable
+                    .origin_with_work(function, block, || meter.work(1))?
+                    .span;
+                contract.add(
+                    (function, block),
+                    index,
+                    Role::Terminator,
+                    || origin,
+                    &mut work,
+                    meter,
+                )?;
                 match body.terminator() {
                     Terminator::Return { value }
                     | Terminator::Branch {
@@ -249,7 +363,7 @@ impl<'a> Contract<'a> {
                     | Terminator::Propagate {
                         initializer: value, ..
                     } => {
-                        contract.expression(function, block, index, value, &mut work)?;
+                        contract.expression(function, block, index, value, &mut work, meter)?;
                     }
                     _ => {}
                 }
@@ -282,20 +396,60 @@ impl<'a> Contract<'a> {
             && self.schema == other.schema
     }
     pub fn validate(&self) -> Result<(), ExecutionError> {
+        self.validate_with(&mut OrdinaryExtraction)
+    }
+    #[cfg(test)]
+    pub(in crate::execution) fn validate_for_native(
+        &self,
+        attempt: &super::native::Attempt<'a>,
+        cleanup: &mut super::native::CleanupScope<'_, 'a>,
+    ) -> Result<(), ExecutionError> {
+        cleanup.require_attempt(attempt)?;
+        attempt.require_executable(self.executable)?;
+        if self.entry != attempt.root() {
+            return Err(ExecutionError::integrity("N1 contract attempt association"));
+        }
+        // Validation re-extracts a temporary expected Contract. Its vectors
+        // die before the unit-returning scope exits; the attempt reconciles
+        // them separately from the admitted Contract still live with caller.
+        // SAFETY: validate_with returns no owned value. Its expected Contract,
+        // including a partial extraction on error, is destroyed before this
+        // closure returns and the temporary scope can release its vectors.
+        unsafe {
+            attempt.with_temporary_scope(|temporary_cleanup| {
+                self.validate_with(&mut NativeExtraction {
+                    attempt,
+                    cleanup: temporary_cleanup,
+                })
+            })
+        }
+    }
+    fn validate_with<M: ExtractionMeter>(&self, meter: &mut M) -> Result<(), ExecutionError> {
+        meter.work(1)?;
         self.schema.validate()?;
-        self.schedule.validate()?;
-        self.executable.validate()?;
-        let expected = Self::extract(self.executable, self.entry, self.limits)?;
+        meter.work(1)?;
+        self.schedule
+            .validate_with(|actual, expected| meter.same_schedule(actual, expected))?;
+        meter.validate_executable(self.executable)?;
+        let expected = Self::extract_with(self.executable, self.entry, self.limits, meter)?;
+        self.validate_correspondence(&expected, meter)
+    }
+    fn validate_correspondence(
+        &self,
+        expected: &Self,
+        meter: &impl ExtractionMeter,
+    ) -> Result<(), ExecutionError> {
+        meter.work(1)?;
         if self.schema != self.executable.approval.schema
-            || self.schedule != self.executable.approval.schedule
-            || self.functions != expected.functions
-            || self.sites != expected.sites
-            || self.expressions.len() != expected.expressions.len()
-            || !self
-                .expressions
-                .iter()
-                .zip(&expected.expressions)
-                .all(|((a, i), (b, j))| std::ptr::eq(*a, *b) && i == j)
+            || !meter.same_schedule(&self.schedule, &self.executable.approval.schedule)?
+            || !Self::compare_rows(&self.functions, &expected.functions, meter, PartialEq::eq)?
+            || !Self::compare_rows(&self.sites, &expected.sites, meter, PartialEq::eq)?
+            || !Self::compare_rows(
+                &self.expressions,
+                &expected.expressions,
+                meter,
+                |(a, i), (b, j)| std::ptr::eq(*a, *b) && i == j,
+            )?
         {
             return Err(ExecutionError::integrity(
                 "execution contract correspondence",
@@ -303,15 +457,33 @@ impl<'a> Contract<'a> {
         }
         Ok(())
     }
-    fn spend(work: &mut usize) -> Result<(), ExecutionError> {
+    fn compare_rows<T>(
+        actual: &[T],
+        expected: &[T],
+        meter: &impl ExtractionMeter,
+        equal: impl Fn(&T, &T) -> bool,
+    ) -> Result<bool, ExecutionError> {
+        if actual.len() != expected.len() {
+            return Ok(false);
+        }
+        for (actual, expected) in actual.iter().zip(expected) {
+            meter.work(1)?;
+            if !equal(actual, expected) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn spend<M: ExtractionMeter>(work: &mut usize, meter: &mut M) -> Result<(), ExecutionError> {
+        meter.work(1)?;
         *work = work.checked_sub(1).ok_or_else(|| {
             ExecutionError::from(ResourceFailure::limit("contract extraction work", START))
         })?;
         Ok(())
     }
-    fn call(&mut self, function: FunctionId, work: &mut usize) -> Result<(), ExecutionError> {
+    fn call<M: ExtractionMeter>(&mut self, function: FunctionId, work: &mut usize, meter: &mut M) -> Result<(), ExecutionError> {
         for id in &self.functions {
-            Self::spend(work)?;
+            Self::spend(work, meter)?;
             if *id == function {
                 return Ok(());
             }
@@ -319,26 +491,28 @@ impl<'a> Contract<'a> {
         if self.functions.len() == self.limits.nodes {
             return Err(ResourceFailure::limit("contract closure nodes", START).into());
         }
-        self.executable.function(function)?;
+        self.executable
+            .function_with_work(function, || meter.work(1))?;
         self.functions.push(function);
         Ok(())
     }
     fn add(
         &mut self,
-        function: FunctionId,
-        block: BasicBlockId,
+        location: (FunctionId, BasicBlockId),
         statement: usize,
         role: Role,
-        origin: Span,
+        origin: impl FnOnce() -> Span,
         work: &mut usize,
+        meter: &mut impl ExtractionMeter,
     ) -> Result<(), ExecutionError> {
-        Self::spend(work)?;
+        Self::spend(work, meter)?;
+        let origin = origin();
         if self.sites.len() == self.limits.nodes {
             return Err(ResourceFailure::limit("contract site nodes", origin).into());
         }
         self.sites.push(Site {
-            function,
-            block,
+            function: location.0,
+            block: location.1,
             statement,
             ordinal: self.sites.len(),
             role,
@@ -353,14 +527,15 @@ impl<'a> Contract<'a> {
         statement: usize,
         value: &'a TypedExpr,
         work: &mut usize,
+        meter: &mut impl ExtractionMeter,
     ) -> Result<(), ExecutionError> {
         self.add(
-            function,
-            block,
+            (function, block),
             statement,
             Role::Expression,
-            value.span,
+            || value.span,
             work,
+            meter,
         )?;
         self.expressions.push((value, self.sites.len() - 1));
         // Executable shape validation already bounded expression depth.
@@ -369,30 +544,31 @@ impl<'a> Contract<'a> {
                 function: callee,
                 arguments,
             } => {
-                self.call(*callee, work)?;
+                self.call(*callee, work, meter)?;
                 for child in arguments {
-                    self.expression(function, block, statement, child, work)?;
+                    self.expression(function, block, statement, child, work, meter)?;
                 }
             }
             ExprKind::TrustedCall { arguments, .. } => {
                 for child in arguments {
-                    self.expression(function, block, statement, child, work)?;
+                    self.expression(function, block, statement, child, work, meter)?;
                 }
             }
             ExprKind::RecordConstruct { fields, .. } => {
                 for child in fields {
-                    self.expression(function, block, statement, &child.value, work)?;
+                    meter.work(1)?;
+                    self.expression(function, block, statement, &child.value, work, meter)?;
                 }
             }
             ExprKind::ResultConstruct { payload, .. }
             | ExprKind::Unary {
                 operand: payload, ..
             } => {
-                self.expression(function, block, statement, payload, work)?;
+                self.expression(function, block, statement, payload, work, meter)?;
             }
             ExprKind::Binary { left, right, .. } => {
-                self.expression(function, block, statement, left, work)?;
-                self.expression(function, block, statement, right, work)?;
+                self.expression(function, block, statement, left, work, meter)?;
+                self.expression(function, block, statement, right, work, meter)?;
             }
             _ => {}
         }

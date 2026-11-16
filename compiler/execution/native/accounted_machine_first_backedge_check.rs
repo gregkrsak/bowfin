@@ -1,0 +1,1382 @@
+//! Independent original-MIR checks for compute's updates and backedges.
+
+use super::super::contract::{Contract, Role};
+use super::super::ExecutionError;
+use super::accounted_machine_callee::{CalleeGate, CalleeValue};
+use super::accounted_machine_first_backedge::{
+    Backedge, BackedgePhase, BackedgeRow, BackedgeState,
+};
+use super::accounted_machine_first_next::FirstNextSlot;
+use super::accounted_machine_next::{NextGate, NextPayload, NextTask, NextTaskKind};
+use super::accounted_machine_scalar_commit::{LocalPublication, ScalarCommit, ScalarCommitPhase};
+use super::admit::AdmittedAttempt;
+use super::fixture::{Attempt, CleanupScope};
+use crate::ast::BinaryOp;
+use crate::hir::{
+    ExprKind, ExprType, FieldId, FunctionId, LocalId, Place, RangeTypeId, RecordId, TypedExpr,
+    ValueType,
+};
+use crate::lexer::Span;
+use crate::mir::{
+    BasicBlock, BasicBlockId, MirFunction, Origin, OriginKind, Statement, Terminator,
+};
+
+fn mismatch() -> ExecutionError {
+    ExecutionError::integrity("N1 original compute first backedge")
+}
+
+fn equal<T: PartialEq>(
+    attempt: &Attempt<'_>,
+    actual: T,
+    expected: T,
+) -> Result<(), ExecutionError> {
+    attempt.work(1)?;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(mismatch())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FieldCommitStage {
+    InnerThen,
+    LoopJoin,
+}
+
+#[derive(Clone, Copy)]
+struct Position {
+    block: BasicBlockId,
+    cursor: usize,
+    origin: Origin,
+    role: Role,
+}
+
+struct Source<'a, 's> {
+    contract: &'s Contract<'a>,
+    attempt: &'s Attempt<'a>,
+    original: &'a MirFunction,
+    header: BasicBlockId,
+    body: BasicBlockId,
+    then: BasicBlockId,
+    join: BasicBlockId,
+    let_origin: Origin,
+    state_local: LocalId,
+    next_local: LocalId,
+    record: RecordId,
+    x: FieldId,
+    left: FieldId,
+}
+
+struct FieldAssignment<'a> {
+    position: Position,
+    destination: NextPayload,
+    rhs: &'a TypedExpr,
+    field: (FieldId, RangeTypeId),
+}
+
+fn block<'a>(
+    attempt: &Attempt<'_>,
+    original: &'a MirFunction,
+    id: BasicBlockId,
+) -> Result<&'a BasicBlock, ExecutionError> {
+    for (actual, candidate) in original.blocks() {
+        attempt.work(1)?;
+        if id == actual {
+            return Ok(candidate);
+        }
+    }
+    Err(mismatch())
+}
+
+fn goto(attempt: &Attempt<'_>, block: &BasicBlock) -> Result<BasicBlockId, ExecutionError> {
+    attempt.work(1)?;
+    match block.terminator() {
+        Terminator::Goto { target } => Ok(*target),
+        _ => Err(mismatch()),
+    }
+}
+
+fn origin(span: Span) -> Origin {
+    Origin {
+        span,
+        kind: OriginKind::Statement,
+    }
+}
+
+impl<'a, 's> Source<'a, 's> {
+    fn new(admitted: &'s AdmittedAttempt<'a, '_>) -> Result<Self, ExecutionError> {
+        let attempt = admitted.attempt();
+        let contract = admitted.contract();
+        let executable = contract.executable;
+        let root = attempt.root();
+        equal(attempt, root, FunctionId(2))?;
+        equal(attempt, contract.entry(), root)?;
+        equal(attempt, contract.functions().first().copied(), Some(root))?;
+        let original = executable.function_with_work(root, || attempt.work(1))?;
+        equal(attempt, original.function(), root)?;
+        equal(
+            attempt,
+            (original.cleanup.is_none(), original.temporaries.is_none()),
+            (true, true),
+        )?;
+        let entry = block(attempt, original, original.entry())?;
+        attempt.work(1)?;
+        let [Statement::Let {
+            local: state_local,
+            initializer,
+            ..
+        }] = entry.statements()
+        else {
+            return Err(mismatch());
+        };
+        let ExprType::Record(record) = initializer.ty else {
+            return Err(mismatch());
+        };
+        attempt.work(1)?;
+        let state_definition = executable
+            .program
+            .locals()
+            .get(state_local.0)
+            .ok_or_else(mismatch)?;
+        equal(
+            attempt,
+            (
+                state_definition.id,
+                state_definition.function,
+                state_definition.ty,
+                state_definition.mutable,
+            ),
+            (*state_local, root, ValueType::Record(record), true),
+        )?;
+
+        let header = goto(attempt, entry)?;
+        let header_block = block(attempt, original, header)?;
+        equal(attempt, header_block.statements().len(), 0)?;
+        attempt.work(1)?;
+        let Terminator::Branch {
+            condition,
+            then_target: body,
+            else_target,
+        } = header_block.terminator()
+        else {
+            return Err(mismatch());
+        };
+        equal(attempt, *body != *else_target, true)?;
+        block(attempt, original, *else_target)?;
+        attempt.work(1)?;
+        let ExprKind::Binary {
+            op: BinaryOp::LessEqual,
+            right,
+            ..
+        } = &condition.kind
+        else {
+            return Err(mismatch());
+        };
+        attempt.work(1)?;
+        let ExprKind::CopyFieldRead {
+            owner: left_owner,
+            record: left_record,
+            field: left,
+        } = &right.kind
+        else {
+            return Err(mismatch());
+        };
+        equal(
+            attempt,
+            (*left_owner, *left_record),
+            (Place::Local(*state_local), record),
+        )?;
+        let body_block = block(attempt, original, *body)?;
+        attempt.work(1)?;
+        let [Statement::Let {
+            local: next_local,
+            initializer,
+            span,
+        }] = body_block.statements()
+        else {
+            return Err(mismatch());
+        };
+        attempt.work(1)?;
+        let next_definition = executable
+            .program
+            .locals()
+            .get(next_local.0)
+            .ok_or_else(mismatch)?;
+        equal(
+            attempt,
+            (
+                next_definition.id,
+                next_definition.function,
+                ExprType::from(next_definition.ty),
+            ),
+            (*next_local, root, initializer.ty),
+        )?;
+        equal(attempt, *state_local != *next_local, true)?;
+        attempt.work(1)?;
+        let ExprKind::Call { arguments, .. } = &initializer.kind else {
+            return Err(mismatch());
+        };
+        attempt.work(1)?;
+        let [argument] = arguments.as_slice() else {
+            return Err(mismatch());
+        };
+        attempt.work(1)?;
+        let ExprKind::CopyFieldRead {
+            owner: x_owner,
+            record: x_record,
+            field: x,
+        } = &argument.kind
+        else {
+            return Err(mismatch());
+        };
+        equal(
+            attempt,
+            (*x_owner, *x_record),
+            (Place::Local(*state_local), record),
+        )?;
+        equal(attempt, left != x, true)?;
+        attempt.work(1)?;
+        let Terminator::Branch {
+            then_target: then,
+            else_target,
+            ..
+        } = body_block.terminator()
+        else {
+            return Err(mismatch());
+        };
+        equal(attempt, then != else_target, true)?;
+        let then_block = block(attempt, original, *then)?;
+        let else_block = block(attempt, original, *else_target)?;
+        let join = goto(attempt, then_block)?;
+        equal(attempt, goto(attempt, else_block)?, join)?;
+        block(attempt, original, join)?;
+        Ok(Self {
+            attempt,
+            contract,
+            original,
+            header,
+            body: *body,
+            then: *then,
+            join,
+            let_origin: origin(*span),
+            state_local: *state_local,
+            next_local: *next_local,
+            record,
+            x: *x,
+            left: *left,
+        })
+    }
+
+    fn terminator(&self, id: BasicBlockId) -> Result<(Position, &'a Terminator), ExecutionError> {
+        let block = block(self.attempt, self.original, id)?;
+        let origin = self
+            .contract
+            .executable
+            .origin_with_work(self.attempt.root(), id, || self.attempt.work(1))?;
+        self.attempt.work(1)?;
+        Ok((
+            Position {
+                block: id,
+                cursor: block.statements().len(),
+                origin,
+                role: Role::Terminator,
+            },
+            block.terminator(),
+        ))
+    }
+
+    fn assignment(&self, stage: FieldCommitStage) -> Result<FieldAssignment<'a>, ExecutionError> {
+        let (id, expected_field) = match stage {
+            FieldCommitStage::InnerThen => (self.then, self.x),
+            FieldCommitStage::LoopJoin => (self.join, self.left),
+        };
+        self.attempt.work(1)?;
+        let [Statement::CopyFieldAssign {
+            owner,
+            record,
+            field,
+            value,
+            span,
+            ..
+        }] = block(self.attempt, self.original, id)?.statements()
+        else {
+            return Err(mismatch());
+        };
+        equal(
+            self.attempt,
+            (*owner, *record, *field),
+            (self.state_local, self.record, expected_field),
+        )?;
+        let ty = self.field_type(*field)?;
+        equal(self.attempt, value.ty, ExprType::Range(ty))?;
+        Ok(FieldAssignment {
+            position: Position {
+                block: id,
+                cursor: 0,
+                origin: origin(*span),
+                role: Role::Statement,
+            },
+            destination: NextPayload::CommitField {
+                frame: 0,
+                local: *owner,
+                record: *record,
+                field: *field,
+                block: id,
+                statement: 0,
+            },
+            rhs: value,
+            field: (*field, ty),
+        })
+    }
+
+    fn field_type(&self, field: FieldId) -> Result<RangeTypeId, ExecutionError> {
+        self.attempt.work(1)?;
+        let program = &self.contract.executable.program;
+        let definition = program.fields().get(field.0).ok_or_else(mismatch)?;
+        equal(
+            self.attempt,
+            (definition.id, definition.record),
+            (field, self.record),
+        )?;
+        self.attempt.work(1)?;
+        definition.range_type().ok_or_else(mismatch)
+    }
+
+    fn range(&self, ty: RangeTypeId, value: i128) -> Result<CalleeValue, ExecutionError> {
+        self.attempt.work(1)?;
+        let definition = self
+            .contract
+            .executable
+            .program
+            .ranges()
+            .get(ty.0)
+            .ok_or_else(mismatch)?;
+        equal(self.attempt, definition.id, ty)?;
+        equal(
+            self.attempt,
+            (i128::from(definition.min)..=i128::from(definition.max)).contains(&value),
+            true,
+        )?;
+        Ok(CalleeValue::Range(
+            ty,
+            i64::try_from(value).map_err(|_| mismatch())?,
+        ))
+    }
+
+    fn task(
+        &self,
+        position: Position,
+        kind: NextTaskKind,
+        payload: NextPayload,
+        expression: Option<(&TypedExpr, u8)>,
+    ) -> Result<NextTask, ExecutionError> {
+        let expression_ordinal = if let Some((expression, _)) = expression {
+            let mut found = None;
+            for &(source, ordinal) in self.contract.expressions() {
+                self.attempt.work(1)?;
+                if std::ptr::eq(source, expression) {
+                    equal(self.attempt, found.replace(ordinal), None)?;
+                }
+            }
+            Some(found.ok_or_else(mismatch)?)
+        } else {
+            None
+        };
+        let (role, span) = match expression {
+            Some((expression, _)) => (Role::Expression, expression.span),
+            None => (position.role, position.origin.span),
+        };
+        let mut found = None;
+        for site in self.contract.sites() {
+            self.attempt.work(1)?;
+            if (
+                site.function,
+                site.block,
+                site.statement,
+                site.role,
+                site.origin,
+            ) == (
+                self.attempt.root(),
+                position.block,
+                position.cursor,
+                role,
+                span,
+            ) && expression_ordinal.map_or(true, |ordinal| ordinal == site.ordinal)
+            {
+                equal(self.attempt, found.replace(site.ordinal), None)?;
+            }
+        }
+        let operation = found
+            .ok_or_else(mismatch)?
+            .checked_add(1)
+            .ok_or_else(mismatch)?;
+        let (expression, depth) = expression.map_or((None, 0), |(expression, depth)| {
+            (Some(expression.span), depth)
+        });
+        Ok(NextTask {
+            request_id: self.attempt.request_identity(),
+            attempt_id: self.attempt.identity(),
+            root: self.attempt.root(),
+            kind,
+            frame: 0,
+            operation: u32::try_from(operation).map_err(|_| mismatch())?,
+            nominal_ordinal: None,
+            origin: position.origin.span,
+            expression,
+            depth,
+            payload,
+        })
+    }
+}
+
+impl BackedgeState {
+    fn original_loop(&self) -> &super::accounted_machine_loop_entry::LoopEntryState {
+        &self.commit.machine.next.machine
+    }
+
+    fn original_loop_mut(&mut self) -> &mut super::accounted_machine_loop_entry::LoopEntryState {
+        &mut self.commit.machine.next.machine
+    }
+}
+
+impl Source<'_, '_> {
+    fn next_value(&self, state: &BackedgeState) -> Result<CalleeValue, ExecutionError> {
+        let next = &state.commit.machine.next;
+        equal(self.attempt, next.local, self.next_local)?;
+        self.attempt.work(1)?;
+        let FirstNextSlot::Available(value @ CalleeValue::Range(ty, scalar)) = next.local_state
+        else {
+            return Err(mismatch());
+        };
+        equal(self.attempt, self.field_type(self.x)?, ty)?;
+        self.range(ty, i128::from(scalar))?;
+        Ok(value)
+    }
+
+    fn prior_publication(
+        &self,
+        state: &BackedgeState,
+        occurrence: u8,
+    ) -> Result<LocalPublication, ExecutionError> {
+        let value = self.next_value(state)?;
+        let previous = self.task(
+            Position {
+                block: self.body,
+                cursor: 0,
+                origin: self.let_origin,
+                role: Role::Statement,
+            },
+            NextTaskKind::Drive,
+            NextPayload::None,
+            None,
+        )?;
+        let expected = LocalPublication {
+            request_id: self.attempt.request_identity(),
+            attempt_id: self.attempt.identity(),
+            root: self.attempt.root(),
+            frame: 0,
+            local: self.next_local,
+            block: self.body,
+            operation: usize::try_from(previous.operation).map_err(|_| mismatch())?,
+            origin: self.let_origin,
+            occurrence,
+            value,
+        };
+        equal(self.attempt, state.commit.publication, Some(expected))?;
+        Ok(expected)
+    }
+
+    fn field_value(
+        &self,
+        state: &BackedgeState,
+        owner: Place,
+        record: RecordId,
+        field: FieldId,
+    ) -> Result<(usize, CalleeValue), ExecutionError> {
+        equal(
+            self.attempt,
+            (owner, record),
+            (Place::Local(self.state_local), self.record),
+        )?;
+        self.attempt.work(1)?;
+        let CalleeValue::Record(actual_record, fields) = state.original_loop().slot_value else {
+            return Err(mismatch());
+        };
+        equal(self.attempt, actual_record, record)?;
+        let mut found = None;
+        for (index, (candidate, ty, scalar)) in fields.into_iter().enumerate() {
+            self.attempt.work(1)?;
+            if candidate == field {
+                equal(self.attempt, self.field_type(field)?, ty)?;
+                let value = self.range(ty, i128::from(scalar))?;
+                equal(self.attempt, found.replace((index, value)), None)?;
+            }
+        }
+        found.ok_or_else(mismatch)
+    }
+
+    fn operand(
+        &self,
+        state: &BackedgeState,
+        expression: &TypedExpr,
+    ) -> Result<(CalleeValue, bool), ExecutionError> {
+        self.attempt.work(1)?;
+        match &expression.kind {
+            ExprKind::IntegerLiteral(value) => {
+                equal(self.attempt, expression.ty, ExprType::IntegerLiteral)?;
+                Ok((CalleeValue::Raw(*value), false))
+            }
+            ExprKind::Local(local) => {
+                equal(self.attempt, *local, self.next_local)?;
+                let value = self.next_value(state)?;
+                equal(
+                    self.attempt,
+                    expression.ty,
+                    ExprType::Range(self.field_type(self.x)?),
+                )?;
+                Ok((value, true))
+            }
+            ExprKind::CopyFieldRead {
+                owner,
+                record,
+                field,
+            } => {
+                equal(
+                    self.attempt,
+                    expression.ty,
+                    ExprType::Range(self.field_type(*field)?),
+                )?;
+                let (_, value) = self.field_value(state, *owner, *record, *field)?;
+                Ok((value, true))
+            }
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn assignment_value(
+        &self,
+        stage: FieldCommitStage,
+        assignment: &FieldAssignment<'_>,
+        state: &BackedgeState,
+    ) -> Result<CalleeValue, ExecutionError> {
+        self.attempt.work(1)?;
+        match (stage, &assignment.rhs.kind) {
+            (FieldCommitStage::InnerThen, ExprKind::Local(local)) => {
+                equal(self.attempt, *local, self.next_local)?;
+                self.next_value(state)
+            }
+            (
+                FieldCommitStage::LoopJoin,
+                ExprKind::Binary {
+                    op: BinaryOp::Subtract,
+                    left,
+                    right,
+                },
+            ) => {
+                self.attempt.work(1)?;
+                let ExprKind::CopyFieldRead {
+                    owner,
+                    record,
+                    field,
+                } = &left.kind
+                else {
+                    return Err(mismatch());
+                };
+                equal(self.attempt, *field, self.left)?;
+                self.attempt.work(1)?;
+                if !matches!(right.kind, ExprKind::IntegerLiteral(_)) {
+                    return Err(mismatch());
+                }
+                let left = self.field_value(state, *owner, *record, *field)?.1;
+                let right = self.operand(state, right)?.0;
+                self.range(
+                    assignment.field.1,
+                    number(left)?
+                        .checked_sub(number(right)?)
+                        .ok_or_else(mismatch)?,
+                )
+            }
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn verify_pending_field(
+        &self,
+        state: &BackedgeState,
+        stage: FieldCommitStage,
+        assignment: &FieldAssignment<'_>,
+    ) -> Result<NextTask, ExecutionError> {
+        let machine = &state.original_loop().machine;
+        let position = assignment.position;
+        let commit = self.task(position, NextTaskKind::Commit, assignment.destination, None)?;
+        let drive = NextTask {
+            kind: NextTaskKind::Drive,
+            payload: NextPayload::None,
+            ..commit
+        };
+        equal(self.attempt, state.original_loop().block, position.block)?;
+        equal(
+            self.attempt,
+            usize::from(machine.statement_cursor),
+            position.cursor.checked_add(1).ok_or_else(mismatch)?,
+        )?;
+        equal(
+            self.attempt,
+            (machine.frame_count, state.commit.machine.frame.is_none()),
+            (1, true),
+        )?;
+        equal(
+            self.attempt,
+            (machine.slot_count, machine.queue_len, machine.values_len),
+            (2, 2, 1),
+        )?;
+        for (actual, expected) in
+            machine
+                .queue
+                .iter()
+                .zip([Some(drive), Some(commit), None, None, None, None])
+        {
+            equal(self.attempt, *actual, expected)?;
+        }
+        let value = self.assignment_value(stage, assignment, state)?;
+        equal(
+            self.attempt,
+            (machine.values[0], machine.values[1]),
+            (Some(value), None),
+        )?;
+        equal(
+            self.attempt,
+            (machine.held, machine.left_operand),
+            (None, None),
+        )?;
+        equal(
+            self.attempt,
+            (
+                state.original_loop().predicate,
+                state.original_loop().pending_predicate,
+            ),
+            (None, None),
+        )?;
+        self.field_value(
+            state,
+            Place::Local(self.state_local),
+            self.record,
+            assignment.field.0,
+        )?;
+        Ok(commit)
+    }
+}
+
+/// The stage selects the statement from retained source. Queue metadata and
+/// the proposed active block cannot redirect the checker to a different site.
+pub(super) fn check_field_destination(
+    admitted: &AdmittedAttempt<'_, '_>,
+    state: &BackedgeState,
+    stage: FieldCommitStage,
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    let result = (|| {
+        attempt.require_executable(admitted.contract().executable)?;
+        let source = Source::new(admitted)?;
+        source.prior_publication(state, 1)?;
+        let assignment = source.assignment(stage)?;
+        source.verify_pending_field(state, stage, &assignment)?;
+        Ok(())
+    })();
+    result.map_err(|error| attempt.fail(error))
+}
+
+/// Read the already-checked scalar publication by value. The staged
+/// CopyFieldAssign proposal cannot substitute a different next occurrence.
+pub(super) fn check_reused_field_destination(
+    admitted: &AdmittedAttempt<'_, '_>,
+    state: &BackedgeState,
+    stage: FieldCommitStage,
+    initial: LocalPublication,
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    let result = (|| {
+        attempt.require_executable(admitted.contract().executable)?;
+        let source = Source::new(admitted)?;
+        equal(attempt, initial.occurrence, 2)?;
+        let publication = source.prior_publication(state, initial.occurrence)?;
+        equal(attempt, publication, initial)?;
+        let assignment = source.assignment(stage)?;
+        source.verify_pending_field(state, stage, &assignment)?;
+        Ok(())
+    })();
+    result.map_err(|error| attempt.fail(error))
+}
+
+fn number(value: CalleeValue) -> Result<i128, ExecutionError> {
+    match value {
+        CalleeValue::Raw(value) | CalleeValue::Range(_, value) => Ok(i128::from(value)),
+        CalleeValue::Record(_, _) => Err(mismatch()),
+    }
+}
+
+fn compare_state(
+    attempt: &Attempt<'_>,
+    actual: &BackedgeState,
+    expected: &BackedgeState,
+) -> Result<(), ExecutionError> {
+    let a = actual.original_loop();
+    let e = expected.original_loop();
+    equal(
+        attempt,
+        actual.commit.publication,
+        expected.commit.publication,
+    )?;
+    equal(
+        attempt,
+        actual.commit.machine.frame,
+        expected.commit.machine.frame,
+    )?;
+    equal(
+        attempt,
+        actual.commit.machine.argument_completion,
+        expected.commit.machine.argument_completion,
+    )?;
+    equal(
+        attempt,
+        actual.commit.machine.next.local,
+        expected.commit.machine.next.local,
+    )?;
+    equal(
+        attempt,
+        actual.commit.machine.next.local_state,
+        expected.commit.machine.next.local_state,
+    )?;
+    equal(
+        attempt,
+        (a.block, a.predicate, a.pending_predicate),
+        (e.block, e.predicate, e.pending_predicate),
+    )?;
+    equal(attempt, a.slot_value, e.slot_value)?;
+    for (actual, expected) in a.machine.queue.iter().zip(e.machine.queue.iter()) {
+        equal(attempt, actual, expected)?;
+    }
+    for (actual, expected) in a.machine.values.iter().zip(e.machine.values.iter()) {
+        equal(attempt, actual, expected)?;
+    }
+    let a = &a.machine;
+    let e = &e.machine;
+    equal(
+        attempt,
+        (a.queue_len, a.queue_capacity),
+        (e.queue_len, e.queue_capacity),
+    )?;
+    equal(
+        attempt,
+        (a.values_len, a.values_capacity),
+        (e.values_len, e.values_capacity),
+    )?;
+    equal(
+        attempt,
+        (a.frame_count, a.frame_capacity),
+        (e.frame_count, e.frame_capacity),
+    )?;
+    equal(
+        attempt,
+        (a.slot_count, a.slot_capacity),
+        (e.slot_count, e.slot_capacity),
+    )?;
+    equal(attempt, a.statement_cursor, e.statement_cursor)?;
+    equal(attempt, (a.held, a.left_operand), (e.held, e.left_operand))?;
+    equal(attempt, (a.steps, a.storage), (e.steps, e.storage))
+}
+
+struct Checker<'a, 's, 'r> {
+    source: Source<'a, 's>,
+    rows: std::slice::Iter<'r, BackedgeRow>,
+    state: BackedgeState,
+    origin: Origin,
+}
+
+impl Checker<'_, '_, '_> {
+    fn row(
+        &mut self,
+        phase: BackedgePhase,
+        task: NextTask,
+        after: BackedgeState,
+        gate: Option<CalleeGate>,
+    ) -> Result<(), ExecutionError> {
+        let attempt = self.source.attempt;
+        attempt.work(1)?;
+        let actual = self.rows.next().ok_or_else(mismatch)?;
+        equal(attempt, actual.phase, phase)?;
+        equal(attempt, actual.task, task)?;
+        equal(attempt, actual.origin, self.origin)?;
+        equal(attempt, actual.gate, gate)?;
+        compare_state(attempt, &actual.before, &self.state)?;
+        compare_state(attempt, &actual.after, &after)?;
+        self.state = after;
+        Ok(())
+    }
+
+    fn pop(&mut self, task: NextTask) -> Result<(), ExecutionError> {
+        let mut after = self.state;
+        let machine = &mut after.original_loop_mut().machine;
+        let mut found = None;
+        for (index, slot) in machine.queue.iter_mut().enumerate().rev() {
+            self.source.attempt.work(1)?;
+            if let Some(queued) = slot {
+                equal(self.source.attempt, *queued, task)?;
+                *slot = None;
+                found = Some(index);
+                break;
+            }
+        }
+        let index = found.ok_or_else(mismatch)?;
+        equal(
+            self.source.attempt,
+            usize::from(machine.queue_len),
+            index.checked_add(1).ok_or_else(mismatch)?,
+        )?;
+        machine.queue_len = u8::try_from(index).map_err(|_| mismatch())?;
+        self.row(BackedgePhase::PopTask, task, after, None)
+    }
+
+    fn push(
+        &mut self,
+        acting: NextTask,
+        task: NextTask,
+        phase: BackedgePhase,
+    ) -> Result<(), ExecutionError> {
+        let mut after = self.state;
+        let machine = &mut after.original_loop_mut().machine;
+        let mut written = false;
+        for (index, slot) in machine.queue.iter_mut().enumerate() {
+            self.source.attempt.work(1)?;
+            if slot.is_some() {
+                continue;
+            }
+            equal(self.source.attempt, index, usize::from(machine.queue_len))?;
+            equal(
+                self.source.attempt,
+                index < usize::from(machine.queue_capacity),
+                true,
+            )?;
+            *slot = Some(task);
+            machine.queue_len = machine.queue_len.checked_add(1).ok_or_else(mismatch)?;
+            written = true;
+            break;
+        }
+        equal(self.source.attempt, written, true)?;
+        self.row(phase, acting, after, None)
+    }
+
+    fn fuel(&mut self, task: NextTask) -> Result<(), ExecutionError> {
+        let mut after = self.state;
+        let machine = &mut after.original_loop_mut().machine;
+        let steps = machine
+            .steps
+            .checked_add(self.source.contract.schema().fuel_unit())
+            .ok_or_else(mismatch)?;
+        machine.steps = steps;
+        self.row(
+            BackedgePhase::Fuel,
+            task,
+            after,
+            Some(CalleeGate {
+                kind: NextGate::Fuel,
+                prospective: steps,
+            }),
+        )
+    }
+
+    fn eval(&mut self, task: NextTask) -> Result<(), ExecutionError> {
+        self.pop(task)?;
+        self.fuel(task)?;
+        self.row(
+            BackedgePhase::Depth,
+            task,
+            self.state,
+            Some(CalleeGate {
+                kind: NextGate::ExpressionDepth,
+                prospective: u64::from(task.depth),
+            }),
+        )
+    }
+
+    fn storage(
+        &mut self,
+        phase: BackedgePhase,
+        task: NextTask,
+        after: BackedgeState,
+    ) -> Result<(), ExecutionError> {
+        self.row(
+            phase,
+            task,
+            after,
+            Some(CalleeGate {
+                kind: NextGate::Storage,
+                prospective: self.state.original_loop().machine.storage,
+            }),
+        )
+    }
+
+    fn publish(&mut self, task: NextTask, value: CalleeValue) -> Result<(), ExecutionError> {
+        let mut after = self.state;
+        let machine = &mut after.original_loop_mut().machine;
+        let len = machine.values_len;
+        equal(self.source.attempt, len < machine.values_capacity, true)?;
+        let slot = machine
+            .values
+            .get_mut(usize::from(len))
+            .ok_or_else(mismatch)?;
+        equal(self.source.attempt, *slot, None)?;
+        *slot = Some(value);
+        machine.values_len = len.checked_add(1).ok_or_else(mismatch)?;
+        machine.held = None;
+        self.storage(BackedgePhase::PublishValue, task, after)
+    }
+
+    fn leaf(
+        &mut self,
+        position: Position,
+        expression: &TypedExpr,
+        depth: u8,
+    ) -> Result<CalleeValue, ExecutionError> {
+        let task = self.source.task(
+            position,
+            NextTaskKind::Eval,
+            NextPayload::None,
+            Some((expression, depth)),
+        )?;
+        self.eval(task)?;
+        let (value, copied) = self.source.operand(&self.state, expression)?;
+        if copied {
+            let mut after = self.state;
+            after.original_loop_mut().machine.held = Some(value);
+            self.row(BackedgePhase::CopyValue, task, after, None)?;
+        }
+        self.publish(task, value)?;
+        Ok(value)
+    }
+
+    fn eager(
+        &mut self,
+        position: Position,
+        expression: &TypedExpr,
+        operator: BinaryOp,
+    ) -> Result<(NextTask, i128, i128), ExecutionError> {
+        self.source.attempt.work(1)?;
+        let ExprKind::Binary { op, left, right } = &expression.kind else {
+            return Err(mismatch());
+        };
+        equal(self.source.attempt, *op, operator)?;
+        let expr_task = self.source.task(
+            position,
+            NextTaskKind::Eval,
+            NextPayload::None,
+            Some((expression, 1)),
+        )?;
+        self.eval(expr_task)?;
+        let continuation = NextTask {
+            kind: NextTaskKind::Binary,
+            depth: 0,
+            payload: NextPayload::Binary {
+                op: *op,
+                ty: expression.ty,
+            },
+            ..expr_task
+        };
+        for task in [
+            continuation,
+            self.source.task(
+                position,
+                NextTaskKind::Eval,
+                NextPayload::None,
+                Some((right, 2)),
+            )?,
+            self.source.task(
+                position,
+                NextTaskKind::Eval,
+                NextPayload::None,
+                Some((left, 2)),
+            )?,
+        ] {
+            self.push(expr_task, task, BackedgePhase::QueueTask)?;
+        }
+        let left_value = self.leaf(position, left, 2)?;
+        let right_value = self.leaf(position, right, 2)?;
+        self.pop(continuation)?;
+        let mut after = self.state;
+        {
+            let machine = &mut after.original_loop_mut().machine;
+            equal(
+                self.source.attempt,
+                machine.values,
+                [Some(left_value), Some(right_value)],
+            )?;
+            machine.values[1] = None;
+            machine.values_len = 1;
+            machine.held = Some(right_value);
+        }
+        self.row(BackedgePhase::TakeRight, continuation, after, None)?;
+        {
+            let machine = &mut after.original_loop_mut().machine;
+            machine.values[0] = None;
+            machine.values_len = 0;
+            machine.left_operand = Some(left_value);
+        }
+        self.row(BackedgePhase::TakeLeft, continuation, after, None)?;
+        Ok((continuation, number(left_value)?, number(right_value)?))
+    }
+
+    fn branch(
+        &mut self,
+        block: BasicBlockId,
+        incoming: NextTask,
+    ) -> Result<NextTask, ExecutionError> {
+        let (position, terminator) = self.source.terminator(block)?;
+        let Terminator::Branch {
+            condition,
+            then_target,
+            else_target,
+        } = terminator
+        else {
+            return Err(mismatch());
+        };
+        equal(self.source.attempt, condition.ty, ExprType::Bool)?;
+        equal(self.source.attempt, *then_target != *else_target, true)?;
+        equal(self.source.attempt, self.state.original_loop().block, block)?;
+        equal(
+            self.source.attempt,
+            usize::from(self.state.original_loop().machine.statement_cursor),
+            position.cursor,
+        )?;
+        self.pop(incoming)?;
+        self.origin = position.origin;
+        self.fuel(incoming)?;
+        let select = self.source.task(
+            position,
+            NextTaskKind::Select,
+            NextPayload::Select {
+                then_target: *then_target,
+                else_target: *else_target,
+            },
+            None,
+        )?;
+        let condition_task = self.source.task(
+            position,
+            NextTaskKind::Eval,
+            NextPayload::None,
+            Some((condition, 1)),
+        )?;
+        self.push(incoming, select, BackedgePhase::QueueTask)?;
+        self.push(incoming, condition_task, BackedgePhase::QueueTask)?;
+        let (binary, left, right) = self.eager(position, condition, BinaryOp::LessEqual)?;
+        let predicate = left <= right;
+        let mut after = self.state;
+        let context = after.original_loop_mut();
+        context.pending_predicate = Some(predicate);
+        context.machine.held = None;
+        context.machine.left_operand = None;
+        self.row(BackedgePhase::Compare, binary, after, None)?;
+        let context = after.original_loop_mut();
+        equal(
+            self.source.attempt,
+            context.machine.values_len < context.machine.values_capacity,
+            true,
+        )?;
+        context.pending_predicate = None;
+        context.predicate = Some(predicate);
+        context.machine.values_len = 1;
+        self.storage(BackedgePhase::PublishPredicate, binary, after)?;
+
+        self.pop(select)?;
+        after = self.state;
+        let context = after.original_loop_mut();
+        context.machine.values_len = 0;
+        context.pending_predicate = context.predicate.take();
+        self.row(BackedgePhase::TakePredicate, select, after, None)?;
+        let context = after.original_loop_mut();
+        context.block = if context.pending_predicate.take().ok_or_else(mismatch)? {
+            *then_target
+        } else {
+            *else_target
+        };
+        context.machine.statement_cursor = 0;
+        self.row(BackedgePhase::SelectBlock, select, after, None)?;
+        let selected_drive = NextTask {
+            kind: NextTaskKind::Drive,
+            payload: NextPayload::None,
+            ..select
+        };
+        self.push(select, selected_drive, BackedgePhase::QueueSelectedDrive)?;
+        Ok(selected_drive)
+    }
+
+    fn assign(
+        &mut self,
+        stage: FieldCommitStage,
+        incoming: NextTask,
+    ) -> Result<NextTask, ExecutionError> {
+        let assignment = self.source.assignment(stage)?;
+        let position = assignment.position;
+        equal(
+            self.source.attempt,
+            self.state.original_loop().block,
+            position.block,
+        )?;
+        equal(
+            self.source.attempt,
+            usize::from(self.state.original_loop().machine.statement_cursor),
+            position.cursor,
+        )?;
+        self.pop(incoming)?;
+        self.origin = position.origin;
+        self.fuel(incoming)?;
+        let mut after = self.state;
+        after.original_loop_mut().machine.statement_cursor =
+            u8::try_from(position.cursor.checked_add(1).ok_or_else(mismatch)?)
+                .map_err(|_| mismatch())?;
+        self.row(BackedgePhase::AdvanceCursor, incoming, after, None)?;
+        let drive = self
+            .source
+            .task(position, NextTaskKind::Drive, NextPayload::None, None)?;
+        let commit = NextTask {
+            kind: NextTaskKind::Commit,
+            payload: assignment.destination,
+            ..drive
+        };
+        let rhs = self.source.task(
+            position,
+            NextTaskKind::Eval,
+            NextPayload::None,
+            Some((assignment.rhs, 1)),
+        )?;
+        for queued in [drive, commit, rhs] {
+            self.push(incoming, queued, BackedgePhase::QueueTask)?;
+        }
+        let result = match stage {
+            FieldCommitStage::InnerThen => self.leaf(position, assignment.rhs, 1)?,
+            FieldCommitStage::LoopJoin => {
+                let (binary, left, right) =
+                    self.eager(position, assignment.rhs, BinaryOp::Subtract)?;
+                let computed = left.checked_sub(right).ok_or_else(mismatch)?;
+                let value = self.source.range(assignment.field.1, computed)?;
+                let mut after = self.state;
+                let machine = &mut after.original_loop_mut().machine;
+                machine.held = Some(value);
+                machine.left_operand = None;
+                self.row(BackedgePhase::Subtract, binary, after, None)?;
+                self.publish(binary, value)?;
+                value
+            }
+        };
+
+        let expected_commit = self
+            .source
+            .verify_pending_field(&self.state, stage, &assignment)?;
+        self.pop(expected_commit)?;
+        after = self.state;
+        let machine = &mut after.original_loop_mut().machine;
+        machine.held = machine.values[0].take();
+        equal(self.source.attempt, machine.held, Some(result))?;
+        machine.values_len = 0;
+        self.row(BackedgePhase::TakeCommit, expected_commit, after, None)?;
+        self.storage(BackedgePhase::ReserveCommit, expected_commit, after)?;
+        let field_index = self
+            .source
+            .field_value(
+                &after,
+                Place::Local(self.source.state_local),
+                self.source.record,
+                assignment.field.0,
+            )?
+            .0;
+        let context = after.original_loop_mut();
+        let (CalleeValue::Record(id, mut fields), CalleeValue::Range(ty, value)) =
+            (context.slot_value, result)
+        else {
+            return Err(mismatch());
+        };
+        fields[field_index] = (assignment.field.0, ty, value);
+        context.slot_value = CalleeValue::Record(id, fields);
+        context.machine.held = None;
+        self.row(BackedgePhase::PublishField, expected_commit, after, None)?;
+        Ok(drive)
+    }
+
+    fn follow_goto(
+        &mut self,
+        block: BasicBlockId,
+        incoming: NextTask,
+    ) -> Result<NextTask, ExecutionError> {
+        let (position, terminator) = self.source.terminator(block)?;
+        let Terminator::Goto { target } = terminator else {
+            return Err(mismatch());
+        };
+        equal(self.source.attempt, self.state.original_loop().block, block)?;
+        equal(
+            self.source.attempt,
+            usize::from(self.state.original_loop().machine.statement_cursor),
+            position.cursor,
+        )?;
+        self.pop(incoming)?;
+        self.origin = position.origin;
+        self.fuel(incoming)?;
+        let mut after = self.state;
+        let context = after.original_loop_mut();
+        context.block = *target;
+        context.machine.statement_cursor = 0;
+        self.row(BackedgePhase::FollowGoto, incoming, after, None)?;
+        let drive = self
+            .source
+            .task(position, NextTaskKind::Drive, NextPayload::None, None)?;
+        self.push(incoming, drive, BackedgePhase::QueueTask)?;
+        Ok(drive)
+    }
+}
+
+pub(super) fn validate(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    proposal: &Backedge,
+    cleanup: &mut CleanupScope<'_, '_>,
+) -> Result<(), ExecutionError> {
+    validate_with_mode(admitted, scalar, proposal, cleanup, false)
+}
+
+pub(super) fn validate_reused(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    proposal: &Backedge,
+    cleanup: &mut CleanupScope<'_, '_>,
+) -> Result<(), ExecutionError> {
+    validate_with_mode(admitted, scalar, proposal, cleanup, true)
+}
+
+fn validate_with_mode(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    proposal: &Backedge,
+    cleanup: &mut CleanupScope<'_, '_>,
+    reused: bool,
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    scalar.require(admitted)?;
+    proposal.require(admitted)?;
+    cleanup.require_attempt(attempt)?;
+    attempt.require_executable(admitted.contract().executable)?;
+    validate_inner(admitted, scalar, &proposal.rows, reused).map_err(|error| attempt.fail(error))
+}
+
+fn validate_inner(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    rows: &[BackedgeRow],
+    reused: bool,
+) -> Result<(), ExecutionError> {
+    let source = Source::new(admitted)?;
+    let attempt = source.attempt;
+    let (body, then, join, header) = (source.body, source.then, source.join, source.header);
+    // Scalar publication already passed independent validation. Bind its
+    // surviving Drive to the original lexical Let and its advanced cursor.
+    attempt.work(1)?;
+    let endpoint = scalar.rows.last().ok_or_else(mismatch)?;
+    equal(attempt, endpoint.phase, ScalarCommitPhase::PublishLocal)?;
+    equal(attempt, endpoint.origin, source.let_origin)?;
+    let state = BackedgeState {
+        commit: endpoint.after,
+    };
+    let previous = source.task(
+        Position {
+            block: body,
+            cursor: 0,
+            origin: source.let_origin,
+            role: Role::Statement,
+        },
+        NextTaskKind::Drive,
+        NextPayload::None,
+        None,
+    )?;
+    let context = state.original_loop();
+    equal(
+        attempt,
+        (context.block, context.machine.statement_cursor),
+        (body, 1),
+    )?;
+    equal(
+        attempt,
+        (context.machine.frame_count, context.machine.frame_capacity),
+        (1, 2),
+    )?;
+    equal(
+        attempt,
+        (context.machine.slot_count, context.machine.slot_capacity),
+        (2, 2),
+    )?;
+    equal(
+        attempt,
+        (context.machine.queue_len, context.machine.queue_capacity),
+        (1, 6),
+    )?;
+    equal(
+        attempt,
+        (context.machine.values_len, context.machine.values_capacity),
+        (0, 2),
+    )?;
+    equal(
+        attempt,
+        (context.predicate, context.pending_predicate),
+        (None, None),
+    )?;
+    for (actual, expected) in
+        context
+            .machine
+            .queue
+            .iter()
+            .zip([Some(previous), None, None, None, None, None])
+    {
+        equal(attempt, *actual, expected)?;
+    }
+    let occurrence = if reused { 2 } else { 1 };
+    let publication = source.prior_publication(&state, occurrence)?;
+    let initial_storage = context.machine.storage;
+    let initial_steps = context.machine.steps;
+    let position = source.let_origin;
+    let mut check = Checker {
+        source,
+        rows: rows.iter(),
+        state,
+        origin: position,
+    };
+    let then_drive = check.branch(body, previous)?;
+    let after_x = check.assign(FieldCommitStage::InnerThen, then_drive)?;
+    let join_drive = check.follow_goto(then, after_x)?;
+    let after_left = check.assign(FieldCommitStage::LoopJoin, join_drive)?;
+    let header_drive = check.follow_goto(join, after_left)?;
+    let repeated_body = check.branch(header, header_drive)?;
+    equal(attempt, check.rows.len(), 0)?;
+    let final_loop = check.state.original_loop();
+    equal(
+        attempt,
+        (final_loop.block, final_loop.machine.statement_cursor),
+        (body, 0),
+    )?;
+    equal(
+        attempt,
+        (final_loop.machine.queue_len, final_loop.machine.queue[0]),
+        (1, Some(repeated_body)),
+    )?;
+    equal(attempt, final_loop.machine.storage, initial_storage)?;
+    let spent = check
+        .source
+        .contract
+        .schema()
+        .fuel_unit()
+        .checked_mul(16)
+        .ok_or_else(mismatch)?;
+    equal(
+        attempt,
+        final_loop.machine.steps.checked_sub(initial_steps),
+        Some(spent),
+    )?;
+    let retained = check.source.prior_publication(&check.state, occurrence)?;
+    equal(attempt, retained, publication)
+}

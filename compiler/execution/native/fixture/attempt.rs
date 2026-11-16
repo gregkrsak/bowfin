@@ -1,0 +1,1198 @@
+// Request-bound construction custody. This is a terminal accounting owner, not
+// a plan seal, replay claim, or permission to call a native product.
+use std::{
+    alloc::{alloc, Layout},
+    cell::RefCell,
+    mem::size_of,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use super::super::super::{CheckedExecutable, ErrorKind, ExecutionError};
+use super::Fixture;
+#[cfg(test)]
+use crate::execution::contract::Contract;
+use crate::hir::FunctionId;
+use crate::lexer::Span;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Unissued,
+    Active,
+    Closed,
+}
+
+// Request and attempt IDs are distinct, including across separate requests.
+// Exhaustion fails closed without wrapping or reusing a prior identity.
+static NEXT_LIFECYCLE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn issue_identity(exhausted: &'static str) -> Result<u64, ExecutionError> {
+    NEXT_LIFECYCLE_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .map_err(|_| ExecutionError::integrity(exhausted))
+}
+
+#[derive(Clone, Copy)]
+enum StaticKind {
+    Integrity(&'static str),
+    Host(&'static str),
+    Limit(&'static str),
+}
+#[derive(Clone, Copy)]
+struct FirstFailure {
+    kind: StaticKind,
+    origin: Span,
+    expression: Option<Span>,
+}
+impl FirstFailure {
+    fn from_error(error: ExecutionError) -> Self {
+        let kind = match (error.trace.is_empty(), error.kind) {
+            (true, ErrorKind::Integrity(message)) => StaticKind::Integrity(message),
+            (true, ErrorKind::Host(message)) => StaticKind::Host(message),
+            (true, ErrorKind::ConfiguredLimit(message)) => StaticKind::Limit(message),
+            // N1 construction uses compact errors. An unexpected dynamic
+            // diagnostic is explicitly rejected; cloning its String/trace
+            // after failure would allocate without an available account.
+            _ => StaticKind::Integrity("N1 unaccountable error shape"),
+        };
+        Self {
+            kind,
+            origin: error.origin,
+            expression: error.expression,
+        }
+    }
+    fn error(self) -> ExecutionError {
+        let kind = match self.kind {
+            StaticKind::Integrity(message) => ErrorKind::Integrity(message),
+            StaticKind::Host(message) => ErrorKind::Host(message),
+            StaticKind::Limit(message) => ErrorKind::ConfiguredLimit(message),
+        };
+        let mut error = ExecutionError::new(kind, self.origin);
+        error.expression = self.expression;
+        error
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))] // Retained for private terminal diagnostics.
+struct TerminalSummary {
+    id: u64,
+    failure: Option<FirstFailure>,
+    work_spent: usize,
+    cleanup_spent: usize,
+    storage_peak: usize,
+}
+
+struct Record {
+    phase: Phase,
+    id: u64,
+    work_initial: usize,
+    work_left: usize,
+    storage_left: usize,
+    storage_live: usize,
+    storage_peak: usize,
+    cleanup_reserved: usize,
+    cleanup_left: usize,
+    cleanup_spent: usize,
+    first: Option<FirstFailure>,
+    generation: u64,
+    terminal_through: u64,
+    #[cfg(test)]
+    compute_step_body_started: u8,
+    first_terminal: Option<TerminalSummary>,
+    last_terminal: Option<TerminalSummary>,
+}
+impl Record {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Unissued,
+            id: 0,
+            work_initial: 0,
+            work_left: 0,
+            storage_left: 0,
+            storage_live: 0,
+            storage_peak: 0,
+            cleanup_reserved: 0,
+            cleanup_left: 0,
+            cleanup_spent: 0,
+            first: None,
+            generation: 0,
+            terminal_through: 0,
+            #[cfg(test)]
+            compute_step_body_started: 0,
+            first_terminal: None,
+            last_terminal: None,
+        }
+    }
+    fn fail(&mut self, error: ExecutionError) -> ExecutionError {
+        if self.first.is_none() {
+            self.first = Some(FirstFailure::from_error(error));
+        }
+        self.first.unwrap().error()
+    }
+    fn close(&mut self) {
+        self.phase = Phase::Closed;
+        self.terminal_through = self.generation;
+        let terminal = TerminalSummary {
+            id: self.id,
+            failure: self.first,
+            work_spent: self.work_initial - self.work_left,
+            cleanup_spent: self.cleanup_spent,
+            storage_peak: self.storage_peak,
+        };
+        self.first_terminal.get_or_insert(terminal);
+        self.last_terminal = Some(terminal);
+    }
+}
+
+/// Owns the authentic fixture and the issuer for one selected root. Fixture
+/// preparation alone cannot start or replace an attempt in this request.
+pub(in crate::execution::native) struct Request {
+    fixture: Fixture,
+    root: FunctionId,
+    id: u64,
+    attempt: RefCell<Record>,
+}
+
+/// The request retains its terminal record after the borrowed attempt ends.
+/// A later attempt requires the same request and a reconciled prior lifecycle.
+pub(in crate::execution) struct Attempt<'a> {
+    request: &'a Request,
+    id: u64,
+}
+
+/// Must be declared before the temporary allocations it covers, so those
+/// objects drop first on both normal return and `?` propagation. Every unit
+/// of cleanup is prepaid before the corresponding allocation is attempted.
+pub(in crate::execution) struct CleanupScope<'b, 'a> {
+    attempt: &'b Attempt<'a>,
+    reserved: usize,
+    bytes: usize,
+    allocations: usize,
+    destroyed: bool,
+}
+// Scope operations are dormant in the ordinary library until an admitted caller exists.
+#[cfg_attr(not(test), allow(dead_code))]
+impl<'b, 'a> CleanupScope<'b, 'a> {
+    pub(in crate::execution) fn require_attempt(
+        &self,
+        attempt: &Attempt<'_>,
+    ) -> Result<(), ExecutionError> {
+        if !std::ptr::eq(self.attempt, attempt) {
+            return Err(ExecutionError::integrity("N1 foreign cleanup account"));
+        }
+        Ok(())
+    }
+    pub(in crate::execution) fn reserve_allocation(
+        &mut self,
+        units: usize,
+    ) -> Result<(), ExecutionError> {
+        let next = self
+            .reserved
+            .checked_add(units)
+            .ok_or_else(|| self.attempt.fail(limit("N1 cleanup count overflow")))?;
+        self.attempt.reserve_cleanup(units)?;
+        self.reserved = next;
+        Ok(())
+    }
+    fn preflight_bytes(&self, attempt: &Attempt<'_>, bytes: usize) -> Result<(), ExecutionError> {
+        self.require_attempt(attempt)?;
+        self.bytes
+            .checked_add(bytes)
+            .ok_or_else(|| attempt.fail(limit("N1 scoped storage overflow")))?;
+        self.allocations
+            .checked_add(1)
+            .ok_or_else(|| attempt.fail(limit("N1 allocation count overflow")))?;
+        Ok(())
+    }
+    fn register_bytes(&mut self, bytes: usize) {
+        // preflight_bytes ran before allocation; no fallible work follows the
+        // allocator between that check and this private registration.
+        self.bytes += bytes;
+        self.allocations += 1;
+    }
+    /// Called only after the scope's owned objects have actually been
+    /// destroyed. An unproved scope drop leaves storage charged and terminal.
+    fn destroyed(mut self) {
+        self.destroyed = true;
+    }
+    /// No target account is supplied: the owned Contract and its allocation
+    /// ledger are destroyed and released through the scope's original owner.
+    /// # Safety
+    /// All allocations registered to this scope must belong to `contract`,
+    /// or have been destroyed by failed extraction before passing `None`.
+    #[cfg(test)]
+    pub(in crate::execution::native) unsafe fn destroy_contract(
+        self,
+        contract: Option<Contract<'a>>,
+    ) {
+        drop(contract);
+        self.destroyed();
+    }
+}
+impl Drop for CleanupScope<'_, '_> {
+    fn drop(&mut self) {
+        let actually_destroyed = if self.destroyed { self.allocations } else { 0 };
+        if let Err(error) = self.attempt.cleanup(self.reserved, actually_destroyed) {
+            // Drop cannot return an error, but the first failure is stored in
+            // the durable record and finish_closed observes it before success.
+            self.attempt.fail(error);
+        }
+        if !self.destroyed && self.bytes != 0 {
+            self.attempt
+                .fail(ExecutionError::integrity("N1 destruction not established"));
+        } else if let Err(error) = self.attempt.release_destroyed(self.bytes) {
+            // Even exhausted cleanup releases proven-destroyed storage; the
+            // first failure remains sticky, and paid work is not refunded.
+            self.attempt.fail(error);
+        }
+    }
+}
+
+fn limit(label: &'static str) -> ExecutionError {
+    ExecutionError::new(
+        ErrorKind::ConfiguredLimit(label),
+        super::super::super::START,
+    )
+}
+fn host(label: &'static str) -> ExecutionError {
+    ExecutionError::new(ErrorKind::Host(label), super::super::super::START)
+}
+
+impl Request {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::execution::native) fn new(
+        fixture: Fixture,
+        root: FunctionId,
+    ) -> Result<Self, ExecutionError> {
+        if !matches!(root.0, 2 | 3 | 4 | 6) {
+            return Err(ExecutionError::integrity("N1 request root"));
+        }
+        Ok(Self {
+            fixture,
+            root,
+            id: issue_identity("N1 request identity overflow")?,
+            attempt: RefCell::new(Record::new()),
+        })
+    }
+
+    pub(in crate::execution::native) fn fixture(&self) -> &Fixture {
+        &self.fixture
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::execution::native) fn identity(&self) -> u64 {
+        self.id
+    }
+
+    // The ordinary library has no construction caller while admission is closed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::execution::native) fn begin_attempt(
+        &self,
+        work: usize,
+        storage: usize,
+    ) -> Result<Attempt<'_>, ExecutionError> {
+        self.begin_with_cleanup(work, storage, work)
+    }
+    fn begin_with_cleanup(
+        &self,
+        work: usize,
+        storage: usize,
+        cleanup_limit: usize,
+    ) -> Result<Attempt<'_>, ExecutionError> {
+        let mut record = self.attempt.borrow_mut();
+        if record.phase == Phase::Active {
+            return Err(ExecutionError::integrity("N1 attempt still active"));
+        }
+        if record.phase == Phase::Closed
+            && (record.storage_live != 0
+                || record.cleanup_reserved != 0
+                || record.terminal_through != record.generation)
+        {
+            return Err(ExecutionError::integrity("N1 prior attempt unreconciled"));
+        }
+        let generation = record
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| ExecutionError::integrity("N1 issuer generation overflow"))?;
+        let id = issue_identity("N1 attempt identity overflow")?;
+        record.phase = Phase::Active;
+        record.generation = generation;
+        record.id = id;
+        record.work_initial = work;
+        record.work_left = work;
+        record.storage_left = storage;
+        record.storage_live = 0;
+        record.storage_peak = 0;
+        record.first = None;
+        #[cfg(test)]
+        {
+            record.compute_step_body_started = 0;
+        }
+        record.cleanup_reserved = 0;
+        record.cleanup_left = cleanup_limit;
+        record.cleanup_spent = 0;
+        // Reserve the mandatory terminal bookkeeping transition before any
+        // fallible validation or allocation. It remains paid after failure.
+        if work == 0 {
+            let error = record.fail(limit("N1 attempt cleanup"));
+            record.close();
+            return Err(error);
+        }
+        record.work_left -= 1;
+        record.cleanup_reserved = 1;
+        Ok(Attempt { request: self, id })
+    }
+    #[cfg(test)]
+    pub(in crate::execution::native) fn attempt_snapshot(&self) -> (usize, usize, bool, bool) {
+        let record = self.attempt.borrow();
+        (
+            record.work_left,
+            record.storage_left,
+            record.first.is_some(),
+            record.phase == Phase::Closed,
+        )
+    }
+    #[cfg(test)]
+    pub(in crate::execution::native) fn attempt_storage_snapshot(
+        &self,
+    ) -> (usize, usize, usize, usize) {
+        let record = self.attempt.borrow();
+        (
+            record.storage_live,
+            record.storage_peak,
+            record.storage_left,
+            record.cleanup_spent,
+        )
+    }
+}
+
+/// The diagnostic construction entry. The retained request issues a
+/// terminal attempt before admission, extraction, validation, or plan work.
+/// The admitted contract and partial plan are dropped before cleanup is
+/// reconciled, and successful local work stops without minting authority.
+#[cfg(test)]
+pub(in crate::execution::native) fn run_accounted_slice(
+    request: &Request,
+    work: usize,
+    storage: usize,
+) -> Result<(), ExecutionError> {
+    run_accounted_slice_with_cleanup(request, work, storage, work)
+}
+
+// The same source entry with a specifically bounded cleanup allowance. The
+// ordinary entry derives that bound from the issued work limit; focused
+// controls can exercise the exact disposal boundary without altering source.
+#[cfg(test)]
+fn run_accounted_slice_with_cleanup(
+    request: &Request,
+    work: usize,
+    storage: usize,
+    cleanup_limit: usize,
+) -> Result<(), ExecutionError> {
+    let attempt = request.begin_with_cleanup(work, storage, cleanup_limit)?;
+    let result = (|| {
+        let admitted = super::super::admit::admit_accounted(&attempt)?;
+        // The admitted owner drops at this scope exit. Preserve a plan
+        // failure before its retained Contract cleanup can also fail.
+        super::super::plan::lower_accounted(&admitted).map_err(|error| attempt.fail(error))
+    })();
+    match result {
+        Ok(()) => attempt.finish_closed(),
+        Err(error) => Err(attempt.fail(error)),
+    }
+}
+
+// Accounting operations are dormant in the ordinary library until an admitted caller exists.
+#[cfg_attr(not(test), allow(dead_code))]
+impl<'a> Attempt<'a> {
+    pub(in crate::execution) fn cleanup_scope<'s>(&'s self) -> CleanupScope<'s, 'a> {
+        CleanupScope {
+            attempt: self,
+            reserved: 0,
+            bytes: 0,
+            allocations: 0,
+            destroyed: false,
+        }
+    }
+    /// Temporary allocations must be destroyed inside this unit-returning
+    /// construction/validation boundary before their storage is released.
+    /// # Safety
+    /// Every allocation owner registered to the scope must have been
+    /// destroyed before `build` returns, including on its error path. A
+    /// captured Vec moved outside the closure would violate this contract.
+    pub(in crate::execution) unsafe fn with_temporary_scope<'s>(
+        &'s self,
+        build: impl FnOnce(&mut CleanupScope<'s, 'a>) -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        let mut cleanup = self.cleanup_scope();
+        // Preserve the construction/validation failure before disposal can
+        // encounter its own limit. Cleanup still runs after this sticky stop.
+        let result = build(&mut cleanup).map_err(|error| self.fail(error));
+        cleanup.destroyed();
+        match result {
+            Ok(()) => self.work(0),
+            Err(error) => Err(self.fail(error)),
+        }
+    }
+    fn record(&self) -> &RefCell<Record> {
+        &self.request.attempt
+    }
+    pub(in crate::execution) fn root(&self) -> FunctionId {
+        self.request.root
+    }
+    #[cfg(test)]
+    pub(in crate::execution::native) fn fixture(&self) -> &'a Fixture {
+        self.request.fixture()
+    }
+    /// A foreign executable is rejected before either account is touched.
+    pub(in crate::execution) fn require_executable(
+        &self,
+        executable: &CheckedExecutable,
+    ) -> Result<(), ExecutionError> {
+        if !std::ptr::eq(self.request.fixture().executable(), executable) {
+            return Err(ExecutionError::integrity("N1 foreign executable"));
+        }
+        self.ready()
+    }
+    pub(in crate::execution) fn identity(&self) -> u64 {
+        self.id
+    }
+    pub(in crate::execution::native) fn request_identity(&self) -> u64 {
+        self.request.identity()
+    }
+    /// Foreign association is rejected before touching either account.
+    #[cfg(test)]
+    fn require(&self, request: &Request, root: FunctionId) -> Result<(), ExecutionError> {
+        if self.request_identity() != request.identity() || root != self.root() {
+            return Err(ExecutionError::integrity("N1 foreign attempt"));
+        }
+        self.ready().map(|_| ())
+    }
+    fn ready(&self) -> Result<(), ExecutionError> {
+        let record = self.record().borrow();
+        if record.phase != Phase::Active || record.id != self.id {
+            return Err(ExecutionError::integrity("N1 terminal attempt"));
+        }
+        if let Some(error) = record.first {
+            return Err(error.error());
+        }
+        Ok(())
+    }
+    pub(in crate::execution) fn fail(&self, error: ExecutionError) -> ExecutionError {
+        let mut record = self.record().borrow_mut();
+        if record.phase != Phase::Active || record.id != self.id {
+            return ExecutionError::integrity("N1 terminal attempt");
+        }
+        record.fail(error)
+    }
+    pub(in crate::execution) fn work(&self, units: usize) -> Result<(), ExecutionError> {
+        self.ready()?;
+        let mut record = self.record().borrow_mut();
+        record.work_left = match record.work_left.checked_sub(units) {
+            Some(left) => left,
+            None => return Err(record.fail(limit("N1 attempt work"))),
+        };
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(in crate::execution::native) fn start_compute_step_body(
+        &self,
+        occurrence: u8,
+    ) -> Result<(), ExecutionError> {
+        self.work(1)?;
+        let mut record = self.record().borrow_mut();
+        if record.compute_step_body_started.checked_add(1) != Some(occurrence) {
+            return Err(record.fail(ExecutionError::integrity("N1 duplicate compute step body")));
+        }
+        record.compute_step_body_started = occurrence;
+        Ok(())
+    }
+    fn storage_preflight(&self, bytes: usize) -> Result<(), ExecutionError> {
+        self.ready()?;
+        if bytes > self.record().borrow().storage_left {
+            return Err(self.fail(limit("N1 attempt storage")));
+        }
+        Ok(())
+    }
+    fn charge_storage(&self, bytes: usize) -> Result<(), ExecutionError> {
+        self.ready()?;
+        let mut record = self.record().borrow_mut();
+        let left = match record.storage_left.checked_sub(bytes) {
+            Some(left) => left,
+            None => return Err(record.fail(limit("N1 attempt storage"))),
+        };
+        let live = match record.storage_live.checked_add(bytes) {
+            Some(live) => live,
+            None => return Err(record.fail(limit("N1 live storage overflow"))),
+        };
+        record.storage_left = left;
+        record.storage_live = live;
+        Ok(())
+    }
+    fn allocation_succeeded(&self) {
+        let mut record = self.record().borrow_mut();
+        // The provisional reservation was made before allocator entry. Only
+        // successful ownership contributes to actual live-storage peak.
+        record.storage_peak = record.storage_peak.max(record.storage_live);
+    }
+    fn release_destroyed(&self, bytes: usize) -> Result<(), ExecutionError> {
+        let mut record = self.record().borrow_mut();
+        if record.phase != Phase::Active || record.id != self.id {
+            return Err(ExecutionError::integrity("N1 foreign storage release"));
+        }
+        let live = record
+            .storage_live
+            .checked_sub(bytes)
+            .ok_or_else(|| record.fail(ExecutionError::integrity("N1 double storage release")))?;
+        let left = record
+            .storage_left
+            .checked_add(bytes)
+            .ok_or_else(|| record.fail(limit("N1 storage release overflow")))?;
+        record.storage_live = live;
+        record.storage_left = left;
+        Ok(())
+    }
+    // Allocation returned null: there was no object to destroy. Cancel only
+    // its provisional live reservation; the allocation work stays paid.
+    fn cancel_unallocated_reservation(&self, bytes: usize) -> Result<(), ExecutionError> {
+        self.release_destroyed(bytes)
+    }
+    /// Exact, fallible first allocation for the private N1 construction path.
+    /// Subsequent growth is rejected: standard `try_reserve_exact` is allowed
+    /// to overallocate, and cannot enforce a strict peak-storage bound.
+    pub(in crate::execution) fn reserve_vec<T>(
+        &self,
+        vector: &mut Vec<T>,
+        additional: usize,
+        cleanup: &mut CleanupScope<'_, '_>,
+    ) -> Result<(), ExecutionError> {
+        cleanup.require_attempt(self)?;
+        self.work(1)?;
+        let target = vector
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| self.fail(limit("N1 vector length overflow")))?;
+        if additional == 0 && vector.is_empty() && vector.capacity() == 0 {
+            return Ok(());
+        }
+        if !vector.is_empty() || vector.capacity() != 0 {
+            return Err(self.fail(ExecutionError::integrity(
+                "N1 vector must be fresh and empty",
+            )));
+        }
+        if target != additional {
+            return Err(self.fail(ExecutionError::integrity("N1 vector length mismatch")));
+        }
+        let layout = Layout::array::<T>(additional)
+            .map_err(|_| self.fail(limit("N1 vector storage overflow")))?;
+        if layout.size() == 0 {
+            return Err(self.fail(ExecutionError::integrity("N1 zero-sized vector allocation")));
+        }
+        cleanup.preflight_bytes(self, layout.size())?;
+        self.storage_preflight(layout.size())?;
+        self.charge_storage(layout.size())?;
+        // SAFETY: layout is the exact array layout for additional T values;
+        // null is handled, length remains zero, and Vec owns this global
+        // allocation with capacity exactly `additional` after construction.
+        let pointer = unsafe { alloc(layout) as *mut T };
+        if pointer.is_null() {
+            self.cancel_unallocated_reservation(layout.size())?;
+            return Err(self.fail(host("N1 vector allocation")));
+        }
+        // SAFETY: the pointer came from the global allocator with the same
+        // Layout that Vec<T> uses for this exact capacity, is aligned and
+        // non-null, and no elements are initialized yet.
+        *vector = unsafe { Vec::from_raw_parts(pointer, 0, additional) };
+        self.allocation_succeeded();
+        cleanup.register_bytes(layout.size());
+        Ok(())
+    }
+    /// Allocate one box through a fallible allocation. The value must itself
+    /// have been built through accounted operations before entering here.
+    pub(in crate::execution::native) fn try_box<T>(
+        &self,
+        value: T,
+        cleanup: &mut CleanupScope<'_, '_>,
+    ) -> Result<Box<T>, ExecutionError> {
+        cleanup.preflight_bytes(self, size_of::<T>())?;
+        self.work(1)?;
+        let layout = Layout::new::<T>();
+        if layout.size() == 0 {
+            return Ok(Box::new(value));
+        }
+        self.storage_preflight(layout.size())?;
+        self.charge_storage(layout.size())?;
+        // SAFETY: `alloc` returns memory aligned to `layout`, null is handled,
+        // and the allocation is initialized exactly once before Box takes it.
+        let pointer = unsafe { alloc(layout) as *mut T };
+        if pointer.is_null() {
+            self.cancel_unallocated_reservation(layout.size())?;
+            return Err(self.fail(host("N1 box allocation")));
+        }
+        // SAFETY: pointer is non-null, suitably aligned and exclusively owned;
+        // T is written once and Box assumes its allocation and destruction.
+        unsafe {
+            pointer.write(value);
+            self.allocation_succeeded();
+            cleanup.register_bytes(layout.size());
+            Ok(Box::from_raw(pointer))
+        }
+    }
+    /// Prepay a bounded cleanup step while work is still available; cleanup
+    /// may consume this escrow after a sticky failure but cannot resume work.
+    fn reserve_cleanup(&self, units: usize) -> Result<(), ExecutionError> {
+        self.work(units)?;
+        let mut record = self.record().borrow_mut();
+        record.cleanup_reserved = record
+            .cleanup_reserved
+            .checked_add(units)
+            .ok_or_else(|| record.fail(limit("N1 cleanup overflow")))?;
+        Ok(())
+    }
+    fn cleanup(&self, units: usize, allocations: usize) -> Result<(), ExecutionError> {
+        let mut record = self.record().borrow_mut();
+        if record.phase != Phase::Active || record.id != self.id {
+            return Err(ExecutionError::integrity("N1 terminal cleanup attempt"));
+        }
+        record.cleanup_reserved = record
+            .cleanup_reserved
+            .checked_sub(units)
+            .ok_or_else(|| record.fail(limit("N1 cleanup exhausted")))?;
+        // The work escrow includes attempted operations and nodes. Only
+        // successful heap allocations count toward actual disposal allowance.
+        record.cleanup_spent = record
+            .cleanup_spent
+            .checked_add(allocations)
+            .ok_or_else(|| record.fail(limit("N1 cleanup count overflow")))?;
+        record.cleanup_left = match record.cleanup_left.checked_sub(allocations) {
+            Some(left) => left,
+            None => {
+                record.cleanup_left = 0;
+                return Err(record.fail(limit("N1 cleanup allowance")));
+            }
+        };
+        Ok(())
+    }
+    /// A successfully accounted local slice reaches only a closed boundary.
+    /// This operation creates no plan, replay, product, or invocation token.
+    pub(in crate::execution) fn finish_closed(self) -> Result<(), ExecutionError> {
+        self.ready()?;
+        let mut record = self.record().borrow_mut();
+        if record.cleanup_reserved != 1 {
+            return Err(record.fail(ExecutionError::integrity("N1 unreconciled cleanup")));
+        }
+        if record.storage_live != 0 {
+            return Err(record.fail(ExecutionError::integrity("N1 live storage at closure")));
+        }
+        record.close();
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(in crate::execution) fn remaining(&self) -> (usize, usize, usize) {
+        let record = self.record().borrow();
+        (
+            record.work_left,
+            record.storage_left,
+            record.cleanup_reserved,
+        )
+    }
+}
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        let mut record = self.record().borrow_mut();
+        if record.id != self.id {
+            return;
+        }
+        if record.phase == Phase::Active {
+            record.fail(ExecutionError::integrity("N1 attempt abandoned"));
+            record.close();
+        }
+        if record.phase == Phase::Closed {
+            // The terminal transition was prepaid; escrow is consumed, not
+            // returned to the next attempt's work account.
+            record.cleanup_reserved = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(root: FunctionId) -> Request {
+        Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap()
+    }
+
+    #[test]
+    fn original_root_reissues_only_a_distinct_identity_after_abandonment() {
+        let root = FunctionId(2);
+        let retained = request(root);
+        let request_id = retained.identity();
+        let owner = retained.begin_attempt(4, 16).unwrap();
+        let original_id = owner.identity();
+        assert_ne!(request_id, 0);
+        assert_ne!(request_id, original_id);
+        assert_ne!(original_id, 0);
+        assert_eq!(owner.request_identity(), request_id);
+        assert!(retained.begin_attempt(4, 16).is_err());
+        owner.work(1).unwrap();
+        assert_eq!(owner.remaining(), (2, 16, 1));
+        drop(owner);
+        let later = retained.begin_attempt(4, 16).unwrap();
+        assert_eq!(later.request_identity(), request_id);
+        assert_ne!(later.identity(), original_id);
+        assert_eq!(retained.attempt.borrow().terminal_through, 1);
+        assert_eq!(
+            retained.attempt.borrow().last_terminal.unwrap().id,
+            original_id
+        );
+        later.finish_closed().unwrap();
+        let different_root = request(FunctionId(3));
+        let other = different_root.begin_attempt(4, 16).unwrap();
+        assert_ne!(other.request_identity(), request_id);
+        assert_ne!(other.identity(), original_id);
+        other.finish_closed().unwrap();
+        assert!(different_root.begin_attempt(4, 16).is_ok());
+    }
+
+    #[test]
+    fn first_failure_survives_drop_and_other_failure() {
+        let root = FunctionId(2);
+        let retained = request(root);
+        let owner = retained.begin_attempt(2, 8).unwrap();
+        let first = owner.work(2).unwrap_err();
+        assert_eq!(owner.fail(ExecutionError::integrity("later")), first);
+        assert_eq!(owner.work(0).unwrap_err(), first);
+        drop(owner);
+        let record = retained.attempt.borrow();
+        assert_eq!(
+            record.last_terminal.unwrap().failure.unwrap().error(),
+            first
+        );
+        drop(record);
+        let fresh = retained.begin_attempt(8, 8).unwrap();
+        assert!(fresh.work(0).is_ok());
+    }
+
+    #[test]
+    fn foreign_approval_and_root_leave_both_accounts_untouched() {
+        let root = FunctionId(2);
+        let retained = request(root);
+        let foreign = request(root);
+        let owner = retained.begin_attempt(20, 80).unwrap();
+        let other = foreign.begin_attempt(20, 80).unwrap();
+        let cleanup = owner.cleanup_scope();
+        let own = owner.remaining();
+        let theirs = other.remaining();
+        assert_ne!(retained.identity(), foreign.identity());
+        assert!(owner
+            .require_executable(foreign.fixture().executable())
+            .is_err());
+        assert!(owner.require(&foreign, root).is_err());
+        assert!(owner.require(&retained, FunctionId(3)).is_err());
+        assert!(cleanup.require_attempt(&other).is_err());
+        assert_eq!(owner.remaining(), own);
+        assert_eq!(other.remaining(), theirs);
+        drop(cleanup);
+        owner
+            .require_executable(retained.fixture().executable())
+            .unwrap();
+        owner.require(&retained, root).unwrap();
+        other.require(&foreign, root).unwrap();
+    }
+
+    #[test]
+    fn crossed_cleanup_account_fails_before_allocation() {
+        let root = FunctionId(4);
+        let retained = request(root);
+        let foreign = request(root);
+        let owner = retained.begin_attempt(20_000_000, 20_000_000).unwrap();
+        let other = foreign.begin_attempt(20_000_000, 20_000_000).unwrap();
+        let mut wrong = other.cleanup_scope();
+        let first = owner.remaining();
+        let second = other.remaining();
+        let mut vector = Vec::<u64>::new();
+        assert!(owner.reserve_vec(&mut vector, 1, &mut wrong).is_err());
+        assert_eq!(owner.remaining(), first);
+        assert_eq!(other.remaining(), second);
+        owner.work(0).unwrap();
+        other.work(0).unwrap();
+    }
+
+    #[test]
+    fn real_capacity_and_box_are_charged_before_closed_boundary() {
+        let retained = request(FunctionId(4));
+        let owner = retained.begin_attempt(20, 80).unwrap();
+        let mut values = Vec::<u64>::new();
+        let mut scope = owner.cleanup_scope();
+        scope.reserve_allocation(2).unwrap();
+        owner.reserve_vec(&mut values, 3, &mut scope).unwrap();
+        values.extend([1, 2, 3]);
+        let boxed = owner.try_box(42_u64, &mut scope).unwrap();
+        assert_eq!(*boxed, 42);
+        assert_eq!(
+            owner.remaining().1,
+            80 - values.capacity() * size_of::<u64>() - size_of::<u64>()
+        );
+        drop(boxed);
+        drop(values);
+        scope.destroyed();
+        owner.finish_closed().unwrap();
+        assert!(retained.begin_attempt(20, 80).is_ok());
+    }
+
+    #[test]
+    fn storage_limit_overflow_and_cleanup_exhaustion_are_sticky() {
+        let retained = request(FunctionId(6));
+        let owner = retained.begin_attempt(5, 7).unwrap();
+        let mut scope = owner.cleanup_scope();
+        let mut values = Vec::<u64>::new();
+        let failure = owner.reserve_vec(&mut values, 1, &mut scope).unwrap_err();
+        assert_eq!(values.capacity(), 0);
+        assert_eq!(owner.work(0).unwrap_err(), failure);
+        assert!(owner.cleanup(2, 0).is_err());
+        assert_eq!(owner.work(0).unwrap_err(), failure);
+        scope.destroyed();
+        drop(owner);
+        assert!(retained.begin_attempt(100, 100).is_ok());
+
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(5, usize::MAX).unwrap();
+        let mut scope = owner.cleanup_scope();
+        let mut values = Vec::<u64>::new();
+        let failure = owner
+            .reserve_vec(&mut values, usize::MAX, &mut scope)
+            .unwrap_err();
+        assert_eq!(values.capacity(), 0);
+        assert_eq!(owner.work(0).unwrap_err(), failure);
+        scope.destroyed();
+    }
+
+    #[test]
+    fn exhausted_cleanup_before_failure_is_recorded() {
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(5, 8).unwrap();
+        owner.cleanup(1, 0).unwrap();
+        let first = owner.cleanup(1, 0).unwrap_err();
+        assert_eq!(owner.work(0).unwrap_err(), first);
+        drop(owner);
+        assert!(retained.begin_attempt(50, 50).is_ok());
+    }
+
+    #[test]
+    fn prepaid_cleanup_runs_after_storage_drop_without_restarting_work() {
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(5, 64).unwrap();
+        let mut cleanup = owner.cleanup_scope();
+        cleanup.reserve_allocation(1).unwrap();
+        let mut values = Vec::<u64>::new();
+        owner.reserve_vec(&mut values, 2, &mut cleanup).unwrap();
+        values.extend([4, 5]);
+        let first = owner.work(100).unwrap_err();
+        drop(values);
+        cleanup.destroyed();
+        assert_eq!(owner.remaining().2, 1); // terminal transition only
+        assert_eq!(owner.work(0).unwrap_err(), first);
+    }
+
+    #[test]
+    fn real_source_reaches_closed_boundary_with_exact_lawful_budget() {
+        const HIGH: usize = 20_000_000;
+        let root = FunctionId(4);
+        let baseline = request(root);
+        run_accounted_slice(&baseline, HIGH, HIGH).unwrap();
+        let record = baseline.attempt.borrow();
+        assert_eq!(record.phase, Phase::Closed);
+        assert!(record.first.is_none());
+        let required_work = HIGH - record.work_left;
+        let required_storage = record.storage_peak;
+        assert_eq!(record.storage_live, 0);
+        assert_eq!(record.storage_left, HIGH);
+        assert!(required_work > 1 && required_storage > 0);
+        drop(record);
+
+        let exact = request(root);
+        run_accounted_slice(&exact, required_work, required_storage).unwrap();
+        assert!(exact.begin_attempt(HIGH, HIGH).is_ok());
+
+        let short = request(root);
+        let first = run_accounted_slice(&short, required_work - 1, required_storage).unwrap_err();
+        assert!(matches!(first.kind, ErrorKind::ConfiguredLimit(_)));
+        let record = short.attempt.borrow();
+        assert_eq!(record.phase, Phase::Closed);
+        assert!(record.first.is_some());
+        drop(record);
+        assert!(short.begin_attempt(HIGH, HIGH).is_ok());
+    }
+
+    #[test]
+    fn real_source_storage_failure_is_terminal_and_separate_approval_survives() {
+        let root = FunctionId(4);
+        let failed = request(root);
+        let first = run_accounted_slice(&failed, 20_000_000, 1).unwrap_err();
+        assert!(matches!(first.kind, ErrorKind::ConfiguredLimit(_)));
+        assert!(failed.begin_attempt(20_000_000, 20_000_000).is_ok());
+        let independent = request(root);
+        run_accounted_slice(&independent, 20_000_000, 20_000_000).unwrap();
+    }
+
+    #[test]
+    fn real_entry_exhausts_before_admission_and_can_only_reissue_fresh() {
+        let root = FunctionId(4);
+        let limited = request(root);
+        // One unit pays only for the terminal transition; admission's first
+        // source-bound charge cannot start and no Contract is constructed.
+        let first = run_accounted_slice(&limited, 1, 20_000_000).unwrap_err();
+        assert_eq!(first.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+        assert_eq!(limited.attempt_snapshot(), (0, 20_000_000, true, true));
+        assert!(limited.begin_attempt(20_000_000, 20_000_000).is_ok());
+        let lawful = request(root);
+        run_accounted_slice(&lawful, 20_000_000, 20_000_000).unwrap();
+    }
+
+    #[test]
+    fn two_real_attempts_retain_the_same_request_and_first_terminal_summary() {
+        const LIMIT: usize = 20_000_000;
+        let root = FunctionId(2);
+        let retained = request(root);
+        let request_id = retained.identity();
+        let executable = retained.fixture().executable();
+        run_accounted_slice(&retained, LIMIT, LIMIT).unwrap();
+        let first = retained.attempt.borrow();
+        let first_summary = first.last_terminal.unwrap();
+        assert_eq!((first.generation, first.terminal_through), (1, 1));
+        assert!(first_summary.work_spent > 1 && first_summary.storage_peak > 0);
+        assert_eq!(first.storage_live, 0);
+        drop(first);
+
+        run_accounted_slice(&retained, LIMIT, LIMIT).unwrap();
+        assert_eq!(retained.identity(), request_id);
+        assert!(std::ptr::eq(retained.fixture().executable(), executable));
+        let second = retained.attempt.borrow();
+        let preserved = second.first_terminal.unwrap();
+        let latest = second.last_terminal.unwrap();
+        assert_ne!(second.id, first_summary.id);
+        assert_eq!((second.generation, second.terminal_through), (2, 2));
+        assert_eq!(preserved.id, first_summary.id);
+        assert_eq!(preserved.work_spent, first_summary.work_spent);
+        assert_eq!(preserved.cleanup_spent, first_summary.cleanup_spent);
+        assert_eq!(preserved.storage_peak, first_summary.storage_peak);
+        assert!(preserved.failure.is_none());
+        assert_eq!(latest.id, second.id);
+        assert_eq!(latest.work_spent, first_summary.work_spent);
+        assert_eq!(latest.storage_peak, first_summary.storage_peak);
+        assert_eq!((second.storage_live, second.storage_left), (0, LIMIT));
+        assert!(second.first.is_none());
+    }
+
+    #[test]
+    fn stale_reconstructed_owner_cannot_affect_a_new_same_root_attempt() {
+        let root = FunctionId(4);
+        let retained = request(root);
+        let first = retained.begin_attempt(2, 100).unwrap();
+        let old_id = first.identity();
+        let failure = first.work(2).unwrap_err();
+        drop(first);
+        let new = retained.begin_attempt(20, 100).unwrap();
+        let before = new.remaining();
+        assert_eq!(retained.attempt.borrow().last_terminal.unwrap().id, old_id);
+        assert_eq!(
+            retained
+                .attempt
+                .borrow()
+                .last_terminal
+                .unwrap()
+                .failure
+                .unwrap()
+                .error(),
+            failure
+        );
+        // Only this private component test can construct a stale handle.
+        // Production-shaped code has no constructor or caller-supplied ID.
+        let stale = Attempt {
+            request: &retained,
+            id: old_id,
+        };
+        assert_eq!(
+            stale.work(0).unwrap_err().kind,
+            ErrorKind::Integrity("N1 terminal attempt")
+        );
+        assert_eq!(
+            stale.fail(ExecutionError::integrity("crossed")).kind,
+            ErrorKind::Integrity("N1 terminal attempt")
+        );
+        assert!(stale.cleanup(1, 0).is_err());
+        assert!(stale.release_destroyed(0).is_err());
+        drop(stale);
+        assert_eq!(new.remaining(), before);
+        new.work(1).unwrap();
+        new.finish_closed().unwrap();
+        let record = retained.attempt.borrow();
+        let original = record.first_terminal.unwrap();
+        assert_eq!(original.id, old_id);
+        assert_eq!(original.failure.unwrap().error(), failure);
+        assert!(record.last_terminal.unwrap().failure.is_none());
+        drop(record);
+        let independent = request(root);
+        let distinct = independent.begin_attempt(20, 100).unwrap();
+        assert_ne!(distinct.identity(), old_id);
+        assert_ne!(distinct.identity(), retained.attempt.borrow().id);
+    }
+
+    #[test]
+    fn retained_contract_and_temporary_plan_storage_release_after_destruction() {
+        let root = FunctionId(4);
+        let retained = request(root);
+        let owner = retained.begin_attempt(20_000_000, 20_000_000).unwrap();
+        let admitted = super::super::super::admit::admit_accounted(&owner).unwrap();
+        let (live, peak, _, _) = retained.attempt_storage_snapshot();
+        assert!(live > 0 && peak >= live);
+        super::super::super::plan::lower_accounted(&admitted).unwrap();
+        let (still_live, later_peak, _, _) = retained.attempt_storage_snapshot();
+        assert_eq!(still_live, live, "the retained Contract is still owned");
+        assert!(later_peak >= peak);
+        drop(admitted);
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().2, 20_000_000);
+    }
+
+    #[test]
+    fn premature_scope_drop_never_releases_a_live_allocation_or_reissues() {
+        let root = FunctionId(4);
+        let retained = request(root);
+        let owner = retained.begin_attempt(20, 80).unwrap();
+        let mut scope = owner.cleanup_scope();
+        scope.reserve_allocation(1).unwrap();
+        let mut live = Vec::<u64>::new();
+        owner.reserve_vec(&mut live, 1, &mut scope).unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 8);
+        drop(scope); // no destruction proof; terminal, with capacity still live
+        assert_eq!(live.capacity(), 1);
+        assert_eq!(retained.attempt_storage_snapshot().0, 8);
+        assert!(owner.work(0).is_err());
+        drop(live);
+        drop(owner);
+        assert!(retained.begin_attempt(20, 80).is_err());
+    }
+
+    #[test]
+    fn real_source_cleanup_exact_and_one_short_are_terminally_distinct() {
+        const LIMIT: usize = 20_000_000;
+        let root = FunctionId(2);
+        let baseline = request(root);
+        run_accounted_slice_with_cleanup(&baseline, LIMIT, LIMIT, LIMIT).unwrap();
+        let cleanup = baseline.attempt_storage_snapshot().3;
+        assert!(cleanup > 1);
+        let exact = request(root);
+        run_accounted_slice_with_cleanup(&exact, LIMIT, LIMIT, cleanup).unwrap();
+        assert_eq!(exact.attempt_storage_snapshot().0, 0);
+        let short = request(root);
+        let failure =
+            run_accounted_slice_with_cleanup(&short, LIMIT, LIMIT, cleanup - 1).unwrap_err();
+        assert_eq!(
+            failure.kind,
+            ErrorKind::ConfiguredLimit("N1 cleanup allowance")
+        );
+        assert_eq!(short.attempt_storage_snapshot().0, 0);
+        let record = short.attempt.borrow();
+        assert_eq!(
+            record.last_terminal.unwrap().failure.unwrap().error(),
+            failure
+        );
+        let rejected_id = record.id;
+        drop(record);
+        run_accounted_slice_with_cleanup(&short, LIMIT, LIMIT, cleanup).unwrap();
+        let record = short.attempt.borrow();
+        assert_ne!(record.id, rejected_id);
+        let original = record.first_terminal.unwrap();
+        assert_eq!(original.id, rejected_id);
+        assert_eq!(original.failure.unwrap().error(), failure);
+        assert!(record.last_terminal.unwrap().failure.is_none());
+    }
+
+    #[test]
+    fn first_storage_failure_survives_cleanup_exhaustion_after_real_allocations() {
+        const LIMIT: usize = 20_000_000;
+        let root = FunctionId(2);
+        let baseline = request(root);
+        let owner = baseline.begin_attempt(LIMIT, LIMIT).unwrap();
+        let admitted = super::super::super::admit::admit_accounted(&owner).unwrap();
+        // At zero cleanup allowance the admission scope must reach its
+        // storage failure before any successful temporary scope can dispose.
+        // A later plan allocation can raise the full attempt's peak.
+        let short_storage = baseline.attempt_storage_snapshot().1 - 1;
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        let failed = request(root);
+        let first = run_accounted_slice_with_cleanup(&failed, LIMIT, short_storage, 0).unwrap_err();
+        assert_eq!(first.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+        let record = failed.attempt.borrow();
+        assert!(
+            record.cleanup_spent > 0,
+            "actual allocations reached disposal"
+        );
+        assert_eq!(record.storage_live, 0);
+        assert_eq!(
+            record.last_terminal.unwrap().failure.unwrap().error(),
+            first
+        );
+    }
+
+    #[test]
+    fn capacity_edge_and_double_release_fail_without_reusable_authority() {
+        let root = FunctionId(4);
+        let retained = request(root);
+        let owner = retained.begin_attempt(20, 80).unwrap();
+        let mut scope = owner.cleanup_scope();
+        scope.reserve_allocation(1).unwrap();
+        let mut values = Vec::<u64>::new();
+        owner.reserve_vec(&mut values, 1, &mut scope).unwrap();
+        drop(values);
+        scope.destroyed();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        let failure = owner.release_destroyed(8).unwrap_err();
+        assert_eq!(
+            failure.kind,
+            ErrorKind::Integrity("N1 double storage release")
+        );
+        assert_eq!(owner.work(0).unwrap_err(), failure);
+        drop(owner);
+
+        let separate = request(root);
+        let owner = separate.begin_attempt(20, usize::MAX).unwrap();
+        let mut scope = owner.cleanup_scope();
+        let mut preallocated = Vec::<u64>::with_capacity(1);
+        let first = owner
+            .reserve_vec(&mut preallocated, 1, &mut scope)
+            .unwrap_err();
+        assert_eq!(
+            first.kind,
+            ErrorKind::Integrity("N1 vector must be fresh and empty")
+        );
+        assert_eq!(owner.work(0).unwrap_err(), first);
+        scope.destroyed();
+    }
+
+    #[test]
+    fn issuer_generation_overflow_does_not_wrap_or_mutate_another_request() {
+        let root = FunctionId(4);
+        let retained = request(root);
+        {
+            let mut record = retained.attempt.borrow_mut();
+            record.generation = u64::MAX;
+            record.terminal_through = u64::MAX;
+            record.phase = Phase::Closed;
+        }
+        assert_eq!(
+            retained.begin_attempt(10, 10).err().unwrap().kind,
+            ErrorKind::Integrity("N1 issuer generation overflow")
+        );
+        let separate = request(FunctionId(2));
+        let other = separate.begin_attempt(10, 10).unwrap();
+        other.work(1).unwrap();
+        other.finish_closed().unwrap();
+    }
+}
