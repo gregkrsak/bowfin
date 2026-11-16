@@ -490,13 +490,13 @@ pub(super) fn validate(
 pub(super) fn validate_reused(
     admitted: &AdmittedAttempt<'_, '_>,
     reused: &ReusedNext,
-    first: &StepEntry,
+    previous: &StepEntry,
     proposal: &StepEntry,
     cleanup: &mut CleanupScope<'_, '_>,
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
     reused.require(admitted)?;
-    first.require(admitted)?;
+    previous.require(admitted)?;
     cleanup.require_attempt(attempt)?;
     proposal.require(admitted)?;
     attempt.require_executable(admitted.contract().executable)?;
@@ -505,8 +505,8 @@ pub(super) fn validate_reused(
         let initializer = reused.rows.last().ok_or_else(mismatch)?;
         equal(attempt, initializer.phase, ReusePhase::InitializerFuel)?;
         let old = initializer.before.vacancy.ok_or_else(mismatch)?;
-        equal(attempt, old.occurrence, first.occurrence())?;
-        equal(attempt, first.occurrence(), 1)?;
+        equal(attempt, old.occurrence, reused.predecessor())?;
+        equal(attempt, old.occurrence, previous.occurrence())?;
         equal(attempt, initializer.after.vacancy, Some(old))?;
         equal(
             attempt,
@@ -539,14 +539,19 @@ pub(super) fn validate_reused(
             }),
         )?;
 
-        // The checked first call entered exactly once and returned before
+        // The checked previous call entered exactly once and returned before
         // reuse. The predecessor Machine increases its ID after every actual
         // frame push, and no other call lies between these two activations.
         attempt.work(1)?;
-        let prior_entry = first.rows.last().ok_or_else(mismatch)?;
+        let prior_entry = previous.rows.last().ok_or_else(mismatch)?;
         equal(attempt, prior_entry.phase, StepEntryPhase::QueueDrive)?;
         let prior_frame = prior_entry.after.frame.ok_or_else(mismatch)?;
-        equal(attempt, prior_frame.frame, 2)?;
+        // Root and seed have already consumed IDs 0 and 1. Every checked
+        // occurrence before this point issued exactly one step frame.
+        let prior_id = u32::from(old.occurrence)
+            .checked_add(1)
+            .ok_or_else(mismatch)?;
+        equal(attempt, prior_frame.frame, prior_id)?;
         let frame = prior_frame.frame.checked_add(1).ok_or_else(mismatch)?;
         validate_inner(
             admitted,

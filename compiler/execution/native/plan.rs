@@ -3627,7 +3627,7 @@ mod accounted_core_tests {
         let admitted = super::super::admit::admit_accounted(&owner).unwrap();
         let mut reached_cut_check = false;
         let failure = lower_accounted_with(&admitted, |view| {
-            reached_cut_check |= matches!(view, CandidateFault::FollowingCuts(_));
+            reached_cut_check |= matches!(view, CandidateFault::FollowingCuts(3, _));
         })
         .unwrap_err();
         assert!(reached_cut_check);
@@ -4058,7 +4058,7 @@ mod accounted_core_tests {
                 first = rows.last().unwrap().after.vacancy;
                 assert_eq!(first.unwrap().occurrence, 1);
             }
-            CandidateFault::ReusedEntry(rows) => {
+            CandidateFault::ReusedEntry(2, rows) => {
                 assert_eq!(rows.len(), 16);
                 assert_eq!(rows[0].before.next.machine.machine.steps, 39);
                 let frame = rows.last().unwrap().after.frame.unwrap();
@@ -4068,14 +4068,14 @@ mod accounted_core_tests {
                     Some(CalleeValue::Range(_, 13))
                 ));
             }
-            CandidateFault::ReusedBody(rows) => {
+            CandidateFault::ReusedBody(2, rows) => {
                 let after = rows.last().unwrap().after;
                 let state = after.next.machine.machine;
                 assert!(after.frame.is_none());
                 assert_eq!((state.steps, state.storage, state.queue_len), (45, 1264, 2));
                 assert!(matches!(state.values[0], Some(CalleeValue::Range(_, 16))));
             }
-            CandidateFault::ReusedCommit(rows) => {
+            CandidateFault::ReusedCommit(2, rows) => {
                 let publish = rows.last().unwrap().after;
                 let id = publish.publication.unwrap();
                 assert_eq!(id.occurrence, 2);
@@ -4087,7 +4087,7 @@ mod accounted_core_tests {
                 assert!(matches!(id.value, CalleeValue::Range(_, 16)));
                 second = Some(id);
             }
-            CandidateFault::ReusedBackedge(rows) => {
+            CandidateFault::ReusedBackedge(2, rows) => {
                 let last = rows.last().unwrap().after.commit;
                 assert_eq!(last.publication, second);
                 assert_eq!(last.machine.next.machine.machine.steps, 61);
@@ -4101,7 +4101,7 @@ mod accounted_core_tests {
                     .iter()
                     .any(|field| field.0 == crate::hir::FieldId(1) && field.2 == 62));
             }
-            CandidateFault::FollowingReuse(rows) => {
+            CandidateFault::FollowingReuse(2, rows) => {
                 let i = rows
                     .iter()
                     .position(|row| row.phase == ReusePhase::ReusedLocalCut)
@@ -4131,7 +4131,7 @@ mod accounted_core_tests {
                 assert_eq!(end.vacancy, second);
                 assert_eq!(end.backedge.commit.machine.next.machine.machine.steps, 63);
             }
-            CandidateFault::FollowingCuts(rows) => {
+            CandidateFault::FollowingCuts(2, rows) => {
                 assert_eq!(rows.len(), 28);
                 assert!(rows.iter().all(|row| row.prior_vacancy == first));
                 for (fuel, index) in [(61, following[0]), (62, following[1])] {
@@ -4181,7 +4181,7 @@ mod accounted_core_tests {
             let failure = lower_accounted_with(&admitted, |view| {
                 assert!(!injected, "rejection reached a later stage");
                 match view {
-                    CandidateFault::ReusedEntryQueue(phase, queue)
+                    CandidateFault::ReusedEntryQueue(2, phase, queue)
                         if matches!(
                             (case, phase),
                             (0, ReusedEntryPop::Argument) | (1, ReusedEntryPop::Invoke)
@@ -4191,16 +4191,16 @@ mod accounted_core_tests {
                         top.as_mut().unwrap().operation += 1;
                         injected = true;
                     }
-                    CandidateFault::ReusedEntry(mut rows) if case == 2 => {
+                    CandidateFault::ReusedEntry(2, mut rows) if case == 2 => {
                         rows.last_mut().unwrap().after.frame.as_mut().unwrap().frame = 2;
                         injected = true;
                     }
-                    CandidateFault::ReusedBody(mut rows) if case == 3 => {
+                    CandidateFault::ReusedBody(2, mut rows) if case == 3 => {
                         let end = rows.last_mut().unwrap();
                         end.after.next.machine.machine.queue.swap(0, 1);
                         injected = true;
                     }
-                    CandidateFault::ReusedCommitQueue(queue, probe) if case == 4 => {
+                    CandidateFault::ReusedCommitQueue(2, queue, probe) if case == 4 => {
                         let saved = *queue;
                         let NextPayload::Commit(destination) =
                             &mut queue[1].as_mut().unwrap().payload
@@ -4214,7 +4214,7 @@ mod accounted_core_tests {
                         restored_error = Some(error);
                         injected = true;
                     }
-                    CandidateFault::ReusedCommit(mut rows) if case == 5 || case == 6 => {
+                    CandidateFault::ReusedCommit(2, mut rows) if case == 5 || case == 6 => {
                         let last = &mut rows.last_mut().unwrap().after.publication;
                         if case == 5 {
                             *last = None;
@@ -4223,7 +4223,7 @@ mod accounted_core_tests {
                         }
                         injected = true;
                     }
-                    CandidateFault::ReusedBackedge(mut rows) if case == 7 => {
+                    CandidateFault::ReusedBackedge(2, mut rows) if case == 7 => {
                         let jump = rows
                             .iter_mut()
                             .rev()
@@ -4233,7 +4233,7 @@ mod accounted_core_tests {
                             jump.before.commit.machine.next.machine.block;
                         injected = true;
                     }
-                    CandidateFault::FollowingReuse(mut rows) if case == 8 => {
+                    CandidateFault::FollowingReuse(2, mut rows) if case == 8 => {
                         let old = rows
                             .iter_mut()
                             .find(|row| row.phase == ReusePhase::VacateOld)
@@ -4245,7 +4245,7 @@ mod accounted_core_tests {
                         old.occurrence = 1;
                         injected = true;
                     }
-                    CandidateFault::FollowingCuts(mut rows) if case == 9 => {
+                    CandidateFault::FollowingCuts(2, mut rows) if case == 9 => {
                         rows[0].outcome = rows[1].outcome;
                         injected = true;
                     }
@@ -4258,6 +4258,277 @@ mod accounted_core_tests {
             if let Some(observed) = restored_error {
                 assert_eq!(observed, failure);
             }
+            let balance = owner.remaining();
+            assert_eq!(lower_accounted(&admitted).unwrap_err(), failure);
+            assert_eq!(owner.remaining(), balance);
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn third_compute_step_checks_false_arm_and_fourth_reuse() {
+        use super::super::accounted_machine_callee::{CalleeGate, CalleeValue};
+        use super::super::accounted_machine_first_backedge::BackedgePhase;
+        use super::super::accounted_machine_first_next::FirstNextSlot;
+        use super::super::accounted_machine_follow_cuts::FollowCutDimension;
+        use super::super::accounted_machine_next::{NextGate, NextPayload};
+        use super::super::accounted_machine_reuse_cuts::{ReuseCutOutcome, ReuseSegment};
+        use super::super::accounted_machine_reused_next::ReusePhase;
+        use super::super::accounted_machine_step_entry::StepEntryPhase;
+        use crate::hir::FieldId;
+
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut second = None;
+        let mut third = None;
+        let mut reached = [false; 6];
+        let mut next_points = [None; 2];
+        lower_accounted_with(&admitted, |view| match view {
+            CandidateFault::FollowingReuse(2, rows) => {
+                second = rows.last().unwrap().after.vacancy;
+                assert_eq!(second.unwrap().occurrence, 2);
+            }
+            CandidateFault::ReusedEntry(3, rows) => {
+                reached[0] = true;
+                let depth = rows.first().unwrap();
+                assert_eq!(depth.phase, StepEntryPhase::ExpressionDepth);
+                assert_eq!(
+                    depth.gate,
+                    Some(CalleeGate {
+                        kind: NextGate::ExpressionDepth,
+                        prospective: 1
+                    })
+                );
+                assert_eq!(depth.before, depth.after);
+                assert_eq!(depth.before.next.machine.machine.steps, 63);
+                assert_eq!(depth.before.next.local_state, FirstNextSlot::Uninitialized);
+                assert!(depth.before.frame.is_none());
+                let after = rows.last().unwrap().after;
+                assert_eq!(after.next.machine.machine.steps, 65);
+                let frame = after.frame.unwrap();
+                assert_eq!(frame.frame, 4);
+                assert!(matches!(
+                    frame.parameter_value,
+                    Some(CalleeValue::Range(_, 16))
+                ));
+            }
+            CandidateFault::ReusedBody(3, rows) => {
+                reached[1] = true;
+                let after = rows.last().unwrap().after;
+                let machine = after.next.machine.machine;
+                assert!(after.frame.is_none());
+                assert_eq!(
+                    (machine.steps, machine.storage, machine.queue_len),
+                    (69, 1264, 2)
+                );
+                assert!(matches!(machine.values[0], Some(CalleeValue::Range(_, 19))));
+            }
+            CandidateFault::ReusedCommit(3, rows) => {
+                reached[2] = true;
+                let stored = rows.last().unwrap().after;
+                let publication = stored.publication.unwrap();
+                assert_eq!(publication.occurrence, 3);
+                assert_ne!(Some(publication), second);
+                assert!(matches!(publication.value, CalleeValue::Range(_, 19)));
+                assert_eq!(
+                    stored.machine.next.local_state,
+                    FirstNextSlot::Available(publication.value)
+                );
+                third = Some(publication);
+            }
+            CandidateFault::ReusedBackedge(3, rows) => {
+                reached[3] = true;
+                assert_eq!(rows.len(), 124);
+                let branch = rows
+                    .iter()
+                    .find(|r| r.phase == BackedgePhase::SelectBlock)
+                    .unwrap();
+                let NextPayload::Select {
+                    then_target,
+                    else_target,
+                } = branch.task.payload
+                else {
+                    panic!("inner Select");
+                };
+                assert_ne!(then_target, else_target);
+                assert_eq!(
+                    branch.before.commit.machine.next.machine.pending_predicate,
+                    Some(false)
+                );
+                assert_eq!(branch.after.commit.machine.next.machine.block, else_target);
+                let mut writes = rows
+                    .iter()
+                    .filter(|r| r.phase == BackedgePhase::PublishField);
+                for (left, fuel) in [(62, 77), (61, 82)] {
+                    let state = writes.next().unwrap().after.commit;
+                    assert_eq!(state.publication, third);
+                    assert_eq!(state.machine.next.machine.machine.steps, fuel);
+                    let CalleeValue::Record(_, fields) = state.machine.next.machine.slot_value
+                    else {
+                        panic!("checked state record");
+                    };
+                    for (field, number) in [(FieldId(0), 18), (FieldId(1), left)] {
+                        assert!(fields
+                            .iter()
+                            .any(|item| item.0 == field && item.2 == number));
+                    }
+                }
+                assert!(writes.next().is_none());
+                assert_eq!(
+                    rows.last()
+                        .unwrap()
+                        .after
+                        .commit
+                        .machine
+                        .next
+                        .machine
+                        .machine
+                        .steps,
+                    87
+                );
+            }
+            CandidateFault::FollowingReuse(3, rows) => {
+                reached[4] = true;
+                let old = third.unwrap();
+                let cut = rows
+                    .iter()
+                    .position(|r| r.phase == ReusePhase::ReusedLocalCut)
+                    .unwrap();
+                assert_eq!(rows[cut].before, rows[cut].after);
+                assert!(rows[..=cut].iter().all(|r| r.after.vacancy.is_none()));
+                assert_eq!(
+                    rows[cut].after.backedge.commit.machine.next.local_state,
+                    FirstNextSlot::Available(old.value),
+                );
+                assert_eq!(rows[cut + 1].phase, ReusePhase::VacateOld);
+                assert!(rows[cut + 1..].iter().all(|r| r.after.vacancy == Some(old)));
+                next_points = [
+                    rows.iter().position(|r| r.phase == ReusePhase::LetFuel),
+                    Some(rows.len() - 1),
+                ];
+                let last = rows.last().unwrap();
+                assert_eq!(last.phase, ReusePhase::InitializerFuel);
+                assert_eq!(
+                    last.after
+                        .backedge
+                        .commit
+                        .machine
+                        .next
+                        .machine
+                        .machine
+                        .steps,
+                    89
+                );
+            }
+            CandidateFault::FollowingCuts(3, rows) => {
+                reached[5] = true;
+                assert_eq!(rows.len(), 30);
+                assert!(rows.iter().all(|r| r.prior_vacancy == second));
+                let fuel_row = |limit| {
+                    rows.iter()
+                        .find(|r| {
+                            r.dimension == FollowCutDimension::Fuel && r.inclusive_min == limit
+                        })
+                        .unwrap()
+                };
+                for (limit, expected_row) in [(87, next_points[0]), (88, next_points[1])] {
+                    let row = fuel_row(limit);
+                    let ReuseCutOutcome::Blocked { point, gate } = row.outcome else {
+                        panic!("fourth Let must stop at its original gate");
+                    };
+                    assert_eq!((row.inclusive_max, gate.prospective), (limit, limit + 1));
+                    assert_eq!(point.segment, ReuseSegment::Reuse);
+                    assert_eq!(Some(point.row), expected_row);
+                }
+                assert!(
+                    matches!(fuel_row(89).outcome, ReuseCutOutcome::Endpoint(point)
+                    if point.segment == ReuseSegment::Reuse && Some(point.row) == next_points[1])
+                );
+                assert_eq!(rows.last().unwrap().inclusive_min, 1328);
+            }
+            CandidateFault::ReusedEntry(4, _) => panic!("diagnostic continued past its endpoint"),
+            _ => {}
+        })
+        .unwrap();
+        assert_eq!(reached, [true; 6]);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn third_compute_step_rejects_crossed_entry_arm_publication_and_cut() {
+        use super::super::accounted_machine_first_backedge::BackedgePhase;
+        use super::super::accounted_machine_reused_next::ReusePhase;
+        use super::super::accounted_machine_step_entry::ReusedEntryPop;
+
+        for case in 0..6 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut earlier_arm = None;
+            let mut earlier_publication = None;
+            let mut injected = false;
+            let failure = lower_accounted_with(&admitted, |view| {
+                assert!(!injected, "rejection reached a later stage");
+                match view {
+                    CandidateFault::ReusedBackedge(2, rows) => {
+                        let branch = rows
+                            .iter()
+                            .find(|r| r.phase == BackedgePhase::SelectBlock)
+                            .unwrap();
+                        earlier_arm = Some(branch.after.commit.machine.next.machine.block);
+                    }
+                    CandidateFault::FollowingReuse(2, rows) => {
+                        earlier_publication = rows.last().unwrap().after.vacancy;
+                    }
+                    CandidateFault::ReusedEntryQueue(3, ReusedEntryPop::Argument, queue)
+                        if case == 0 =>
+                    {
+                        queue[3].as_mut().unwrap().operation += 1;
+                        injected = true;
+                    }
+                    CandidateFault::ReusedEntry(3, mut rows) if case == 1 => {
+                        rows.last_mut().unwrap().after.frame.as_mut().unwrap().frame = 3;
+                        injected = true;
+                    }
+                    CandidateFault::ReusedCommit(3, mut rows) if case == 2 => {
+                        rows.last_mut().unwrap().after.publication = earlier_publication;
+                        injected = true;
+                    }
+                    CandidateFault::ReusedBackedge(3, mut rows) if case == 3 => {
+                        let branch = rows
+                            .iter_mut()
+                            .find(|r| r.phase == BackedgePhase::SelectBlock)
+                            .unwrap();
+                        assert_ne!(
+                            Some(branch.after.commit.machine.next.machine.block),
+                            earlier_arm
+                        );
+                        branch.after.commit.machine.next.machine.block = earlier_arm.unwrap();
+                        injected = true;
+                    }
+                    CandidateFault::FollowingReuse(3, mut rows) if case == 4 => {
+                        let vacancy = rows
+                            .iter_mut()
+                            .find(|r| r.phase == ReusePhase::VacateOld)
+                            .unwrap();
+                        vacancy.after.vacancy = earlier_publication;
+                        injected = true;
+                    }
+                    CandidateFault::FollowingCuts(3, mut rows) if case == 5 => {
+                        rows[0].prior_vacancy = None;
+                        injected = true;
+                    }
+                    _ => {}
+                }
+            })
+            .unwrap_err();
+            assert!(injected);
+            assert!(matches!(failure.kind, ErrorKind::Integrity(_)));
             let balance = owner.remaining();
             assert_eq!(lower_accounted(&admitted).unwrap_err(), failure);
             assert_eq!(owner.remaining(), balance);
@@ -5134,17 +5405,38 @@ enum CandidateFault<'c> {
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
+    // Reuse hooks are keyed by the step being completed. The following
+    // Let and cut partition describe its transition to the next occurrence.
     ReusedEntryQueue(
+        u8,
         super::accounted_machine_step_entry::ReusedEntryPop,
         &'c mut ScalarQueue,
     ),
-    ReusedEntry(FaultRows<'c, super::accounted_machine_step_entry::StepEntryRow>),
-    ReusedBody(FaultRows<'c, super::accounted_machine_step_body::StepBodyRow>),
-    ReusedCommitQueue(&'c mut ScalarQueue, &'c mut ScalarQueueProbe<'c>),
-    ReusedCommit(FaultRows<'c, super::accounted_machine_scalar_commit::ScalarCommitRow>),
-    ReusedBackedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
-    FollowingReuse(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
-    FollowingCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
+    ReusedEntry(
+        u8,
+        FaultRows<'c, super::accounted_machine_step_entry::StepEntryRow>,
+    ),
+    ReusedBody(
+        u8,
+        FaultRows<'c, super::accounted_machine_step_body::StepBodyRow>,
+    ),
+    ReusedCommitQueue(u8, &'c mut ScalarQueue, &'c mut ScalarQueueProbe<'c>),
+    ReusedCommit(
+        u8,
+        FaultRows<'c, super::accounted_machine_scalar_commit::ScalarCommitRow>,
+    ),
+    ReusedBackedge(
+        u8,
+        FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>,
+    ),
+    FollowingReuse(
+        u8,
+        FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>,
+    ),
+    FollowingCuts(
+        u8,
+        FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>,
+    ),
     ScalarCommitQueue(&'c mut ScalarQueue, &'c mut ScalarQueueProbe<'c>),
 }
 
@@ -5782,6 +6074,7 @@ fn lower_accounted_with(
                             &candidate.functions,
                             &candidate.operations,
                             local_cleanup,
+                            1,
                         )?);
                         let backedge = candidate.backedge.as_mut().ok_or_else(|| {
                             attempt.fail(ExecutionError::integrity("N1 missing first backedge"))
@@ -5792,6 +6085,7 @@ fn lower_accounted_with(
                             scalar,
                             backedge,
                             local_cleanup,
+                            1,
                         )?;
                         candidate.reused_next = Some(super::accounted_machine_reused_next::build(
                             admitted,
@@ -5836,145 +6130,13 @@ fn lower_accounted_with(
                             reuse_cuts,
                             local_cleanup,
                         )?;
-                        let mut second_entry = super::accounted_machine_step_entry::build_reused(
+                        continue_accounted_compute(
                             admitted,
-                            reuse,
-                            step,
                             &candidate.functions,
                             &candidate.operations,
+                            (reuse, step, reuse_cuts),
                             local_cleanup,
-                            |phase, queue| fault(CandidateFault::ReusedEntryQueue(phase, queue)),
-                        )?;
-                        fault(CandidateFault::ReusedEntry(FaultRows::new(
-                            &mut second_entry.rows,
-                        )));
-                        super::accounted_machine_step_entry_check::validate_reused(
-                            admitted,
-                            reuse,
-                            step,
-                            &second_entry,
-                            local_cleanup,
-                        )?;
-                        let mut second_body = super::accounted_machine_step_body::build_reused(
-                            admitted,
-                            &second_entry,
-                            &candidate.functions,
-                            &candidate.operations,
-                            local_cleanup,
-                        )?;
-                        fault(CandidateFault::ReusedBody(FaultRows::new(
-                            &mut second_body.rows,
-                        )));
-                        super::accounted_machine_step_body_check::validate_reused(
-                            admitted,
-                            reuse,
-                            &second_entry,
-                            &second_body,
-                            local_cleanup,
-                        )?;
-                        attempt.work(1)?;
-                        let mut queued = second_body
-                            .rows
-                            .last()
-                            .ok_or_else(|| {
-                                attempt.fail(ExecutionError::integrity(
-                                    "N1 missing reused Return endpoint",
-                                ))
-                            })?
-                            .after;
-                        let snapshot = queued;
-                        let mut probe = |queue: &ScalarQueue| {
-                            let mut observed = snapshot;
-                            observed.next.machine.machine.queue = *queue;
-                            super::accounted_machine_scalar_commit::validate_reused_destination(
-                                admitted,
-                                reuse,
-                                &second_body,
-                                &observed,
-                            )
-                        };
-                        fault(CandidateFault::ReusedCommitQueue(
-                            &mut queued.next.machine.machine.queue,
-                            &mut probe,
-                        ));
-                        let mut second_scalar =
-                            super::accounted_machine_scalar_commit::consume_reused(
-                                admitted,
-                                reuse,
-                                &second_body,
-                                &mut queued,
-                                local_cleanup,
-                            )?;
-                        fault(CandidateFault::ReusedCommit(FaultRows::new(
-                            &mut second_scalar.rows,
-                        )));
-                        super::accounted_machine_scalar_commit::validate_publication(
-                            admitted,
-                            reuse,
-                            &second_body,
-                            &second_scalar,
-                            local_cleanup,
-                        )?;
-                        let mut second_backedge =
-                            super::accounted_machine_first_backedge::build_reused(
-                                admitted,
-                                &second_scalar,
-                                &candidate.functions,
-                                &candidate.operations,
-                                local_cleanup,
-                            )?;
-                        fault(CandidateFault::ReusedBackedge(FaultRows::new(
-                            &mut second_backedge.rows,
-                        )));
-                        super::accounted_machine_first_backedge_check::validate_reused(
-                            admitted,
-                            &second_scalar,
-                            &second_backedge,
-                            local_cleanup,
-                        )?;
-                        let mut third = super::accounted_machine_reused_next::build_after(
-                            admitted,
-                            &second_backedge,
-                            &candidate.functions,
-                            &candidate.operations,
-                            2,
-                            local_cleanup,
-                        )?;
-                        fault(CandidateFault::FollowingReuse(FaultRows::new(
-                            &mut third.rows,
-                        )));
-                        super::accounted_machine_reused_next::validate_after(
-                            admitted,
-                            &second_backedge,
-                            &third,
-                            2,
-                            local_cleanup,
-                        )?;
-                        let continuation = super::accounted_machine_reuse_cuts::ReuseChronology {
-                            body: &second_body,
-                            commit: &second_scalar,
-                            backedge: &second_backedge,
-                            reuse: &third,
-                        };
-                        let mut final_cuts = super::accounted_machine_reuse_cuts::build_reused(
-                            admitted,
-                            reuse_cuts,
-                            reuse,
-                            &second_entry,
-                            &continuation,
-                            local_cleanup,
-                        )?;
-                        fault(CandidateFault::FollowingCuts(FaultRows::new(
-                            &mut final_cuts.rows,
-                        )));
-                        super::accounted_machine_reuse_cuts::validate_reused(
-                            admitted,
-                            reuse_cuts,
-                            reuse,
-                            &second_entry,
-                            &continuation,
-                            &final_cuts,
-                            local_cleanup,
+                            &mut fault,
                         )?;
                     }
                 }
@@ -5983,6 +6145,147 @@ fn lower_accounted_with(
             Ok(())
         })
     }
+}
+
+// Keep each checked iteration in the same temporary scope and attempt.
+// This diagnostic closes after the fourth initializer's fuel gate.
+fn continue_accounted_compute(
+    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    functions: &[PlanFunction],
+    operations: &[PlanOperation],
+    prior: (
+        &super::accounted_machine_reused_next::ReusedNext,
+        &super::accounted_machine_step_entry::StepEntry,
+        &super::accounted_machine_reuse_cuts::ReuseCuts,
+    ),
+    cleanup: &mut super::fixture::CleanupScope<'_, '_>,
+    fault: &mut impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    use super::accounted_machine_reuse_cuts::ReuseChronology;
+    use super::{
+        accounted_machine_first_backedge as backedge,
+        accounted_machine_first_backedge_check as backedge_check,
+        accounted_machine_reuse_cuts as cuts, accounted_machine_reused_next as reused_next,
+        accounted_machine_scalar_commit as scalar, accounted_machine_step_body as step_body,
+        accounted_machine_step_body_check as step_body_check,
+        accounted_machine_step_entry as step_entry,
+        accounted_machine_step_entry_check as step_entry_check,
+    };
+
+    const LAST_CHECKED_STEP: u8 = 3;
+    let attempt = admitted.attempt();
+    let (reused, prior_entry, prior_cuts) = prior;
+    attempt.work(1)?;
+    let occurrence = reused
+        .predecessor()
+        .checked_add(1)
+        .filter(|next| (2..=LAST_CHECKED_STEP).contains(next))
+        .ok_or_else(|| {
+            attempt.fail(ExecutionError::integrity(
+                "N1 compute diagnostic occurrence",
+            ))
+        })?;
+    let mut entry = step_entry::build_reused(
+        admitted,
+        reused,
+        prior_entry,
+        functions,
+        operations,
+        cleanup,
+        |phase, queue| fault(CandidateFault::ReusedEntryQueue(occurrence, phase, queue)),
+    )?;
+    fault(CandidateFault::ReusedEntry(
+        occurrence,
+        FaultRows::new(&mut entry.rows),
+    ));
+    step_entry_check::validate_reused(admitted, reused, prior_entry, &entry, cleanup)?;
+
+    let mut body = step_body::build_reused(admitted, &entry, functions, operations, cleanup)?;
+    fault(CandidateFault::ReusedBody(
+        occurrence,
+        FaultRows::new(&mut body.rows),
+    ));
+    step_body_check::validate_reused(admitted, reused, &entry, &body, cleanup)?;
+    attempt.work(1)?;
+    let mut queued = body
+        .rows
+        .last()
+        .ok_or_else(|| {
+            attempt.fail(ExecutionError::integrity(
+                "N1 missing reused Return endpoint",
+            ))
+        })?
+        .after;
+    let snapshot = queued;
+    let mut probe = |queue: &ScalarQueue| {
+        let mut observed = snapshot;
+        observed.next.machine.machine.queue = *queue;
+        scalar::validate_reused_destination(admitted, reused, &body, &observed)
+    };
+    fault(CandidateFault::ReusedCommitQueue(
+        occurrence,
+        &mut queued.next.machine.machine.queue,
+        &mut probe,
+    ));
+    let mut commit = scalar::consume_reused(admitted, reused, &body, &mut queued, cleanup)?;
+    fault(CandidateFault::ReusedCommit(
+        occurrence,
+        FaultRows::new(&mut commit.rows),
+    ));
+    scalar::validate_publication(admitted, reused, &body, &commit, cleanup)?;
+
+    let mut backedge = backedge::build(
+        admitted, &commit, functions, operations, cleanup, occurrence,
+    )?;
+    fault(CandidateFault::ReusedBackedge(
+        occurrence,
+        FaultRows::new(&mut backedge.rows),
+    ));
+    backedge_check::validate(admitted, &commit, &backedge, cleanup, occurrence)?;
+
+    let mut following = reused_next::build_after(
+        admitted, &backedge, functions, operations, occurrence, cleanup,
+    )?;
+    fault(CandidateFault::FollowingReuse(
+        occurrence,
+        FaultRows::new(&mut following.rows),
+    ));
+    reused_next::validate_after(admitted, &backedge, &following, occurrence, cleanup)?;
+
+    let chronology = ReuseChronology {
+        body: &body,
+        commit: &commit,
+        backedge: &backedge,
+        reuse: &following,
+    };
+    let mut partition =
+        cuts::build_reused(admitted, prior_cuts, reused, &entry, &chronology, cleanup)?;
+    fault(CandidateFault::FollowingCuts(
+        occurrence,
+        FaultRows::new(&mut partition.rows),
+    ));
+    attempt.work(1)?;
+    let has_successor = occurrence < LAST_CHECKED_STEP;
+    cuts::validate_reused(
+        admitted,
+        prior_cuts,
+        reused,
+        &entry,
+        &chronology,
+        &partition,
+        cleanup,
+    )?;
+    if has_successor {
+        continue_accounted_compute(
+            admitted,
+            functions,
+            operations,
+            (&following, &entry, &partition),
+            cleanup,
+            fault,
+        )?;
+    }
+    Ok(())
 }
 
 /// Reproduce the canonical lookup's complete uniqueness scan, charging each

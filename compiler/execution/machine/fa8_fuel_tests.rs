@@ -281,6 +281,130 @@ fn compute_second_initializer_and_next_reuse_machine_cuts() {
 }
 
 #[test]
+fn compute_third_false_arm_and_fourth_reuse_machine_cuts() {
+    let source = include_str!("../../tests/bed_038_n1_data/computational.bow");
+    let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+    let root = executable.entry("compute").unwrap();
+    let mir = executable.function(root).unwrap();
+    let Terminator::Goto { target: header } = mir.block(mir.entry()).terminator() else {
+        panic!("compute entry Goto");
+    };
+    let Terminator::Branch {
+        then_target: body, ..
+    } = mir.block(*header).terminator()
+    else {
+        panic!("compute header Branch");
+    };
+    let body_block = mir.block(*body);
+    let [Statement::Let {
+        local,
+        initializer,
+        span,
+    }] = body_block.statements()
+    else {
+        panic!("compute body next Let");
+    };
+    let Terminator::Branch {
+        else_target: otherwise,
+        ..
+    } = body_block.terminator()
+    else {
+        panic!("inner Branch");
+    };
+    let [Statement::CopyFieldAssign {
+        value,
+        span: assign,
+        ..
+    }] = mir.block(*otherwise).statements()
+    else {
+        panic!("false-arm x assignment");
+    };
+    let ExprKind::Binary { right, .. } = &value.kind else {
+        panic!("false-arm subtraction");
+    };
+    let ExprKind::Call { arguments, .. } = &initializer.kind else {
+        panic!("next initializer Call");
+    };
+    let [argument] = arguments.as_slice() else {
+        panic!("step argument");
+    };
+    let otherwise_origin = executable.origin(root, *otherwise).unwrap().span;
+    for (steps, block, cursor, origin, expression, x, left, available) in [
+        (76, *otherwise, 1, *assign, Some(right.span), 16, 62, true),
+        (77, *otherwise, 1, otherwise_origin, None, 18, 62, true),
+        (87, *body, 0, *span, None, 18, 61, true),
+        (88, *body, 1, *span, Some(initializer.span), 18, 61, false),
+        (89, *body, 1, *span, Some(argument.span), 18, 61, false),
+    ] {
+        let mut machine = Machine::new(
+            &executable,
+            ExecutionLimits {
+                steps,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 1328,
+                ..ExecutionLimits::default()
+            },
+        );
+        machine.start(root).unwrap();
+        let error = machine.resume().unwrap_err();
+        assert_eq!(
+            error.kind,
+            ErrorKind::ConfiguredLimit("steps"),
+            "fuel {steps}"
+        );
+        assert_eq!(
+            (error.origin, error.expression),
+            (origin, expression),
+            "fuel {steps}"
+        );
+        assert_eq!(machine.steps, steps);
+        assert_eq!(machine.storage(), Some(1264));
+        assert_eq!(machine.max_storage.get(), 1328);
+        let [caller] = machine.frames.as_slice() else {
+            panic!("only the root frame is live");
+        };
+        assert_eq!(
+            (caller.id, caller.block, caller.statement),
+            (0, block, cursor)
+        );
+        let get = |local| {
+            &caller
+                .slots
+                .iter()
+                .find(|(p, _)| *p == Place::Local(local))
+                .unwrap()
+                .1
+        };
+        let Slot::Available(Value::Public(RuntimeValue::Record { fields, .. })) = get(LocalId(0))
+        else {
+            panic!("caller state record is live");
+        };
+        for (field, number) in [(hir::FieldId(0), x), (hir::FieldId(1), left)] {
+            assert!(fields
+                .iter()
+                .any(|(id, value)| *id == field && value.value == number));
+        }
+        let next = get(*local);
+        if available {
+            assert!(matches!(
+                next,
+                Slot::Available(Value::Public(RuntimeValue::Range(RangeValue {
+                    value: 19,
+                    ..
+                })))
+            ));
+        } else {
+            assert!(matches!(next, Slot::Uninitialized));
+        }
+        assert_eq!(
+            machine.resume().unwrap_err().kind,
+            ErrorKind::Integrity("execution is terminal")
+        );
+    }
+}
+
+#[test]
 fn compute_reused_initializer_parameter_host_failure_preserves_committed_local_reset() {
     let source = include_str!("../../tests/bed_038_n1_data/computational.bow");
     let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();

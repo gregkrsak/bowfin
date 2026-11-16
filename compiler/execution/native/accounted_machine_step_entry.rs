@@ -390,7 +390,7 @@ pub(super) fn build(
 pub(super) fn build_reused(
     admitted: &AdmittedAttempt<'_, '_>,
     reused: &ReusedNext,
-    first: &StepEntry,
+    previous: &StepEntry,
     functions: &[PlanFunction],
     operations: &[PlanOperation],
     cleanup: &mut CleanupScope<'_, '_>,
@@ -398,7 +398,7 @@ pub(super) fn build_reused(
 ) -> Result<StepEntry, ExecutionError> {
     let attempt = admitted.attempt();
     reused.require(admitted)?;
-    first.require(admitted)?;
+    previous.require(admitted)?;
     cleanup.require_attempt(attempt)?;
     (|| {
         attempt.work(1)?;
@@ -410,10 +410,10 @@ pub(super) fn build_reused(
             endpoint.after.backedge.commit.publication,
             Some(prior),
         )?;
-        equal(attempt, first.occurrence(), 1)?;
-        equal(attempt, prior.occurrence, first.occurrence())?;
+        equal(attempt, prior.occurrence, reused.predecessor())?;
+        equal(attempt, prior.occurrence, previous.occurrence())?;
         attempt.work(1)?;
-        let prior_entry = first.rows.last().ok_or_else(mismatch)?;
+        let prior_entry = previous.rows.last().ok_or_else(mismatch)?;
         equal(attempt, prior_entry.phase, StepEntryPhase::QueueDrive)?;
         let prior_frame = prior_entry.after.frame.ok_or_else(mismatch)?;
         let start = EntryStart {

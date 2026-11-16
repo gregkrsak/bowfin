@@ -18,7 +18,9 @@ use crate::hir::{ExprKind, ExprType, FieldId, FunctionId, LocalId, Place, Record
 use crate::lexer::Span;
 use crate::mir::{BasicBlockId, Origin, OriginKind, Statement, Terminator};
 
-const ROWS: usize = 109;
+const THEN_ROWS: usize = 109;
+// The eager subtraction contributes 20 rows where a local read has five.
+const ELSE_ROWS: usize = THEN_ROWS + 15;
 
 fn mismatch() -> ExecutionError {
     ExecutionError::integrity("N1 first compute backedge")
@@ -652,7 +654,9 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         self.queue(BackedgePhase::QueueTask, drive, eval)?;
         match stage {
             FieldCommitStage::InnerThen => self.leaf(eval, value)?,
-            FieldCommitStage::LoopJoin => self.subtract(eval, value)?,
+            FieldCommitStage::InnerElse | FieldCommitStage::LoopJoin => {
+                self.subtract(eval, value)?
+            }
         }
         if let Some(publication) = self.reused {
             check_reused_field_destination(self.admitted, &self.state, stage, publication)?;
@@ -736,31 +740,11 @@ pub(super) fn build(
     functions: &[PlanFunction],
     operations: &[PlanOperation],
     cleanup: &mut CleanupScope<'_, '_>,
-) -> Result<Backedge, ExecutionError> {
-    build_mode(admitted, scalar, functions, operations, cleanup, false)
-}
-
-pub(super) fn build_reused(
-    admitted: &AdmittedAttempt<'_, '_>,
-    scalar: &ScalarCommit,
-    functions: &[PlanFunction],
-    operations: &[PlanOperation],
-    cleanup: &mut CleanupScope<'_, '_>,
-) -> Result<Backedge, ExecutionError> {
-    build_mode(admitted, scalar, functions, operations, cleanup, true)
-}
-
-fn build_mode(
-    admitted: &AdmittedAttempt<'_, '_>,
-    scalar: &ScalarCommit,
-    functions: &[PlanFunction],
-    operations: &[PlanOperation],
-    cleanup: &mut CleanupScope<'_, '_>,
-    reused: bool,
+    occurrence: u8,
 ) -> Result<Backedge, ExecutionError> {
     scalar.require(admitted)?;
     cleanup.require_attempt(admitted.attempt())?;
-    build_inner(admitted, scalar, functions, operations, cleanup, reused)
+    build_inner(admitted, scalar, functions, operations, cleanup, occurrence)
         .map_err(|error| admitted.attempt().fail(error))
 }
 
@@ -770,7 +754,7 @@ fn build_inner(
     functions: &[PlanFunction],
     operations: &[PlanOperation],
     cleanup: &mut CleanupScope<'_, '_>,
-    reused: bool,
+    occurrence: u8,
 ) -> Result<Backedge, ExecutionError> {
     let attempt = admitted.attempt();
     let root = attempt.root();
@@ -801,7 +785,12 @@ fn build_inner(
     };
     let body = block(attempt, function, body)?;
     attempt.work(1)?;
-    let Terminator::Branch { then_target, .. } = body.terminator else {
+    let Terminator::Branch {
+        condition,
+        then_target,
+        else_target,
+    } = &body.terminator
+    else {
         return Err(mismatch());
     };
     let state = BackedgeState {
@@ -809,13 +798,39 @@ fn build_inner(
     };
     let publication = state.commit.publication.ok_or_else(mismatch)?;
     require(attempt, || {
-        publication.occurrence == if reused { 2 } else { 1 }
+        occurrence != 0 && publication.occurrence == occurrence
     })?;
+    attempt.work(1)?;
+    let ExprKind::Binary {
+        op: BinaryOp::LessEqual,
+        left,
+        right,
+    } = &condition.kind
+    else {
+        return Err(mismatch());
+    };
+    attempt.work(1)?;
+    require(
+        attempt,
+        || matches!(left.kind, ExprKind::Local(local) if local == publication.local),
+    )?;
+    attempt.work(1)?;
+    let (ExprKind::IntegerLiteral(bound), CalleeValue::Range(_, value)) =
+        (&right.kind, publication.value)
+    else {
+        return Err(mismatch());
+    };
+    attempt.work(1)?;
+    let (expected_arm, stage, row_count) = if value <= *bound {
+        (*then_target, FieldCommitStage::InnerThen, THEN_ROWS)
+    } else {
+        (*else_target, FieldCommitStage::InnerElse, ELSE_ROWS)
+    };
     let mut producer = Producer {
         admitted,
         operations,
         owner: *owner,
-        reused: reused.then_some(publication),
+        reused: (occurrence > 1).then_some(publication),
         state,
         origin: publication.origin,
         block: body.id,
@@ -823,18 +838,18 @@ fn build_inner(
         rows: Vec::new(),
     };
     cleanup.reserve_allocation(1)?;
-    attempt.reserve_vec(&mut producer.rows, ROWS, cleanup)?;
+    attempt.reserve_vec(&mut producer.rows, row_count, cleanup)?;
     let selected = producer.branch(body)?;
-    require(attempt, || selected == then_target)?;
+    require(attempt, || selected == expected_arm)?;
     let arm = block(attempt, function, selected)?;
-    producer.field_assignment(arm, FieldCommitStage::InnerThen)?;
+    producer.field_assignment(arm, stage)?;
     let join = block(attempt, function, producer.goto(arm)?)?;
     producer.field_assignment(join, FieldCommitStage::LoopJoin)?;
     let backedge = producer.goto(join)?;
     require(attempt, || backedge == header.id)?;
     let selected = producer.branch(header)?;
     require(attempt, || {
-        selected == body.id && producer.rows.len() == ROWS
+        selected == body.id && producer.rows.len() == row_count
     })?;
     Ok(Backedge {
         request_id: attempt.request_identity(),

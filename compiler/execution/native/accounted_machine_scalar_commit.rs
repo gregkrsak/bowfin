@@ -411,7 +411,8 @@ fn reused_input(
             && vacancy.block == destination.block
             && vacancy.origin == destination.origin
             && u32::try_from(vacancy.operation).ok() == Some(commit.operation)
-            && vacancy.occurrence == 1
+            && vacancy.occurrence != 0
+            && vacancy.occurrence == reused.predecessor()
     })?;
     let after_call_fuel = endpoint.after.backedge.commit.machine;
     let machine = after_call_fuel.next.machine.machine;

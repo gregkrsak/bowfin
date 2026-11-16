@@ -41,6 +41,7 @@ fn equal<T: PartialEq>(
 #[derive(Clone, Copy)]
 pub(super) enum FieldCommitStage {
     InnerThen,
+    InnerElse,
     LoopJoin,
 }
 
@@ -59,6 +60,7 @@ struct Source<'a, 's> {
     header: BasicBlockId,
     body: BasicBlockId,
     then: BasicBlockId,
+    otherwise: BasicBlockId,
     join: BasicBlockId,
     let_origin: Origin,
     state_local: LocalId,
@@ -258,6 +260,7 @@ impl<'a, 's> Source<'a, 's> {
             header,
             body: *body,
             then: *then,
+            otherwise: *else_target,
             join,
             let_origin: origin(*span),
             state_local: *state_local,
@@ -289,6 +292,7 @@ impl<'a, 's> Source<'a, 's> {
     fn assignment(&self, stage: FieldCommitStage) -> Result<FieldAssignment<'a>, ExecutionError> {
         let (id, expected_field) = match stage {
             FieldCommitStage::InnerThen => (self.then, self.x),
+            FieldCommitStage::InnerElse => (self.otherwise, self.x),
             FieldCommitStage::LoopJoin => (self.join, self.left),
         };
         self.attempt.work(1)?;
@@ -567,7 +571,7 @@ impl Source<'_, '_> {
                 self.next_value(state)
             }
             (
-                FieldCommitStage::LoopJoin,
+                FieldCommitStage::InnerElse | FieldCommitStage::LoopJoin,
                 ExprKind::Binary {
                     op: BinaryOp::Subtract,
                     left,
@@ -575,20 +579,20 @@ impl Source<'_, '_> {
                 },
             ) => {
                 self.attempt.work(1)?;
-                let ExprKind::CopyFieldRead {
-                    owner,
-                    record,
-                    field,
-                } = &left.kind
-                else {
-                    return Err(mismatch());
-                };
-                equal(self.attempt, *field, self.left)?;
+                match (stage, &left.kind) {
+                    (FieldCommitStage::InnerElse, ExprKind::Local(local)) => {
+                        equal(self.attempt, *local, self.next_local)?;
+                    }
+                    (FieldCommitStage::LoopJoin, ExprKind::CopyFieldRead { field, .. }) => {
+                        equal(self.attempt, *field, self.left)?;
+                    }
+                    _ => return Err(mismatch()),
+                }
                 self.attempt.work(1)?;
                 if !matches!(right.kind, ExprKind::IntegerLiteral(_)) {
                     return Err(mismatch());
                 }
-                let left = self.field_value(state, *owner, *record, *field)?.1;
+                let left = self.operand(state, left)?.0;
                 let right = self.operand(state, right)?.0;
                 self.range(
                     assignment.field.1,
@@ -609,6 +613,37 @@ impl Source<'_, '_> {
     ) -> Result<NextTask, ExecutionError> {
         let machine = &state.original_loop().machine;
         let position = assignment.position;
+        if matches!(
+            stage,
+            FieldCommitStage::InnerThen | FieldCommitStage::InnerElse
+        ) {
+            let (_, terminator) = self.terminator(self.body)?;
+            let Terminator::Branch {
+                condition,
+                then_target,
+                else_target,
+            } = terminator
+            else {
+                return Err(mismatch());
+            };
+            self.attempt.work(1)?;
+            let ExprKind::Binary {
+                op: BinaryOp::LessEqual,
+                left,
+                right,
+            } = &condition.kind
+            else {
+                return Err(mismatch());
+            };
+            let left = number(self.operand(state, left)?.0)?;
+            let right = number(self.operand(state, right)?.0)?;
+            let selected = if left <= right {
+                *then_target
+            } else {
+                *else_target
+            };
+            equal(self.attempt, position.block, selected)?;
+        }
         let commit = self.task(position, NextTaskKind::Commit, assignment.destination, None)?;
         let drive = NextTask {
             kind: NextTaskKind::Drive,
@@ -699,7 +734,7 @@ pub(super) fn check_reused_field_destination(
     let result = (|| {
         attempt.require_executable(admitted.contract().executable)?;
         let source = Source::new(admitted)?;
-        equal(attempt, initial.occurrence, 2)?;
+        equal(attempt, initial.occurrence > 1, true)?;
         let publication = source.prior_publication(state, initial.occurrence)?;
         equal(attempt, publication, initial)?;
         let assignment = source.assignment(stage)?;
@@ -1154,7 +1189,7 @@ impl Checker<'_, '_, '_> {
         }
         let result = match stage {
             FieldCommitStage::InnerThen => self.leaf(position, assignment.rhs, 1)?,
-            FieldCommitStage::LoopJoin => {
+            FieldCommitStage::InnerElse | FieldCommitStage::LoopJoin => {
                 let (binary, left, right) =
                     self.eager(position, assignment.rhs, BinaryOp::Subtract)?;
                 let computed = left.checked_sub(right).ok_or_else(mismatch)?;
@@ -1238,43 +1273,32 @@ pub(super) fn validate(
     scalar: &ScalarCommit,
     proposal: &Backedge,
     cleanup: &mut CleanupScope<'_, '_>,
-) -> Result<(), ExecutionError> {
-    validate_with_mode(admitted, scalar, proposal, cleanup, false)
-}
-
-pub(super) fn validate_reused(
-    admitted: &AdmittedAttempt<'_, '_>,
-    scalar: &ScalarCommit,
-    proposal: &Backedge,
-    cleanup: &mut CleanupScope<'_, '_>,
-) -> Result<(), ExecutionError> {
-    validate_with_mode(admitted, scalar, proposal, cleanup, true)
-}
-
-fn validate_with_mode(
-    admitted: &AdmittedAttempt<'_, '_>,
-    scalar: &ScalarCommit,
-    proposal: &Backedge,
-    cleanup: &mut CleanupScope<'_, '_>,
-    reused: bool,
+    occurrence: u8,
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
     scalar.require(admitted)?;
     proposal.require(admitted)?;
     cleanup.require_attempt(attempt)?;
     attempt.require_executable(admitted.contract().executable)?;
-    validate_inner(admitted, scalar, &proposal.rows, reused).map_err(|error| attempt.fail(error))
+    validate_inner(admitted, scalar, &proposal.rows, occurrence)
+        .map_err(|error| attempt.fail(error))
 }
 
 fn validate_inner(
     admitted: &AdmittedAttempt<'_, '_>,
     scalar: &ScalarCommit,
     rows: &[BackedgeRow],
-    reused: bool,
+    occurrence: u8,
 ) -> Result<(), ExecutionError> {
     let source = Source::new(admitted)?;
     let attempt = source.attempt;
-    let (body, then, join, header) = (source.body, source.then, source.join, source.header);
+    let (body, then, otherwise, join, header) = (
+        source.body,
+        source.then,
+        source.otherwise,
+        source.join,
+        source.header,
+    );
     // Scalar publication already passed independent validation. Bind its
     // surviving Drive to the original lexical Let and its advanced cursor.
     attempt.work(1)?;
@@ -1335,7 +1359,7 @@ fn validate_inner(
     {
         equal(attempt, *actual, expected)?;
     }
-    let occurrence = if reused { 2 } else { 1 };
+    equal(attempt, occurrence != 0, true)?;
     let publication = source.prior_publication(&state, occurrence)?;
     let initial_storage = context.machine.storage;
     let initial_steps = context.machine.steps;
@@ -1346,9 +1370,16 @@ fn validate_inner(
         state,
         origin: position,
     };
-    let then_drive = check.branch(body, previous)?;
-    let after_x = check.assign(FieldCommitStage::InnerThen, then_drive)?;
-    let join_drive = check.follow_goto(then, after_x)?;
+    let inner_drive = check.branch(body, previous)?;
+    let arm = check.state.original_loop().block;
+    let (stage, fuel_steps) = if arm == then {
+        (FieldCommitStage::InnerThen, 16)
+    } else {
+        equal(attempt, arm, otherwise)?;
+        (FieldCommitStage::InnerElse, 18)
+    };
+    let after_x = check.assign(stage, inner_drive)?;
+    let join_drive = check.follow_goto(arm, after_x)?;
     let after_left = check.assign(FieldCommitStage::LoopJoin, join_drive)?;
     let header_drive = check.follow_goto(join, after_left)?;
     let repeated_body = check.branch(header, header_drive)?;
@@ -1370,7 +1401,7 @@ fn validate_inner(
         .contract
         .schema()
         .fuel_unit()
-        .checked_mul(16)
+        .checked_mul(fuel_steps)
         .ok_or_else(mismatch)?;
     equal(
         attempt,
