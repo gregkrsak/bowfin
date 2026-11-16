@@ -250,6 +250,30 @@ impl Drop for CleanupScope<'_, '_> {
     }
 }
 
+/// A checked temporary result and the account for its allocations.
+#[cfg(test)]
+pub(in crate::execution::native) struct Temporary<'b, 'a, T> {
+    value: Option<T>,
+    cleanup: Option<CleanupScope<'b, 'a>>,
+}
+
+#[cfg(test)]
+impl<T> Temporary<'_, '_, T> {
+    pub(in crate::execution::native) fn get(&self) -> &T {
+        self.value.as_ref().expect("live temporary value")
+    }
+}
+
+#[cfg(test)]
+impl<T> Drop for Temporary<'_, '_, T> {
+    fn drop(&mut self) {
+        drop(self.value.take());
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup.destroyed();
+        }
+    }
+}
+
 fn limit(label: &'static str) -> ExecutionError {
     ExecutionError::new(
         ErrorKind::ConfiguredLimit(label),
@@ -434,6 +458,30 @@ impl<'a> Attempt<'a> {
         match result {
             Ok(()) => self.work(0),
             Err(error) => Err(self.fail(error)),
+        }
+    }
+
+    /// Retain temporary allocations that must survive across a checked join.
+    /// # Safety
+    /// Every registered allocation must be destroyed inside `build` or owned
+    /// by its return value. On error every registered owner must already be
+    /// destroyed when `build` returns.
+    #[cfg(test)]
+    pub(in crate::execution::native) unsafe fn retain_temporary<'s, T>(
+        &'s self,
+        build: impl FnOnce(&mut CleanupScope<'s, 'a>) -> Result<T, ExecutionError>,
+    ) -> Result<Temporary<'s, 'a, T>, ExecutionError> {
+        let mut cleanup = self.cleanup_scope();
+        match build(&mut cleanup) {
+            Ok(value) => Ok(Temporary {
+                value: Some(value),
+                cleanup: Some(cleanup),
+            }),
+            Err(error) => {
+                let error = self.fail(error);
+                cleanup.destroyed();
+                Err(error)
+            }
         }
     }
     fn record(&self) -> &RefCell<Record> {

@@ -4,7 +4,7 @@ use super::super::contract::{Contract, Role};
 use super::super::ExecutionError;
 use super::accounted_machine_callee::{CalleeGate, CalleeValue};
 use super::accounted_machine_first_backedge::{
-    Backedge, BackedgePhase, BackedgeRow, BackedgeState,
+    Backedge, BackedgePhase, BackedgeRow, BackedgeState, RootReturnState, COMPUTE_OCCURRENCES,
 };
 use super::accounted_machine_first_next::FirstNextSlot;
 use super::accounted_machine_next::{NextGate, NextPayload, NextTask, NextTaskKind};
@@ -59,6 +59,7 @@ struct Source<'a, 's> {
     original: &'a MirFunction,
     header: BasicBlockId,
     body: BasicBlockId,
+    exit: BasicBlockId,
     then: BasicBlockId,
     otherwise: BasicBlockId,
     join: BasicBlockId,
@@ -165,7 +166,8 @@ impl<'a, 's> Source<'a, 's> {
             return Err(mismatch());
         };
         equal(attempt, *body != *else_target, true)?;
-        block(attempt, original, *else_target)?;
+        let exit = *else_target;
+        block(attempt, original, exit)?;
         attempt.work(1)?;
         let ExprKind::Binary {
             op: BinaryOp::LessEqual,
@@ -259,6 +261,7 @@ impl<'a, 's> Source<'a, 's> {
             original,
             header,
             body: *body,
+            exit,
             then: *then,
             otherwise: *else_target,
             join,
@@ -780,8 +783,11 @@ fn compare_state(
     )?;
     equal(
         attempt,
-        actual.commit.machine.next.local_state,
-        expected.commit.machine.next.local_state,
+        (actual.commit.machine.next.local_state, actual.root_return),
+        (
+            expected.commit.machine.next.local_state,
+            expected.root_return,
+        ),
     )?;
     equal(
         attempt,
@@ -965,6 +971,24 @@ impl Checker<'_, '_, '_> {
         *slot = Some(value);
         machine.values_len = len.checked_add(1).ok_or_else(mismatch)?;
         machine.held = None;
+        if let CalleeValue::Record(_, fields) = value {
+            self.source.attempt.work(1)?;
+            let payload = self.source.contract.schedule().machine[5]
+                .checked_mul(fields.len())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or_else(mismatch)?;
+            let prospective = machine.storage.checked_add(payload).ok_or_else(mismatch)?;
+            machine.storage = prospective;
+            return self.row(
+                BackedgePhase::PublishValue,
+                task,
+                after,
+                Some(CalleeGate {
+                    kind: NextGate::Storage,
+                    prospective,
+                }),
+            );
+        }
         self.storage(BackedgePhase::PublishValue, task, after)
     }
 
@@ -1145,6 +1169,137 @@ impl Checker<'_, '_, '_> {
         Ok(selected_drive)
     }
 
+    fn return_root(
+        &mut self,
+        incoming: NextTask,
+        publication: LocalPublication,
+    ) -> Result<(), ExecutionError> {
+        let attempt = self.source.attempt;
+        let (position, terminator) = self.source.terminator(self.source.exit)?;
+        let Terminator::Return { value: operand } = terminator else {
+            return Err(mismatch());
+        };
+        equal(attempt, position.cursor, 0)?;
+        equal(attempt, self.state.original_loop().block, self.source.exit)?;
+        equal(
+            attempt,
+            self.state.original_loop().machine.statement_cursor,
+            0,
+        )?;
+        self.pop(incoming)?;
+        self.origin = position.origin;
+        self.fuel(incoming)?;
+        let ret = self
+            .source
+            .task(position, NextTaskKind::Return, NextPayload::None, None)?;
+        let eval = self.source.task(
+            position,
+            NextTaskKind::Eval,
+            NextPayload::None,
+            Some((operand, 1)),
+        )?;
+        self.push(incoming, ret, BackedgePhase::QueueTask)?;
+        self.push(incoming, eval, BackedgePhase::QueueTask)?;
+        self.eval(eval)?;
+
+        attempt.work(1)?;
+        let ExprKind::Local(local) = operand.kind else {
+            return Err(mismatch());
+        };
+        equal(attempt, local, self.source.state_local)?;
+        equal(attempt, operand.ty, ExprType::Record(self.source.record))?;
+        attempt.work(1)?;
+        let function = self
+            .source
+            .contract
+            .executable
+            .program
+            .functions()
+            .get(attempt.root().0)
+            .and_then(|function| function.as_ordinary())
+            .ok_or_else(mismatch)?;
+        equal(
+            attempt,
+            (function.id, function.return_type),
+            (attempt.root(), Some(ValueType::Record(self.source.record))),
+        )?;
+        for field in [self.source.x, self.source.left] {
+            self.source
+                .field_value(&self.state, Place::Local(local), self.source.record, field)?;
+        }
+        equal(attempt, self.state.root_return, RootReturnState::Live)?;
+        let value = self.state.original_loop().slot_value;
+        let schedule = self.source.contract.schedule().machine;
+        attempt.work(1)?;
+        let field_unit = u64::try_from(schedule[5]).map_err(|_| mismatch())?;
+        let payload = field_unit.checked_add(field_unit).ok_or_else(mismatch)?;
+
+        let mut moved = self.state;
+        moved.root_return = RootReturnState::Moved;
+        let machine = &mut moved.original_loop_mut().machine;
+        equal(attempt, (machine.held, machine.values_len), (None, 0))?;
+        machine.storage = machine.storage.checked_sub(payload).ok_or_else(mismatch)?;
+        machine.held = Some(value);
+        self.row(BackedgePhase::MoveRootRecord, eval, moved, None)?;
+        self.publish(eval, value)?;
+
+        self.pop(ret)?;
+        let mut detached = self.state;
+        let machine = &mut detached.original_loop_mut().machine;
+        equal(
+            attempt,
+            (machine.values_len, machine.values),
+            (1, [Some(value), None]),
+        )?;
+        machine.values = [None, None];
+        machine.values_len = 0;
+        machine.held = Some(value);
+        machine.storage = machine.storage.checked_sub(payload).ok_or_else(mismatch)?;
+        self.row(BackedgePhase::TakeRootReturn, ret, detached, None)?;
+        self.publish(ret, value)?;
+
+        let mut retired = self.state;
+        equal(attempt, retired.commit.publication, Some(publication))?;
+        equal(attempt, retired.commit.machine.frame, None)?;
+        equal(
+            attempt,
+            retired.commit.machine.next.local_state,
+            FirstNextSlot::Available(publication.value),
+        )?;
+        retired.commit.machine.next.local_state = FirstNextSlot::Absent;
+        retired.root_return = RootReturnState::Retired;
+        let machine = &mut retired.original_loop_mut().machine;
+        equal(
+            attempt,
+            (
+                machine.frame_count,
+                machine.slot_count,
+                machine.slot_capacity,
+            ),
+            (1, 2, 2),
+        )?;
+        let slot_unit = u64::try_from(schedule[3]).map_err(|_| mismatch())?;
+        let slots = slot_unit.checked_add(slot_unit).ok_or_else(mismatch)?;
+        machine.storage = machine.storage.checked_sub(slots).ok_or_else(mismatch)?;
+        machine.frame_count = 0;
+        machine.slot_count = 0;
+        machine.slot_capacity = 0;
+        self.row(BackedgePhase::RetireRootFrame, ret, retired, None)?;
+
+        let mut delivered = self.state;
+        delivered.root_return = RootReturnState::Delivered;
+        let machine = &mut delivered.original_loop_mut().machine;
+        equal(attempt, machine.queue, [None; 6])?;
+        equal(attempt, (machine.queue_len, machine.values_len), (0, 1))?;
+        equal(attempt, machine.values, [Some(value), None])?;
+        equal(attempt, machine.held, None)?;
+        machine.values = [None, None];
+        machine.values_len = 0;
+        machine.held = Some(value);
+        machine.storage = machine.storage.checked_sub(payload).ok_or_else(mismatch)?;
+        self.row(BackedgePhase::DeliverRootReturn, ret, delivered, None)
+    }
+
     fn assign(
         &mut self,
         stage: FieldCommitStage,
@@ -1307,6 +1462,7 @@ fn validate_inner(
     equal(attempt, endpoint.origin, source.let_origin)?;
     let state = BackedgeState {
         commit: endpoint.after,
+        root_return: RootReturnState::Live,
     };
     let previous = source.task(
         Position {
@@ -1359,7 +1515,11 @@ fn validate_inner(
     {
         equal(attempt, *actual, expected)?;
     }
-    equal(attempt, occurrence != 0, true)?;
+    equal(
+        attempt,
+        (1..=COMPUTE_OCCURRENCES).contains(&occurrence),
+        true,
+    )?;
     let publication = source.prior_publication(&state, occurrence)?;
     let initial_storage = context.machine.storage;
     let initial_steps = context.machine.steps;
@@ -1382,18 +1542,19 @@ fn validate_inner(
     let join_drive = check.follow_goto(arm, after_x)?;
     let after_left = check.assign(FieldCommitStage::LoopJoin, join_drive)?;
     let header_drive = check.follow_goto(join, after_left)?;
-    let repeated_body = check.branch(header, header_drive)?;
-    equal(attempt, check.rows.len(), 0)?;
+    let selected_drive = check.branch(header, header_drive)?;
     let final_loop = check.state.original_loop();
+    let terminal = occurrence == COMPUTE_OCCURRENCES;
+    let selected = if terminal { check.source.exit } else { body };
     equal(
         attempt,
         (final_loop.block, final_loop.machine.statement_cursor),
-        (body, 0),
+        (selected, 0),
     )?;
     equal(
         attempt,
         (final_loop.machine.queue_len, final_loop.machine.queue[0]),
-        (1, Some(repeated_body)),
+        (1, Some(selected_drive)),
     )?;
     equal(attempt, final_loop.machine.storage, initial_storage)?;
     let spent = check
@@ -1409,5 +1570,27 @@ fn validate_inner(
         Some(spent),
     )?;
     let retained = check.source.prior_publication(&check.state, occurrence)?;
-    equal(attempt, retained, publication)
+    equal(attempt, retained, publication)?;
+    if terminal {
+        check.return_root(selected_drive, publication)?;
+        equal(
+            attempt,
+            check
+                .state
+                .original_loop()
+                .machine
+                .steps
+                .checked_sub(initial_steps),
+            spent.checked_add(
+                check
+                    .source
+                    .contract
+                    .schema()
+                    .fuel_unit()
+                    .checked_mul(2)
+                    .ok_or_else(mismatch)?,
+            ),
+        )?;
+    }
+    equal(attempt, check.rows.len(), 0)
 }

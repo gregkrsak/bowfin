@@ -405,6 +405,306 @@ fn compute_third_false_arm_and_fourth_reuse_machine_cuts() {
 }
 
 #[test]
+fn compute_fourth_initializer_entry_and_return_machine_cuts() {
+    let source = include_str!("../../tests/bed_038_n1_data/computational.bow");
+    let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+    let root = executable.entry("compute").unwrap();
+    let mir = executable.function(root).unwrap();
+    let Terminator::Goto { target: header } = mir.block(mir.entry()).terminator() else {
+        panic!("compute entry Goto");
+    };
+    let Terminator::Branch {
+        then_target: body, ..
+    } = mir.block(*header).terminator()
+    else {
+        panic!("compute header Branch");
+    };
+    let [Statement::Let {
+        local,
+        initializer,
+        span,
+    }] = mir.block(*body).statements()
+    else {
+        panic!("compute body next Let");
+    };
+    let ExprKind::Call {
+        function,
+        arguments,
+    } = &initializer.kind
+    else {
+        panic!("next initializer Call");
+    };
+    let [argument] = arguments.as_slice() else {
+        panic!("step argument");
+    };
+    let ExprType::Range(word) = argument.ty else {
+        panic!("step Word argument");
+    };
+    let step = executable
+        .program
+        .function(*function)
+        .as_ordinary()
+        .unwrap();
+    let [parameter] = step.parameters.as_slice() else {
+        panic!("step parameter");
+    };
+    let callee = executable.function(*function).unwrap();
+    let Terminator::Return { value } = callee.block(callee.entry()).terminator() else {
+        panic!("step Return");
+    };
+    let ExprKind::Binary { right, .. } = &value.kind else {
+        panic!("step subtraction");
+    };
+    let body_origin = executable.origin(root, *body).unwrap().span;
+    let callee_origin = executable.origin(*function, callee.entry()).unwrap().span;
+    let argument = Value::Public(RuntimeValue::Range(RangeValue {
+        ty: word,
+        value: 18,
+    }));
+
+    for (steps, origin, expression, queued, entered) in [
+        (90, *span, Some(initializer.span), 2, false),
+        (91, callee_origin, None, 2, true),
+        (94, callee_origin, Some(right.span), 4, true),
+        (95, body_origin, None, 0, false),
+    ] {
+        let mut machine = Machine::new(
+            &executable,
+            ExecutionLimits {
+                steps,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 1328,
+                ..ExecutionLimits::default()
+            },
+        );
+        machine.start(root).unwrap();
+        let error = machine.resume().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConfiguredLimit("steps"));
+        assert_eq!((error.origin, error.expression), (origin, expression));
+        assert_eq!((machine.steps, machine.tasks.len()), (steps, queued));
+        assert_eq!(machine.frames.len(), if entered { 2 } else { 1 });
+        assert_eq!(machine.next_frame, if steps == 90 { 5 } else { 6 });
+        assert_eq!(machine.storage(), Some(if entered { 1328 } else { 1264 }));
+        assert_eq!(machine.max_storage.get(), 1328);
+
+        let caller = &machine.frames[0];
+        assert_eq!(
+            (caller.id, caller.function, caller.block, caller.statement),
+            (0, root, *body, 1)
+        );
+        let next = &caller
+            .slots
+            .iter()
+            .find(|(place, _)| *place == Place::Local(*local))
+            .unwrap()
+            .1;
+        if steps == 95 {
+            assert!(matches!(
+                next,
+                Slot::Available(Value::Public(RuntimeValue::Range(RangeValue { ty, value: 21 })))
+                    if *ty == word
+            ));
+        } else {
+            assert!(matches!(next, Slot::Uninitialized));
+            assert!(matches!(machine.tasks[0].action, Action::Drive));
+            assert!(matches!(
+                machine.tasks[1].action,
+                Action::Commit(Destination::Slot(Location { frame: 0, place: Place::Local(id) }))
+                    if id == *local
+            ));
+        }
+        if entered {
+            let frame = &machine.frames[1];
+            assert_eq!(
+                (
+                    frame.id,
+                    frame.function,
+                    frame.block,
+                    frame.statement,
+                    frame.call_site
+                ),
+                (5, *function, callee.entry(), 0, initializer.span)
+            );
+            assert!(matches!(
+                frame.slots.as_slice(),
+                [(Place::Parameter(id), Slot::Available(value))]
+                    if id == parameter && value == &argument
+            ));
+        }
+        if matches!(steps, 90 | 94) {
+            assert_eq!(machine.values.as_slice(), std::slice::from_ref(&argument));
+        } else {
+            assert!(machine.values.is_empty());
+        }
+        assert_eq!(
+            machine.resume().unwrap_err().kind,
+            ErrorKind::Integrity("execution is terminal")
+        );
+    }
+}
+
+#[test]
+fn compute_root_return_makes_one_record_move_at_exact_fuel() {
+    let source = include_str!("../../tests/bed_038_n1_data/computational.bow");
+    let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+    let root = executable.entry("compute").unwrap();
+    let mir = executable.function(root).unwrap();
+    let Terminator::Goto { target: header } = mir.block(mir.entry()).terminator() else {
+        panic!("compute entry Goto");
+    };
+    let Terminator::Branch {
+        else_target: exit, ..
+    } = mir.block(*header).terminator()
+    else {
+        panic!("compute header Branch");
+    };
+    let Terminator::Return { value } = mir.block(*exit).terminator() else {
+        panic!("compute root Return");
+    };
+    assert!(matches!(value.kind, ExprKind::Local(LocalId(0))));
+    let ExprType::Record(state) = value.ty else {
+        panic!("compute State result");
+    };
+    let record = executable.program.record(state);
+    let [x, left] = record.fields.as_slice() else {
+        panic!("State fields");
+    };
+    assert_eq!(record.name, "State");
+    assert_eq!(executable.program.field(*x).name, "x");
+    assert_eq!(executable.program.field(*left).name, "left");
+    let word = executable.program.field(*x).range_type().unwrap();
+    let origin = executable.origin(root, *exit).unwrap().span;
+    let assert_state = |actual: &RuntimeValue| {
+        let RuntimeValue::Record { record, fields } = actual else {
+            panic!("returned State record");
+        };
+        assert_eq!(*record, state);
+        assert_eq!(fields.len(), 2);
+        for (field, value) in [(*x, 140), (*left, 0)] {
+            let ty = executable.program.field(field).range_type().unwrap();
+            assert!(fields.contains(&(field, RangeValue { ty, value })));
+        }
+    };
+
+    for steps in [1673, 1674, 1675] {
+        let mut machine = Machine::new(
+            &executable,
+            ExecutionLimits {
+                steps,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 1328,
+                ..ExecutionLimits::default()
+            },
+        );
+        machine.start(root).unwrap();
+        if steps < 1675 {
+            let error = machine.resume().unwrap_err();
+            assert_eq!(error.kind, ErrorKind::ConfiguredLimit("steps"));
+            assert_eq!(
+                (error.origin, error.expression),
+                (origin, (steps == 1674).then_some(value.span))
+            );
+            assert_eq!((machine.steps, machine.next_frame), (steps, 66));
+            let [frame] = machine.frames.as_slice() else {
+                panic!("only compute remains live");
+            };
+            assert_eq!(
+                (frame.id, frame.function, frame.block, frame.statement),
+                (0, root, *exit, 0)
+            );
+            assert!(machine.values.is_empty());
+            assert_eq!(machine.storage(), Some(1264));
+            let slot = |local| {
+                &frame
+                    .slots
+                    .iter()
+                    .find(|(place, _)| *place == Place::Local(local))
+                    .unwrap()
+                    .1
+            };
+            let Slot::Available(Value::Public(result)) = slot(LocalId(0)) else {
+                panic!("State remains in the root local");
+            };
+            assert_state(result);
+            assert!(matches!(
+                slot(LocalId(1)),
+                Slot::Available(Value::Public(RuntimeValue::Range(RangeValue {
+                    ty, value: 141
+                }))) if *ty == word
+            ));
+            if steps == 1673 {
+                assert!(machine.tasks.is_empty());
+            } else {
+                assert!(matches!(
+                    machine.tasks.as_slice(),
+                    [Task {
+                        frame: 0,
+                        action: Action::Return,
+                        ..
+                    }]
+                ));
+            }
+            assert_eq!(
+                machine.resume().unwrap_err().kind,
+                ErrorKind::Integrity("execution is terminal")
+            );
+        } else {
+            // Step the predecessor to the scheduled operand without modifying
+            // any limit, then observe the Move, frame retirement and delivery.
+            for _ in 0..10_000 {
+                if machine.steps == 1674 {
+                    break;
+                }
+                let task = machine.tasks.pop().expect("live predecessor Task");
+                machine.step(task).unwrap();
+            }
+            assert_eq!((machine.steps, machine.next_frame), (1674, 66));
+            assert!(matches!(
+                machine.tasks.as_slice(),
+                [
+                    Task { frame: 0, action: Action::Return, .. },
+                    Task { frame: 0, action: Action::Eval(operand, 1), .. }
+                ] if std::ptr::eq(*operand, value)
+            ));
+            let operand = machine.tasks.pop().unwrap();
+            machine.step(operand).unwrap();
+            assert_eq!(machine.steps, 1675);
+            assert_eq!(machine.frames.len(), 1);
+            assert!(machine.frames[0]
+                .slots
+                .iter()
+                .any(|(place, slot)| *place == Place::Local(LocalId(0))
+                    && matches!(slot, Slot::Vacant)));
+            let [Value::Public(moved)] = machine.values.as_slice() else {
+                panic!("State moved to the return operand");
+            };
+            assert_state(moved);
+            assert_eq!(machine.storage(), Some(1264));
+
+            let ret = machine.tasks.pop().unwrap();
+            machine.step(ret).unwrap();
+            assert!(machine.frames.is_empty());
+            let [Value::Public(retained)] = machine.values.as_slice() else {
+                panic!("State retained after frame retirement");
+            };
+            assert_state(retained);
+            assert_eq!(machine.storage(), Some(1136));
+            let ExecutionResult::Value(result) = machine.resume().unwrap() else {
+                panic!("State must be delivered");
+            };
+            assert_state(&result);
+            assert_eq!(machine.steps, 1675);
+            assert!(machine.tasks.is_empty());
+            assert!(machine.values.is_empty());
+            assert_eq!(machine.storage(), Some(1088));
+        }
+        assert_eq!(machine.max_storage.get(), 1328);
+    }
+}
+
+#[test]
 fn compute_reused_initializer_parameter_host_failure_preserves_committed_local_reset() {
     let source = include_str!("../../tests/bed_038_n1_data/computational.bow");
     let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();

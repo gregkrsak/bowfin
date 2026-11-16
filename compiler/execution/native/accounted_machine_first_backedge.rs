@@ -1,5 +1,5 @@
 //! The closed diagnostic compute path after scalar publication, through the
-//! following loop-header selection. The published local stays available.
+//! following loop-header selection or the root Return on the last iteration.
 
 use super::super::{CheckedExecutable, ExecutionError};
 use super::accounted_machine_callee::{CalleeGate, CalleeState, CalleeValue};
@@ -14,13 +14,17 @@ use super::admit::AdmittedAttempt;
 use super::fixture::{Attempt, CleanupScope};
 use super::plan::{PlanBlock, PlanFunction, PlanOperation, PlanRole};
 use crate::ast::BinaryOp;
-use crate::hir::{ExprKind, ExprType, FieldId, FunctionId, LocalId, Place, RecordId, TypedExpr};
+use crate::hir::{
+    ExprKind, ExprType, FieldId, FunctionId, LocalId, Place, RecordId, TypedExpr, ValueType,
+};
 use crate::lexer::Span;
 use crate::mir::{BasicBlockId, Origin, OriginKind, Statement, Terminator};
 
 const THEN_ROWS: usize = 109;
 // The eager subtraction contributes 20 rows where a local read has five.
 const ELSE_ROWS: usize = THEN_ROWS + 15;
+pub(super) const COMPUTE_OCCURRENCES: u8 = 64;
+const ROOT_RETURN_ROWS: usize = 14;
 
 fn mismatch() -> ExecutionError {
     ExecutionError::integrity("N1 first compute backedge")
@@ -56,11 +60,24 @@ pub(super) enum BackedgePhase {
     ReserveCommit,
     PublishField,
     FollowGoto,
+    MoveRootRecord,
+    TakeRootReturn,
+    RetireRootFrame,
+    DeliverRootReturn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RootReturnState {
+    Live,
+    Moved,
+    Retired,
+    Delivered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BackedgeState {
     pub(super) commit: ScalarCommitState,
+    pub(super) root_return: RootReturnState,
 }
 
 impl BackedgeState {
@@ -339,6 +356,16 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         )
     }
 
+    fn record_storage(&self, value: CalleeValue) -> Result<u64, ExecutionError> {
+        let CalleeValue::Record(_, fields) = value else {
+            return Ok(0);
+        };
+        self.attempt().work(1)?;
+        let unit = self.admitted.contract().schedule().machine[5];
+        let bytes = unit.checked_mul(fields.len()).ok_or_else(mismatch)?;
+        u64::try_from(bytes).map_err(|_| mismatch())
+    }
+
     fn publish_value(&mut self, task: NextTask, value: CalleeValue) -> Result<(), ExecutionError> {
         self.attempt().work(1)?;
         let mut after = self.state;
@@ -355,6 +382,10 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         *slot = Some(value);
         machine.values_len = machine.values_len.checked_add(1).ok_or_else(mismatch)?;
         machine.held = None;
+        machine.storage = machine
+            .storage
+            .checked_add(self.record_storage(value)?)
+            .ok_or_else(mismatch)?;
         let prospective = machine.storage;
         self.row(
             BackedgePhase::PublishValue,
@@ -432,6 +463,10 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
             .values
             .get_mut(usize::from(machine.values_len))
             .and_then(Option::take)
+            .ok_or_else(mismatch)?;
+        machine.storage = machine
+            .storage
+            .checked_sub(self.record_storage(value)?)
             .ok_or_else(mismatch)?;
         let destination = if phase == BackedgePhase::TakeLeft {
             &mut machine.left_operand
@@ -732,6 +767,108 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         self.queue(BackedgePhase::QueueTask, drive, continuing)?;
         Ok(target)
     }
+
+    fn return_root(&mut self, source: &PlanBlock) -> Result<(), ExecutionError> {
+        self.attempt().work(1)?;
+        let Terminator::Return { value: operand } = &source.terminator else {
+            return Err(mismatch());
+        };
+        require(self.attempt(), || source.statements.is_empty())?;
+        let drive = self.drive(source, 0, source.origin)?;
+        let ret = self.task(
+            NextTaskKind::Return,
+            PlanRole::Terminator,
+            None,
+            0,
+            NextPayload::None,
+        )?;
+        let eval = self.eval_task(operand, 1)?;
+        self.queue(BackedgePhase::QueueTask, drive, ret)?;
+        self.queue(BackedgePhase::QueueTask, drive, eval)?;
+        self.begin_eval(eval)?;
+
+        let value = self.state.loop_state().slot_value;
+        let CalleeValue::Record(record, _) = value else {
+            return Err(mismatch());
+        };
+        let root = self.attempt().root();
+        self.attempt().work(1)?;
+        let program = &self.admitted.contract().executable.program;
+        let declared = program
+            .functions()
+            .get(root.0)
+            .and_then(|function| function.as_ordinary())
+            .ok_or_else(mismatch)?;
+        require(self.attempt(), || {
+            matches!(operand.kind, ExprKind::Local(local) if local == self.owner)
+                && operand.ty == ExprType::Record(record)
+                && declared.return_type == Some(ValueType::Record(record))
+                && self.state.root_return == RootReturnState::Live
+        })?;
+        let mut after = self.state;
+        after.root_return = RootReturnState::Moved;
+        let machine = after.machine_mut();
+        require(self.attempt(), || {
+            machine.held.is_none() && machine.values_len == 0
+        })?;
+        machine.held = Some(value);
+        // The inline slot image is historical after the Move. The record is
+        // detached until publication and its fields stop charging the slot.
+        machine.storage = machine
+            .storage
+            .checked_sub(self.record_storage(value)?)
+            .ok_or_else(mismatch)?;
+        self.row(BackedgePhase::MoveRootRecord, eval, after, None)?;
+        self.publish_value(eval, value)?;
+
+        self.pop(ret)?;
+        let result = self.take_value(BackedgePhase::TakeRootReturn, ret)?;
+        require(self.attempt(), || result == value)?;
+        self.publish_value(ret, result)?;
+        let mut after = self.state;
+        let publication = after.commit.publication.ok_or_else(mismatch)?;
+        require(self.attempt(), || {
+            after.commit.machine.next.local_state == FirstNextSlot::Available(publication.value)
+                && after.commit.machine.frame.is_none()
+        })?;
+        after.commit.machine.next.local_state = FirstNextSlot::Absent;
+        after.root_return = RootReturnState::Retired;
+        let machine = after.machine_mut();
+        require(self.attempt(), || {
+            machine.frame_count == 1 && machine.slot_count == 2 && machine.slot_capacity == 2
+        })?;
+        self.attempt().work(1)?;
+        let slot_unit = self.admitted.contract().schedule().machine[3];
+        let released = slot_unit
+            .checked_mul(usize::from(machine.slot_capacity))
+            .ok_or_else(mismatch)?;
+        machine.storage = machine
+            .storage
+            .checked_sub(u64::try_from(released).map_err(|_| mismatch())?)
+            .ok_or_else(mismatch)?;
+        machine.frame_count = 0;
+        machine.slot_count = 0;
+        machine.slot_capacity = 0;
+        self.row(BackedgePhase::RetireRootFrame, ret, after, None)?;
+
+        let mut after = self.state;
+        after.root_return = RootReturnState::Delivered;
+        let machine = after.machine_mut();
+        require(self.attempt(), || {
+            machine.queue_len == 0
+                && machine.values_len == 1
+                && machine.values == [Some(result), None]
+                && machine.held.is_none()
+        })?;
+        machine.values[0] = None;
+        machine.values_len = 0;
+        machine.held = Some(result);
+        machine.storage = machine
+            .storage
+            .checked_sub(self.record_storage(result)?)
+            .ok_or_else(mismatch)?;
+        self.row(BackedgePhase::DeliverRootReturn, ret, after, None)
+    }
 }
 
 pub(super) fn build(
@@ -778,7 +915,9 @@ fn build_inner(
     let header = block(attempt, function, header)?;
     attempt.work(1)?;
     let Terminator::Branch {
-        then_target: body, ..
+        then_target: body,
+        else_target: exit,
+        ..
     } = header.terminator
     else {
         return Err(mismatch());
@@ -795,10 +934,11 @@ fn build_inner(
     };
     let state = BackedgeState {
         commit: scalar.rows.last().ok_or_else(mismatch)?.after,
+        root_return: RootReturnState::Live,
     };
     let publication = state.commit.publication.ok_or_else(mismatch)?;
     require(attempt, || {
-        occurrence != 0 && publication.occurrence == occurrence
+        (1..=COMPUTE_OCCURRENCES).contains(&occurrence) && publication.occurrence == occurrence
     })?;
     attempt.work(1)?;
     let ExprKind::Binary {
@@ -826,6 +966,14 @@ fn build_inner(
     } else {
         (*else_target, FieldCommitStage::InnerElse, ELSE_ROWS)
     };
+    let terminal = occurrence == COMPUTE_OCCURRENCES;
+    let row_count = if terminal {
+        row_count
+            .checked_add(ROOT_RETURN_ROWS)
+            .ok_or_else(mismatch)?
+    } else {
+        row_count
+    };
     let mut producer = Producer {
         admitted,
         operations,
@@ -848,9 +996,13 @@ fn build_inner(
     let backedge = producer.goto(join)?;
     require(attempt, || backedge == header.id)?;
     let selected = producer.branch(header)?;
-    require(attempt, || {
-        selected == body.id && producer.rows.len() == row_count
-    })?;
+    if terminal {
+        require(attempt, || selected == exit)?;
+        producer.return_root(block(attempt, function, selected)?)?;
+    } else {
+        require(attempt, || selected == body.id)?;
+    }
+    require(attempt, || producer.rows.len() == row_count)?;
     Ok(Backedge {
         request_id: attempt.request_identity(),
         attempt_id: attempt.identity(),
