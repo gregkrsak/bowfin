@@ -6,7 +6,11 @@
 //! view or grants permission to emit or execute native code.
 use super::*;
 pub(in crate::execution) use super::compare::LocallyValidatedSession;
+mod physical;
 mod slots;
+pub(in crate::execution) use physical::{
+    PhysicalEvent, PhysicalImage, PhysicalKind, PhysicalValue,
+};
 pub(in crate::execution) use slots::{LocalAction, LocalState, LocalWitness, ObservedLocalSlot};
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 use std::sync::atomic::{AtomicU64, Ordering};

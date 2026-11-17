@@ -366,7 +366,7 @@ fn check_case(
     if matches!(case.root, "short" | "wide_trap") {
         let work = remaining.checked_sub(terminal.work).ok_or_else(invalid)?;
         let storage = scratch.checked_sub(terminal.storage).ok_or_else(invalid)?;
-        super::interpreter_ordered_cuts::check_short_wide_queue(
+        super::interpreter_ordered_cuts::check_short_wide_capture(
             admitted,
             &bound,
             fit,

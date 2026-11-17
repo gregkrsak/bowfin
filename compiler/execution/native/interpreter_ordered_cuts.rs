@@ -7,7 +7,7 @@ use super::super::{
         n1::{
             FinalSlotValue, ObservedCut, ObservedCutKind, ObservedEnqueue, ObservedOperand,
             ObservedPrimary, ObservedPublication, ObservedTask, ObservedTaskKind, ObservedTerminal,
-            SyntheticBoundCapture, SyntheticCaptureGuard,
+            PhysicalEvent, PhysicalKind, SyntheticBoundCapture, SyntheticCaptureGuard,
         },
         Session,
     },
@@ -31,6 +31,15 @@ use crate::{
 
 #[path = "interpreter_queue_custody.rs"]
 mod queue_custody;
+
+#[path = "interpreter_record_custody.rs"]
+mod record_custody;
+
+#[path = "interpreter_operand_custody.rs"]
+mod operand_custody;
+
+#[path = "interpreter_call_holds.rs"]
+mod call_holds;
 
 const ROOT: FunctionId = FunctionId(2);
 const TRAP: FunctionId = FunctionId(3);
@@ -71,9 +80,75 @@ struct Owner {
 
 struct Original<'b, 'a, 's> {
     admitted: &'b AdmittedAttempt<'a, 's>,
+    expression_positions: [usize; 64],
 }
 
-impl<'a> Original<'_, 'a, '_> {
+impl<'b, 'a, 's> Original<'b, 'a, 's> {
+    fn new(admitted: &'b AdmittedAttempt<'a, 's>) -> Result<Self, ExecutionError> {
+        let mut original = Self {
+            admitted,
+            expression_positions: [usize::MAX; 64],
+        };
+        // The admitted Contract is immutable for all of these invocation
+        // checks. Validate exact lookup uniqueness once before using its index.
+        let expressions = admitted.contract().expressions();
+        for (position, &(expression, ordinal)) in expressions.iter().enumerate() {
+            let site = original.ordinal(ordinal)?;
+            if site.role != Role::Expression || site.origin != expression.span {
+                return Err(mismatch());
+            }
+            for &(prior, _) in &expressions[..position] {
+                original.work(1)?;
+                if std::ptr::eq(prior, expression) {
+                    return Err(mismatch());
+                }
+            }
+            let indexed = original
+                .expression_positions
+                .get_mut(ordinal)
+                .ok_or_else(mismatch)?;
+            if std::mem::replace(indexed, position) != usize::MAX {
+                return Err(mismatch());
+            }
+        }
+        let sites = admitted.contract().sites();
+        for (index, site) in sites.iter().enumerate() {
+            original.work(1)?;
+            if site.ordinal != index {
+                return Err(mismatch());
+            }
+            if site.role != Role::Expression {
+                for prior in &sites[..index] {
+                    original.work(1)?;
+                    if (prior.function, prior.block, prior.statement, prior.role)
+                        == (site.function, site.block, site.statement, site.role)
+                    {
+                        return Err(mismatch());
+                    }
+                }
+            } else if original
+                .expression_positions
+                .get(index)
+                .copied()
+                .unwrap_or(usize::MAX)
+                == usize::MAX
+            {
+                return Err(mismatch());
+            }
+        }
+        Ok(original)
+    }
+
+    fn expression_ordinal(&self, expression: &TypedExpr) -> Result<usize, ExecutionError> {
+        for &(source, ordinal) in self.admitted.contract().expressions() {
+            self.work(1)?;
+            if std::ptr::eq(source, expression) {
+                return Ok(ordinal);
+            }
+        }
+        Err(mismatch())
+    }
+
     fn work(&self, amount: usize) -> Result<(), ExecutionError> {
         self.admitted.attempt().work(amount)
     }
@@ -151,14 +226,18 @@ impl<'a> Original<'_, 'a, '_> {
     }
 
     fn expression(&self, ordinal: usize) -> Result<&'a TypedExpr, ExecutionError> {
-        let mut found = None;
-        for &(expression, source) in self.admitted.contract().expressions() {
-            self.work(1)?;
-            if source == ordinal && found.replace(expression).is_some() {
-                return Err(mismatch());
-            }
-        }
-        found.ok_or_else(mismatch)
+        self.work(1)?;
+        let index = *self
+            .expression_positions
+            .get(ordinal)
+            .ok_or_else(mismatch)?;
+        let (expression, _) = self
+            .admitted
+            .contract()
+            .expressions()
+            .get(index)
+            .ok_or_else(mismatch)?;
+        Ok(expression)
     }
 
     fn site(&self, site: Site, occurrence: u32) -> Result<Owner, ExecutionError> {
@@ -209,17 +288,15 @@ impl<'a> Original<'_, 'a, '_> {
             std::cmp::Ordering::Equal => Role::Terminator,
             std::cmp::Ordering::Greater => return Err(mismatch()),
         };
-        let mut found = None;
         for site in self.admitted.contract().sites() {
             self.work(1)?;
             if (site.function, site.block, site.statement, site.role)
                 == (task.function, task.block, task.statement, role)
-                && found.replace(*site).is_some()
             {
-                return Err(mismatch());
+                return self.site(*site, occurrence);
             }
         }
-        self.site(found.ok_or_else(mismatch)?, occurrence)
+        Err(mismatch())
     }
 
     fn enqueued_eval(
@@ -651,6 +728,13 @@ struct Projection<'p> {
     cuts: &'p [ObservedCut],
     tasks: &'p [ObservedTask],
     publications: &'p [ObservedPublication],
+}
+
+#[derive(Clone, Copy)]
+struct PhysicalEvidence<'a> {
+    projection: Projection<'a>,
+    enqueues: &'a [ObservedEnqueue],
+    physical: &'a [PhysicalEvent],
 }
 
 #[derive(Clone, Copy)]
@@ -1365,13 +1449,31 @@ fn check_projection_controls(
     Err(mismatch())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CustodyControl {
+    Ordinary,
+    Probe,
+    RejectRecordOwner,
+}
+
+impl CustodyControl {
+    fn from_probe(probe: bool) -> Self {
+        if probe {
+            Self::Probe
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
 fn check_case(
     original: &Original<'_, '_, '_>,
     expected: Ledger<'_>,
     case: Case,
     issuer: &NonceIssuer,
-    controls: bool,
+    control: CustodyControl,
 ) -> Result<(), ExecutionError> {
+    let controls = control == CustodyControl::Probe;
     let fit = interpreter_capture_fit::advice(original.admitted, case)?;
     let compare = fit.comparison();
     let issued = issuer.issue_synthetic().map_err(|_| mismatch())?;
@@ -1485,6 +1587,15 @@ fn check_case(
     {
         return Err(mismatch());
     }
+    check_physical_custody(
+        original,
+        &bound,
+        (projection, enqueues.rows()),
+        &terminal,
+        &mut budget,
+        fit.maximum_tasks(),
+        control,
+    )?;
     if let Ledger::Compute(rows) = expected {
         let resources = super::interpreter_next_custody::check(
             original.admitted,
@@ -1520,7 +1631,7 @@ fn check_case(
 /// Short and wide have their own proved cut ledgers. This pass consumes their
 /// already local-validated capture and checks original-source queue custody
 /// through the actual first failure or return/trap.
-pub(super) fn check_short_wide_queue(
+pub(super) fn check_short_wide_capture(
     admitted: &AdmittedAttempt<'_, '_>,
     bound: &SyntheticBoundCapture<'_, '_, '_>,
     bounds: interpreter_capture_fit::CaptureFit,
@@ -1533,7 +1644,7 @@ pub(super) fn check_short_wide_queue(
     {
         return Err(mismatch());
     }
-    let original = Original { admitted };
+    let original = Original::new(admitted)?;
     let mut budget = ProjectionBudget {
         work: resources.0,
         storage: resources.1,
@@ -1569,6 +1680,24 @@ pub(super) fn check_short_wide_queue(
         enqueues.rows(),
         failure,
     )?;
+    let publications = bound
+        .project_publications(bounds.maximum_tasks(), budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge(publications.resources())?;
+    let projection = Projection {
+        cuts: cuts.rows(),
+        tasks: tasks.rows(),
+        publications: publications.rows(),
+    };
+    check_physical_custody(
+        &original,
+        bound,
+        (projection, enqueues.rows()),
+        terminal,
+        &mut budget,
+        bounds.maximum_tasks(),
+        CustodyControl::from_probe(controls),
+    )?;
     if controls {
         check_stopped_queue_controls(
             &original,
@@ -1580,6 +1709,61 @@ pub(super) fn check_short_wide_queue(
             &mut budget,
         )?;
     }
+    Ok(())
+}
+
+// Both callers independently validate the original source relation of each
+// selected task and the complete queue prefix before entering this layer.
+fn check_physical_custody(
+    original: &Original<'_, '_, '_>,
+    bound: &SyntheticBoundCapture<'_, '_, '_>,
+    (projection, enqueues): (Projection<'_>, &[ObservedEnqueue]),
+    terminal: &ObservedTerminal<'_, '_, '_, '_>,
+    budget: &mut ProjectionBudget,
+    maximum_tasks: usize,
+    control: CustodyControl,
+) -> Result<(), ExecutionError> {
+    let controls = control == CustodyControl::Probe;
+    // Per selected action, the retained observer emits at most nine physical
+    // event headers. A successful root delivery pops once after selection.
+    let maximum_rows = maximum_tasks
+        .checked_mul(9)
+        .and_then(|rows| rows.checked_add(1))
+        .ok_or_else(mismatch)?;
+    let physical = bound
+        .project_physical_events(maximum_rows, budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge(physical.resources())?;
+    budget.charge((0, std::mem::size_of::<Original<'_, '_, '_>>()))?;
+    if !physical.belongs_to(bound) || !std::ptr::eq(original.admitted.contract(), bound.contract())
+    {
+        return Err(mismatch());
+    }
+    let evidence = PhysicalEvidence {
+        projection,
+        enqueues,
+        physical: physical.rows(),
+    };
+    budget.charge((0, operand_custody::SCRATCH_BYTES))?;
+    operand_custody::validate(original, bound, evidence, terminal, controls)?;
+    if control == CustodyControl::RejectRecordOwner {
+        let mut changed = budget.buffer(evidence.physical.len())?;
+        original.work(evidence.physical.len())?;
+        changed.extend_from_slice(evidence.physical);
+        let row = changed
+            .iter_mut()
+            .find(|row| matches!(row.kind, PhysicalKind::WriteField(..)))
+            .ok_or_else(mismatch)?;
+        row.frame = Some(1);
+        let fault = PhysicalEvidence {
+            physical: &changed,
+            ..evidence
+        };
+        record_custody::check(original, bound, fault, terminal, budget, false)?;
+        return Err(mismatch());
+    }
+    record_custody::check(original, bound, evidence, terminal, budget, controls)?;
+    call_holds::check(original, bound, evidence, terminal, budget, controls)?;
     Ok(())
 }
 
@@ -1763,7 +1947,7 @@ pub(super) fn check_with_controls(
         const LAWFUL_CASES: usize = 12;
         let cases = FixtureApproval::case_rows("compute").ok_or_else(mismatch)?;
         let issuer = NonceIssuer::new(LAWFUL_CASES).map_err(|_| mismatch())?;
-        let original = Original { admitted };
+        let original = Original::new(admitted)?;
         let mut count = 0usize;
         let mut controlled = false;
         for case in cases {
@@ -1781,7 +1965,7 @@ pub(super) fn check_with_controls(
                 Ledger::Compute(expected),
                 case,
                 &issuer,
-                controls && nominal,
+                CustodyControl::from_probe(controls && nominal),
             )?;
         }
         if count != LAWFUL_CASES || !controlled {
@@ -1809,7 +1993,7 @@ pub(super) fn check_trap(
         const LAWFUL_CASES: usize = 8;
         let cases = FixtureApproval::case_rows("trap").ok_or_else(mismatch)?;
         let issuer = NonceIssuer::new(LAWFUL_CASES).map_err(|_| mismatch())?;
-        let original = Original { admitted };
+        let original = Original::new(admitted)?;
         let mut count = 0usize;
         for case in cases {
             attempt.work(1)?;
@@ -1820,7 +2004,9 @@ pub(super) fn check_trap(
                     Ledger::Trap(expected),
                     case,
                     &issuer,
-                    controls && case.dimension == "fuel" && case.controls.fuel == 18,
+                    CustodyControl::from_probe(
+                        controls && case.dimension == "fuel" && case.controls.fuel == 18,
+                    ),
                 )?;
             }
         }
@@ -1828,6 +2014,39 @@ pub(super) fn check_trap(
             return Err(mismatch());
         }
         Ok(())
+    })();
+    result.map_err(|error| attempt.fail(error))
+}
+
+// Exercise the ordinary accounted failure handoff at the first checker that
+// observes a deliberately crossed record-local frame.
+pub(super) fn reject_record_owner_control(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &TrapCutLedger,
+) -> Result<(), ExecutionError> {
+    expected.require(admitted)?;
+    let attempt = admitted.attempt();
+    let result = (|| {
+        let cases = FixtureApproval::case_rows("trap").ok_or_else(mismatch)?;
+        let mut selected = None;
+        for case in cases {
+            attempt.work(1)?;
+            if case.boundary == Boundary::Semantic
+                && case.dimension == "fuel"
+                && case.controls.fuel == 18
+                && selected.replace(case).is_some()
+            {
+                return Err(mismatch());
+            }
+        }
+        let issuer = NonceIssuer::new(1).map_err(|_| mismatch())?;
+        check_case(
+            &Original::new(admitted)?,
+            Ledger::Trap(expected),
+            selected.ok_or_else(mismatch)?,
+            &issuer,
+            CustodyControl::RejectRecordOwner,
+        )
     })();
     result.map_err(|error| attempt.fail(error))
 }

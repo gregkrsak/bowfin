@@ -164,14 +164,7 @@ impl Step<'_, '_> {
         original: &Original<'_, '_, '_>,
         expression: &TypedExpr,
     ) -> Result<usize, ExecutionError> {
-        let mut found = None;
-        for &(source, ordinal) in original.admitted.contract().expressions() {
-            original.work(1)?;
-            if std::ptr::eq(source, expression) && found.replace(ordinal).is_some() {
-                return Err(invalid());
-            }
-        }
-        found.ok_or_else(invalid)
+        original.expression_ordinal(expression)
     }
 
     fn eval(
