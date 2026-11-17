@@ -6,16 +6,37 @@
 
 use super::operand_custody::CallResult;
 use super::{
-    ObservedCut, ObservedCutKind as Cut, ObservedEnqueue, ObservedPublication, ObservedTask,
-    ObservedTaskKind as Task, ObservedTerminal, Original, PhysicalEvidence, ProjectionBudget, Role,
-    Source, SyntheticBoundCapture,
+    ObservedCut, ObservedCutKind as Cut, ObservedEnqueue, ObservedPrimary, ObservedPublication,
+    ObservedTask, ObservedTaskKind as Task, ObservedTerminal, Original, PhysicalEvidence,
+    ProjectionBudget, Role, Source, SyntheticBoundCapture,
 };
 use crate::execution::machine::conformance::n1::{
-    ObservedActivation, PhysicalEvent, PhysicalImage, PhysicalKind,
+    ObservedActivation, PhysicalEvent, PhysicalImage, PhysicalKind, PhysicalValue,
 };
-use crate::execution::ExecutionError;
+use crate::execution::{ErrorKind, ExecutionError};
 use crate::hir::{ExprKind, FunctionId, ParameterId, Place};
 use crate::mir::{Statement, Terminator};
+
+#[path = "interpreter_call_holds/held_values.rs"]
+mod held_values;
+#[path = "interpreter_call_holds/hold_binary.rs"]
+mod hold_binary;
+#[path = "interpreter_call_holds/hold_record.rs"]
+mod hold_record;
+#[path = "interpreter_call_holds/hold_return.rs"]
+mod hold_return;
+
+// The publication is an observation anchor. Birth is a separate source
+// reservation boundary, including a builder that has yet to publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Generation {
+    expression: usize,
+    selected: usize,
+    frame: u64,
+    birth: usize,
+    publication: Option<usize>,
+    value: PhysicalValue,
+}
 
 fn mismatch() -> ExecutionError {
     ExecutionError::integrity("N1 interpreter call-result hold custody")
@@ -785,7 +806,8 @@ fn validate(
     terminal: &ObservedTerminal<'_, '_, '_, '_>,
     births: &[ObservedActivation],
     results: &[CallResult],
-    controls: bool,
+    trap: Option<i128>,
+    (controls, reject): (bool, bool),
 ) -> Result<(), ExecutionError> {
     let mut cuts = evidence.projection.cuts;
     let mut publications = evidence.projection.publications;
@@ -817,6 +839,7 @@ fn validate(
         prior: None,
     };
     let mut return_controls = ReturnControls::default();
+    let mut active = None::<held_values::Active<'_>>;
     let mut window_until = |end| -> Result<Window<'_>, ExecutionError> {
         Ok(Window {
             cuts: take_window(original, &mut cuts, end, |cut| cut.record_index)?,
@@ -848,17 +871,46 @@ fn validate(
                 .map_or(final_record, |next| next.record_index),
         )?;
         result_custody.observe(original, window, task, controls)?;
+        let closed = if let Some(held) = &mut active {
+            held.advance(
+                original,
+                task,
+                window,
+                terminal,
+                trap,
+                (controls && task.frame <= 2, reject),
+            )?
+        } else {
+            false
+        };
         match task.kind {
             Task::Invoke { function, .. } => {
                 let hold = expected_hold(original, &tasks[..position], evidence.enqueues, task)?;
                 timeline.enter(original, window, function, Some(hold), failed_at)?;
+                if timeline.depth == 2 {
+                    if active.is_some() {
+                        return Err(mismatch());
+                    }
+                    active = Some(held_values::Active::enter(
+                        original,
+                        timeline.top()?,
+                        window,
+                        position.checked_sub(1).and_then(|index| tasks.get(index)),
+                        evidence.physical,
+                    )?);
+                }
             }
             Task::Return => {
                 let before_return = timeline;
                 if let Some((hold, expected)) =
                     timeline.returning(original, window, &tasks[..position], task, failed_at)?
                 {
+                    if !closed || active.take().is_none() {
+                        return Err(mismatch());
+                    }
                     result_custody.convert(original, hold, expected, controls)?;
+                } else if closed {
+                    return Err(mismatch());
                 }
                 if controls {
                     return_controls.check(
@@ -886,6 +938,11 @@ fn validate(
         || !publications.is_empty()
         || last.frame_count != timeline.depth
     {
+        return Err(mismatch());
+    }
+    if let Some(held) = active {
+        held.stop(original, terminal, controls)?;
+    } else if timeline.depth > 1 {
         return Err(mismatch());
     }
     result_custody.finish(original, terminal, controls)?;
@@ -947,6 +1004,7 @@ fn corruption_controls(
     budget: &mut ProjectionBudget,
     births: &[ObservedActivation],
     results: &[CallResult],
+    trap: Option<i128>,
 ) -> Result<(), ExecutionError> {
     if births.len() > 1 {
         let mut changed = budget.buffer(births.len())?;
@@ -954,7 +1012,16 @@ fn corruption_controls(
         changed.extend_from_slice(births);
         // Same census and callee, but no original caller for this activation.
         changed[1].parent_frame = None;
-        if validate(original, evidence, terminal, &changed, results, false) != Err(mismatch()) {
+        if validate(
+            original,
+            evidence,
+            terminal,
+            &changed,
+            results,
+            trap,
+            (false, false),
+        ) != Err(mismatch())
+        {
             return Err(mismatch());
         }
         original.work(births.len())?;
@@ -966,7 +1033,16 @@ fn corruption_controls(
             changed.copy_from_slice(births);
             // Abandoning a still-live callee cannot witness a successful Return.
             changed[index].final_depth = None;
-            if validate(original, evidence, terminal, &changed, results, false) != Err(mismatch()) {
+            if validate(
+                original,
+                evidence,
+                terminal,
+                &changed,
+                results,
+                trap,
+                (false, false),
+            ) != Err(mismatch())
+            {
                 return Err(mismatch());
             }
             // Preserve the observed terminal chain and the real earlier
@@ -984,7 +1060,8 @@ fn corruption_controls(
                     terminal,
                     births,
                     &[*converted, fabricated],
-                    false,
+                    trap,
+                    (false, false),
                 ) != Err(mismatch())
                 {
                     return Err(mismatch());
@@ -1005,7 +1082,7 @@ pub(super) fn check(
     terminal: &ObservedTerminal<'_, '_, '_, '_>,
     budget: &mut ProjectionBudget,
     results: &[CallResult],
-    controls: bool,
+    mode: (bool, bool),
 ) -> Result<(), ExecutionError> {
     if !std::ptr::eq(original.admitted.contract(), bound.contract()) {
         return Err(mismatch());
@@ -1020,18 +1097,39 @@ pub(super) fn check(
         2 * std::mem::size_of::<Timeline<'_>>()
             + 2 * std::mem::size_of::<Window<'_>>()
             + std::mem::size_of::<ResultCustody<'_>>()
+            + 2 * std::mem::size_of::<held_values::Active<'_>>()
+            + hold_binary::SCRATCH_BYTES
+            + hold_record::SCRATCH_BYTES
+            + hold_return::SCRATCH_BYTES
             + std::mem::size_of::<ReturnControls>()
             + std::mem::size_of::<[PhysicalEvent; 6]>(),
     ))?;
+    // Terminal projection already cross-checks the raw trap record against
+    // the same Session primary. The bounded Binary checker derives its own
+    // mathematical value from the exact original operands.
+    let trap = if terminal.primary_tag == 3 && original.admitted.contract().entry() == FunctionId(3)
+    {
+        let ObservedPrimary::RangeTrap(error) = bound.observed_primary().map_err(|_| mismatch())?
+        else {
+            return Err(mismatch());
+        };
+        let ErrorKind::RangeTrap { computed, .. } = error.kind else {
+            return Err(mismatch());
+        };
+        Some(computed)
+    } else {
+        None
+    };
     validate(
         original,
         evidence,
         terminal,
         activations.rows(),
         results,
-        controls,
+        trap,
+        mode,
     )?;
-    if controls {
+    if mode.0 {
         corruption_controls(
             original,
             evidence,
@@ -1039,6 +1137,7 @@ pub(super) fn check(
             budget,
             activations.rows(),
             results,
+            trap,
         )?;
     }
     Ok(())

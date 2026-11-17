@@ -1456,6 +1456,7 @@ enum CustodyControl {
     Probe,
     RejectRecordOwner,
     RejectCallResult,
+    RejectHeldLifetime,
 }
 
 impl CustodyControl {
@@ -1784,7 +1785,13 @@ fn check_physical_custody(
         }
     }
     call_holds::check(
-        original, bound, evidence, terminal, budget, &results, controls,
+        original,
+        bound,
+        evidence,
+        terminal,
+        budget,
+        &results,
+        (controls, control == CustodyControl::RejectHeldLifetime),
     )?;
     Ok(())
 }
@@ -2056,6 +2063,13 @@ pub(super) fn reject_call_result_control(
     reject_trap_custody_control(admitted, expected, CustodyControl::RejectCallResult)
 }
 
+pub(super) fn reject_held_lifetime_control(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &TrapCutLedger,
+) -> Result<(), ExecutionError> {
+    reject_trap_custody_control(admitted, expected, CustodyControl::RejectHeldLifetime)
+}
+
 fn reject_trap_custody_control(
     admitted: &AdmittedAttempt<'_, '_>,
     expected: &TrapCutLedger,
@@ -2086,4 +2100,200 @@ fn reject_trap_custody_control(
         )
     })();
     result.map_err(|error| attempt.fail(error))
+}
+
+#[test]
+fn ev2_seed_held_lifetimes_through_actual_storage_neighbors() {
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
+    use crate::execution::machine::conformance::Incomplete;
+
+    let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), TRAP).unwrap();
+    let nominal = FixtureApproval::case_rows("trap")
+        .unwrap()
+        .into_iter()
+        .find(|case| {
+            case.boundary == Boundary::Semantic
+                && case.dimension == "fuel"
+                && case.controls.fuel == 18
+        })
+        .unwrap();
+    // The first publication is reachable at 1104. The second is reachable
+    // at 1152. The builder's field-vector cut is the first request for 1200;
+    // the builder and seed Return publications request that same total.
+    let neighbors = [
+        (1103, 1056, 48, 0),
+        (1104, 1104, 48, 1),
+        (1151, 1104, 48, 1),
+        (1152, 1152, 48, 2),
+        (1199, 1152, 48, 2),
+        (1200, 1200, 64, 3),
+    ];
+    let issuer = NonceIssuer::new(neighbors.len()).unwrap();
+    for (limit, before, bytes, stage) in neighbors {
+        let attempt = request.begin_attempt(4_000_000, 20_000_000).unwrap();
+        {
+            let admitted = admit_accounted(&attempt).unwrap();
+            let original = Original::new(&admitted).unwrap();
+            // Borrow the nominal diagnostic ceiling for these smaller
+            // focused Sessions. The FC6 descriptor table remains intact.
+            let fit = interpreter_capture_fit::advice(&admitted, nominal).unwrap();
+            let comparison = fit.comparison();
+            let issued = issuer.issue_synthetic().unwrap();
+            let nonce = issued.value();
+            let guard = SyntheticCaptureGuard::arm_synthetic(issued, comparison.work).unwrap();
+            let limits = ExecutionLimits {
+                steps: 18,
+                working_storage: limit,
+                call_depth: 2,
+                expression_depth: 2,
+                ..ExecutionLimits::default()
+            };
+            let contract = admitted.contract();
+            let mut session = Session::new(contract, limits, fit.observation()).unwrap();
+            assert!(session.advance().is_err(), "storage {limit}");
+            let bound = guard
+                .validate(&session, contract, nonce, comparison)
+                .unwrap();
+            let mut budget = ProjectionBudget {
+                work: comparison.work,
+                storage: comparison.storage,
+            };
+            budget.charge(bound.resources()).unwrap();
+            let cuts = bound
+                .project_cuts(fit.maximum_cuts(), budget.work, budget.storage)
+                .unwrap();
+            budget.charge(cuts.resources()).unwrap();
+            let tasks = bound
+                .project_tasks(fit.maximum_tasks(), budget.work, budget.storage)
+                .unwrap();
+            budget.charge(tasks.resources()).unwrap();
+            let publications = bound
+                .project_publications(fit.maximum_tasks(), budget.work, budget.storage)
+                .unwrap();
+            budget.charge(publications.resources()).unwrap();
+            let enqueues = bound
+                .project_enqueues(fit.maximum_tasks(), budget.work, budget.storage)
+                .unwrap();
+            budget.charge(enqueues.resources()).unwrap();
+            let terminal = bound
+                .project_terminal(fit.maximum_cuts(), budget.work, budget.storage)
+                .unwrap();
+            budget.charge((terminal.work, terminal.storage)).unwrap();
+            let failed = terminal.failed_cut.unwrap();
+            let selected = tasks.rows().last().unwrap();
+            let final_frame = terminal.final_frame.unwrap();
+            assert_eq!(terminal.primary_tag, 7, "storage {limit}");
+            assert_eq!(
+                failed.kind,
+                ObservedCutKind::Storage(bytes),
+                "storage {limit}"
+            );
+            assert_eq!(failed.actual_storage, before, "storage {limit}");
+            assert_eq!(terminal.final_cut.actual_storage, before);
+            assert!(selected.record_index < failed.record_index);
+            assert_eq!(final_frame.raw_frame, selected.frame);
+            assert_eq!(terminal.final_cut.value_count, selected.operand_count);
+
+            let mut owners = budget.buffer(tasks.rows().len()).unwrap();
+            let mut occurrence = 1;
+            for _ in tasks.rows() {
+                let selection = select_task(&original, tasks.rows(), &owners, occurrence).unwrap();
+                owners.push(selection.owner);
+                occurrence += u32::from(selection.reaches);
+            }
+            budget.charge((0, queue_custody::SCRATCH_BYTES)).unwrap();
+            queue_custody::validate(
+                &original,
+                cuts.rows(),
+                tasks.rows(),
+                &owners,
+                enqueues.rows(),
+                Some(failed.record_index),
+            )
+            .unwrap();
+
+            let seed = FunctionId(0);
+            let step = FunctionId(1);
+            let left = Some(ObservedOperand::Range(crate::hir::RangeTypeId(1), 64));
+            let right = Some(ObservedOperand::Range(crate::hir::RangeTypeId(0), 10));
+            let body = original
+                .body(seed, contract.executable.function(seed).unwrap().entry())
+                .unwrap();
+            let Terminator::Return { value } = body.terminator() else {
+                panic!("missing original seed Return");
+            };
+            let ExprKind::RecordConstruct { fields, .. } = &value.kind else {
+                panic!("missing original seed constructor");
+            };
+            match stage {
+                0 | 1 => {
+                    let ObservedTaskKind::Eval { expression, .. } = selected.kind else {
+                        panic!("storage {limit} stopped outside the expected child publication");
+                    };
+                    assert_eq!(final_frame.function, seed);
+                    assert!(std::ptr::eq(
+                        original.expression(expression).unwrap(),
+                        &fields[stage].value
+                    ));
+                    assert_eq!(
+                        selected.top_operands,
+                        [None, if stage == 0 { None } else { left }]
+                    );
+                }
+                2 => {
+                    let ObservedTaskKind::Record {
+                        fields: observed, ..
+                    } = selected.kind
+                    else {
+                        panic!("storage {limit} stopped outside the expected constructor reserve");
+                    };
+                    assert_eq!(final_frame.function, seed);
+                    assert_eq!(
+                        observed.map(|(field, _)| field),
+                        [fields[0].field, fields[1].field]
+                    );
+                    assert_eq!(selected.top_operands, [left, right]);
+                    assert!(matches!(
+                        bound.constructor_children(selected.record_index, budget.work),
+                        Err(Incomplete::InvalidState)
+                    ));
+                }
+                3 => {
+                    assert_eq!(final_frame.function, TRAP);
+                    assert!(matches!(selected.kind, ObservedTaskKind::Invoke {
+                        function, arguments: 1, ..
+                    } if function == step));
+                    assert_eq!(
+                        selected.top_operands,
+                        [
+                            None,
+                            Some(ObservedOperand::Range(crate::hir::RangeTypeId(0), 999))
+                        ]
+                    );
+                }
+                _ => unreachable!(),
+            }
+            check_physical_custody(
+                &original,
+                &bound,
+                (
+                    Projection {
+                        cuts: cuts.rows(),
+                        tasks: tasks.rows(),
+                        publications: publications.rows(),
+                    },
+                    enqueues.rows(),
+                ),
+                &terminal,
+                &mut budget,
+                fit.maximum_tasks(),
+                CustodyControl::Ordinary,
+            )
+            .unwrap();
+        }
+        attempt.finish_closed().unwrap();
+    }
 }

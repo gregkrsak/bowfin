@@ -357,6 +357,34 @@ mod accounted_core_tests {
     }
 
     #[test]
+    fn ev2_interpreter_held_lifetime_substitution_poisons_attempt_and_releases_storage() {
+        let retained = request(FunctionId(3));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut checked = None;
+        let constructed = lower_accounted_with(&admitted, |view| {
+            if let CandidateFault::CheckedTrapCuts(ledger) = view {
+                checked = Some(
+                    super::super::interpreter_ordered_cuts::reject_held_lifetime_control(
+                        &admitted, ledger,
+                    ),
+                );
+            }
+        });
+        let expected = ExecutionError::integrity("N1 EV2 nonroot Return lifetime");
+        assert_eq!(
+            constructed.and(checked.expect("the checked ledger was offered")),
+            Err(expected.clone())
+        );
+        let remaining = owner.remaining();
+        assert_eq!(lower_accounted(&admitted), Err(expected.clone()));
+        assert_eq!(owner.remaining(), remaining);
+        drop(admitted);
+        assert_eq!(owner.finish_closed(), Err(expected));
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
     fn ev2_trap_cut_ledger_matches_actual_interpreter() {
         check_trap_interpreter(true).unwrap();
     }
