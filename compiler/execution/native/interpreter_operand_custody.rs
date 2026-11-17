@@ -61,11 +61,26 @@ enum Producer {
     Delivery,
 }
 
+/// One actual nonroot Return publication and its subsequent operand custody.
+/// The stack position is observation data. The selected call and publication
+/// identify the generation even when values and positions repeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CallResult {
+    pub(super) call: usize,
+    pub(super) callee: u64,
+    pub(super) returned: usize,
+    pub(super) published: usize,
+    pub(super) index: usize,
+    pub(super) value: Value,
+    pub(super) consumed: Option<(usize, usize)>,
+}
+
 #[derive(Clone, Copy)]
 struct Live {
     producer: Producer,
     publication: usize,
     value: Value,
+    result: Option<usize>,
 }
 
 impl Live {
@@ -194,6 +209,7 @@ struct Step<'a> {
     failed: Option<usize>,
     stopped: bool,
     edit: Option<Edit>,
+    results: Option<&'a mut Vec<CallResult>>,
 }
 
 // The scope charges the fixed checker state separately from the retained
@@ -355,6 +371,7 @@ impl Step<'_> {
             producer,
             publication: event.index,
             value,
+            result: None,
         });
         stack.len += 1;
         Ok(true)
@@ -374,6 +391,29 @@ impl Step<'_> {
                 && raw.before == Image::Available(live.value)
                 && raw.after == Image::Absent,
         )?;
+        if let Some(result) = live.result {
+            original.work(1)?;
+            let consumer = self.executing.ok_or_else(invalid)?;
+            let row = self
+                .results
+                .as_deref_mut()
+                .and_then(|rows| rows.get_mut(result))
+                .ok_or_else(invalid)?;
+            let Producer::Expression(expression) = live.producer else {
+                return Err(invalid());
+            };
+            require(
+                frame == Some(expression.frame)
+                    && row.call == expression.selection
+                    && row.index == index
+                    && row.published == live.publication
+                    && row.value == live.value
+                    && row.published < consumer
+                    && consumer < raw.index
+                    && row.consumed.is_none(),
+            )?;
+            row.consumed = Some((consumer, raw.index));
+        }
         stack.operands[index] = None;
         stack.len = index;
         Ok(live)
@@ -553,6 +593,9 @@ fn invoke(
             let index = stack.len.checked_sub(1).ok_or_else(invalid)?;
             let value = stack.operands[index].ok_or_else(invalid)?;
             value.child(original, argument, owner)?;
+            // Call results in these fixtures go to an original Commit,
+            // Return, or Binary. Argument transfer cannot erase one.
+            require(value.result.is_none())?;
             let Value::Range(ty, _) = value.value else {
                 return Err(invalid());
             };
@@ -628,6 +671,8 @@ fn record(
         let position = start + ordinal;
         let live = stack.operands[position].ok_or_else(invalid)?;
         live.child(original, &field.value, owner)?;
+        // A checked call-result generation may only end at its caller Pop.
+        require(live.result.is_none())?;
         let Value::Range(ty, value) = live.value else {
             return Err(invalid());
         };
@@ -761,6 +806,25 @@ fn returned(
             Event::Retire(frame.function),
             Some(frame.raw),
         )?;
+        if let (Some(call), Some(rows)) = (frame.call, step.results.as_deref_mut()) {
+            original.work(1)?;
+            require(rows.len() < rows.capacity())?;
+            let live = stack
+                .operands
+                .get_mut(frame.base)
+                .and_then(Option::as_mut)
+                .ok_or_else(invalid)?;
+            live.result = Some(rows.len());
+            rows.push(CallResult {
+                call: call.selection,
+                callee: frame.raw,
+                returned: step.executing.ok_or_else(invalid)?,
+                published: live.publication,
+                index: frame.base,
+                value: live.value,
+                consumed: None,
+            });
+        }
         stack.depth = stack.depth.checked_sub(1).ok_or_else(invalid)?;
         stack.frames[stack.depth] = None;
     }
@@ -933,6 +997,7 @@ fn check_inner(
     evidence: PhysicalEvidence<'_>,
     terminal: &ObservedTerminal<'_, '_, '_, '_>,
     edit: Option<Edit>,
+    mut results: Option<&mut Vec<CallResult>>,
 ) -> Result<(), ExecutionError> {
     let mut cuts = evidence.projection.cuts;
     let mut events = evidence.physical;
@@ -1004,6 +1069,7 @@ fn check_inner(
             failed,
             stopped: false,
             edit,
+            results: results.as_deref_mut(),
         };
         select(
             original,
@@ -1045,6 +1111,7 @@ fn check_inner(
             failed,
             stopped: false,
             edit,
+            results,
         };
         let output = delivery.pop(original, &mut stack, None)?;
         require(
@@ -1094,7 +1161,9 @@ fn controls(
             index: push.index,
             replacement: None,
         };
-        require(check_inner(original, bound, evidence, terminal, Some(omit)) == Err(invalid()))?;
+        require(
+            check_inner(original, bound, evidence, terminal, Some(omit), None) == Err(invalid()),
+        )?;
         let relocate = Edit {
             index: push.index,
             replacement: Some(PhysicalEvent {
@@ -1103,7 +1172,8 @@ fn controls(
             }),
         };
         require(
-            check_inner(original, bound, evidence, terminal, Some(relocate)) == Err(invalid()),
+            check_inner(original, bound, evidence, terminal, Some(relocate), None)
+                == Err(invalid()),
         )?;
     }
     if let Some((
@@ -1133,7 +1203,8 @@ fn controls(
             }),
         };
         require(
-            check_inner(original, bound, evidence, terminal, Some(wrong_mask)) == Err(invalid()),
+            check_inner(original, bound, evidence, terminal, Some(wrong_mask), None)
+                == Err(invalid()),
         )?;
     }
     // Compute repeats the same raw literal. A later consuming action
@@ -1149,7 +1220,8 @@ fn controls(
             }),
         };
         require(
-            check_inner(original, bound, evidence, terminal, Some(mutation)) == Err(invalid()),
+            check_inner(original, bound, evidence, terminal, Some(mutation), None)
+                == Err(invalid()),
         )?;
     }
     Ok(())
@@ -1161,8 +1233,10 @@ pub(super) fn validate(
     evidence: PhysicalEvidence<'_>,
     terminal: &ObservedTerminal<'_, '_, '_, '_>,
     check_controls: bool,
+    results: &mut Vec<CallResult>,
 ) -> Result<(), ExecutionError> {
-    check_inner(original, bound, evidence, terminal, None)?;
+    require(results.is_empty())?;
+    check_inner(original, bound, evidence, terminal, None, Some(results))?;
     if check_controls {
         controls(original, bound, evidence, terminal)?;
     }

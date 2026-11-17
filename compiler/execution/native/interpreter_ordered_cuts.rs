@@ -7,7 +7,8 @@ use super::super::{
         n1::{
             FinalSlotValue, ObservedCut, ObservedCutKind, ObservedEnqueue, ObservedOperand,
             ObservedPrimary, ObservedPublication, ObservedTask, ObservedTaskKind, ObservedTerminal,
-            PhysicalEvent, PhysicalKind, SyntheticBoundCapture, SyntheticCaptureGuard,
+            PhysicalEvent, PhysicalImage, PhysicalKind, SyntheticBoundCapture,
+            SyntheticCaptureGuard,
         },
         Session,
     },
@@ -1454,6 +1455,7 @@ enum CustodyControl {
     Ordinary,
     Probe,
     RejectRecordOwner,
+    RejectCallResult,
 }
 
 impl CustodyControl {
@@ -1745,7 +1747,10 @@ fn check_physical_custody(
         physical: physical.rows(),
     };
     budget.charge((0, operand_custody::SCRATCH_BYTES))?;
-    operand_custody::validate(original, bound, evidence, terminal, controls)?;
+    let mut results = budget.buffer(call_holds::maximum_calls(
+        original.admitted.contract().entry(),
+    )?)?;
+    operand_custody::validate(original, bound, evidence, terminal, controls, &mut results)?;
     if control == CustodyControl::RejectRecordOwner {
         let mut changed = budget.buffer(evidence.physical.len())?;
         original.work(evidence.physical.len())?;
@@ -1763,7 +1768,24 @@ fn check_physical_custody(
         return Err(mismatch());
     }
     record_custody::check(original, bound, evidence, terminal, budget, controls)?;
-    call_holds::check(original, bound, evidence, terminal, budget, controls)?;
+    if control == CustodyControl::RejectCallResult {
+        let first = results.first_mut().ok_or_else(mismatch)?;
+        for event in evidence.physical {
+            original.work(1)?;
+            // Actual Return source and actual result hold equal values at
+            // the same interpreter position. Substitute only the boundary.
+            if event.executing == Some(first.returned)
+                && event.kind == PhysicalKind::Pop(first.index)
+                && event.before == PhysicalImage::Available(first.value)
+            {
+                first.published = event.index;
+                break;
+            }
+        }
+    }
+    call_holds::check(
+        original, bound, evidence, terminal, budget, &results, controls,
+    )?;
     Ok(())
 }
 
@@ -2024,6 +2046,21 @@ pub(super) fn reject_record_owner_control(
     admitted: &AdmittedAttempt<'_, '_>,
     expected: &TrapCutLedger,
 ) -> Result<(), ExecutionError> {
+    reject_trap_custody_control(admitted, expected, CustodyControl::RejectRecordOwner)
+}
+
+pub(super) fn reject_call_result_control(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &TrapCutLedger,
+) -> Result<(), ExecutionError> {
+    reject_trap_custody_control(admitted, expected, CustodyControl::RejectCallResult)
+}
+
+fn reject_trap_custody_control(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &TrapCutLedger,
+    control: CustodyControl,
+) -> Result<(), ExecutionError> {
     expected.require(admitted)?;
     let attempt = admitted.attempt();
     let result = (|| {
@@ -2045,7 +2082,7 @@ pub(super) fn reject_record_owner_control(
             Ledger::Trap(expected),
             selected.ok_or_else(mismatch)?,
             &issuer,
-            CustodyControl::RejectRecordOwner,
+            control,
         )
     })();
     result.map_err(|error| attempt.fail(error))

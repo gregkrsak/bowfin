@@ -4,6 +4,7 @@
 //! convert only that activation's hold. Neither an interpreter frame nor
 //! a pending value supplies a canonical carrier row or its reuse history.
 
+use super::operand_custody::CallResult;
 use super::{
     ObservedCut, ObservedCutKind as Cut, ObservedEnqueue, ObservedPublication, ObservedTask,
     ObservedTaskKind as Task, ObservedTerminal, Original, PhysicalEvidence, ProjectionBudget, Role,
@@ -23,6 +24,7 @@ fn mismatch() -> ExecutionError {
 #[derive(Clone, Copy)]
 struct Hold {
     call: usize,
+    site: usize,
     invoke: usize,
     caller: u64,
     continuation: usize,
@@ -58,6 +60,170 @@ struct ReturnControls {
     tested: bool,
     crossed: bool,
     prior: Option<(FunctionId, u64)>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingResult {
+    row: CallResult,
+    hold: Hold,
+}
+
+struct ResultCustody<'a> {
+    remaining: &'a [CallResult],
+    // These interpreter positions locate observations only.
+    live: [Option<PendingResult>; 2],
+    prior: Option<(usize, CallResult)>,
+}
+
+// Return establishes the generation here. Its later disposition is checked
+// against the caller continuation or the exact stopped prefix.
+fn associate(actual: CallResult, expected: CallResult) -> Result<(), ExecutionError> {
+    if actual
+        == (CallResult {
+            consumed: actual.consumed,
+            ..expected
+        })
+    {
+        Ok(())
+    } else {
+        Err(mismatch())
+    }
+}
+
+fn disposition(actual: CallResult, consumed: Option<(usize, usize)>) -> Result<(), ExecutionError> {
+    if actual.consumed == consumed {
+        Ok(())
+    } else {
+        Err(mismatch())
+    }
+}
+
+impl ResultCustody<'_> {
+    fn convert(
+        &mut self,
+        original: &Original<'_, '_, '_>,
+        hold: Hold,
+        expected: CallResult,
+        controls: bool,
+    ) -> Result<(), ExecutionError> {
+        original.work(1)?;
+        let (actual, tail) = self.remaining.split_first().ok_or_else(mismatch)?;
+        associate(*actual, expected)?;
+        let live = self.live.get_mut(expected.index).ok_or_else(mismatch)?;
+        if live.is_some() {
+            return Err(mismatch());
+        }
+        if controls {
+            original.work(2)?;
+            let competing = CallResult {
+                index: 1 - expected.index,
+                ..*actual
+            };
+            if associate(competing, expected).is_ok() {
+                return Err(mismatch());
+            }
+            if let Some((site, older)) = self.prior {
+                if site == hold.site {
+                    // Preserve the current value and stack position.
+                    let crossed = CallResult {
+                        call: older.call,
+                        callee: older.callee,
+                        returned: older.returned,
+                        published: older.published,
+                        ..*actual
+                    };
+                    if associate(crossed, expected).is_ok() {
+                        return Err(mismatch());
+                    }
+                }
+            }
+            self.prior = Some((hold.site, *actual));
+        }
+        *live = Some(PendingResult { row: *actual, hold });
+        self.remaining = tail;
+        Ok(())
+    }
+
+    fn observe(
+        &mut self,
+        original: &Original<'_, '_, '_>,
+        window: Window<'_>,
+        task: &ObservedTask,
+        controls: bool,
+    ) -> Result<(), ExecutionError> {
+        original.work(1)?;
+        if self.live.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        for event in window.events {
+            original.work(1)?;
+            let index = match event.kind {
+                PhysicalKind::Push(index) | PhysicalKind::Pop(index) => index,
+                _ => continue,
+            };
+            let slot = self.live.get_mut(index).ok_or_else(mismatch)?;
+            let Some(live) = *slot else {
+                continue;
+            };
+            if !matches!(event.kind, PhysicalKind::Pop(_))
+                || event.index <= live.row.published
+                || event.index <= task.record_index
+                || event.executing != Some(task.record_index)
+                || event.frame != Some(live.hold.caller)
+                || task.frame != live.hold.caller
+                || task.enqueued_record != live.hold.continuation
+                || event.before != PhysicalImage::Available(live.row.value)
+                || event.after != PhysicalImage::Absent
+            {
+                return Err(mismatch());
+            }
+            disposition(live.row, Some((task.record_index, event.index)))?;
+            if controls {
+                original.work(2)?;
+                if disposition(live.row, None).is_ok()
+                    || disposition(live.row, Some((live.row.returned, event.index))).is_ok()
+                {
+                    return Err(mismatch());
+                }
+            }
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        original: &Original<'_, '_, '_>,
+        terminal: &ObservedTerminal<'_, '_, '_, '_>,
+        controls: bool,
+    ) -> Result<(), ExecutionError> {
+        original.work(1)?;
+        if !self.remaining.is_empty() {
+            // A failed entry or abandoned callee has no result row.
+            return Err(mismatch());
+        }
+        for pending in self.live.into_iter().flatten() {
+            original.work(1)?;
+            if !terminal.final_cut.terminal
+                || pending.row.published >= terminal.final_cut.record_index
+            {
+                return Err(mismatch());
+            }
+            disposition(pending.row, None)?;
+            if controls {
+                original.work(1)?;
+                if disposition(
+                    pending.row,
+                    Some((pending.row.returned, pending.row.published)),
+                )
+                .is_ok()
+                {
+                    return Err(mismatch());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Window<'_> {
@@ -234,6 +400,7 @@ fn expected_hold(
     }
     Ok(Hold {
         call: call.record_index,
+        site: expression,
         invoke: task.record_index,
         caller: task.frame,
         continuation: continuation.ok_or_else(mismatch)?,
@@ -395,7 +562,7 @@ impl Timeline<'_> {
         tasks: &[ObservedTask],
         task: &ObservedTask,
         failed_at: Option<usize>,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<Option<(Hold, CallResult)>, ExecutionError> {
         let active = self.top()?;
         let issuer = selected(original, tasks, task.enqueued_by_task_record)?;
         let block = original.body(issuer.function, issuer.block)?;
@@ -466,8 +633,8 @@ impl Timeline<'_> {
                     }
                     value_cut = Some((event.index, succeeded));
                 }
-                PhysicalKind::Push(_) if pushed.is_none() => {
-                    pushed = Some((event.index, event.after));
+                PhysicalKind::Push(index) if pushed.is_none() => {
+                    pushed = Some((event.index, index, event.after));
                 }
                 PhysicalKind::Retire(function)
                     if retired.is_none() && function == task.function =>
@@ -491,11 +658,12 @@ impl Timeline<'_> {
             {
                 return Err(mismatch());
             }
-            return window.verify_depth(original, self.depth, self.depth, None);
+            window.verify_depth(original, self.depth, self.depth, None)?;
+            return Ok(None);
         }
         // The one Return publication witnesses conversion for this hold.
         // A failed cut above creates neither publication nor retirement.
-        let (pushed, image) = pushed.ok_or_else(mismatch)?;
+        let (pushed, index, image) = pushed.ok_or_else(mismatch)?;
         let retired = retired.ok_or_else(mismatch)?;
         if publication.result_record.checked_add(1) != Some(pushed)
             || pushed.checked_add(3) != Some(retired)
@@ -520,7 +688,21 @@ impl Timeline<'_> {
         let before = self.depth;
         self.depth -= 1;
         self.live[self.depth] = None;
-        window.verify_depth(original, before, self.depth, Some(retired))
+        window.verify_depth(original, before, self.depth, Some(retired))?;
+        Ok(active.hold.map(|hold| {
+            (
+                hold,
+                CallResult {
+                    call: hold.call,
+                    callee: task.frame,
+                    returned: task.record_index,
+                    published: pushed,
+                    index,
+                    value,
+                    consumed: None,
+                },
+            )
+        }))
     }
 }
 
@@ -566,7 +748,7 @@ impl ReturnControls {
                 end: window.end,
             };
             let mut probe = timeline;
-            if probe.returning(original, altered, tasks, task, None) != Err(mismatch()) {
+            if probe.returning(original, altered, tasks, task, None).err() != Some(mismatch()) {
                 return Err(mismatch());
             }
             Ok(())
@@ -602,6 +784,7 @@ fn validate(
     evidence: PhysicalEvidence<'_>,
     terminal: &ObservedTerminal<'_, '_, '_, '_>,
     births: &[ObservedActivation],
+    results: &[CallResult],
     controls: bool,
 ) -> Result<(), ExecutionError> {
     let mut cuts = evidence.projection.cuts;
@@ -627,6 +810,11 @@ fn validate(
         live: [None; 2],
         depth: 0,
         capacity: 0,
+    };
+    let mut result_custody = ResultCustody {
+        remaining: results,
+        live: [None; 2],
+        prior: None,
     };
     let mut return_controls = ReturnControls::default();
     let mut window_until = |end| -> Result<Window<'_>, ExecutionError> {
@@ -659,6 +847,7 @@ fn validate(
                 .get(position + 1)
                 .map_or(final_record, |next| next.record_index),
         )?;
+        result_custody.observe(original, window, task, controls)?;
         match task.kind {
             Task::Invoke { function, .. } => {
                 let hold = expected_hold(original, &tasks[..position], evidence.enqueues, task)?;
@@ -666,7 +855,11 @@ fn validate(
             }
             Task::Return => {
                 let before_return = timeline;
-                timeline.returning(original, window, &tasks[..position], task, failed_at)?;
+                if let Some((hold, expected)) =
+                    timeline.returning(original, window, &tasks[..position], task, failed_at)?
+                {
+                    result_custody.convert(original, hold, expected, controls)?;
+                }
                 if controls {
                     return_controls.check(
                         original,
@@ -695,6 +888,7 @@ fn validate(
     {
         return Err(mismatch());
     }
+    result_custody.finish(original, terminal, controls)?;
     if terminal.primary_tag == 2 {
         return if timeline.depth == 0 && !last.terminal && failed_at.is_none() {
             Ok(())
@@ -752,6 +946,7 @@ fn corruption_controls(
     terminal: &ObservedTerminal<'_, '_, '_, '_>,
     budget: &mut ProjectionBudget,
     births: &[ObservedActivation],
+    results: &[CallResult],
 ) -> Result<(), ExecutionError> {
     if births.len() > 1 {
         let mut changed = budget.buffer(births.len())?;
@@ -759,7 +954,7 @@ fn corruption_controls(
         changed.extend_from_slice(births);
         // Same census and callee, but no original caller for this activation.
         changed[1].parent_frame = None;
-        if validate(original, evidence, terminal, &changed, false) != Err(mismatch()) {
+        if validate(original, evidence, terminal, &changed, results, false) != Err(mismatch()) {
             return Err(mismatch());
         }
         original.work(births.len())?;
@@ -771,8 +966,29 @@ fn corruption_controls(
             changed.copy_from_slice(births);
             // Abandoning a still-live callee cannot witness a successful Return.
             changed[index].final_depth = None;
-            if validate(original, evidence, terminal, &changed, false) != Err(mismatch()) {
+            if validate(original, evidence, terminal, &changed, results, false) != Err(mismatch()) {
                 return Err(mismatch());
+            }
+            // Preserve the observed terminal chain and the real earlier
+            // conversion. The abandoned callee cannot contribute a result.
+            if let [converted] = results {
+                budget.charge((0, std::mem::size_of::<[CallResult; 2]>()))?;
+                original.work(2)?;
+                let fabricated = CallResult {
+                    callee: births[index].raw_frame,
+                    ..*converted
+                };
+                if validate(
+                    original,
+                    evidence,
+                    terminal,
+                    births,
+                    &[*converted, fabricated],
+                    false,
+                ) != Err(mismatch())
+                {
+                    return Err(mismatch());
+                }
             }
         }
     }
@@ -788,19 +1004,13 @@ pub(super) fn check(
     evidence: PhysicalEvidence<'_>,
     terminal: &ObservedTerminal<'_, '_, '_, '_>,
     budget: &mut ProjectionBudget,
+    results: &[CallResult],
     controls: bool,
 ) -> Result<(), ExecutionError> {
     if !std::ptr::eq(original.admitted.contract(), bound.contract()) {
         return Err(mismatch());
     }
-    // EV2's exact entry census bounds every approved first-stop prefix.
-    let maximum = match original.admitted.contract().entry() {
-        FunctionId(2) => 66,
-        FunctionId(3) => 3,
-        FunctionId(4) => 1,
-        FunctionId(6) => 2,
-        _ => return Err(mismatch()),
-    };
+    let maximum = maximum_calls(original.admitted.contract().entry())? + 1;
     let activations = bound
         .project_activations(maximum, budget.work, budget.storage)
         .map_err(|_| mismatch())?;
@@ -809,12 +1019,38 @@ pub(super) fn check(
         0,
         2 * std::mem::size_of::<Timeline<'_>>()
             + 2 * std::mem::size_of::<Window<'_>>()
+            + std::mem::size_of::<ResultCustody<'_>>()
             + std::mem::size_of::<ReturnControls>()
             + std::mem::size_of::<[PhysicalEvent; 6]>(),
     ))?;
-    validate(original, evidence, terminal, activations.rows(), controls)?;
+    validate(
+        original,
+        evidence,
+        terminal,
+        activations.rows(),
+        results,
+        controls,
+    )?;
     if controls {
-        corruption_controls(original, evidence, terminal, budget, activations.rows())?;
+        corruption_controls(
+            original,
+            evidence,
+            terminal,
+            budget,
+            activations.rows(),
+            results,
+        )?;
     }
     Ok(())
+}
+
+// EV2 exact nonroot activation census bounds all permitted stopped prefixes.
+pub(super) fn maximum_calls(root: FunctionId) -> Result<usize, ExecutionError> {
+    match root {
+        FunctionId(2) => Ok(65),
+        FunctionId(3) => Ok(2),
+        FunctionId(4) => Ok(0),
+        FunctionId(6) => Ok(1),
+        _ => Err(mismatch()),
+    }
 }

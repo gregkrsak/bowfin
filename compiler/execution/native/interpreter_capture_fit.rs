@@ -372,7 +372,10 @@ fn check_case(
             fit,
             &terminal,
             (work, storage),
-            case.dimension == "expression_depth" && case.controls.expression_depth == 1,
+            (case.dimension == "expression_depth" && case.controls.expression_depth == 1)
+                || (case.root == "wide_trap"
+                    && case.dimension == "fuel"
+                    && case.controls.fuel == 7),
         )?;
     }
     if case == FixtureApproval::fa4_wide_storage_case() {
