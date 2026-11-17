@@ -78,6 +78,10 @@ mod accounted_occurrences;
 #[cfg(test)]
 mod accounted_relations;
 #[cfg(test)]
+mod accounted_short_cut_ledger;
+#[cfg(test)]
+mod accounted_wide_cut_ledger;
+#[cfg(test)]
 mod admit;
 #[cfg(test)]
 use fixture::run_accounted_slice;
@@ -99,6 +103,8 @@ pub(super) mod events;
 mod fixture_test;
 #[cfg(test)]
 mod geometry;
+#[cfg(test)]
+mod interpreter_short_cuts;
 #[cfg(test)]
 mod liveness;
 #[cfg(test)]

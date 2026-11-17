@@ -27,10 +27,19 @@ fn prepare() -> Result<(), ExecutionError> {
 
 pub(crate) fn emit() -> Result<(), ExecutionError> {
     prepare()?;
+    use super::fixture::{run_accounted_slice, Fixture, Request};
+    for name in ["short", "wide_trap"] {
+        let fixture = Fixture::prepare(FixtureApproval::frozen_bytes())?;
+        let root = fixture.executable().entry(name)?;
+        let request = Request::new(fixture, root)?;
+        let budget = super::super::contract::Limits::default();
+        run_accounted_slice(&request, budget.work, budget.storage)?;
+    }
     Err(ExecutionError::integrity("N1 complete EV2 plan and ledger validation unavailable"))
 }
 
 pub(crate) fn matrix() -> Result<(), ExecutionError> {
     prepare()?;
+    super::interpreter_short_cuts::check()?;
     Err(ExecutionError::integrity("N1 complete engine-neutral validated views unavailable"))
 }

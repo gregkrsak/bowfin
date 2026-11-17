@@ -2802,6 +2802,162 @@ mod accounted_core_tests {
     }
 
     #[test]
+    fn ev2_short_cut_ledger_distinguishes_queue_owners_and_equal_reserves() {
+        use super::super::accounted_short_cut_ledger::ShortCutSite;
+        let retained = request(FunctionId(4));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut seen = false;
+        lower_accounted_with(&admitted, |view| {
+            if let CandidateFault::ShortCutLedger(rows) = view {
+                seen = true;
+                assert_eq!(rows.len(), 14);
+                assert_eq!(rows[5].site, ShortCutSite::ReturnOperandGrowth);
+                assert_eq!(rows[5].owner, rows[4].owner);
+                assert_eq!(rows[8].site, ShortCutSite::AndLeftGrowth);
+                assert_eq!(rows[8].owner, rows[6].owner);
+                let and = rows[12];
+                let ret = rows[13];
+                assert_eq!(and.site, ShortCutSite::AndPublication);
+                assert_eq!(ret.site, ShortCutSite::ReturnPublication);
+                assert_eq!((and.before, and.prospective), (544, 544));
+                assert_eq!((ret.before, ret.prospective), (544, 544));
+                assert_eq!((and.held, ret.held), (Some(false), Some(false)));
+                assert_ne!(and.owner, ret.owner);
+            }
+        })
+        .unwrap();
+        assert!(seen);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn ev2_short_cut_ledger_rejects_order_owner_and_custody_substitutions() {
+        for case in 0..10 {
+            let retained = request(FunctionId(4));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut seen = false;
+            let failure = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::ShortCutLedger(mut rows) => {
+                    seen = true;
+                    match case {
+                        0 => {
+                            rows.pop();
+                        }
+                        1 => rows[13] = rows[12],
+                        2 => rows.swap(12, 13),
+                        3 => rows[5].owner = rows[6].owner,
+                        4 => rows[8].owner = rows[9].owner,
+                        5 => rows[13].site = rows[12].site,
+                        6 => rows[12].held = None,
+                        7 => rows[12].owner.origin = rows[3].owner.origin,
+                        8 => rows[12].owner.ordinal = rows[13].owner.ordinal,
+                        9 => rows[12].owner.contract_site = None,
+                        _ => unreachable!(),
+                    }
+                }
+                CandidateFault::FollowCuts(_) if seen => {
+                    panic!("a malformed short ledger reached partition construction");
+                }
+                _ => (),
+            })
+            .unwrap_err();
+            assert!(seen);
+            assert_eq!(
+                failure,
+                ExecutionError::integrity("N1 nominal short cut ledger")
+            );
+            let after_failure = owner.remaining();
+            assert_eq!(lower_accounted(&admitted).unwrap_err(), failure);
+            assert_eq!(owner.remaining(), after_failure);
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn ev2_wide_cut_ledger_preserves_original_cut_owners_and_storage_neighbor() {
+        use super::super::accounted_machine_next::NextGate;
+        use super::super::accounted_wide_cut_ledger::CutSite;
+
+        let retained = request(FunctionId(6));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut seen = false;
+        lower_accounted_with(&admitted, |view| {
+            if let CandidateFault::WideCutLedger(rows) = view {
+                seen = true;
+                assert_eq!(rows.len(), 24);
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| row.kind == NextGate::Storage)
+                        .count(),
+                    10
+                );
+                assert_eq!(rows[8].site, CutSite::QueueRight);
+                assert_eq!(rows[9].site, CutSite::QueueLeft);
+                assert_eq!(rows[8].operation, rows[6].operation);
+                assert_eq!(rows[9].operation, rows[6].operation);
+                assert_eq!(rows[20].site, CutSite::ReturnPublication);
+                assert_eq!((rows[20].before, rows[20].prospective), (904, 904));
+                assert_eq!(rows[23].site, CutSite::ValuePublication);
+                assert_eq!((rows[23].before, rows[23].prospective), (904, 952));
+                assert_ne!(rows[20].operation, rows[23].operation);
+            }
+        })
+        .unwrap();
+        assert!(seen);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn ev2_wide_cut_ledger_rejects_omission_and_substitution() {
+        for case in 0..9 {
+            let retained = request(FunctionId(6));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut seen = false;
+            let failure = lower_accounted_with(&admitted, |view| {
+                if let CandidateFault::WideCutLedger(mut rows) = view {
+                    seen = true;
+                    match case {
+                        0 => {
+                            rows.pop();
+                        }
+                        1 => rows[23] = rows[22],
+                        2 => rows.swap(8, 9),
+                        3 => rows[8].operation = rows[21].operation,
+                        4 => rows[20].ordinal = rows[19].ordinal,
+                        5 => rows[20].site = rows[19].site,
+                        6 => rows[20].prospective = rows[23].prospective,
+                        7 => rows[23].before -= 1,
+                        8 => rows[20].kind = super::super::accounted_machine_next::NextGate::Fuel,
+                        _ => unreachable!(),
+                    }
+                }
+            })
+            .unwrap_err();
+            assert!(seen);
+            assert_eq!(
+                failure,
+                ExecutionError::integrity("N1 original wide EV2 cut ledger")
+            );
+            let after_failure = owner.remaining();
+            assert_eq!(lower_accounted(&admitted).unwrap_err(), failure);
+            assert_eq!(owner.remaining(), after_failure);
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), failure);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
     fn callee_cut_neighbors_preserve_exact_pre_gate_state() {
         use super::super::accounted_machine_callee::{CalleePhase, CalleeValue};
         use super::super::accounted_machine_callee_cuts::CalleeCutOutcome;
@@ -5835,6 +5991,8 @@ enum CandidateFault<'c> {
     NextCuts(FaultRows<'c, super::accounted_machine_next_cuts::NextCutClass>),
     Follow(FaultRows<'c, super::accounted_machine_follow::FollowRow>),
     FollowCuts(FaultRows<'c, super::accounted_machine_follow_cuts::FollowCutClass>),
+    ShortCutLedger(FaultRows<'c, super::accounted_short_cut_ledger::ShortCut>),
+    WideCutLedger(FaultRows<'c, super::accounted_wide_cut_ledger::WideCut>),
     Callee(FaultRows<'c, super::accounted_machine_callee::CalleeRow>),
     CalleeCuts(FaultRows<'c, super::accounted_machine_callee_cuts::CalleeCutClass>),
     CommitQueue(&'c mut [Option<super::accounted_machine_next::NextTask>; 6]),
@@ -6263,6 +6421,14 @@ fn lower_accounted_with(
                 ))
             })?;
             super::accounted_machine_follow_check::validate(admitted, follow, local_cleanup)?;
+            if candidate.root == FunctionId(4) {
+                use super::accounted_short_cut_ledger as cut_ledger;
+                let mut ledger = cut_ledger::build(admitted, machine, next, follow, local_cleanup)?;
+                fault(CandidateFault::ShortCutLedger(FaultRows::new(
+                    &mut ledger.rows,
+                )));
+                cut_ledger::validate(admitted, &ledger)?;
+            }
             candidate.follow_cuts = Some(super::accounted_machine_follow_cuts::build(
                 admitted,
                 machine,
@@ -6322,6 +6488,16 @@ fn lower_accounted_with(
                     callee_cuts,
                     local_cleanup,
                 )?;
+                if candidate.root == FunctionId(6) {
+                    use super::accounted_wide_cut_ledger as cut_ledger;
+                    let mut ledger =
+                        cut_ledger::build(admitted, machine, next, follow, callee, local_cleanup)?;
+                    fault(CandidateFault::WideCutLedger(FaultRows::new(
+                        &mut ledger.rows,
+                    )));
+                    cut_ledger::validate(admitted, ordered, &ledger)?;
+                    cut_ledger::validate_storage_neighbors(admitted, &ledger, callee, callee_cuts)?;
+                }
                 if let Some((_, drive)) = commit {
                     attempt.work(1)?;
                     let input = callee

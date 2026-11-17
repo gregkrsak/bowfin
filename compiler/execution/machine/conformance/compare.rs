@@ -3523,6 +3523,70 @@ fn n1_image_matches_value(image: [u64; 8], records: &[Record], value: usize) -> 
 }
 
 #[cfg(test)]
+struct N1RecordMoveSource {
+    site: contract::Site,
+    origin: Origin,
+    cursor: usize,
+}
+
+#[cfg(test)]
+fn n1_record_move_source(
+    contract: &contract::Contract<'_>,
+    ordinal: usize,
+    expression: &TypedExpr,
+    work: &mut Work,
+) -> Valid<N1RecordMoveSource> {
+    work.spend()?;
+    let site = *contract
+        .sites()
+        .get(ordinal)
+        .ok_or(Incomplete::InvalidState)?;
+    require(site.role == contract::Role::Expression && site.origin == expression.span)?;
+    let mut source = None;
+    for (function_index, function) in contract.executable.mir.functions().iter().enumerate() {
+        work.spend()?;
+        if function.function() != site.function {
+            continue;
+        }
+        for (block_index, (block_id, block)) in function.blocks().enumerate() {
+            work.spend()?;
+            if block_id != site.block {
+                continue;
+            }
+            let (origin, cursor) = if let Some(statement) = block.statements().get(site.statement) {
+                (
+                    Origin {
+                        kind: OriginKind::Statement,
+                        span: contract::statement_span(statement),
+                    },
+                    site.statement.checked_add(1).ok_or(Incomplete::Work)?,
+                )
+            } else {
+                require(site.statement == block.statements().len())?;
+                work.spend()?;
+                let origin = *contract
+                    .executable
+                    .origins
+                    .get(function_index)
+                    .and_then(|origins| origins.get(block_index))
+                    .ok_or(Incomplete::InvalidState)?;
+                (origin, site.statement)
+            };
+            require(
+                source
+                    .replace(N1RecordMoveSource {
+                        site,
+                        origin,
+                        cursor,
+                    })
+                    .is_none(),
+            )?;
+        }
+    }
+    source.ok_or(Incomplete::InvalidState)
+}
+
+#[cfg(test)]
 thread_local! {
     static N1_LET_COMMIT_GUARD_REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static N1_LET_DUPLICATE_REJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3629,6 +3693,9 @@ fn n1_predecessor_projection(
     let mut selected_read_result = None;
     let mut expected_read: Option<(u64, u64, u64, u64)> = None;
     let mut selected_read_seen = false;
+    let mut record_move_source: Option<N1RecordMoveSource> = None;
+    let mut record_move_transition = None;
+    let mut record_move_frame_seen = false;
     let mut expression_gate_passed = false;
     let mut last_storage_affordable = None;
     let mut return_value_pushed = false;
@@ -3690,6 +3757,11 @@ fn n1_predecessor_projection(
     let mut reused_lookup_requires_witness = false;
     for (index, record) in capture.records.iter().copied().enumerate() {
         work.spend()?;
+        if record_move_transition == Some(index) {
+            require(
+                matches!(record, Record::Meta(Part::N1SlotTransition, words) if words[1] == 3),
+            )?;
+        }
         if let Some(end) = skip_queue_until {
             require(index <= end)?;
             indices.push(index);
@@ -3886,6 +3958,9 @@ fn n1_predecessor_projection(
                 if matches!(tag, 1 | 3 | 4 | 5 | 6 | 9 | 12 | 13) {
                     require(last_storage_affordable == Some(true))?;
                 }
+                if tag == 3 {
+                    require(record_move_transition.take() == Some(index))?;
+                }
                 if tag == 7 { require(published_words.is_some())?; }
                 if root_delivery {
                     require(executing_task.is_none() && root_delivery_ready && !root_delivery_seen
@@ -4081,6 +4156,9 @@ fn n1_predecessor_projection(
             Record::Meta(Part::N1Pending, words) => {
                 require(!in_snapshot && words[0] == 1 && words[7] == 0)?;
                 require(pending_frame.is_none() && published_words.is_none())?;
+                if record_move_source.is_some() {
+                    require(selected_read_seen && record_move_transition.is_none())?;
+                }
                 if builder_required { require(builder_index == 2)?; }
                 require(action_frame == Some(words[1]))?;
                 match words[2] {
@@ -4176,6 +4254,9 @@ fn n1_predecessor_projection(
                         selected_read_result = None;
                         expected_read = None;
                         selected_read_seen = false;
+                        record_move_source = None;
+                        record_move_frame_seen = false;
+                        require(record_move_transition.is_none())?;
                         expression_gate_passed = false;
                         last_storage_affordable = None;
                         return_value_pushed = false;
@@ -4259,6 +4340,12 @@ fn n1_predecessor_projection(
                                     }
                                     _ => None,
                                 };
+                                if matches!(expected_read, Some((3, ..))) {
+                                    require(task[0] == 1)?;
+                                    record_move_source = Some(n1_record_move_source(
+                                        contract, ordinal, expression, work,
+                                    )?);
+                                }
                                 require_value_on_success = matches!(&expression.kind,
                                     ExprKind::BoolLiteral(_) | ExprKind::IntegerLiteral(_) |
                                     ExprKind::FormedRangeLiteral(_) | ExprKind::Parameter(_) |
@@ -4287,8 +4374,36 @@ fn n1_predecessor_projection(
                             }
                         }
                     }
-                    Record::Cut(cut, _, frames, _, _, terminal) => {
+                    Record::Cut(cut, _, frames, origin, expression, terminal) => {
                         require(observed.drain.is_none() && observed.intake.is_none())?;
+                        if let Some(source) = &record_move_source {
+                            if let Cut::Storage(bytes) = cut {
+                                if selected_read_seen {
+                                    require(pending_frame.is_some())?;
+                                } else {
+                                    // The source is still in its local at this zero-byte cut.
+                                    // A later publication cut or any other affordable storage
+                                    // request cannot authorize the Move.
+                                    require(
+                                        bytes == 0
+                                            && expression_gate_passed
+                                            && matches!(
+                                                snapshot_cut,
+                                                Some(Cut::ExpressionDepth(_))
+                                            )
+                                            && !terminal
+                                            && origin == source.origin.span
+                                            && expression == Some(source.site.origin)
+                                            && pending_frame.is_none()
+                                            && record_move_transition.is_none(),
+                                    )?;
+                                    record_move_frame_seen = false;
+                                }
+                            }
+                            if cut == Cut::Transition && expression_gate_passed {
+                                require(selected_read_seen && record_move_transition.is_none())?;
+                            }
+                        }
                         if reused_lookup_requires_witness {
                             N1_MISSING_WITNESS_AT_CUT.with(|flag| flag.set(Some(terminal)));
                         }
@@ -4369,7 +4484,21 @@ fn n1_predecessor_projection(
                         tail_indices = [None, None];
                         top_bool = None;
                     }
-                    Record::Frame(frame, function, ..) if in_snapshot => {
+                    Record::Frame(frame, function, block, statement, ..) if in_snapshot => {
+                        if let Some(source) = &record_move_source {
+                            if storage_cut && !selected_read_seen && action_frame == Some(frame) {
+                                require(
+                                    !record_move_frame_seen
+                                        && (function, block, statement)
+                                            == (
+                                                source.site.function,
+                                                source.site.block,
+                                                source.cursor,
+                                            ),
+                                )?;
+                                record_move_frame_seen = true;
+                            }
+                        }
                         if lookup_snapshot
                             && expected_reinitialization
                                 .is_some_and(|(target, _, _)| target == frame)
@@ -4387,6 +4516,13 @@ fn n1_predecessor_projection(
                             require(
                                 lookup_frame_seen && lookup_capacity.replace(capacity).is_none(),
                             )?;
+                        }
+                    }
+                    Record::OriginKind(kind)
+                        if in_snapshot && storage_cut && !selected_read_seen =>
+                    {
+                        if let Some(source) = &record_move_source {
+                            require(kind == source.origin.kind)?;
                         }
                     }
                     Record::Slot(place, state) if in_snapshot => {
@@ -4471,6 +4607,15 @@ fn n1_predecessor_projection(
                         if let Some(bytes) = storage_bytes {
                             last_storage_affordable = Some(storage.checked_add(bytes)
                                 .is_some_and(|wanted| wanted <= execution.working_storage));
+                            if record_move_source.is_some() && !selected_read_seen {
+                                require(
+                                    record_move_frame_seen && last_storage_affordable == Some(true),
+                                )?;
+                                // Accounting is followed by the buffer census and snapshot end.
+                                // The typed Move must immediately follow that whole snapshot.
+                                record_move_transition =
+                                    Some(index.checked_add(3).ok_or(Incomplete::Work)?);
+                            }
                             if lookup_snapshot {
                                 let capacity = lookup_capacity.ok_or(Incomplete::InvalidState)?;
                                 let (target, _, _) =
@@ -4547,6 +4692,7 @@ fn n1_predecessor_projection(
         }
     }
     work.0 = work.0.checked_sub(constructor_witnesses.len()).ok_or(Incomplete::Work)?;
+    require(record_move_transition.is_none())?;
     require(skip_queue_until.is_none() && selected_origin.is_none() && executing_task.is_none() && root_delivery_image.is_none() && !failed_publication && !reused_lookup_requires_witness && published_words.is_none() && pending_frame.is_none() && record_removal_index.is_none() && builder_index != 1 && (!builder_required || builder_index == 2) && indices.len() == count && constructor_witnesses.len() == builders && constructor_witnesses.iter().all(|w| w.pending.is_some()))?;
     Ok(Some(N1PredecessorProjection { predecessor, indices, constructor_witnesses }))
 }
@@ -6020,6 +6166,274 @@ mod tests {
             N1_MISSING_WITNESS_AT_CUT.with(std::cell::Cell::get),
             Some(true)
         );
+    }
+
+    #[test]
+    fn n1_actual_root_record_move_requires_its_own_lookup_cut() {
+        use super::super::n1::{BindingError, ObservedCutKind, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let root = executable.entry("compute").unwrap();
+        let contract =
+            contract::Contract::extract(&executable, root, contract::Limits::default()).unwrap();
+        let definition = executable.function(root).unwrap();
+        let mut returns = definition
+            .blocks()
+            .filter_map(|(_, block)| match block.terminator() {
+                Terminator::Return { value } => Some(value),
+                _ => None,
+            });
+        let return_value = returns.next().unwrap();
+        assert!(returns.next().is_none());
+        let ExprKind::Local(local) = &return_value.kind else {
+            panic!("expected the original root record local");
+        };
+        let local = *local;
+        let (_, site) = contract
+            .expressions()
+            .iter()
+            .find(|(expression, _)| std::ptr::eq(*expression, return_value))
+            .unwrap();
+
+        for fuel in [1674, 1675] {
+            // Interpreter evidence contains full snapshots, including queued
+            // task descriptors and live values, at every observed cut.
+            let limits = ComparisonLimits {
+                records: 524_288,
+                work: 50_000_000,
+                storage: 134_217_728,
+                ..ComparisonLimits::default()
+            };
+            let issuer = NonceIssuer::new(1).unwrap();
+            let issued = issuer.issue_synthetic().unwrap();
+            let nonce = issued.value();
+            let guard = SyntheticCaptureGuard::arm_synthetic(issued, limits.work).unwrap();
+            let mut session = Session::new(
+                &contract,
+                ExecutionLimits {
+                    steps: fuel,
+                    call_depth: 2,
+                    expression_depth: 2,
+                    working_storage: 1328,
+                    ..ExecutionLimits::default()
+                },
+                Limits {
+                    records: limits.records,
+                    work: limits.work,
+                    storage: limits.storage,
+                    lineage: 128,
+                },
+            )
+            .unwrap();
+            if fuel == 1674 {
+                let failure = session.advance().unwrap_err();
+                assert!(matches!(failure.kind, ErrorKind::ConfiguredLimit("steps")));
+                assert_eq!(failure.expression, Some(return_value.span));
+                assert_eq!(session.completeness(), Ok(()));
+                let bound = guard.validate(&session, &contract, nonce, limits).unwrap();
+                let terminal = bound
+                    .project_terminal(limits.records, limits.work, limits.storage)
+                    .unwrap();
+                assert_eq!(terminal.primary_tag, 4);
+                assert_eq!(terminal.failed_cut.unwrap().fuel_observed, 1674);
+                continue;
+            }
+            assert!(matches!(session.advance().unwrap(),
+                ExecutionResult::Value(RuntimeValue::Record { fields, .. }) if
+                    fields.iter().any(|(field, value)| field.0 == 0 && value.value == 140)
+                        && fields.iter().any(|(field, value)| field.0 == 1 && value.value == 0)));
+            assert_eq!(session.completeness(), Ok(()));
+            {
+                let bound = guard.validate(&session, &contract, nonce, limits).unwrap();
+                let cuts = bound
+                    .project_cuts(limits.records, limits.work, limits.storage)
+                    .unwrap();
+                let mut census = [0; 4];
+                for cut in cuts.rows() {
+                    let dimension = match cut.kind {
+                        ObservedCutKind::Fuel => 0,
+                        ObservedCutKind::Depth => 1,
+                        ObservedCutKind::ExpressionDepth(_) => 2,
+                        ObservedCutKind::Storage(_) => 3,
+                        _ => continue,
+                    };
+                    census[dimension] += 1;
+                }
+                // EV2 section 4 specifies this nominal census for compute.
+                assert_eq!(census, [1675, 66, 1092, 1425]);
+                assert_eq!(census.iter().sum::<usize>(), 4258);
+            }
+            let original = session.capture().records.clone();
+            let eval = original
+                .windows(4)
+                .position(|window| {
+                    matches!(window, [Record::Executing, Record::Continuation(_),
+                    Record::Meta(Part::Task, task), Record::Expression(expression)]
+                    if task[0] == 1 && expression == site)
+                })
+                .unwrap();
+            let moved = (eval + 4..original.len())
+                .find(|&index| {
+                    matches!(original[index], Record::Meta(Part::N1SlotTransition, row)
+                    if row[1] == 3 && row[3] == 2 && row[4] == local.0 as u64)
+                })
+                .unwrap();
+            let lookup = (eval + 4..moved)
+                .find(|&index| matches!(original[index], Record::Cut(Cut::Storage(0), ..)))
+                .unwrap();
+            let operand_publication = (moved + 3..original.len())
+                .find(|&index| matches!(original[index], Record::Cut(Cut::Storage(_), ..)))
+                .unwrap();
+            let return_publication = (operand_publication + 1..original.len())
+                .find(|&index| matches!(original[index], Record::Cut(Cut::Storage(_), ..)))
+                .unwrap();
+            let storage = |cut: usize| {
+                let Record::Cut(Cut::Storage(delta), ..) = original[cut] else {
+                    unreachable!()
+                };
+                let (accounting, before) = original
+                    .iter()
+                    .enumerate()
+                    .skip(cut + 1)
+                    .find_map(|(index, record)| match *record {
+                        Record::Accounting(_, Some(before)) => Some((index, before)),
+                        _ => None,
+                    })
+                    .unwrap();
+                (before, delta, accounting + 3)
+            };
+            assert!(
+                lookup < moved
+                    && moved < operand_publication
+                    && operand_publication < return_publication
+            );
+            assert_eq!(storage(lookup), (1264, 0, moved));
+            assert_eq!(
+                (
+                    storage(operand_publication).0,
+                    storage(operand_publication).1
+                ),
+                (1216, 48)
+            );
+            assert_eq!(
+                (storage(return_publication).0, storage(return_publication).1),
+                (1216, 48)
+            );
+            let source_slot = (lookup + 1..moved)
+                .find(|&index| original[index] == Record::Slot(hir::Place::Local(local), 1))
+                .unwrap();
+
+            let Record::Cut(_, steps, frames, origin, expression, terminal) = original[lookup]
+            else {
+                unreachable!()
+            };
+            let mutations = [
+                "omit",
+                "duplicate",
+                "after Move",
+                "wrong delta",
+                "wrong origin",
+                "wrong expression",
+                "wrong local",
+                "wrong custody",
+                "substitute operand publication",
+                "substitute Return publication",
+            ];
+            for mutation in mutations {
+                {
+                    let mut observation = session.machine().observation.borrow_mut();
+                    let capture = observation.as_mut().unwrap();
+                    let rows = &mut capture.records;
+                    rows.clear();
+                    assert!(original.len() + (moved - lookup) <= rows.capacity());
+                    rows.extend_from_slice(&original);
+                    match mutation {
+                        "omit" => drop(rows.drain(lookup..moved)),
+                        "duplicate" => {
+                            drop(rows.splice(moved..moved, original[lookup..moved].iter().copied()))
+                        }
+                        "after Move" => rows[lookup..moved + 3].rotate_left(moved - lookup),
+                        "wrong delta" => {
+                            rows[lookup] = Record::Cut(
+                                Cut::Storage(1),
+                                steps,
+                                frames,
+                                origin,
+                                expression,
+                                terminal,
+                            )
+                        }
+                        "wrong origin" => {
+                            rows[lookup] = Record::Cut(
+                                Cut::Storage(0),
+                                steps,
+                                frames,
+                                return_value.span,
+                                expression,
+                                terminal,
+                            )
+                        }
+                        "wrong expression" => {
+                            rows[lookup] =
+                                Record::Cut(Cut::Storage(0), steps, frames, origin, None, terminal)
+                        }
+                        "wrong local" => {
+                            let Record::Meta(Part::N1SlotTransition, mut words) = rows[moved]
+                            else {
+                                unreachable!()
+                            };
+                            words[4] += 1;
+                            rows[moved] = Record::Meta(Part::N1SlotTransition, words);
+                        }
+                        "wrong custody" => {
+                            rows[source_slot] = Record::Slot(hir::Place::Local(local), 2)
+                        }
+                        _ => {
+                            let donor = if mutation == "substitute operand publication" {
+                                operand_publication
+                            } else {
+                                assert_eq!(mutation, "substitute Return publication");
+                                return_publication
+                            };
+                            drop(rows.splice(
+                                lookup..moved,
+                                original[donor..storage(donor).2].iter().copied(),
+                            ));
+                        }
+                    }
+                    // Preserve outer framing so the malformed relation reaches local validation.
+                    let mut stamp = 0;
+                    for record in rows.iter_mut() {
+                        if let Record::Inventory(index, ..) = record {
+                            *index = stamp;
+                            stamp += 1;
+                        }
+                    }
+                    capture.sealed_count = Some(rows.len());
+                    assert!(
+                        matches!(
+                            n1_predecessor_projection(
+                                capture,
+                                &contract,
+                                limits,
+                                &mut Work(limits.work)
+                            ),
+                            Err(Incomplete::InvalidState)
+                        ),
+                        "{mutation}"
+                    );
+                }
+                assert!(
+                    matches!(
+                        guard.validate(&session, &contract, nonce, limits),
+                        Err(BindingError::Incomplete(Incomplete::InvalidState))
+                    ),
+                    "{mutation}"
+                );
+            }
+        }
     }
 
     #[test]
