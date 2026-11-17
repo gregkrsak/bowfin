@@ -6,6 +6,8 @@
 //! view or grants permission to emit or execute native code.
 use super::*;
 pub(in crate::execution) use super::compare::LocallyValidatedSession;
+mod slots;
+pub(in crate::execution) use slots::{LocalAction, LocalState, LocalWitness, ObservedLocalSlot};
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1828,6 +1830,35 @@ impl ObservedTasks {
     pub(in crate::execution) fn resources(&self) -> (usize, usize) { (self.work, self.storage) }
 }
 
+/// One successful push from the retained interpreter capture, including
+/// pushes that never become selected because the invocation terminates.
+/// The frame and origin belong to the actual descriptor at enqueue time.
+/// A Drive's future source cursor and N1 work identity require independent
+/// correspondence with the admitted plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::execution) struct ObservedEnqueue {
+    pub(in crate::execution) record_index: usize,
+    pub(in crate::execution) enqueued_by_task_record: Option<usize>,
+    pub(in crate::execution) frame: u64,
+    pub(in crate::execution) kind: ObservedTaskKind,
+    pub(in crate::execution) origin_kind: OriginKind,
+    pub(in crate::execution) origin_span: Span,
+    pub(in crate::execution) expression_span: Option<Span>,
+}
+pub(in crate::execution) struct ObservedEnqueues {
+    rows: Vec<ObservedEnqueue>,
+    work: usize,
+    storage: usize,
+}
+impl ObservedEnqueues {
+    pub(in crate::execution) fn rows(&self) -> &[ObservedEnqueue] {
+        &self.rows
+    }
+    pub(in crate::execution) fn resources(&self) -> (usize, usize) {
+        (self.work, self.storage)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ObservedFrame { id: u64, function: FunctionId, block: BasicBlockId,
     statement: usize, parent: Option<u64> }
@@ -1865,6 +1896,113 @@ fn task_record(records: &[Record], cursor: &mut usize, work: &mut usize) -> Resu
 }
 fn task_words_are_shaped(words: &[u64; 8], used: usize) -> bool {
     used <= words.len() && words[used..].iter().all(|word| *word == ABSENT)
+}
+
+// The selected task and enqueue evidence use the same raw descriptor grammar.
+// This parser preserves all task operands and checks the descriptor end.
+fn observed_task_kind(
+    records: &[Record],
+    cursor: &mut usize,
+    work: &mut usize,
+) -> Result<ObservedTaskKind, Incomplete> {
+    let Record::Meta(Part::Task, words) = task_record(records, cursor, work)? else {
+        return Err(Incomplete::InvalidState);
+    };
+    let kind = match words[0] {
+        0 if task_words_are_shaped(&words, 1) => ObservedTaskKind::Drive,
+        1 if task_words_are_shaped(&words, 2) => {
+            let Record::Expression(expression) = task_record(records, cursor, work)? else {
+                return Err(Incomplete::InvalidState);
+            };
+            ObservedTaskKind::Eval {
+                expression,
+                depth: words[1],
+            }
+        }
+        7 if task_words_are_shaped(&words, 1) => {
+            let Record::Binary(operation) = task_record(records, cursor, work)? else {
+                return Err(Incomplete::InvalidState);
+            };
+            let Record::ExprType(ty) = task_record(records, cursor, work)? else {
+                return Err(Incomplete::InvalidState);
+            };
+            ObservedTaskKind::Binary { operation, ty }
+        }
+        8 if task_words_are_shaped(&words, 2) => {
+            let Record::Binary(operation) = task_record(records, cursor, work)? else {
+                return Err(Incomplete::InvalidState);
+            };
+            let Record::Expression(right_expression) = task_record(records, cursor, work)? else {
+                return Err(Incomplete::InvalidState);
+            };
+            ObservedTaskKind::ShortCircuit {
+                operation,
+                right_expression,
+                depth: words[1],
+            }
+        }
+        9 if task_words_are_shaped(&words, 2) => {
+            let record =
+                hir::RecordId(usize::try_from(words[1]).map_err(|_| Incomplete::InvalidState)?);
+            let mut fields = [(hir::FieldId(0), 0usize); 2];
+            for field in &mut fields {
+                let Record::Meta(Part::Initializer, field_words) =
+                    task_record(records, cursor, work)?
+                else {
+                    return Err(Incomplete::InvalidState);
+                };
+                if !task_words_are_shaped(&field_words, 1) {
+                    return Err(Incomplete::InvalidState);
+                }
+                let Record::Expression(expression) = task_record(records, cursor, work)? else {
+                    return Err(Incomplete::InvalidState);
+                };
+                *field = (
+                    hir::FieldId(
+                        usize::try_from(field_words[0]).map_err(|_| Incomplete::InvalidState)?,
+                    ),
+                    expression,
+                );
+            }
+            if task_record(records, cursor, work)? != Record::End {
+                return Err(Incomplete::InvalidState);
+            }
+            ObservedTaskKind::Record { record, fields }
+        }
+        10 if task_words_are_shaped(&words, 3) => {
+            let Record::CallSite(callsite) = task_record(records, cursor, work)? else {
+                return Err(Incomplete::InvalidState);
+            };
+            ObservedTaskKind::Invoke {
+                function: FunctionId(
+                    usize::try_from(words[1]).map_err(|_| Incomplete::InvalidState)?,
+                ),
+                arguments: words[2],
+                callsite,
+            }
+        }
+        11 if task_words_are_shaped(&words, 1) => {
+            let Record::Destination(frame, place, field) = task_record(records, cursor, work)?
+            else {
+                return Err(Incomplete::InvalidState);
+            };
+            ObservedTaskKind::Commit {
+                frame,
+                place,
+                field,
+            }
+        }
+        13 if task_words_are_shaped(&words, 3) => ObservedTaskKind::Select {
+            yes: BasicBlockId(usize::try_from(words[1]).map_err(|_| Incomplete::InvalidState)?),
+            no: BasicBlockId(usize::try_from(words[2]).map_err(|_| Incomplete::InvalidState)?),
+        },
+        14 if task_words_are_shaped(&words, 1) => ObservedTaskKind::Return,
+        _ => return Err(Incomplete::UncoveredState),
+    };
+    if task_record(records, cursor, work)? != Record::End {
+        return Err(Incomplete::InvalidState);
+    }
+    Ok(kind)
 }
 
 // This checks indices only; values remain borrowed from the actual capture.
@@ -2376,72 +2514,7 @@ impl<'s, 'e, 'i> SyntheticBoundCapture<'s, 'e, 'i> {
                 }
             }
             let context = context.ok_or(Incomplete::InvalidState)?;
-            let Record::Meta(Part::Task, words) = task_record(records, &mut cursor, &mut work)? else {
-                return Err(Incomplete::InvalidState);
-            };
-            let kind = match words[0] {
-                0 if task_words_are_shaped(&words, 1) => ObservedTaskKind::Drive,
-                1 if task_words_are_shaped(&words, 2) => {
-                    let Record::Expression(expression) = task_record(records, &mut cursor, &mut work)? else {
-                        return Err(Incomplete::InvalidState);
-                    };
-                    ObservedTaskKind::Eval { expression, depth: words[1] }
-                },
-                7 if task_words_are_shaped(&words, 1) => {
-                    let Record::Binary(operation) = task_record(records, &mut cursor, &mut work)? else {
-                        return Err(Incomplete::InvalidState);
-                    };
-                    let Record::ExprType(ty) = task_record(records, &mut cursor, &mut work)? else {
-                        return Err(Incomplete::InvalidState);
-                    };
-                    ObservedTaskKind::Binary { operation, ty }
-                },
-                8 if task_words_are_shaped(&words, 2) => {
-                    let Record::Binary(operation) = task_record(records, &mut cursor, &mut work)? else {
-                        return Err(Incomplete::InvalidState);
-                    };
-                    let Record::Expression(right_expression) = task_record(records, &mut cursor, &mut work)? else {
-                        return Err(Incomplete::InvalidState);
-                    };
-                    ObservedTaskKind::ShortCircuit { operation, right_expression, depth: words[1] }
-                },
-                9 if task_words_are_shaped(&words, 2) => {
-                    let record = hir::RecordId(usize::try_from(words[1]).map_err(|_| Incomplete::InvalidState)?);
-                    let mut fields = [(hir::FieldId(0), 0usize); 2];
-                    for field in &mut fields {
-                        let Record::Meta(Part::Initializer, field_words) = task_record(records, &mut cursor, &mut work)? else {
-                            return Err(Incomplete::InvalidState);
-                        };
-                        if !task_words_are_shaped(&field_words, 1) { return Err(Incomplete::InvalidState); }
-                        let Record::Expression(expression) = task_record(records, &mut cursor, &mut work)? else {
-                            return Err(Incomplete::InvalidState);
-                        };
-                        *field = (hir::FieldId(usize::try_from(field_words[0]).map_err(|_| Incomplete::InvalidState)?), expression);
-                    }
-                    if task_record(records, &mut cursor, &mut work)? != Record::End { return Err(Incomplete::InvalidState); }
-                    ObservedTaskKind::Record { record, fields }
-                },
-                10 if task_words_are_shaped(&words, 3) => {
-                    let Record::CallSite(callsite) = task_record(records, &mut cursor, &mut work)? else {
-                        return Err(Incomplete::InvalidState);
-                    };
-                    ObservedTaskKind::Invoke { function: FunctionId(usize::try_from(words[1]).map_err(|_| Incomplete::InvalidState)?),
-                        arguments: words[2], callsite }
-                },
-                11 if task_words_are_shaped(&words, 1) => {
-                    let Record::Destination(frame, place, field) = task_record(records, &mut cursor, &mut work)? else {
-                        return Err(Incomplete::InvalidState);
-                    };
-                    ObservedTaskKind::Commit { frame, place, field }
-                },
-                13 if task_words_are_shaped(&words, 3) => ObservedTaskKind::Select {
-                    yes: BasicBlockId(usize::try_from(words[1]).map_err(|_| Incomplete::InvalidState)?),
-                    no: BasicBlockId(usize::try_from(words[2]).map_err(|_| Incomplete::InvalidState)?),
-                },
-                14 if task_words_are_shaped(&words, 1) => ObservedTaskKind::Return,
-                _ => return Err(Incomplete::UncoveredState),
-            };
-            if task_record(records, &mut cursor, &mut work)? != Record::End { return Err(Incomplete::InvalidState); }
+            let kind = observed_task_kind(records, &mut cursor, &mut work)?;
             if output.len() == maximum_tasks { return Err(Incomplete::Records); }
             output.push(ObservedTask { record_index: index, enqueued_record, enqueued_by_task_record, origin_kind, origin_span,
                 expression_span, frame, function: context.function,
@@ -2453,6 +2526,120 @@ impl<'s, 'e, 'i> SyntheticBoundCapture<'s, 'e, 'i> {
         // Empty is an actual projection, not proof that this is a valid stop;
         // zero-limit controls must instead reject before any Session exists.
         Ok(ObservedTasks { rows: output, work: maximum_work - work, storage: actual_storage })
+    }
+
+    /// Own the actual, already locally validated push descriptors in capture
+    /// order. The validating bind checks LIFO selection and every snapshot
+    /// against the retained raw descriptors. This walk additionally decodes
+    /// every push, including a terminally pending task, without assigning a
+    /// producer or using an expected count as the observation.
+    pub(in crate::execution) fn project_enqueues(
+        &self,
+        maximum_enqueues: usize,
+        maximum_work: usize,
+        maximum_storage: usize,
+    ) -> Result<ObservedEnqueues, Incomplete> {
+        if maximum_enqueues == 0
+            || maximum_enqueues > 1_048_576
+            || maximum_work == 0
+            || maximum_work > 100_000_000
+            || maximum_storage > 268_435_456
+        {
+            return Err(Incomplete::Admission);
+        }
+        let records = &self._local.capture.records;
+        let mut work = maximum_work;
+        let mut count = 0usize;
+        for record in records {
+            work = work.checked_sub(1).ok_or(Incomplete::Work)?;
+            if matches!(record, Record::Meta(Part::N1QueuePush, _)) {
+                count = count.checked_add(1).ok_or(Incomplete::Work)?;
+                if count > maximum_enqueues {
+                    return Err(Incomplete::Records);
+                }
+            }
+        }
+        let bytes = std::mem::size_of::<ObservedEnqueue>();
+        if count.checked_mul(bytes).ok_or(Incomplete::Work)? > maximum_storage {
+            return Err(Incomplete::UncoveredState);
+        }
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count)
+            .map_err(|_| Incomplete::Allocation)?;
+        let storage = rows.capacity().checked_mul(bytes).ok_or(Incomplete::Work)?;
+        if storage > maximum_storage {
+            return Err(Incomplete::UncoveredState);
+        }
+
+        let mut cursor = 0usize;
+        let mut executing = None;
+        let mut seen_executing = false;
+        let mut root_push_seen = false;
+        let mut in_snapshot = false;
+        while cursor < records.len() {
+            let index = cursor;
+            match task_record(records, &mut cursor, &mut work)? {
+                Record::Cut(cut, ..) => {
+                    if in_snapshot || (cut == Cut::Transition && executing.take().is_none()) {
+                        return Err(Incomplete::InvalidState);
+                    }
+                    in_snapshot = true;
+                }
+                Record::Accounting(..) if in_snapshot => in_snapshot = false,
+                Record::Executing if !in_snapshot && executing.is_none() => {
+                    executing = Some(index);
+                    seen_executing = true;
+                }
+                Record::Meta(Part::N1QueuePush, words) if !in_snapshot => {
+                    if !task_words_are_shaped(&words, 1) || words[0] != 1 || rows.len() == count {
+                        return Err(Incomplete::InvalidState);
+                    }
+                    if executing.is_none() {
+                        if seen_executing || root_push_seen {
+                            return Err(Incomplete::InvalidState);
+                        }
+                        root_push_seen = true;
+                    }
+                    let first = task_record(records, &mut cursor, &mut work)?;
+                    let second = task_record(records, &mut cursor, &mut work)?;
+                    let (origin_kind, origin_span, expression_span) =
+                        read_task_origin(first, second)?;
+                    let Record::Continuation(frame) = task_record(records, &mut cursor, &mut work)?
+                    else {
+                        return Err(Incomplete::InvalidState);
+                    };
+                    let kind = observed_task_kind(records, &mut cursor, &mut work)?;
+                    if task_record(records, &mut cursor, &mut work)?
+                        != Record::Meta(Part::N1QueueEnd, words)
+                    {
+                        return Err(Incomplete::InvalidState);
+                    }
+                    rows.push(ObservedEnqueue {
+                        record_index: index,
+                        enqueued_by_task_record: executing,
+                        frame,
+                        kind,
+                        origin_kind,
+                        origin_span,
+                        expression_span,
+                    });
+                }
+                Record::Executing
+                | Record::Accounting(..)
+                | Record::Meta(Part::N1QueuePush | Part::N1QueueEnd, _) => {
+                    return Err(Incomplete::InvalidState);
+                }
+                _ => (),
+            }
+        }
+        if in_snapshot || executing.is_some() || rows.len() != count {
+            return Err(Incomplete::InvalidState);
+        }
+        Ok(ObservedEnqueues {
+            rows,
+            work: maximum_work - work,
+            storage,
+        })
     }
 
     /// Classify only the already retained primary of this bound invocation.

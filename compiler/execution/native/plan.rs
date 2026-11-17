@@ -302,7 +302,7 @@ mod accounted_core_tests {
 
     #[test]
     fn ev2_trap_cut_ledger_matches_actual_interpreter() {
-        check_trap_interpreter().unwrap();
+        check_trap_interpreter(true).unwrap();
     }
 
     #[test]
@@ -6337,8 +6337,8 @@ pub(super) fn check_compute_interpreter(controls: bool) -> Result<(), ExecutionE
     check_interpreter_cuts(FunctionId(2), controls)
 }
 
-pub(super) fn check_trap_interpreter() -> Result<(), ExecutionError> {
-    check_interpreter_cuts(FunctionId(3), false)
+pub(super) fn check_trap_interpreter(controls: bool) -> Result<(), ExecutionError> {
+    check_interpreter_cuts(FunctionId(3), controls)
 }
 
 fn check_interpreter_cuts(root: FunctionId, controls: bool) -> Result<(), ExecutionError> {
@@ -6361,7 +6361,7 @@ fn check_interpreter_cuts(root: FunctionId, controls: bool) -> Result<(), Execut
                     interpreter_ordered_cuts::check(&admitted, rows)
                 }
                 CandidateFault::CheckedTrapCuts(ledger) => {
-                    interpreter_ordered_cuts::check_trap(&admitted, ledger)
+                    interpreter_ordered_cuts::check_trap(&admitted, ledger, controls)
                 }
                 _ => return,
             };

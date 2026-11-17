@@ -42,6 +42,6 @@ pub(crate) fn matrix() -> Result<(), ExecutionError> {
     super::interpreter_short_cuts::check()?;
     super::interpreter_capture_fit::check()?;
     super::plan::check_compute_interpreter(false)?;
-    super::plan::check_trap_interpreter()?;
+    super::plan::check_trap_interpreter(false)?;
     Err(ExecutionError::integrity("N1 complete engine-neutral validated views unavailable"))
 }

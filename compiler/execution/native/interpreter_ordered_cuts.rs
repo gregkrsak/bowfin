@@ -5,8 +5,8 @@ use super::super::{
     contract::{self, Role, Site},
     machine::conformance::{
         n1::{
-            FinalSlotValue, ObservedCut, ObservedCutKind, ObservedOperand, ObservedPrimary,
-            ObservedPublication, ObservedTask, ObservedTaskKind, ObservedTerminal,
+            FinalSlotValue, ObservedCut, ObservedCutKind, ObservedEnqueue, ObservedOperand,
+            ObservedPrimary, ObservedPublication, ObservedTask, ObservedTaskKind, ObservedTerminal,
             SyntheticBoundCapture, SyntheticCaptureGuard,
         },
         Session,
@@ -28,6 +28,9 @@ use crate::{
     lexer::Span,
     mir::{BasicBlock, BasicBlockId, Origin, OriginKind, Statement, Terminator},
 };
+
+#[path = "interpreter_queue_custody.rs"]
+mod queue_custody;
 
 const ROOT: FunctionId = FunctionId(2);
 const TRAP: FunctionId = FunctionId(3);
@@ -367,6 +370,20 @@ impl<'a> Original<'_, 'a, '_> {
                 let expression = self.expression(site.ordinal)?;
                 expression.ty == ty
                     && matches!(expression.kind, ExprKind::Binary { op, .. } if op == operation)
+            }
+            (
+                ObservedTaskKind::ShortCircuit {
+                    operation,
+                    right_expression,
+                    ..
+                },
+                Role::Expression,
+            ) => {
+                let expression = self.expression(site.ordinal)?;
+                let expected_right = self.expression(right_expression)?;
+                matches!(operation, BinaryOp::And | BinaryOp::Or)
+                    && matches!(&expression.kind, ExprKind::Binary { op, right, .. }
+                        if *op == operation && std::ptr::eq(&**right, expected_right))
             }
             (ObservedTaskKind::Record { record, fields }, Role::Expression) => {
                 let expression = self.expression(site.ordinal)?;
@@ -1402,7 +1419,31 @@ fn check_case(
     };
     let mut owners = budget.buffer(tasks.rows().len())?;
     let prefix = reconcile(original, expected, projection, limits, &mut owners)?;
+    let enqueues = bound
+        .project_enqueues(fit.maximum_tasks(), budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge(enqueues.resources())?;
+    budget.charge((0, queue_custody::SCRATCH_BYTES))?;
+    queue_custody::validate(
+        original,
+        cuts.rows(),
+        tasks.rows(),
+        &owners,
+        enqueues.rows(),
+        prefix.failure.map(|(record, _)| record),
+    )?;
+
     if controls {
+        check_queue_controls(
+            original,
+            cuts.rows(),
+            tasks.rows(),
+            &owners,
+            enqueues.rows(),
+            &mut budget,
+        )?;
+    }
+    if controls && !expected.is_trap() {
         check_projection_controls(
             original,
             expected,
@@ -1444,6 +1485,17 @@ fn check_case(
     {
         return Err(mismatch());
     }
+    if let Ledger::Compute(rows) = expected {
+        let resources = super::interpreter_next_custody::check(
+            original.admitted,
+            &bound,
+            rows,
+            (cuts.rows(), tasks.rows(), publications.rows()),
+            (budget.work, budget.storage),
+            controls,
+        )?;
+        budget.charge(resources)?;
+    }
     if let Some(transition) = prefix.trap_transition {
         trapped_state(
             original,
@@ -1461,6 +1513,228 @@ fn check_case(
         returned_state(&bound)?;
     } else if let Some(state) = case.required_retained_state {
         retained_state(original, &bound, &mut budget, state)?;
+    }
+    Ok(())
+}
+
+/// Short and wide have their own proved cut ledgers. This pass consumes their
+/// already local-validated capture and checks original-source queue custody
+/// through the actual first failure or return/trap.
+pub(super) fn check_short_wide_queue(
+    admitted: &AdmittedAttempt<'_, '_>,
+    bound: &SyntheticBoundCapture<'_, '_, '_>,
+    bounds: interpreter_capture_fit::CaptureFit,
+    terminal: &ObservedTerminal<'_, '_, '_, '_>,
+    resources: (usize, usize),
+    controls: bool,
+) -> Result<(), ExecutionError> {
+    if !matches!(admitted.contract().entry(), FunctionId(4) | FunctionId(6))
+        || !std::ptr::eq(admitted.contract(), bound.contract())
+    {
+        return Err(mismatch());
+    }
+    let original = Original { admitted };
+    let mut budget = ProjectionBudget {
+        work: resources.0,
+        storage: resources.1,
+    };
+    let cuts = bound
+        .project_cuts(bounds.maximum_cuts(), budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge(cuts.resources())?;
+    let tasks = bound
+        .project_tasks(bounds.maximum_tasks(), budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge(tasks.resources())?;
+    let enqueues = bound
+        .project_enqueues(bounds.maximum_tasks(), budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge(enqueues.resources())?;
+    budget.charge((0, queue_custody::SCRATCH_BYTES))?;
+    let mut owners = budget.buffer(tasks.rows().len())?;
+    let mut next = 1u32;
+    for _ in tasks.rows() {
+        let selected = select_task(&original, tasks.rows(), &owners, next)?;
+        owners.push(selected.owner);
+        next = next
+            .checked_add(u32::from(selected.reaches))
+            .ok_or_else(mismatch)?;
+    }
+    let failure = terminal.failed_cut.map(|cut| cut.record_index);
+    queue_custody::validate(
+        &original,
+        cuts.rows(),
+        tasks.rows(),
+        &owners,
+        enqueues.rows(),
+        failure,
+    )?;
+    if controls {
+        check_stopped_queue_controls(
+            &original,
+            cuts.rows(),
+            tasks.rows(),
+            &owners,
+            enqueues.rows(),
+            failure,
+            &mut budget,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_queue_controls(
+    original: &Original<'_, '_, '_>,
+    cuts: &[ObservedCut],
+    tasks: &[ObservedTask],
+    owners: &[Owner],
+    pushes: &[ObservedEnqueue],
+    budget: &mut ProjectionBudget,
+) -> Result<(), ExecutionError> {
+    let mut altered = budget.buffer(pushes.len())?;
+    altered.extend_from_slice(pushes);
+    // Move one enqueue exactly onto the work's first required growth cut.
+    // Matching task identity and counts still cannot justify the phase.
+    let root = altered.first_mut().ok_or_else(mismatch)?;
+    root.record_index = cuts
+        .iter()
+        .find(|cut| {
+            cut.kind == ObservedCutKind::Storage(original.admitted.contract().schedule().machine[1])
+        })
+        .ok_or_else(mismatch)?
+        .record_index;
+    if queue_custody::validate(original, cuts, tasks, owners, &altered, None)
+        != Err(queue_custody::invalid())
+    {
+        return Err(mismatch());
+    }
+    altered.copy_from_slice(pushes);
+    if original.admitted.contract().entry() == TRAP {
+        // Root and callee Return are both pending. Exchange their exact
+        // descriptors, leaving count, raw chronology and enqueuers intact.
+        let mut returns = altered
+            .iter_mut()
+            .filter(|push| push.kind == ObservedTaskKind::Return && matches!(push.frame, 0 | 2));
+        let first = returns.next().ok_or_else(mismatch)?;
+        let second = returns.next().ok_or_else(mismatch)?;
+        if returns.next().is_some() || first.frame == second.frame {
+            return Err(mismatch());
+        }
+        std::mem::swap(&mut first.frame, &mut second.frame);
+        std::mem::swap(&mut first.origin_span, &mut second.origin_span);
+    } else {
+        // Keep the exact same static Commit but substitute an earlier
+        // dynamic enqueuer at the same original assignment site.
+        let mut first = None;
+        let mut changed = false;
+        for push in &mut altered {
+            original.work(1)?;
+            if !matches!(push.kind, ObservedTaskKind::Commit { field: Some(_), .. }) {
+                continue;
+            }
+            if let Some((kind, origin, enqueuer)) = first {
+                if (push.kind, push.origin_span) == (kind, origin)
+                    && push.enqueued_by_task_record != enqueuer
+                {
+                    push.enqueued_by_task_record = enqueuer;
+                    changed = true;
+                    break;
+                }
+            } else {
+                first = Some((push.kind, push.origin_span, push.enqueued_by_task_record));
+            }
+        }
+        if !changed {
+            return Err(mismatch());
+        }
+    }
+    if queue_custody::validate(original, cuts, tasks, owners, &altered, None)
+        != Err(queue_custody::invalid())
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn check_stopped_queue_controls(
+    original: &Original<'_, '_, '_>,
+    cuts: &[ObservedCut],
+    tasks: &[ObservedTask],
+    owners: &[Owner],
+    pushes: &[ObservedEnqueue],
+    failed_at: Option<usize>,
+    budget: &mut ProjectionBudget,
+) -> Result<(), ExecutionError> {
+    // Swapping the pending RHS descriptor keeps its depth, count, timestamp,
+    // and correct enqueuer. Its exact original expression still must match.
+    let mut altered = budget.buffer(pushes.len().checked_add(1).ok_or_else(mismatch)?)?;
+    altered.extend_from_slice(pushes);
+    let selected = tasks.last().ok_or_else(mismatch)?;
+    let ObservedTaskKind::Eval {
+        expression: left, ..
+    } = selected.kind
+    else {
+        return Err(mismatch());
+    };
+    let mut replaced = false;
+    for push in &mut altered {
+        original.work(1)?;
+        if push.enqueued_by_task_record != selected.enqueued_by_task_record {
+            continue;
+        }
+        match &mut push.kind {
+            ObservedTaskKind::ShortCircuit {
+                right_expression, ..
+            } => {
+                *right_expression = left;
+                replaced = true;
+            }
+            ObservedTaskKind::Eval { expression, .. } if *expression != left => {
+                *expression = left;
+                replaced = true;
+            }
+            _ => (),
+        }
+    }
+    if !replaced
+        || queue_custody::validate(original, cuts, tasks, owners, &altered, failed_at)
+            != Err(queue_custody::invalid())
+    {
+        return Err(mismatch());
+    }
+    altered.copy_from_slice(pushes);
+    // Removing the selected task's append or duplicating it in place of a
+    // different descriptor must fail locally even with unchanged cuts.
+    let last = altered.pop().ok_or_else(mismatch)?;
+    if queue_custody::validate(original, cuts, tasks, owners, &altered, failed_at)
+        != Err(queue_custody::invalid())
+    {
+        return Err(mismatch());
+    }
+    altered.push(last);
+    let (earlier, most_recent) = altered.split_at_mut(pushes.len() - 1);
+    let same = earlier.last_mut().ok_or_else(mismatch)?;
+    *same = most_recent[0];
+    if queue_custody::validate(original, cuts, tasks, owners, &altered, failed_at)
+        != Err(queue_custody::invalid())
+    {
+        return Err(mismatch());
+    }
+    altered.copy_from_slice(pushes);
+    let stop = failed_at.ok_or_else(mismatch)?;
+    let push = *pushes.last().ok_or_else(mismatch)?;
+    if push.record_index >= stop {
+        return Err(mismatch());
+    }
+    altered.push(ObservedEnqueue {
+        record_index: stop.checked_add(1).ok_or_else(mismatch)?,
+        enqueued_by_task_record: Some(selected.record_index),
+        ..push
+    });
+    if queue_custody::validate(original, cuts, tasks, owners, &altered, failed_at)
+        != Err(queue_custody::invalid())
+    {
+        return Err(mismatch());
     }
     Ok(())
 }
@@ -1524,6 +1798,7 @@ pub(super) fn check_with_controls(
 pub(super) fn check_trap(
     admitted: &AdmittedAttempt<'_, '_>,
     expected: &TrapCutLedger,
+    controls: bool,
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
     if attempt.root() != TRAP || admitted.contract().entry() != TRAP {
@@ -1540,7 +1815,13 @@ pub(super) fn check_trap(
             attempt.work(1)?;
             if case.boundary == Boundary::Semantic {
                 count = count.checked_add(1).ok_or_else(mismatch)?;
-                check_case(&original, Ledger::Trap(expected), case, &issuer, false)?;
+                check_case(
+                    &original,
+                    Ledger::Trap(expected),
+                    case,
+                    &issuer,
+                    controls && case.dimension == "fuel" && case.controls.fuel == 18,
+                )?;
             }
         }
         if count != LAWFUL_CASES {

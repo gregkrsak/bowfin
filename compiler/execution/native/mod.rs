@@ -118,6 +118,8 @@ mod geometry;
 #[cfg(test)]
 mod interpreter_capture_fit;
 #[cfg(test)]
+mod interpreter_next_custody;
+#[cfg(test)]
 mod interpreter_ordered_cuts;
 #[cfg(test)]
 mod interpreter_short_cuts;
