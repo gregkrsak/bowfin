@@ -698,6 +698,10 @@ impl FixtureApproval {
 
     pub(crate) fn case_rows(root: &'static str) -> Option<Vec<Case>> { cases::rows(root) }
 
+    pub(super) fn fa4_wide_storage_case() -> Case {
+        cases::fa4_wide_719_control()
+    }
+
     /// Reject fixture substitution before creating any approval or machine.
     pub(crate) fn check_preparation_rejections() -> Result<(), ExecutionError> {
         if Self::prepare(&[]).is_ok() { return Err(fail()); }

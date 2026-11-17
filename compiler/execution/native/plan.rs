@@ -31,6 +31,281 @@ mod accounted_core_tests {
     }
 
     #[test]
+    fn ev2_compute_full_ordered_cuts_match_original_and_keep_root_custody_boundaries() {
+        use super::super::accounted_compute_cut_ledger::CutSite;
+        use super::super::accounted_machine_next::NextGate;
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut checked = false;
+        lower_accounted_with(&admitted, |view| {
+            let CandidateFault::CheckedComputeCuts(rows) = view else {
+                return;
+            };
+            checked = true;
+            let mut counts = [0; 4];
+            for row in rows {
+                let axis = match row.kind {
+                    NextGate::Fuel => 0,
+                    NextGate::CallDepth => 1,
+                    NextGate::ExpressionDepth => 2,
+                    NextGate::Storage => 3,
+                };
+                counts[axis] += 1;
+            }
+            assert_eq!(counts, [1675, 66, 1092, 1425]);
+            assert_eq!(
+                rows.iter().filter(|row| row.site == CutSite::Queue).count(),
+                6
+            );
+            let [lookup, operand, returned] = &rows[rows.len() - 3..] else {
+                unreachable!()
+            };
+            assert_eq!(
+                (
+                    lookup.site,
+                    lookup.occurrence,
+                    lookup.before,
+                    lookup.prospective
+                ),
+                (CutSite::MoveLookup, 1674, 1264, 1264)
+            );
+            assert_eq!(
+                (
+                    operand.site,
+                    operand.operation,
+                    operand.before,
+                    operand.prospective
+                ),
+                (CutSite::ValuePublication, lookup.operation, 1216, 1264)
+            );
+            assert_eq!(
+                (
+                    returned.site,
+                    returned.occurrence,
+                    returned.before,
+                    returned.prospective
+                ),
+                (CutSite::ReturnPublication, 1673, 1216, 1264)
+            );
+        })
+        .unwrap();
+        assert!(checked);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn ev2_compute_full_cut_ledger_rejects_order_origin_and_ownership_mutations() {
+        for case in 0..7 {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::ComputeCutLedger(mut rows) => {
+                    reached = true;
+                    let end = rows.len() - 1;
+                    assert_eq!(end, 4257);
+                    match case {
+                        0 => {
+                            rows.pop();
+                        }
+                        1 => rows[end] = rows[end - 1],
+                        2 => rows.swap(end, end - 1),
+                        3 => rows[end - 2].operation = rows[end].operation,
+                        4 => rows[end - 1].occurrence -= 1,
+                        5 => rows[end - 2].origin = rows[0].origin,
+                        6 => rows[end - 2].prospective -= 1,
+                        _ => unreachable!(),
+                    }
+                }
+                CandidateFault::CheckedComputeCuts(_) => panic!("forged ledger survived"),
+                _ => (),
+            })
+            .unwrap_err();
+            assert!(reached);
+            assert!(matches!(&error.kind, ErrorKind::Integrity(_)));
+            let balance = owner.remaining();
+            assert_eq!(lower_accounted(&admitted).unwrap_err(), error);
+            assert_eq!(owner.remaining(), balance);
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn ev2_trap_full_nominal_cut_and_hold_prefix() {
+        use super::super::accounted_machine_next::NextTaskKind;
+        use super::super::accounted_machine_trap::TrapPhase;
+        use super::super::accounted_trap_cut_ledger::TrapCutSite;
+        let retained = request(FunctionId(3));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut visited = [false; 3];
+        lower_accounted_with(&admitted, |view| match view {
+            CandidateFault::TrapTail(rows) => {
+                visited[0] = true;
+                assert_eq!(rows.len(), 56);
+                let last = rows.last().unwrap();
+                assert!(matches!(
+                    last.phase,
+                    TrapPhase::RangeTrap { computed: 1002, .. }
+                ));
+                assert_eq!(
+                    (last.after.machine.steps, last.after.machine.storage),
+                    (18, 1264)
+                );
+                assert_eq!(last.after.machine.queue_len, 2);
+                assert!(last.after.machine.queue[..2]
+                    .iter()
+                    .all(|task| task.is_some_and(|task| task.kind == NextTaskKind::Return)));
+                assert!(matches!(last.after.record,
+                    super::super::accounted_machine_callee::CalleeValue::Record(_, fields)
+                        if fields.iter().any(|(field, _, value)| field.0 == 0 && *value == 11)));
+            }
+            CandidateFault::TrapCutLedger(rows) => {
+                visited[1] = true;
+                assert_eq!(rows.len(), 52);
+                let sites = [
+                    TrapCutSite::ReserveRecordFields,
+                    TrapCutSite::RecordPublication,
+                    TrapCutSite::ReturnPublication,
+                    TrapCutSite::LetPublication,
+                ];
+                for (row, site) in rows[25..29].iter().zip(sites) {
+                    assert_eq!((row.site, row.before, row.prospective), (site, 1152, 1200));
+                }
+                assert_eq!(rows[33].site, TrapCutSite::LookupFieldOwner);
+                assert_eq!((rows[42].before, rows[42].prospective), (1200, 1264));
+            }
+            CandidateFault::TrapLiveCuts(rows) => {
+                visited[2] = true;
+                assert_eq!(rows.len(), 52);
+                assert_eq!(
+                    rows.iter().filter(|row| row.first_stop.is_some()).count(),
+                    32
+                );
+                assert!(rows[33].first_stop.is_none());
+                assert_eq!(rows[42].first_stop.unwrap().limits.1, 1263);
+                assert_eq!(rows[49].first_stop.unwrap().limits, (17, 17));
+            }
+            _ => (),
+        })
+        .unwrap();
+        assert_eq!(visited, [true; 3]);
+        drop(admitted);
+        owner.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn ev2_trap_rejects_forged_machine_tail_cut_owners_and_live_prefix() {
+        let cases = [
+            "N1 original trap Machine tail",
+            "N1 nominal trap cut ledger",
+            "N1 nominal trap cut ledger",
+            "N1 nominal trap cut occupancy",
+            "N1 nominal trap cut occupancy",
+        ];
+        for (case, expected) in cases.into_iter().enumerate() {
+            let retained = request(FunctionId(3));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let error = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::TrapTail(mut rows) if case == 0 => {
+                    reached = true;
+                    let last = rows.len() - 1;
+                    rows[last - 1] = rows[last];
+                }
+                CandidateFault::TrapCutLedger(mut rows) if (1..=2).contains(&case) => {
+                    reached = true;
+                    if case == 1 {
+                        rows.swap(25, 26);
+                    } else {
+                        rows[33].operation = rows[32].operation;
+                    }
+                }
+                CandidateFault::TrapLiveCuts(mut rows) if case >= 3 => {
+                    reached = true;
+                    if case == 3 {
+                        rows[26].builder = rows[25].builder;
+                    } else {
+                        rows[42].first_stop = rows[49].first_stop;
+                    }
+                }
+                _ => (),
+            })
+            .unwrap_err();
+            assert!(reached, "{case}");
+            assert_eq!(error, ExecutionError::integrity(expected));
+            drop(admitted);
+            assert_eq!(owner.finish_closed().unwrap_err(), error);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn ev2_trap_nominal_interference_checks_exact_edges_and_least_free_colors() {
+        for case in 0..4 {
+            let retained = request(FunctionId(3));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut reached = false;
+            let checked = lower_accounted_with(&admitted, |view| {
+                let CandidateFault::TrapInterference(edges, colors) = view else {
+                    return;
+                };
+                reached = true;
+                assert_eq!(edges.len(), 26);
+                assert_eq!(colors.len(), 12);
+                assert_eq!(colors.iter().max(), Some(&5));
+                match case {
+                    0 => (),
+                    1 => {
+                        let wrong = (0..12)
+                            .flat_map(|first| (first + 1..12).map(move |second| (first, second)))
+                            .find(|pair| !edges.contains(pair))
+                            .unwrap();
+                        edges[1] = wrong;
+                        edges.sort_unstable();
+                    }
+                    2 => colors[10] = colors[3],
+                    3 => colors[0] = 6,
+                    _ => unreachable!(),
+                }
+            });
+            assert!(reached);
+            drop(admitted);
+            if case == 0 {
+                checked.unwrap();
+                owner.finish_closed().unwrap();
+            } else {
+                let error = checked.unwrap_err();
+                assert_eq!(
+                    error,
+                    ExecutionError::integrity("N1 nominal trap interference")
+                );
+                assert_eq!(owner.finish_closed().unwrap_err(), error);
+            }
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
+    fn ev2_compute_cut_ledger_matches_actual_interpreter() {
+        check_compute_interpreter(true).unwrap();
+    }
+
+    #[test]
+    fn ev2_trap_cut_ledger_matches_actual_interpreter() {
+        check_trap_interpreter().unwrap();
+    }
+
+    #[test]
     fn real_compute_core_reaches_only_closed_boundary_with_exact_work() {
         let original = request(FunctionId(2));
         ACCOUNTED_CLONE_VISITS.with(|v| v.set(0));
@@ -5992,6 +6267,13 @@ enum CandidateFault<'c> {
     Follow(FaultRows<'c, super::accounted_machine_follow::FollowRow>),
     FollowCuts(FaultRows<'c, super::accounted_machine_follow_cuts::FollowCutClass>),
     ShortCutLedger(FaultRows<'c, super::accounted_short_cut_ledger::ShortCut>),
+    ComputeCutLedger(FaultRows<'c, super::accounted_compute_cut_ledger::ComputeCut>),
+    CheckedComputeCuts(&'c [super::accounted_compute_cut_ledger::ComputeCut]),
+    TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
+    TrapCutLedger(FaultRows<'c, super::accounted_trap_cut_ledger::TrapCut>),
+    TrapLiveCuts(FaultRows<'c, super::accounted_trap_live_cuts::TrapLiveCut>),
+    TrapInterference(&'c mut [(u16, u16)], &'c mut [u16]),
+    CheckedTrapCuts(&'c super::accounted_trap_cut_ledger::TrapCutLedger),
     WideCutLedger(FaultRows<'c, super::accounted_wide_cut_ledger::WideCut>),
     Callee(FaultRows<'c, super::accounted_machine_callee::CalleeRow>),
     CalleeCuts(FaultRows<'c, super::accounted_machine_callee_cuts::CalleeCutClass>),
@@ -6049,6 +6331,46 @@ pub(super) fn lower_accounted(
     admitted: &super::admit::AdmittedAttempt<'_, '_>,
 ) -> Result<(), ExecutionError> {
     lower_accounted_with(admitted, |_| {})
+}
+
+pub(super) fn check_compute_interpreter(controls: bool) -> Result<(), ExecutionError> {
+    check_interpreter_cuts(FunctionId(2), controls)
+}
+
+pub(super) fn check_trap_interpreter() -> Result<(), ExecutionError> {
+    check_interpreter_cuts(FunctionId(3), false)
+}
+
+fn check_interpreter_cuts(root: FunctionId, controls: bool) -> Result<(), ExecutionError> {
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+        interpreter_ordered_cuts,
+    };
+    let request = Request::new(Fixture::prepare(Fixture::frozen_bytes())?, root)?;
+    let attempt = request.begin_attempt(4_000_000, 20_000_000)?;
+    let result = {
+        let admitted = admit_accounted(&attempt)?;
+        let mut checked = None;
+        lower_accounted_with(&admitted, |view| {
+            let result = match view {
+                CandidateFault::CheckedComputeCuts(rows) if controls => {
+                    interpreter_ordered_cuts::check_with_controls(&admitted, rows, true)
+                }
+                CandidateFault::CheckedComputeCuts(rows) => {
+                    interpreter_ordered_cuts::check(&admitted, rows)
+                }
+                CandidateFault::CheckedTrapCuts(ledger) => {
+                    interpreter_ordered_cuts::check_trap(&admitted, ledger)
+                }
+                _ => return,
+            };
+            checked = Some(result);
+        })?;
+        checked.ok_or_else(|| ExecutionError::integrity("N1 missing checked cut ledger"))?
+    };
+    result.map_err(|error| attempt.fail(error))?;
+    attempt.finish_closed()
 }
 
 // The private fault hook changes only a still-owned diagnostic candidate.
@@ -6598,6 +6920,64 @@ fn lower_accounted_with(
                         post_cuts,
                         local_cleanup,
                     )?;
+                    if candidate.root == FunctionId(3) {
+                        use super::{
+                            accounted_machine_trap as trap, accounted_trap_cut_ledger as cuts,
+                            accounted_trap_live_cuts as live,
+                        };
+                        let endpoint = candidate.commit_machine.last().ok_or_else(|| {
+                            attempt.fail(ExecutionError::integrity("N1 missing trap entry source"))
+                        })?;
+                        let mut tail = trap::build(
+                            admitted,
+                            endpoint,
+                            &candidate.functions,
+                            &candidate.operations,
+                            local_cleanup,
+                        )?;
+                        fault(CandidateFault::TrapTail(FaultRows::new(&mut tail.rows)));
+                        super::accounted_machine_trap_check::validate(admitted, endpoint, &tail)?;
+                        let history = cuts::TrapHistory {
+                            prefix: machine,
+                            next,
+                            follow,
+                            callee,
+                            commit: &candidate.commit_machine,
+                            tail: &tail,
+                        };
+                        let mut ledger = cuts::build(admitted, &history, local_cleanup)?;
+                        fault(CandidateFault::TrapCutLedger(FaultRows::new(
+                            &mut ledger.rows,
+                        )));
+                        cuts::validate(admitted, ordered, &ledger)?;
+                        let mut occupancy = live::build(
+                            admitted,
+                            &candidate.facts,
+                            ordered,
+                            &ledger,
+                            local_cleanup,
+                        )?;
+                        fault(CandidateFault::TrapLiveCuts(FaultRows::new(
+                            &mut occupancy.rows,
+                        )));
+                        live::validate(admitted, &candidate.facts, ordered, &ledger, &occupancy)?;
+                        let mut graph = live::build_nominal_interference(
+                            admitted, ordered, &ledger, &occupancy,
+                        )?;
+                        fault(CandidateFault::TrapInterference(
+                            &mut graph.edges,
+                            &mut graph.colors,
+                        ));
+                        live::validate_nominal_interference(
+                            admitted,
+                            &candidate.facts,
+                            ordered,
+                            &ledger,
+                            &occupancy,
+                            &graph,
+                        )?;
+                        fault(CandidateFault::CheckedTrapCuts(&ledger));
+                    }
                     if let Some(first) = candidate.first_next.as_ref() {
                         candidate.step_entry = Some(super::accounted_machine_step_entry::build(
                             admitted,
@@ -6749,13 +7129,31 @@ fn lower_accounted_with(
                             reuse_cuts,
                             local_cleanup,
                         )?;
+                        let mut ledger = super::accounted_compute_cut_ledger::ComputeLedger::new(
+                            admitted,
+                            ordered,
+                            &candidate.facts,
+                            local_cleanup,
+                        )?;
+                        ledger.initial(machine, next, follow, callee, &candidate.commit_machine)?;
+                        let loop_entry = candidate.loop_entry.as_ref().ok_or_else(|| {
+                            ExecutionError::integrity("N1 missing compute loop entry")
+                        })?;
+                        ledger.loop_entry(loop_entry, first)?;
+                        ledger.iteration(step, &chronology)?;
                         continue_accounted_compute(
                             admitted,
                             &candidate.functions,
                             &candidate.operations,
                             (reuse, step, reuse_cuts),
+                            &mut ledger,
                             &mut fault,
                         )?;
+                        fault(CandidateFault::ComputeCutLedger(FaultRows::new(
+                            &mut ledger.rows,
+                        )));
+                        ledger.validate(admitted)?;
+                        fault(CandidateFault::CheckedComputeCuts(&ledger.rows));
                     }
                 }
             }
@@ -6782,6 +7180,7 @@ fn continue_accounted_compute(
         &super::accounted_machine_step_entry::StepEntry,
         &super::accounted_machine_reuse_cuts::ReuseCuts,
     ),
+    ledger: &mut super::accounted_compute_cut_ledger::ComputeLedger<'_, '_>,
     fault: &mut impl FnMut(CandidateFault<'_>),
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
@@ -6790,7 +7189,9 @@ fn continue_accounted_compute(
         // belongs to the returned continuation. Failure drops local owners.
         unsafe {
             attempt.retain_temporary(|cleanup| {
-                advance_accounted_compute(admitted, functions, operations, prior, cleanup, fault)
+                advance_accounted_compute(
+                    admitted, functions, operations, prior, cleanup, ledger, fault,
+                )
             })
         }
     };
@@ -6813,6 +7214,7 @@ fn advance_accounted_compute(
         &super::accounted_machine_reuse_cuts::ReuseCuts,
     ),
     cleanup: &mut super::fixture::CleanupScope<'_, '_>,
+    ledger: &mut super::accounted_compute_cut_ledger::ComputeLedger<'_, '_>,
     fault: &mut impl FnMut(CandidateFault<'_>),
 ) -> Result<Option<ComputeContinuation>, ExecutionError> {
     use super::accounted_machine_reuse_cuts::ReuseChronology;
@@ -6932,6 +7334,7 @@ fn advance_accounted_compute(
         &partition,
         cleanup,
     )?;
+    ledger.iteration(&entry, &chronology)?;
     Ok(following.map(|following| (following, entry, partition)))
 }
 

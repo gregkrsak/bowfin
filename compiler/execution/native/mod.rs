@@ -8,6 +8,10 @@ mod sha256;
 #[cfg(test)]
 mod accounted_census;
 #[cfg(test)]
+mod accounted_compute_cut_ledger;
+#[cfg(test)]
+mod accounted_compute_cut_oracle;
+#[cfg(test)]
 mod accounted_core_check;
 #[cfg(test)]
 mod accounted_facts;
@@ -74,11 +78,19 @@ mod accounted_machine_step_entry_check;
 #[cfg(test)]
 mod accounted_machine_step_entry_cuts;
 #[cfg(test)]
+mod accounted_machine_trap;
+#[cfg(test)]
+mod accounted_machine_trap_check;
+#[cfg(test)]
 mod accounted_occurrences;
 #[cfg(test)]
 mod accounted_relations;
 #[cfg(test)]
 mod accounted_short_cut_ledger;
+#[cfg(test)]
+mod accounted_trap_cut_ledger;
+#[cfg(test)]
+mod accounted_trap_live_cuts;
 #[cfg(test)]
 mod accounted_wide_cut_ledger;
 #[cfg(test)]
@@ -103,6 +115,10 @@ pub(super) mod events;
 mod fixture_test;
 #[cfg(test)]
 mod geometry;
+#[cfg(test)]
+mod interpreter_capture_fit;
+#[cfg(test)]
+mod interpreter_ordered_cuts;
 #[cfg(test)]
 mod interpreter_short_cuts;
 #[cfg(test)]

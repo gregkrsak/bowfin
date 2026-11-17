@@ -1,0 +1,1552 @@
+//! Reconcile original compute and trap cut ledgers with independently selected
+//! interpreter work. Observation remains a diagnostic input, not an N1 view.
+
+use super::super::{
+    contract::{self, Role, Site},
+    machine::conformance::{
+        n1::{
+            FinalSlotValue, ObservedCut, ObservedCutKind, ObservedOperand, ObservedPrimary,
+            ObservedPublication, ObservedTask, ObservedTaskKind, ObservedTerminal,
+            SyntheticBoundCapture, SyntheticCaptureGuard,
+        },
+        Session,
+    },
+    ErrorKind, ExecutionError, ExecutionLimits, RuntimeValue,
+};
+use super::{
+    accounted_compute_cut_ledger::{ComputeCut, CutSite, CUTS},
+    accounted_machine_next::NextGate,
+    accounted_trap_cut_ledger::{TrapCutLedger, TrapCutSite},
+    admit::AdmittedAttempt,
+    carrier::NonceIssuer,
+    fixture_test::{Boundary, Case, FixtureApproval},
+    interpreter_capture_fit,
+};
+use crate::{
+    ast::BinaryOp,
+    hir::{ExprKind, ExprType, FunctionId, Place, TypedExpr},
+    lexer::Span,
+    mir::{BasicBlock, BasicBlockId, Origin, OriginKind, Statement, Terminator},
+};
+
+const ROOT: FunctionId = FunctionId(2);
+const TRAP: FunctionId = FunctionId(3);
+const REACHES: u32 = 1_675;
+const SELECTED_TASKS: usize = 2_382;
+// Each Eval that produces a value publishes once, except that a Call's
+// value is published by its callee's distinct Return.
+const PUBLICATIONS: usize = 1_093;
+
+fn mismatch() -> ExecutionError {
+    ExecutionError::integrity("N1 interpreter cut evidence")
+}
+
+fn tag(kind: OriginKind) -> Result<u32, ExecutionError> {
+    match kind {
+        OriginKind::FunctionBoundary => Ok(1),
+        OriginKind::Statement => Ok(2),
+        OriginKind::If => Ok(3),
+        OriginKind::While => Ok(4),
+        _ => Err(mismatch()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Entry(FunctionId),
+    Site(Site),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Owner {
+    source: Source,
+    operation: u32,
+    occurrence: u32,
+    origin: Origin,
+    expression: Option<Span>,
+}
+
+struct Original<'b, 'a, 's> {
+    admitted: &'b AdmittedAttempt<'a, 's>,
+}
+
+impl<'a> Original<'_, 'a, '_> {
+    fn work(&self, amount: usize) -> Result<(), ExecutionError> {
+        self.admitted.attempt().work(amount)
+    }
+
+    fn body(
+        &self,
+        function: FunctionId,
+        block: BasicBlockId,
+    ) -> Result<&'a BasicBlock, ExecutionError> {
+        let executable = self.admitted.contract().executable;
+        let function = executable.function_with_work(function, || self.work(1))?;
+        if block.0 >= function.blocks().len() {
+            return Err(mismatch());
+        }
+        self.work(1)?;
+        Ok(function.block(block))
+    }
+
+    fn function_position(&self, function: FunctionId) -> Result<usize, ExecutionError> {
+        let mut found = None;
+        for (index, candidate) in self.admitted.contract().functions().iter().enumerate() {
+            self.work(1)?;
+            if *candidate == function && found.replace(index).is_some() {
+                return Err(mismatch());
+            }
+        }
+        found.ok_or_else(mismatch)
+    }
+
+    fn entry(&self, function: FunctionId, occurrence: u32) -> Result<Owner, ExecutionError> {
+        let contract = self.admitted.contract();
+        let position = self.function_position(function)?;
+        let mut first = None;
+        for site in contract.sites() {
+            self.work(1)?;
+            if site.function == function {
+                first = Some(site.ordinal);
+                break;
+            }
+        }
+        let ordinal = first.ok_or_else(mismatch)?;
+        self.work(1)?;
+        let declaration = contract
+            .executable
+            .program
+            .functions()
+            .get(function.0)
+            .filter(|source| source.id() == function)
+            .ok_or_else(mismatch)?;
+        Ok(Owner {
+            source: Source::Entry(function),
+            operation: u32::try_from(ordinal.checked_add(position).ok_or_else(mismatch)?)
+                .map_err(|_| mismatch())?,
+            occurrence,
+            origin: Origin {
+                span: declaration.span(),
+                kind: OriginKind::FunctionBoundary,
+            },
+            expression: None,
+        })
+    }
+
+    fn ordinal(&self, ordinal: usize) -> Result<Site, ExecutionError> {
+        self.work(1)?;
+        let site = *self
+            .admitted
+            .contract()
+            .sites()
+            .get(ordinal)
+            .ok_or_else(mismatch)?;
+        if site.ordinal != ordinal {
+            return Err(mismatch());
+        }
+        Ok(site)
+    }
+
+    fn expression(&self, ordinal: usize) -> Result<&'a TypedExpr, ExecutionError> {
+        let mut found = None;
+        for &(expression, source) in self.admitted.contract().expressions() {
+            self.work(1)?;
+            if source == ordinal && found.replace(expression).is_some() {
+                return Err(mismatch());
+            }
+        }
+        found.ok_or_else(mismatch)
+    }
+
+    fn site(&self, site: Site, occurrence: u32) -> Result<Owner, ExecutionError> {
+        let position = self.function_position(site.function)?;
+        let executable = self.admitted.contract().executable;
+        let body = self.body(site.function, site.block)?;
+        let statement = body.statements().get(site.statement);
+        let origin = if let Some(statement) = statement {
+            Origin {
+                span: contract::statement_span(statement),
+                kind: OriginKind::Statement,
+            }
+        } else if site.statement == body.statements().len() {
+            executable.origin_with_work(site.function, site.block, || self.work(1))?
+        } else {
+            return Err(mismatch());
+        };
+        let expression = match site.role {
+            Role::Expression => {
+                let expression = self.expression(site.ordinal)?;
+                if expression.span != site.origin {
+                    return Err(mismatch());
+                }
+                Some(expression.span)
+            }
+            Role::Statement | Role::Terminator if site.origin == origin.span => None,
+            _ => return Err(mismatch()),
+        };
+        let operation = site
+            .ordinal
+            .checked_add(position)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(mismatch)?;
+        Ok(Owner {
+            source: Source::Site(site),
+            operation,
+            occurrence,
+            origin,
+            expression,
+        })
+    }
+
+    fn drive(&self, task: &ObservedTask, occurrence: u32) -> Result<Owner, ExecutionError> {
+        let body = self.body(task.function, task.block)?;
+        let role = match task.statement.cmp(&body.statements().len()) {
+            std::cmp::Ordering::Less => Role::Statement,
+            std::cmp::Ordering::Equal => Role::Terminator,
+            std::cmp::Ordering::Greater => return Err(mismatch()),
+        };
+        let mut found = None;
+        for site in self.admitted.contract().sites() {
+            self.work(1)?;
+            if (site.function, site.block, site.statement, site.role)
+                == (task.function, task.block, task.statement, role)
+                && found.replace(*site).is_some()
+            {
+                return Err(mismatch());
+            }
+        }
+        self.site(found.ok_or_else(mismatch)?, occurrence)
+    }
+
+    fn enqueued_eval(
+        &self,
+        parent: Owner,
+        parent_task: &ObservedTask,
+        child: &TypedExpr,
+    ) -> Result<u64, ExecutionError> {
+        let Source::Site(site) = parent.source else {
+            return Err(mismatch());
+        };
+        let body = self.body(site.function, site.block)?;
+        let occurs = match (site.role, parent_task.kind) {
+            (Role::Statement, ObservedTaskKind::Drive) => {
+                match body.statements().get(site.statement) {
+                    Some(Statement::Let { initializer, .. }) => std::ptr::eq(initializer, child),
+                    Some(Statement::CopyFieldAssign { value, .. }) => std::ptr::eq(value, child),
+                    _ => return Err(mismatch()),
+                }
+            }
+            (Role::Terminator, ObservedTaskKind::Drive) => match body.terminator() {
+                Terminator::Return { value } => std::ptr::eq(value, child),
+                Terminator::Branch { condition, .. } => std::ptr::eq(condition, child),
+                _ => return Err(mismatch()),
+            },
+            (Role::Expression, ObservedTaskKind::Eval { depth, .. }) => {
+                let expression = self.expression(site.ordinal)?;
+                let appears = match &expression.kind {
+                    ExprKind::Binary { left, right, .. } => {
+                        std::ptr::eq(&**left, child) || std::ptr::eq(&**right, child)
+                    }
+                    ExprKind::Call { arguments, .. } => {
+                        arguments.iter().any(|value| std::ptr::eq(value, child))
+                    }
+                    ExprKind::RecordConstruct { fields, .. } => {
+                        fields.iter().any(|field| std::ptr::eq(&field.value, child))
+                    }
+                    _ => return Err(mismatch()),
+                };
+                if !appears {
+                    return Err(mismatch());
+                }
+                return depth.checked_add(1).ok_or_else(mismatch);
+            }
+            _ => return Err(mismatch()),
+        };
+        if occurs {
+            Ok(1)
+        } else {
+            Err(mismatch())
+        }
+    }
+
+    fn check_drive_enqueuer(
+        &self,
+        task: &ObservedTask,
+        parent: &ObservedTask,
+        owner: Owner,
+    ) -> Result<(), ExecutionError> {
+        let executable = self.admitted.contract().executable;
+        match (parent.kind, owner.source) {
+            (ObservedTaskKind::Invoke { function, .. }, Source::Entry(entry))
+                if function == entry =>
+            {
+                let callee = executable.function_with_work(function, || self.work(1))?;
+                if task.function != function
+                    || task.block != callee.entry()
+                    || task.statement != 0
+                    || task.parent_frame != Some(parent.frame)
+                    || task.frame <= parent.frame
+                {
+                    return Err(mismatch());
+                }
+            }
+            (ObservedTaskKind::Drive, Source::Site(site)) if site.role == Role::Statement => {
+                if task.frame != parent.frame
+                    || task.block != site.block
+                    || task.statement != site.statement.checked_add(1).ok_or_else(mismatch)?
+                {
+                    return Err(mismatch());
+                }
+            }
+            (ObservedTaskKind::Drive, Source::Site(site)) if site.role == Role::Terminator => {
+                let body = self.body(site.function, site.block)?;
+                if !matches!(body.terminator(), Terminator::Goto { target }
+                    if *target == task.block && task.statement == 0 && task.frame == parent.frame)
+                {
+                    return Err(mismatch());
+                }
+            }
+            (ObservedTaskKind::Select { yes, no }, Source::Site(site))
+                if site.role == Role::Terminator =>
+            {
+                let target = match parent.top_operands[1] {
+                    Some(ObservedOperand::Bool(true)) => yes,
+                    Some(ObservedOperand::Bool(false)) => no,
+                    _ => return Err(mismatch()),
+                };
+                if task.block != target || task.statement != 0 || task.frame != parent.frame {
+                    return Err(mismatch());
+                }
+            }
+            _ => return Err(mismatch()),
+        }
+        Ok(())
+    }
+
+    // For continuations, the owned operation is the enqueuer's original
+    // action, not another occurrence with the same origin or storage delta.
+    fn check_continuation(&self, task: &ObservedTask, owner: Owner) -> Result<(), ExecutionError> {
+        let Source::Site(site) = owner.source else {
+            return Err(mismatch());
+        };
+        let expected = match (task.kind, site.role) {
+            (
+                ObservedTaskKind::Commit {
+                    frame,
+                    place,
+                    field,
+                },
+                Role::Statement,
+            ) => {
+                let body = self.body(site.function, site.block)?;
+                frame == task.frame
+                    && match (body.statements().get(site.statement), field) {
+                        (Some(Statement::Let { local, .. }), None) => place == Place::Local(*local),
+                        (
+                            Some(Statement::CopyFieldAssign {
+                                owner,
+                                record,
+                                field,
+                                ..
+                            }),
+                            Some(target),
+                        ) => place == Place::Local(*owner) && target == (*record, *field),
+                        _ => false,
+                    }
+            }
+            (ObservedTaskKind::Select { yes, no }, Role::Terminator) => {
+                matches!(self.body(site.function, site.block)?.terminator(),
+                    Terminator::Branch { then_target, else_target, .. } if (*then_target, *else_target) == (yes, no))
+            }
+            (ObservedTaskKind::Return, Role::Terminator) => matches!(
+                self.body(site.function, site.block)?.terminator(),
+                Terminator::Return { .. }
+            ),
+            (ObservedTaskKind::Binary { operation, ty }, Role::Expression) => {
+                let expression = self.expression(site.ordinal)?;
+                expression.ty == ty
+                    && matches!(expression.kind, ExprKind::Binary { op, .. } if op == operation)
+            }
+            (ObservedTaskKind::Record { record, fields }, Role::Expression) => {
+                let expression = self.expression(site.ordinal)?;
+                let ExprKind::RecordConstruct {
+                    record: declared,
+                    fields: original,
+                } = &expression.kind
+                else {
+                    return Err(mismatch());
+                };
+                let [left, right] = original.as_slice() else {
+                    return Err(mismatch());
+                };
+                *declared == record
+                    && [(left.field, &left.value), (right.field, &right.value)]
+                        .into_iter()
+                        .zip(fields)
+                        .all(|((field, expression), (actual, ordinal))| {
+                            actual == field
+                                && self
+                                    .expression(ordinal)
+                                    .is_ok_and(|source| std::ptr::eq(source, expression))
+                        })
+            }
+            _ => false,
+        };
+        if expected {
+            Ok(())
+        } else {
+            Err(mismatch())
+        }
+    }
+
+    fn task(
+        &self,
+        task: &ObservedTask,
+        enqueuer: Option<(&ObservedTask, Owner)>,
+        occurrence: u32,
+    ) -> Result<Selection, ExecutionError> {
+        self.work(1)?;
+        if task.enqueued_record >= task.record_index {
+            return Err(mismatch());
+        }
+        if task.kind == ObservedTaskKind::Drive {
+            if let Some((parent, owner)) = enqueuer {
+                self.check_drive_enqueuer(task, parent, owner)?;
+            } else {
+                let entry = self.admitted.contract().entry();
+                let root = self
+                    .admitted
+                    .contract()
+                    .executable
+                    .function_with_work(entry, || self.work(1))?;
+                if task.frame != 0
+                    || task.function != entry
+                    || task.parent_frame.is_some()
+                    || task.block != root.entry()
+                    || task.statement != 0
+                {
+                    return Err(mismatch());
+                }
+            }
+            let owner = self.drive(task, occurrence)?;
+            return Ok(Selection::new(owner, true, owner));
+        }
+        let (parent, source) = enqueuer.ok_or_else(mismatch)?;
+        if parent.frame != task.frame || parent.function != task.function {
+            return Err(mismatch());
+        }
+        match task.kind {
+            ObservedTaskKind::Eval { expression, depth } => {
+                let site = self.ordinal(expression)?;
+                let Source::Site(parent_site) = source.source else {
+                    return Err(mismatch());
+                };
+                let body = self.body(site.function, site.block)?;
+                let current = site
+                    .statement
+                    .checked_add(usize::from(site.statement < body.statements().len()))
+                    .ok_or_else(mismatch)?;
+                if site.role != Role::Expression
+                    || (site.function, site.block, current)
+                        != (task.function, task.block, task.statement)
+                    || parent_site.statement != site.statement
+                    || parent_site.block != site.block
+                    || self.enqueued_eval(source, parent, self.expression(expression)?)? != depth
+                {
+                    return Err(mismatch());
+                }
+                let owner = self.site(site, occurrence)?;
+                Selection::from_task(task, owner, true, owner)
+            }
+            ObservedTaskKind::Invoke {
+                function,
+                arguments,
+                callsite,
+            } => {
+                let (ObservedTaskKind::Eval { expression, .. }, Source::Site(site)) =
+                    (parent.kind, source.source)
+                else {
+                    return Err(mismatch());
+                };
+                let expression = self.expression(expression)?;
+                let ExprKind::Call {
+                    function: declared,
+                    arguments: original,
+                } = &expression.kind
+                else {
+                    return Err(mismatch());
+                };
+                if site.role != Role::Expression
+                    || *declared != function
+                    || u64::try_from(original.len()).ok() != Some(arguments)
+                    || callsite != expression.span
+                {
+                    return Err(mismatch());
+                }
+                Selection::from_task(task, self.entry(function, occurrence)?, true, source)
+            }
+            _ => {
+                self.check_continuation(task, source)?;
+                Selection::from_task(task, source, false, source)
+            }
+        }
+    }
+
+    fn storage_site(
+        &self,
+        owner: Owner,
+        task: Option<&ObservedTask>,
+        frame_count: usize,
+        entry_frames_before: Option<usize>,
+        bytes: usize,
+        publication: Option<ObservedPublication>,
+    ) -> Result<CutSite, ExecutionError> {
+        use ObservedTaskKind as Task;
+        if let Some(publication) = publication {
+            let task = task.ok_or_else(mismatch)?;
+            if publication.frame != task.frame
+                || publication.pending_record <= task.record_index
+                || publication.pending_record.checked_add(1) != Some(publication.storage_cut_record)
+                || publication.result_record <= publication.storage_cut_record
+            {
+                return Err(mismatch());
+            }
+            return match task.kind {
+                Task::Return => Ok(CutSite::ReturnPublication),
+                Task::Eval { .. } | Task::Binary { .. } | Task::Record { .. } => {
+                    Ok(CutSite::ValuePublication)
+                }
+                _ => Err(mismatch()),
+            };
+        }
+        if matches!(owner.source, Source::Entry(_)) {
+            let before = entry_frames_before.ok_or_else(mismatch)?;
+            if frame_count == before {
+                return Ok(CutSite::Frame);
+            }
+            if frame_count != before.checked_add(1).ok_or_else(mismatch)? {
+                return Err(mismatch());
+            }
+        }
+        let schedule = self.admitted.contract().schedule();
+        match task.map(|task| task.kind) {
+            Some(Task::Commit { field: Some(_), .. }) => Ok(CutSite::FieldLookup),
+            Some(Task::Commit { field: None, .. }) => Ok(CutSite::LocalPublication),
+            Some(Task::Record { .. }) => Ok(CutSite::RecordFields),
+            Some(Task::Eval { expression, .. }) if bytes == 0 => {
+                let source = self.expression(expression)?;
+                if matches!(source.kind, ExprKind::Local(_))
+                    && matches!(source.ty, ExprType::Record(_))
+                {
+                    Ok(CutSite::MoveLookup)
+                } else {
+                    Err(mismatch())
+                }
+            }
+            Some(Task::Drive)
+                if matches!(owner.source, Source::Site(site) if site.role == Role::Statement)
+                    && (bytes == 0 || bytes == schedule.machine[3]) =>
+            {
+                let Source::Site(site) = owner.source else {
+                    return Err(mismatch());
+                };
+                if matches!(
+                    self.body(site.function, site.block)?
+                        .statements()
+                        .get(site.statement),
+                    Some(Statement::Let { .. })
+                ) {
+                    Ok(CutSite::LocalLookup)
+                } else {
+                    Err(mismatch())
+                }
+            }
+            _ if bytes == schedule.machine[1] => Ok(CutSite::Queue),
+            _ => Err(mismatch()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Selection {
+    owner: Owner,
+    reaches: bool,
+    runtime_origin: Origin,
+    runtime_expression: Option<Span>,
+}
+
+impl Selection {
+    fn new(owner: Owner, reaches: bool, runtime_source: Owner) -> Self {
+        Self {
+            owner,
+            reaches,
+            runtime_origin: runtime_source.origin,
+            runtime_expression: runtime_source.expression,
+        }
+    }
+
+    fn from_task(
+        task: &ObservedTask,
+        owner: Owner,
+        reaches: bool,
+        runtime_source: Owner,
+    ) -> Result<Self, ExecutionError> {
+        if (task.origin_kind, task.origin_span, task.expression_span)
+            != (
+                runtime_source.origin.kind,
+                runtime_source.origin.span,
+                runtime_source.expression,
+            )
+        {
+            return Err(mismatch());
+        }
+        Ok(Self::new(owner, reaches, runtime_source))
+    }
+}
+
+struct ProjectionBudget {
+    work: usize,
+    storage: usize,
+}
+
+impl ProjectionBudget {
+    fn charge(&mut self, (work, storage): (usize, usize)) -> Result<(), ExecutionError> {
+        self.work = self.work.checked_sub(work).ok_or_else(mismatch)?;
+        self.storage = self.storage.checked_sub(storage).ok_or_else(mismatch)?;
+        Ok(())
+    }
+
+    fn buffer<T>(&mut self, len: usize) -> Result<Vec<T>, ExecutionError> {
+        let size = std::mem::size_of::<T>();
+        let mut rows = Vec::new();
+        self.charge((0, len.checked_mul(size).ok_or_else(mismatch)?))?;
+        rows.try_reserve_exact(len).map_err(|_| mismatch())?;
+        if rows.capacity() != len {
+            return Err(mismatch());
+        }
+        Ok(rows)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Projection<'p> {
+    cuts: &'p [ObservedCut],
+    tasks: &'p [ObservedTask],
+    publications: &'p [ObservedPublication],
+}
+
+#[derive(Clone, Copy)]
+enum Ledger<'a> {
+    Compute(&'a [ComputeCut]),
+    Trap(&'a TrapCutLedger),
+}
+
+impl Ledger<'_> {
+    fn is_trap(self) -> bool {
+        matches!(self, Self::Trap(_))
+    }
+
+    fn rows(self) -> usize {
+        match self {
+            Self::Compute(rows) => rows.len(),
+            Self::Trap(ledger) => ledger.rows.len(),
+        }
+    }
+
+    fn nominal_reaches(self) -> u32 {
+        match self {
+            Self::Compute(_) => REACHES,
+            Self::Trap(_) => 18,
+        }
+    }
+
+    fn accepts(self, index: usize, actual: ComputeCut) -> bool {
+        match self {
+            Self::Compute(rows) => rows.get(index) == Some(&actual),
+            Self::Trap(ledger) => ledger.rows.get(index).is_some_and(|row| {
+                use CutSite as C;
+                use TrapCutSite as T;
+                // The actual capture binds each growth cut to its original
+                // executing operation. It does not give every unselected
+                // continuation an independent N1 queue-subsite identity.
+                let site = match row.site {
+                    T::Fuel => C::Charge,
+                    T::Depth => C::Depth,
+                    T::ReserveFrame => C::Frame,
+                    T::ReserveLocal => C::LocalLookup,
+                    T::ReserveRecordFields => C::RecordFields,
+                    T::ValuePublication | T::RecordPublication => C::ValuePublication,
+                    T::ReturnPublication => C::ReturnPublication,
+                    T::LetPublication => C::LocalPublication,
+                    T::LookupFieldOwner => C::FieldLookup,
+                    T::RootDriveGrowth
+                    | T::LetCommitGrowth
+                    | T::LetOperandGrowth
+                    | T::ReturnOperandGrowth
+                    | T::RecordRightGrowth
+                    | T::RecordLeftGrowth => C::Queue,
+                };
+                (
+                    row.operation,
+                    row.ordinal,
+                    row.kind,
+                    site,
+                    row.before,
+                    row.prospective,
+                ) == (
+                    actual.operation,
+                    actual.occurrence,
+                    actual.kind,
+                    actual.site,
+                    actual.before,
+                    actual.prospective,
+                )
+            }),
+        }
+    }
+}
+
+struct Prefix {
+    fuel: u64,
+    storage_high: u64,
+    semantic_cuts: usize,
+    failure: Option<(usize, u32)>,
+    trap_transition: Option<usize>,
+}
+
+fn select_task(
+    original: &Original<'_, '_, '_>,
+    tasks: &[ObservedTask],
+    previous_owners: &[Owner],
+    occurrence: u32,
+) -> Result<Selection, ExecutionError> {
+    let index = previous_owners.len();
+    let actual = tasks.get(index).ok_or_else(mismatch)?;
+    let previous = actual
+        .enqueued_by_task_record
+        .map(|record| {
+            if record >= actual.enqueued_record {
+                return Err(mismatch());
+            }
+            // Reserve an upper bound on the exact binary-search comparisons.
+            original.work(2 + (usize::BITS - index.leading_zeros()) as usize)?;
+            let parent = tasks[..index]
+                .binary_search_by_key(&record, |task| task.record_index)
+                .map_err(|_| mismatch())?;
+            Ok((&tasks[parent], previous_owners[parent]))
+        })
+        .transpose()?;
+    if index > 0 && (actual.record_index <= tasks[index - 1].record_index || previous.is_none()) {
+        return Err(mismatch());
+    }
+    original.task(actual, previous, occurrence)
+}
+
+fn observation(
+    original: &Original<'_, '_, '_>,
+    cut: &ObservedCut,
+    task: Option<&ObservedTask>,
+    owner: Owner,
+    entry_frames_before: Option<usize>,
+    publication: Option<ObservedPublication>,
+) -> Result<(NextGate, CutSite, u64, u64, bool, u32), ExecutionError> {
+    let (kind, site, before, prospective, limit, failure) = match cut.kind {
+        ObservedCutKind::Fuel => {
+            let unit = original.admitted.contract().schema().fuel_unit();
+            let next = cut.fuel_observed.checked_add(unit).ok_or_else(mismatch)?;
+            (
+                NextGate::Fuel,
+                CutSite::Charge,
+                cut.fuel_observed,
+                next,
+                cut.limits.steps,
+                4,
+            )
+        }
+        ObservedCutKind::Depth if matches!(owner.source, Source::Entry(_)) => {
+            let before = cut.frame_count as u64;
+            (
+                NextGate::CallDepth,
+                CutSite::Depth,
+                before,
+                before.checked_add(1).ok_or_else(mismatch)?,
+                cut.limits.call_depth as u64,
+                5,
+            )
+        }
+        ObservedCutKind::ExpressionDepth(depth) => {
+            if !matches!(task.map(|task| task.kind), Some(ObservedTaskKind::Eval { depth: selected, .. })
+                if selected == depth as u64)
+            {
+                return Err(mismatch());
+            }
+            let before = depth.checked_sub(1).ok_or_else(mismatch)?;
+            (
+                NextGate::ExpressionDepth,
+                CutSite::Depth,
+                before as u64,
+                depth as u64,
+                cut.limits.expression_depth as u64,
+                6,
+            )
+        }
+        ObservedCutKind::Storage(bytes) => {
+            let site = original.storage_site(
+                owner,
+                task,
+                cut.frame_count,
+                entry_frames_before,
+                bytes,
+                publication,
+            )?;
+            let next = cut.actual_storage.checked_add(bytes).ok_or_else(mismatch)?;
+            (
+                NextGate::Storage,
+                site,
+                cut.actual_storage as u64,
+                next as u64,
+                cut.limits.working_storage as u64,
+                7,
+            )
+        }
+        _ => return Err(mismatch()),
+    };
+    let succeeded = prospective <= limit;
+    if publication.is_some_and(|row| row.succeeded != succeeded) {
+        return Err(mismatch());
+    }
+    Ok((kind, site, before, prospective, succeeded, failure))
+}
+
+fn reconcile(
+    original: &Original<'_, '_, '_>,
+    expected: Ledger<'_>,
+    projection: Projection<'_>,
+    limits: ExecutionLimits,
+    owners: &mut Vec<Owner>,
+) -> Result<Prefix, ExecutionError> {
+    owners.clear();
+    let Projection {
+        cuts,
+        tasks,
+        publications,
+    } = projection;
+    if expected.rows() != if expected.is_trap() { 52 } else { CUTS }
+        || cuts.len() < 2
+        || cuts.first().map(|cut| cut.kind) != Some(ObservedCutKind::Start)
+        || cuts.last().map(|cut| cut.kind) != Some(ObservedCutKind::Final)
+    {
+        return Err(mismatch());
+    }
+    let root = original.entry(original.admitted.contract().entry(), 0)?;
+    let mut selected = Selection::new(root, true, root);
+    let mut current = None;
+    let mut charged = false;
+    let mut reaches = 0u32;
+    let mut publications = publications.iter().copied().peekable();
+    let mut entry_frames_before = None;
+    let mut prefix = Prefix {
+        fuel: 0,
+        storage_high: 0,
+        semantic_cuts: 0,
+        failure: None,
+        trap_transition: None,
+    };
+
+    for (index, cut) in cuts.iter().enumerate() {
+        original.work(1)?;
+        if cut.limits != limits
+            || (index > 0 && cut.record_index <= cuts[index - 1].record_index)
+            || cut.fuel_observed != prefix.fuel
+        {
+            return Err(mismatch());
+        }
+        match cut.kind {
+            ObservedCutKind::Start if index == 0 => {
+                if cut.task_count != 0
+                    || cut.frame_count != 0
+                    || cut.value_count != 0
+                    || cut.actual_storage != 0
+                    || cut.terminal
+                {
+                    return Err(mismatch());
+                }
+                continue;
+            }
+            ObservedCutKind::Final if index + 1 == cuts.len() => {
+                let terminal = prefix.failure.is_some() || prefix.trap_transition.is_some();
+                if current.is_some()
+                    || cut.terminal != terminal
+                    || (!terminal
+                        && (cut.frame_count != 0 || cut.task_count != 0 || cut.value_count != 0))
+                {
+                    return Err(mismatch());
+                }
+                continue;
+            }
+            ObservedCutKind::Start | ObservedCutKind::Final => return Err(mismatch()),
+            _ => (),
+        }
+        if prefix.trap_transition.is_some() {
+            return Err(mismatch());
+        }
+
+        if let Some(task) = tasks
+            .get(owners.len())
+            .filter(|task| task.record_index < cut.record_index)
+        {
+            if current.is_some() || !charged && selected.reaches || prefix.failure.is_some() {
+                return Err(mismatch());
+            }
+            selected = select_task(original, tasks, owners, reaches)?;
+            current = Some(task);
+            if owners.len() == owners.capacity() {
+                return Err(mismatch());
+            }
+            owners.push(selected.owner);
+            charged = !selected.reaches;
+            entry_frames_before = None;
+        }
+        if cut.kind == ObservedCutKind::Transition {
+            if cut.terminal && prefix.failure.is_none() && expected.is_trap() {
+                prefix.trap_transition = Some(cut.record_index);
+            }
+            if current.take().is_none()
+                || !charged
+                || cut.terminal != (prefix.failure.is_some() || prefix.trap_transition.is_some())
+                || publications
+                    .peek()
+                    .is_some_and(|row| row.result_record < cut.record_index)
+            {
+                return Err(mismatch());
+            }
+            continue;
+        }
+        let owner = selected.owner;
+        if (current.is_none() && !owners.is_empty())
+            || prefix.failure.is_some()
+            || cut.terminal
+            || cut.origin != selected.runtime_origin.span
+            || cut.origin_tag != tag(selected.runtime_origin.kind)?
+            || cut.expression != selected.runtime_expression
+        {
+            return Err(mismatch());
+        }
+        if let Some(pending) = publications.peek() {
+            if pending.storage_cut_record < cut.record_index {
+                return Err(mismatch());
+            }
+        }
+        let publication = publications.next_if(|row| row.storage_cut_record == cut.record_index);
+        if let Some(publication) = &publication {
+            let boundary = cuts.get(index + 1).ok_or_else(mismatch)?;
+            if publication.result_record >= boundary.record_index {
+                return Err(mismatch());
+            }
+        }
+        let (kind, site, before, prospective, succeeded, failure) = observation(
+            original,
+            cut,
+            current,
+            owner,
+            entry_frames_before,
+            publication,
+        )?;
+        if kind == NextGate::Fuel {
+            if charged || owner.occurrence != reaches {
+                return Err(mismatch());
+            }
+            charged = true;
+            reaches = reaches.checked_add(1).ok_or_else(mismatch)?;
+            if succeeded {
+                prefix.fuel = prospective;
+            }
+        } else if !charged {
+            return Err(mismatch());
+        }
+        if kind == NextGate::CallDepth && entry_frames_before.replace(cut.frame_count).is_some() {
+            return Err(mismatch());
+        }
+        if kind == NextGate::Storage {
+            prefix.storage_high = prefix.storage_high.max(prospective);
+        }
+
+        let actual = ComputeCut {
+            operation: owner.operation,
+            occurrence: owner.occurrence,
+            kind,
+            site,
+            origin: owner.origin,
+            expression: owner.expression,
+            before,
+            prospective,
+        };
+        if !expected.accepts(prefix.semantic_cuts, actual) {
+            return Err(mismatch());
+        }
+        prefix.semantic_cuts += 1;
+        if !succeeded {
+            prefix.failure = Some((cut.record_index, failure));
+        }
+    }
+    if owners.len() != tasks.len()
+        || !charged
+        || publications.next().is_some()
+        || (prefix.failure.is_none()
+            && (prefix.semantic_cuts != expected.rows()
+                || reaches != expected.nominal_reaches()
+                || if expected.is_trap() {
+                    prefix.trap_transition.is_none()
+                } else {
+                    owners.len() != SELECTED_TASKS
+                }))
+    {
+        return Err(mismatch());
+    }
+    Ok(prefix)
+}
+
+fn returned_state(bound: &SyntheticBoundCapture<'_, '_, '_>) -> Result<(), ExecutionError> {
+    let ObservedPrimary::Returned(RuntimeValue::Record { record, fields }) =
+        bound.observed_primary().map_err(|_| mismatch())?
+    else {
+        return Err(mismatch());
+    };
+    let [(first, x), (second, left)] = fields.as_slice() else {
+        return Err(mismatch());
+    };
+    let (first, x, second, left) = if first.0 == 0 {
+        (first, x, second, left)
+    } else {
+        (second, left, first, x)
+    };
+    if (
+        record.0, first.0, x.ty.0, x.value, second.0, left.ty.0, left.value,
+    ) != (0, 0, 0, 140, 1, 1, 0)
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn retained_place(original: &Original<'_, '_, '_>) -> Result<Place, ExecutionError> {
+    let entry = original.admitted.contract().entry();
+    let function = original
+        .admitted
+        .contract()
+        .executable
+        .function_with_work(entry, || original.work(1))?;
+    if entry == TRAP {
+        let block = original.body(entry, function.entry())?;
+        let [Statement::Let {
+            local, initializer, ..
+        }, Statement::CopyFieldAssign { owner, record, .. }] = block.statements()
+        else {
+            return Err(mismatch());
+        };
+        if local != owner || initializer.ty != ExprType::Record(*record) {
+            return Err(mismatch());
+        }
+        return Ok(Place::Local(*local));
+    }
+    let mut local = None;
+    for (_, block) in function.blocks() {
+        original.work(1)?;
+        if let Terminator::Return { value } = block.terminator() {
+            let ExprKind::Local(owner) = value.kind else {
+                return Err(mismatch());
+            };
+            if value.ty != ExprType::Record(crate::hir::RecordId(0))
+                || local.replace(owner).is_some()
+            {
+                return Err(mismatch());
+            }
+        }
+    }
+    Ok(Place::Local(local.ok_or_else(mismatch)?))
+}
+
+fn retained_state(
+    original: &Original<'_, '_, '_>,
+    bound: &SyntheticBoundCapture<'_, '_, '_>,
+    budget: &mut ProjectionBudget,
+    expected: (i64, i64),
+) -> Result<(), ExecutionError> {
+    let place = retained_place(original)?;
+    let slots = bound
+        .project_final_slots(3, budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge(slots.resources())?;
+    let mut row = None;
+    for slot in slots.rows() {
+        original.work(1)?;
+        if slot.frame == 0 && slot.place == place && row.replace(slot).is_some() {
+            return Err(mismatch());
+        }
+    }
+    let slot = row.ok_or_else(mismatch)?;
+    if slot.state != 1
+        || slot.value != FinalSlotValue::State(crate::hir::RecordId(0), expected.0, expected.1)
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn trapped_state(
+    original: &Original<'_, '_, '_>,
+    bound: &SyntheticBoundCapture<'_, '_, '_>,
+    case: Case,
+    terminal: &ObservedTerminal<'_, '_, '_, '_>,
+    (task, owner): (&ObservedTask, Owner),
+    trap_transition: usize,
+) -> Result<(), ExecutionError> {
+    let ObservedPrimary::RangeTrap(error) = bound.observed_primary().map_err(|_| mismatch())?
+    else {
+        return Err(mismatch());
+    };
+    let ErrorKind::RangeTrap {
+        ty,
+        min,
+        max,
+        computed,
+    } = error.kind
+    else {
+        return Err(mismatch());
+    };
+    let Source::Site(site) = owner.source else {
+        return Err(mismatch());
+    };
+    if site.role != Role::Expression
+        || site.function != task.function
+        || site.block != task.block
+        || task.kind
+            != (ObservedTaskKind::Binary {
+                operation: BinaryOp::Subtract,
+                ty: ExprType::Range(ty),
+            })
+    {
+        return Err(mismatch());
+    }
+    let subtraction = original.expression(site.ordinal)?;
+    let ExprKind::Binary {
+        op: BinaryOp::Subtract,
+        left,
+        right,
+    } = &subtraction.kind
+    else {
+        return Err(mismatch());
+    };
+    let (ExprKind::Parameter(parameter), ExprKind::IntegerLiteral(raw)) = (&left.kind, &right.kind)
+    else {
+        return Err(mismatch());
+    };
+    let step = original.body(site.function, site.block)?;
+    if !matches!(step.terminator(), Terminator::Return { value } if std::ptr::eq(value, subtraction))
+        || subtraction.ty != ExprType::Range(ty)
+        || left.ty != ExprType::Range(ty)
+        || right.ty != ExprType::IntegerLiteral
+        || site.statement != step.statements().len()
+    {
+        return Err(mismatch());
+    }
+    let executable = original.admitted.contract().executable;
+    let trap = executable.function_with_work(TRAP, || original.work(1))?;
+    let trap_body = original.body(TRAP, trap.entry())?;
+    let Terminator::Return { value: call } = trap_body.terminator() else {
+        return Err(mismatch());
+    };
+    let ExprKind::Call {
+        function,
+        arguments,
+    } = &call.kind
+    else {
+        return Err(mismatch());
+    };
+    let [argument] = arguments.as_slice() else {
+        return Err(mismatch());
+    };
+    let ExprKind::FormedRangeLiteral(argument_value) = argument.kind else {
+        return Err(mismatch());
+    };
+    original.work(3)?;
+    let range = executable.program.ranges().get(ty.0).ok_or_else(mismatch)?;
+    let parameter = executable
+        .program
+        .parameters()
+        .get(parameter.0)
+        .ok_or_else(mismatch)?;
+    let actual = i128::from(argument_value) - i128::from(*raw);
+    let final_frame = terminal.final_frame.ok_or_else(mismatch)?;
+    let [callee, caller] = error.trace.as_slice() else {
+        return Err(mismatch());
+    };
+    let entry = original.entry(TRAP, 0)?;
+    if *function != task.function
+        || parameter.function != *function
+        || argument.ty != ExprType::Range(ty)
+        || call.ty != ExprType::Range(ty)
+        || (range.id, range.min, range.max) != (ty, min, max)
+        || !(min..=max).contains(&argument_value)
+        || (i128::from(min)..=i128::from(max)).contains(&actual)
+        || computed != actual
+        || case.expected_trap() != Some((u32::try_from(ty.0).map_err(|_| mismatch())?, actual))
+        || task.operand_count != 2
+        || task.top_operands
+            != [
+                Some(ObservedOperand::Range(ty, argument_value)),
+                Some(ObservedOperand::Raw(*raw)),
+            ]
+        || task.record_index >= trap_transition
+        || trap_transition >= terminal.final_cut.record_index
+        || (
+            terminal.final_cut.frame_count,
+            terminal.final_cut.task_count,
+            terminal.final_cut.value_count,
+        ) != (2, 2, 0)
+        || (
+            final_frame.raw_frame,
+            final_frame.function,
+            final_frame.block,
+            final_frame.statement,
+            final_frame.parent_frame,
+        ) != (
+            task.frame,
+            task.function,
+            task.block,
+            site.statement,
+            Some(0),
+        )
+        || task.parent_frame != Some(0)
+        || error.trace_truncated
+        || (
+            callee.function,
+            callee.call_site,
+            caller.function,
+            caller.call_site,
+        ) != (*function, call.span, TRAP, entry.origin.span)
+        || error.origin != owner.origin.span
+        || error.expression != Some(subtraction.span)
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn check_projection_controls(
+    original: &Original<'_, '_, '_>,
+    expected: Ledger<'_>,
+    projection: Projection<'_>,
+    limits: ExecutionLimits,
+    owners: &mut Vec<Owner>,
+    budget: &mut ProjectionBudget,
+) -> Result<(), ExecutionError> {
+    let Projection {
+        cuts,
+        tasks,
+        publications,
+    } = projection;
+    // The three terminal storage cuts request equal totals. A copy of the
+    // later Return publication cannot become an available-local lookup even
+    // when its timestamp is put back at the expected position.
+    let mut lookup = None;
+    for cut in cuts {
+        original.work(1)?;
+        if cut.fuel_observed == u64::from(REACHES)
+            && cut.kind == ObservedCutKind::Storage(0)
+            && lookup.replace(cut.record_index).is_some()
+        {
+            return Err(mismatch());
+        }
+    }
+    let lookup = lookup.ok_or_else(mismatch)?;
+    let mut changed = budget.buffer(cuts.len())?;
+    changed.extend_from_slice(cuts);
+    let lookup = changed
+        .binary_search_by_key(&lookup, |cut| cut.record_index)
+        .map_err(|_| mismatch())?;
+    let later = changed
+        .iter()
+        .skip(lookup + 1)
+        .rev()
+        .find(|cut| matches!(cut.kind, ObservedCutKind::Storage(_)))
+        .copied()
+        .ok_or_else(mismatch)?;
+    if later.actual_storage.checked_add(match later.kind {
+        ObservedCutKind::Storage(delta) => delta,
+        _ => return Err(mismatch()),
+    }) != Some(changed[lookup].actual_storage)
+    {
+        return Err(mismatch());
+    }
+    changed[lookup] = ObservedCut {
+        record_index: changed[lookup].record_index,
+        ..later
+    };
+    let reject = reconcile(
+        original,
+        expected,
+        Projection {
+            cuts: &changed,
+            tasks,
+            publications,
+        },
+        limits,
+        owners,
+    );
+    if reject.err() != Some(mismatch()) {
+        return Err(mismatch());
+    }
+
+    // Same static Commit signature, frame, destination and source origin,
+    // different owning occurrence. Keeping the successor position alone
+    // would let this count-preserving older-parent substitution survive.
+    let mut changed = budget.buffer(tasks.len())?;
+    changed.extend_from_slice(tasks);
+    let mut first = None;
+    for selected in &mut changed {
+        original.work(1)?;
+        if !matches!(
+            selected.kind,
+            ObservedTaskKind::Commit { field: Some(_), .. }
+        ) {
+            continue;
+        }
+        if let Some((kind, origin, parent)) = first {
+            if selected.kind == kind
+                && selected.origin_span == origin
+                && selected.enqueued_by_task_record != parent
+            {
+                selected.enqueued_by_task_record = parent;
+                if reconcile(
+                    original,
+                    expected,
+                    Projection {
+                        cuts,
+                        tasks: &changed,
+                        publications,
+                    },
+                    limits,
+                    owners,
+                )
+                .err()
+                    == Some(mismatch())
+                {
+                    return Ok(());
+                }
+                return Err(mismatch());
+            }
+        } else {
+            first = Some((
+                selected.kind,
+                selected.origin_span,
+                selected.enqueued_by_task_record,
+            ));
+        }
+    }
+    Err(mismatch())
+}
+
+fn check_case(
+    original: &Original<'_, '_, '_>,
+    expected: Ledger<'_>,
+    case: Case,
+    issuer: &NonceIssuer,
+    controls: bool,
+) -> Result<(), ExecutionError> {
+    let fit = interpreter_capture_fit::advice(original.admitted, case)?;
+    let compare = fit.comparison();
+    let issued = issuer.issue_synthetic().map_err(|_| mismatch())?;
+    let nonce = issued.value();
+    let guard =
+        SyntheticCaptureGuard::arm_synthetic(issued, compare.work).map_err(|_| mismatch())?;
+    let limits = ExecutionLimits {
+        steps: case.controls.fuel,
+        working_storage: usize::try_from(case.controls.logical_storage).map_err(|_| mismatch())?,
+        call_depth: usize::try_from(case.controls.call_depth).map_err(|_| mismatch())?,
+        expression_depth: usize::try_from(case.controls.expression_depth)
+            .map_err(|_| mismatch())?,
+        ..ExecutionLimits::default()
+    };
+    let mut session = Session::new(original.admitted.contract(), limits, fit.observation())?;
+    let _ = session.advance();
+    let bound = guard
+        .validate(&session, original.admitted.contract(), nonce, compare)
+        .map_err(|_| mismatch())?;
+    if !std::ptr::eq(original.admitted.contract(), bound.contract()) {
+        return Err(mismatch());
+    }
+    let mut budget = ProjectionBudget {
+        work: compare.work,
+        storage: compare.storage,
+    };
+    budget.charge(bound.resources())?;
+    let cuts = bound
+        .project_cuts(fit.maximum_cuts(), budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge(cuts.resources())?;
+    let tasks = bound
+        .project_tasks(fit.maximum_tasks(), budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge(tasks.resources())?;
+    let publications = bound
+        .project_publications(PUBLICATIONS, budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge(publications.resources())?;
+
+    let projection = Projection {
+        cuts: cuts.rows(),
+        tasks: tasks.rows(),
+        publications: publications.rows(),
+    };
+    let mut owners = budget.buffer(tasks.rows().len())?;
+    let prefix = reconcile(original, expected, projection, limits, &mut owners)?;
+    if controls {
+        check_projection_controls(
+            original,
+            expected,
+            projection,
+            limits,
+            &mut owners,
+            &mut budget,
+        )?;
+    }
+    let terminal = bound
+        .project_terminal(fit.maximum_cuts(), budget.work, budget.storage)
+        .map_err(|_| mismatch())?;
+    budget.charge((terminal.work, terminal.storage))?;
+    let (failed_at, outcome) = match (prefix.failure, prefix.trap_transition) {
+        (Some((record, kind)), None) => (Some(record), kind),
+        (None, Some(_)) => (None, 3),
+        (None, None) => (None, 2),
+        _ => return Err(mismatch()),
+    };
+    let matrix_outcome = if case.delivery_expected() {
+        2
+    } else if case.expected_trap().is_some() {
+        3
+    } else {
+        match case.dimension {
+            "fuel" => 4,
+            "call_depth" => 5,
+            "expression_depth" => 6,
+            "storage" => 7,
+            _ => return Err(mismatch()),
+        }
+    };
+    if terminal.primary_tag != outcome
+        || outcome != matrix_outcome
+        || terminal.failed_cut.map(|cut| cut.record_index) != failed_at
+        || terminal.final_cut.fuel_observed != prefix.fuel
+        || terminal.attempted_storage_high as u64 != prefix.storage_high
+        || terminal.final_cut.terminal != (outcome != 2)
+    {
+        return Err(mismatch());
+    }
+    if let Some(transition) = prefix.trap_transition {
+        trapped_state(
+            original,
+            &bound,
+            case,
+            &terminal,
+            (
+                tasks.rows().last().ok_or_else(mismatch)?,
+                *owners.last().ok_or_else(mismatch)?,
+            ),
+            transition,
+        )?;
+    }
+    if outcome == 2 {
+        returned_state(&bound)?;
+    } else if let Some(state) = case.required_retained_state {
+        retained_state(original, &bound, &mut budget, state)?;
+    }
+    Ok(())
+}
+
+/// Bind each lawful FC6 compute Session to the same admitted Contract and
+/// independently checked nominal cut ledger. Each stopped row must match the
+/// nominal prefix through its first failed source gate. Exhaustion and
+/// pre-entry controls are handled separately by their own evidence checks.
+pub(super) fn check(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &[ComputeCut],
+) -> Result<(), ExecutionError> {
+    check_with_controls(admitted, expected, false)
+}
+
+pub(super) fn check_with_controls(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &[ComputeCut],
+    controls: bool,
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    if attempt.root() != ROOT || admitted.contract().entry() != ROOT {
+        return Err(mismatch());
+    }
+    let result = (|| {
+        const LAWFUL_CASES: usize = 12;
+        let cases = FixtureApproval::case_rows("compute").ok_or_else(mismatch)?;
+        let issuer = NonceIssuer::new(LAWFUL_CASES).map_err(|_| mismatch())?;
+        let original = Original { admitted };
+        let mut count = 0usize;
+        let mut controlled = false;
+        for case in cases {
+            attempt.work(1)?;
+            if case.boundary != Boundary::Semantic {
+                continue;
+            }
+            count = count.checked_add(1).ok_or_else(mismatch)?;
+            let nominal = case.dimension == "fuel" && case.controls.fuel == u64::from(REACHES);
+            if nominal && std::mem::replace(&mut controlled, true) {
+                return Err(mismatch());
+            }
+            check_case(
+                &original,
+                Ledger::Compute(expected),
+                case,
+                &issuer,
+                controls && nominal,
+            )?;
+        }
+        if count != LAWFUL_CASES || !controlled {
+            return Err(mismatch());
+        }
+        Ok(())
+    })();
+    result.map_err(|error| attempt.fail(error))
+}
+
+/// Match the trap's own capture to the checked nominal ledger. Exhausting a
+/// configured limit must stop at the first matching failed gate. A nominal
+/// range error is an independently checked cut-free terminal transition.
+pub(super) fn check_trap(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &TrapCutLedger,
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    if attempt.root() != TRAP || admitted.contract().entry() != TRAP {
+        return Err(mismatch());
+    }
+    expected.require(admitted)?;
+    let result = (|| {
+        const LAWFUL_CASES: usize = 8;
+        let cases = FixtureApproval::case_rows("trap").ok_or_else(mismatch)?;
+        let issuer = NonceIssuer::new(LAWFUL_CASES).map_err(|_| mismatch())?;
+        let original = Original { admitted };
+        let mut count = 0usize;
+        for case in cases {
+            attempt.work(1)?;
+            if case.boundary == Boundary::Semantic {
+                count = count.checked_add(1).ok_or_else(mismatch)?;
+                check_case(&original, Ledger::Trap(expected), case, &issuer, false)?;
+            }
+        }
+        if count != LAWFUL_CASES {
+            return Err(mismatch());
+        }
+        Ok(())
+    })();
+    result.map_err(|error| attempt.fail(error))
+}
