@@ -24,7 +24,7 @@ const THEN_ROWS: usize = 109;
 // The eager subtraction contributes 20 rows where a local read has five.
 const ELSE_ROWS: usize = THEN_ROWS + 15;
 pub(super) const COMPUTE_OCCURRENCES: u8 = 64;
-const ROOT_RETURN_ROWS: usize = 14;
+const ROOT_RETURN_ROWS: usize = 15;
 
 fn mismatch() -> ExecutionError {
     ExecutionError::integrity("N1 first compute backedge")
@@ -60,6 +60,7 @@ pub(super) enum BackedgePhase {
     ReserveCommit,
     PublishField,
     FollowGoto,
+    LookupRootRecord(LocalId),
     MoveRootRecord,
     TakeRootReturn,
     RetireRootFrame,
@@ -787,6 +788,9 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         self.queue(BackedgePhase::QueueTask, drive, eval)?;
         self.begin_eval(eval)?;
 
+        let ExprKind::Local(local) = operand.kind else {
+            return Err(mismatch());
+        };
         let value = self.state.loop_state().slot_value;
         let CalleeValue::Record(record, _) = value else {
             return Err(mismatch());
@@ -800,17 +804,28 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
             .and_then(|function| function.as_ordinary())
             .ok_or_else(mismatch)?;
         require(self.attempt(), || {
-            matches!(operand.kind, ExprKind::Local(local) if local == self.owner)
+            local == self.owner
                 && operand.ty == ExprType::Record(record)
                 && declared.return_type == Some(ValueType::Record(record))
                 && self.state.root_return == RootReturnState::Live
         })?;
-        let mut after = self.state;
-        after.root_return = RootReturnState::Moved;
-        let machine = after.machine_mut();
+        let machine = self.state.machine();
         require(self.attempt(), || {
             machine.held.is_none() && machine.values_len == 0
         })?;
+        // Looking up the live source reserves zero bytes before the Move.
+        self.row(
+            BackedgePhase::LookupRootRecord(local),
+            eval,
+            self.state,
+            Some(CalleeGate {
+                kind: NextGate::Storage,
+                prospective: machine.storage,
+            }),
+        )?;
+        let mut after = self.state;
+        after.root_return = RootReturnState::Moved;
+        let machine = after.machine_mut();
         machine.held = Some(value);
         // The inline slot image is historical after the Move. The record is
         // detached until publication and its fields stop charging the slot.

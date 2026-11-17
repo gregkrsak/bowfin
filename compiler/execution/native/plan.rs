@@ -4470,6 +4470,133 @@ mod accounted_core_tests {
         assert_eq!(retained.attempt_storage_snapshot().0, 0);
     }
 
+    fn check_root_return_storage_cuts(
+        rows: &[super::super::accounted_machine_first_backedge::BackedgeRow],
+        admitted: &super::super::admit::AdmittedAttempt<'_, '_>,
+    ) {
+        use super::super::accounted_machine_callee::{CalleeGate, CalleeValue};
+        use super::super::accounted_machine_first_backedge::{BackedgePhase, RootReturnState};
+        use super::super::accounted_machine_next::{NextGate, NextTaskKind};
+        use crate::execution::contract::Role;
+        use crate::hir::{ExprKind, ExprType};
+
+        let attempt = admitted.attempt();
+        let contract = admitted.contract();
+        let root = attempt.root();
+        let function = contract.executable.function(root).unwrap();
+        let mut returns = function.blocks().filter_map(|(id, block)| {
+            let Terminator::Return { value } = block.terminator() else {
+                return None;
+            };
+            Some((id, block.statements().len(), value))
+        });
+        let (exit, statement, operand) = returns.next().unwrap();
+        assert!(returns.next().is_none());
+        let (ExprKind::Local(local), ExprType::Record(record)) = (&operand.kind, operand.ty) else {
+            panic!("the original Return must move its record local");
+        };
+        let origin = contract.executable.origin(root, exit).unwrap();
+        let operation = |role, span| {
+            let site = contract
+                .sites()
+                .iter()
+                .find(|site| {
+                    (
+                        site.function,
+                        site.block,
+                        site.statement,
+                        site.role,
+                        site.origin,
+                    ) == (root, exit, statement, role, span)
+                })
+                .unwrap();
+            u32::try_from(site.ordinal + 1).unwrap()
+        };
+
+        assert_eq!(rows.len(), 139);
+        let tail = &rows[rows.len() - 15..];
+        assert!(tail
+            .iter()
+            .filter_map(|row| row.gate.map(|gate| (gate.kind, gate.prospective)))
+            .eq([
+                (NextGate::Fuel, 1674),
+                (NextGate::Fuel, 1675),
+                (NextGate::ExpressionDepth, 1),
+                (NextGate::Storage, 1264),
+                (NextGate::Storage, 1264),
+                (NextGate::Storage, 1264),
+            ]));
+        let [_, _, _, _, _, _, depth, lookup, moved, operand_pub, _, taken, return_pub, _, _] =
+            tail
+        else {
+            panic!("the terminating occurrence must retain all fifteen Return rows");
+        };
+        assert_eq!(depth.phase, BackedgePhase::Depth);
+        assert_eq!(lookup.phase, BackedgePhase::LookupRootRecord(*local));
+        assert_eq!(moved.phase, BackedgePhase::MoveRootRecord);
+        assert_eq!(operand_pub.phase, BackedgePhase::PublishValue);
+        assert_eq!(taken.phase, BackedgePhase::TakeRootReturn);
+        assert_eq!(return_pub.phase, BackedgePhase::PublishValue);
+        for boundary in [lookup, operand_pub, return_pub] {
+            assert_eq!(
+                boundary.gate,
+                Some(CalleeGate {
+                    kind: NextGate::Storage,
+                    prospective: 1264,
+                })
+            );
+        }
+        assert_eq!(moved.gate, None);
+        assert_eq!(taken.gate, None);
+        assert_eq!(lookup.task, depth.task);
+        assert_eq!(lookup.task, moved.task);
+        assert_eq!(lookup.task, operand_pub.task);
+        assert_eq!(lookup.task.kind, NextTaskKind::Eval);
+        assert_eq!(
+            lookup.task.operation,
+            operation(Role::Expression, operand.span)
+        );
+        assert_eq!(lookup.task.expression, Some(operand.span));
+        assert_eq!(lookup.task.origin, origin.span);
+        assert_eq!(lookup.origin, origin);
+        assert_eq!(lookup.task.root, root);
+        assert_eq!(lookup.task.frame, 0);
+        assert_eq!(lookup.task.request_id, attempt.request_identity());
+        assert_eq!(lookup.task.attempt_id, attempt.identity());
+        assert_eq!(return_pub.task.kind, NextTaskKind::Return);
+        assert_eq!(
+            return_pub.task.operation,
+            operation(Role::Terminator, origin.span)
+        );
+        assert_eq!(return_pub.task, taken.task);
+
+        assert_eq!(depth.after, lookup.before);
+        assert_eq!(lookup.before, lookup.after);
+        assert_eq!(lookup.after, moved.before);
+        assert_eq!(moved.after, operand_pub.before);
+        assert_eq!(taken.after, return_pub.before);
+        assert_eq!(lookup.before.root_return, RootReturnState::Live);
+        assert_eq!(lookup.before.commit.publication.unwrap().occurrence, 64);
+        let source = lookup.before.commit.machine.next.machine;
+        assert!(matches!(source.slot_value, CalleeValue::Record(id, _) if id == record));
+        assert_eq!((source.machine.held, source.machine.values_len), (None, 0));
+        assert_eq!(source.machine.steps, 1675);
+        assert_eq!(source.machine.frame_count, 1);
+        assert_eq!(source.block, exit);
+        assert_eq!(source.machine.storage, 1264);
+        for publication in [operand_pub, return_pub] {
+            assert_eq!(publication.before.root_return, RootReturnState::Moved);
+            let before = publication.before.commit.machine.next.machine.machine;
+            let after = publication.after.commit.machine.next.machine.machine;
+            assert_eq!(
+                (before.storage, before.held),
+                (1216, Some(source.slot_value))
+            );
+            assert_eq!((after.storage, after.held), (1264, None));
+            assert_eq!(after.values, [Some(source.slot_value), None]);
+        }
+    }
+
     #[test]
     fn compute_recurrence_checks_every_publication_and_closes_at_root_return() {
         use super::super::accounted_machine_callee::CalleeValue;
@@ -4531,6 +4658,7 @@ mod accounted_core_tests {
                 last_vacancy = publication;
             }
             CandidateFault::ReusedBackedge(64, rows) => {
+                check_root_return_storage_cuts(&rows, &admitted);
                 let end = rows.last().unwrap();
                 assert_eq!(end.phase, BackedgePhase::DeliverRootReturn);
                 assert_eq!(end.after.commit.publication, publication);
@@ -4572,6 +4700,13 @@ mod accounted_core_tests {
                 }
                 assert!(matches!(fuel_cut(1675), ReuseCutOutcome::Endpoint(point)
                     if point.segment == ReuseSegment::Backedge && Some(point.row) == terminal_row));
+                let mut storage = rows
+                    .iter()
+                    .filter(|row| row.dimension == FollowCutDimension::WorkingStorage);
+                let funded = storage.next().unwrap();
+                assert_eq!(funded.inclusive_min, 1328);
+                assert_eq!(funded.outcome, fuel_cut(1675));
+                assert!(storage.next().is_none());
                 terminal_cuts = true;
             }
             _ => {}
@@ -4582,6 +4717,129 @@ mod accounted_core_tests {
         drop(admitted);
         owner.finish_closed().unwrap();
         assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn compute_terminal_rejects_forged_root_source_lookup_cut() {
+        use super::super::accounted_machine_first_backedge::{BackedgePhase, RootReturnState};
+        use super::super::accounted_machine_next::NextGate;
+        use crate::hir::LocalId;
+
+        for case in [
+            "omission",
+            "operand publication merger",
+            "Return publication merger",
+            "relocation after Move",
+            "duplication",
+            "wrong prospective storage",
+            "wrong source local",
+            "wrong task",
+            "wrong origin",
+            "wrong occurrence",
+            "wrong attempt",
+            "wrong custody",
+            "prematurely held source",
+            "equal storage at the wrong boundary",
+        ] {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut injected = false;
+            let error = lower_accounted_with(&admitted, |view| {
+                assert!(!injected, "{case}: rejection reached a later stage");
+                let CandidateFault::ReusedBackedge(64, mut rows) = view else {
+                    return;
+                };
+                let lookup = rows
+                    .iter()
+                    .position(|row| matches!(row.phase, BackedgePhase::LookupRootRecord(_)))
+                    .unwrap();
+                let BackedgePhase::LookupRootRecord(local) = rows[lookup].phase else {
+                    unreachable!();
+                };
+                let operand_pub = lookup + 2;
+                let return_pub = lookup + 5;
+                for index in [operand_pub, return_pub] {
+                    assert_eq!(rows[index].phase, BackedgePhase::PublishValue);
+                    assert_eq!(rows[index].gate, rows[lookup].gate);
+                }
+                match case {
+                    "omission" => {
+                        rows[lookup..].rotate_left(1);
+                        rows.pop().unwrap();
+                    }
+                    "operand publication merger" | "Return publication merger" => {
+                        let publication = if case == "operand publication merger" {
+                            operand_pub
+                        } else {
+                            return_pub
+                        };
+                        // One storage row now bears lookup's phase and the
+                        // publication's task and custody transition.
+                        rows[publication].phase = rows[lookup].phase;
+                        rows[lookup..].rotate_left(1);
+                        rows.pop().unwrap();
+                    }
+                    "relocation after Move" => rows.swap(lookup, lookup + 1),
+                    "duplication" => {
+                        // The bounded fault view has no spare row. Insert a
+                        // duplicate ahead of Move and displace delivery.
+                        rows[lookup + 1..].rotate_right(1);
+                        rows[lookup + 1] = rows[lookup];
+                    }
+                    "wrong prospective storage" => {
+                        let gate = rows[lookup].gate.as_mut().unwrap();
+                        assert_eq!(gate.kind, NextGate::Storage);
+                        gate.prospective += 1;
+                    }
+                    "wrong source local" => {
+                        rows[lookup].phase = BackedgePhase::LookupRootRecord(LocalId(local.0 + 1));
+                    }
+                    "wrong task" => rows[lookup].task = rows[return_pub].task,
+                    "wrong origin" => rows[lookup].origin.span.column += 1,
+                    "wrong occurrence" => {
+                        let row = &mut rows[lookup];
+                        row.before.commit.publication.as_mut().unwrap().occurrence = 63;
+                        row.after.commit.publication.as_mut().unwrap().occurrence = 63;
+                    }
+                    "wrong attempt" => rows[lookup].task.attempt_id ^= 1,
+                    "wrong custody" => {
+                        let row = &mut rows[lookup];
+                        row.before.root_return = RootReturnState::Moved;
+                        row.after.root_return = RootReturnState::Moved;
+                    }
+                    "prematurely held source" => {
+                        let row = &mut rows[lookup];
+                        let before = &mut row.before.commit.machine.next.machine;
+                        let after = &mut row.after.commit.machine.next.machine;
+                        before.machine.held = Some(before.slot_value);
+                        after.machine.held = Some(after.slot_value);
+                    }
+                    "equal storage at the wrong boundary" => rows.swap(lookup, operand_pub),
+                    _ => unreachable!(),
+                }
+                injected = true;
+            })
+            .unwrap_err();
+            assert!(
+                injected,
+                "{case}: fault did not reach the terminal backedge"
+            );
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 original compute first backedge"),
+                "{case}"
+            );
+            let remaining = owner.remaining();
+            assert_eq!(
+                lower_accounted_with(&admitted, |_| panic!("retry reached plan work")).unwrap_err(),
+                error
+            );
+            assert_eq!(owner.remaining(), remaining, "{case}");
+            drop(admitted);
+            drop(owner);
+            assert_eq!(retained.attempt_storage_snapshot().0, 0, "{case}");
+        }
     }
 
     #[test]

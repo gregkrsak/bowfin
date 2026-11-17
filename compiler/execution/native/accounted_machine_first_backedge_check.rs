@@ -1234,10 +1234,13 @@ impl Checker<'_, '_, '_> {
         let field_unit = u64::try_from(schedule[5]).map_err(|_| mismatch())?;
         let payload = field_unit.checked_add(field_unit).ok_or_else(mismatch)?;
 
+        let machine = &self.state.original_loop().machine;
+        equal(attempt, (machine.held, machine.values_len), (None, 0))?;
+        self.storage(BackedgePhase::LookupRootRecord(local), eval, self.state)?;
+
         let mut moved = self.state;
         moved.root_return = RootReturnState::Moved;
         let machine = &mut moved.original_loop_mut().machine;
-        equal(attempt, (machine.held, machine.values_len), (None, 0))?;
         machine.storage = machine.storage.checked_sub(payload).ok_or_else(mismatch)?;
         machine.held = Some(value);
         self.row(BackedgePhase::MoveRootRecord, eval, moved, None)?;
