@@ -42,6 +42,15 @@ mod operand_custody;
 #[path = "interpreter_call_holds.rs"]
 mod call_holds;
 
+#[path = "interpreter_interference.rs"]
+mod interference;
+#[path = "interpreter_interference_graph.rs"]
+mod interference_graph;
+#[path = "interpreter_interference_short.rs"]
+mod interference_short;
+#[path = "interpreter_interference_sites.rs"]
+mod interference_sites;
+
 const ROOT: FunctionId = FunctionId(2);
 const TRAP: FunctionId = FunctionId(3);
 const REACHES: u32 = 1_675;
@@ -1642,6 +1651,17 @@ pub(super) fn check_short_wide_capture(
     resources: (usize, usize),
     controls: bool,
 ) -> Result<(), ExecutionError> {
+    short_wide_relation(admitted, bound, bounds, terminal, resources, controls).map(|_| ())
+}
+
+fn short_wide_relation(
+    admitted: &AdmittedAttempt<'_, '_>,
+    bound: &SyntheticBoundCapture<'_, '_, '_>,
+    bounds: interpreter_capture_fit::CaptureFit,
+    terminal: &ObservedTerminal<'_, '_, '_, '_>,
+    resources: (usize, usize),
+    controls: bool,
+) -> Result<interference_graph::Relation, ExecutionError> {
     if !matches!(admitted.contract().entry(), FunctionId(4) | FunctionId(6))
         || !std::ptr::eq(admitted.contract(), bound.contract())
     {
@@ -1692,7 +1712,7 @@ pub(super) fn check_short_wide_capture(
         tasks: tasks.rows(),
         publications: publications.rows(),
     };
-    check_physical_custody(
+    let relation = check_physical_custody(
         &original,
         bound,
         (projection, enqueues.rows()),
@@ -1712,7 +1732,7 @@ pub(super) fn check_short_wide_capture(
             &mut budget,
         )?;
     }
-    Ok(())
+    relation.ok_or_else(mismatch)
 }
 
 // Both callers independently validate the original source relation of each
@@ -1725,7 +1745,7 @@ fn check_physical_custody(
     budget: &mut ProjectionBudget,
     maximum_tasks: usize,
     control: CustodyControl,
-) -> Result<(), ExecutionError> {
+) -> Result<Option<interference_graph::Relation>, ExecutionError> {
     let controls = control == CustodyControl::Probe;
     // Per selected action, the retained observer emits at most nine physical
     // event headers. A successful root delivery pops once after selection.
@@ -1793,7 +1813,13 @@ fn check_physical_custody(
         &results,
         (controls, control == CustodyControl::RejectHeldLifetime),
     )?;
-    Ok(())
+    if matches!(
+        original.admitted.contract().entry(),
+        FunctionId(4) | FunctionId(6)
+    ) {
+        return interference::check(original, evidence, terminal, budget, controls).map(Some);
+    }
+    Ok(None)
 }
 
 fn check_queue_controls(
@@ -2293,6 +2319,120 @@ fn ev2_seed_held_lifetimes_through_actual_storage_neighbors() {
                 CustodyControl::Ordinary,
             )
             .unwrap();
+        }
+        attempt.finish_closed().unwrap();
+    }
+}
+
+#[test]
+fn ev2_no_let_interference_checks_each_prefix_and_canonical_assignment() {
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
+    for (root, id, fuel, census) in [
+        ("short", FunctionId(4), 4, (3, 1, 3, 2)),
+        ("wide_trap", FunctionId(6), 8, (4, 4, 5, 3)),
+    ] {
+        let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), id).unwrap();
+        let attempt = request.begin_attempt(4_000_000, 20_000_000).unwrap();
+        {
+            let admitted = admit_accounted(&attempt).unwrap();
+            let original = Original::new(&admitted).unwrap();
+            let mut cases = FixtureApproval::case_rows(root).unwrap();
+            if id == FunctionId(6) {
+                cases.push(FixtureApproval::fa4_wide_storage_case());
+            }
+            let issuer = NonceIssuer::new(cases.len() + 1).unwrap();
+            let nominal = *cases
+                .iter()
+                .find(|case| {
+                    case.boundary == Boundary::Semantic
+                        && case.dimension == "fuel"
+                        && case.controls.fuel == fuel
+                })
+                .unwrap();
+            let capture = |case: Case| {
+                let fit = interpreter_capture_fit::advice(&admitted, case).unwrap();
+                let comparison = fit.comparison();
+                let issue = issuer.issue_synthetic().unwrap();
+                let nonce = issue.value();
+                let guard = SyntheticCaptureGuard::arm_synthetic(issue, comparison.work).unwrap();
+                let limits = ExecutionLimits {
+                    steps: case.controls.fuel,
+                    call_depth: usize::try_from(case.controls.call_depth).unwrap(),
+                    expression_depth: usize::try_from(case.controls.expression_depth).unwrap(),
+                    working_storage: usize::try_from(case.controls.logical_storage).unwrap(),
+                    ..ExecutionLimits::default()
+                };
+                let mut session =
+                    Session::new(admitted.contract(), limits, fit.observation()).unwrap();
+                let _ = session.advance();
+                let bound = guard
+                    .validate(&session, admitted.contract(), nonce, comparison)
+                    .unwrap();
+                let (work, storage) = bound.resources();
+                let (work, storage) = (comparison.work - work, comparison.storage - storage);
+                let terminal = bound
+                    .project_terminal(fit.maximum_cuts(), work, storage)
+                    .unwrap();
+                short_wide_relation(
+                    &admitted,
+                    &bound,
+                    fit,
+                    &terminal,
+                    (work - terminal.work, storage - terminal.storage),
+                    false,
+                )
+                .unwrap()
+            };
+            let mut relation = capture(nominal);
+            assert_eq!(relation.summary(), census);
+            for case in cases
+                .into_iter()
+                .filter(|case| case.boundary == Boundary::Semantic)
+            {
+                let prefix = capture(case);
+                relation.contains(&original, &prefix).unwrap();
+                eprintln!(
+                    "{root} {} {:?} {:?}",
+                    case.dimension,
+                    case.controls,
+                    prefix.summary()
+                );
+            }
+            // These small checks use the same cutoff as the admitted
+            // comparison path, independently of carrier space.
+            let limits = interpreter_capture_fit::advice(&admitted, nominal)
+                .unwrap()
+                .comparison();
+            let mut budget = ProjectionBudget {
+                work: limits.work,
+                storage: limits.storage,
+            };
+            if id == FunctionId(4) {
+                let forced = interference_short::forced(&original, &mut budget, true).unwrap();
+                assert_eq!(forced.summary(), (7, 12, 7, 5));
+                let mut reverse = forced.clone();
+                reverse.merge(&original, &relation).unwrap();
+                relation.merge(&original, &forced).unwrap();
+                assert_eq!(relation, reverse);
+                assert_eq!(relation.summary(), (9, 13, 10, 5));
+            }
+            let sites = interference_sites::sites(&original, &mut budget).unwrap();
+            let allocation = relation.assignment(&original, &sites, true).unwrap();
+            assert_eq!(allocation.used, if id == FunctionId(4) { 5 } else { 3 });
+            let expected_rows: &[u8] = if id == FunctionId(4) {
+                &[0, 1, 0, 0, 0, 1, 0, 2, 0, 1, 3, 4]
+            } else {
+                &[0, 0, 0, 1, 2, 0]
+            };
+            assert_eq!(&allocation.rows[..sites.len()], expected_rows);
+            eprintln!("{root} relation={relation:?}");
+            eprintln!(
+                "{root} rows={:?} sites={sites:?}",
+                &allocation.rows[..sites.len()]
+            );
         }
         attempt.finish_closed().unwrap();
     }
