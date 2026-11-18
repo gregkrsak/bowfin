@@ -164,7 +164,11 @@ fn next_generation(prior: Generation, next: Generation) -> bool {
 }
 
 fn compatible_conversion(old: Generation, new: Generation) -> bool {
-    old.site == new.site && next_generation(old, new)
+    old.site == new.site
+        && old.frame == new.frame
+        && old.incarnation == 0
+        && new.incarnation == 1
+        && next_generation(old, new)
 }
 
 struct Sweep {
@@ -458,6 +462,42 @@ fn lifecycle_controls(
         .map(|_| ()),
         invalid(),
     )?;
+    for &change in changes {
+        original.work(1)?;
+        let Change::Convert(hold, result) = change else {
+            continue;
+        };
+        proposal(
+            original,
+            &[Change::Begin(hold), Change::Convert(hold, result)],
+            &[result],
+        )?;
+        for invalid_suffix in [
+            [Change::Begin(result), Change::End(hold)],
+            [Change::Convert(hold, result), Change::End(hold)],
+            [
+                Change::Convert(
+                    hold,
+                    Generation {
+                        frame: result.frame ^ 1,
+                        ..result
+                    },
+                ),
+                Change::End(result),
+            ],
+        ] {
+            reject(
+                proposal(
+                    original,
+                    &[Change::Begin(hold), invalid_suffix[0], invalid_suffix[1]],
+                    &[],
+                )
+                .map(|_| ()),
+                invalid(),
+            )?;
+        }
+        break;
+    }
     Ok(())
 }
 
@@ -479,6 +519,16 @@ pub(super) fn check(
     stopped: &[Generation],
     controls: bool,
 ) -> Result<Relation, ExecutionError> {
+    check_invocation(original, budget, changes, stopped, (controls, false))
+}
+
+pub(super) fn check_invocation(
+    original: &Original<'_, '_, '_>,
+    budget: &mut ProjectionBudget,
+    changes: &[Change],
+    stopped: &[Generation],
+    (controls, omit_edge): (bool, bool),
+) -> Result<Relation, ExecutionError> {
     budget.charge((
         0,
         3 * std::mem::size_of::<Relation>()
@@ -491,6 +541,22 @@ pub(super) fn check(
     let proposed = proposal(original, changes, stopped)?;
     let expected = intervals(original, budget, &proposed, changes, stopped)?;
     original.work(2 * SITES)?;
+    if omit_edge {
+        let mut altered = proposed.clone();
+        let edge = altered
+            .edges
+            .iter_mut()
+            .find(|edge| **edge != 0)
+            .ok_or_else(invalid)?;
+        *edge &= *edge - 1;
+        return match require_exact(&altered, &expected) {
+            Err(error) if error == invalid() => {
+                Err(ExecutionError::integrity(super::invocation::EDGE_ERROR))
+            }
+            Err(error) => Err(error),
+            Ok(()) => Err(invalid()),
+        };
+    }
     require_exact(&proposed, &expected)?;
     if controls {
         relation_controls(original, &proposed, &expected)?;

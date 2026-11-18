@@ -57,6 +57,13 @@ mod interference_short;
 #[path = "interpreter_interference_sites.rs"]
 mod interference_sites;
 
+#[path = "interpreter_invocation.rs"]
+mod invocation;
+#[path = "interpreter_invocation_locals.rs"]
+mod invocation_locals;
+#[path = "interpreter_invocation_values.rs"]
+mod invocation_values;
+
 const ROOT: FunctionId = FunctionId(2);
 const TRAP: FunctionId = FunctionId(3);
 const REACHES: u32 = 1_675;
@@ -1475,6 +1482,7 @@ enum CustodyControl {
     BindingFuel(u64),
     RejectFa9Source,
     RejectFa10Source,
+    RejectInvocationEdge,
 }
 
 impl CustodyControl {
@@ -1493,7 +1501,7 @@ fn check_case(
     case: Case,
     issuer: &NonceIssuer,
     control: CustodyControl,
-) -> Result<(), ExecutionError> {
+) -> Result<interference_graph::Relation, ExecutionError> {
     let controls = control == CustodyControl::Probe;
     let fit = interpreter_capture_fit::advice(original.admitted, case)?;
     let compare = fit.comparison();
@@ -1634,7 +1642,7 @@ fn check_case(
         )?;
         budget.charge(resources)?;
     }
-    check_physical_custody(
+    let relation = check_physical_custody(
         original,
         &bound,
         (projection, enqueues.rows()),
@@ -1642,7 +1650,8 @@ fn check_case(
         &mut budget,
         fit.maximum_tasks(),
         control,
-    )?;
+    )?
+    .ok_or_else(mismatch)?;
     if let Some(transition) = prefix.trap_transition {
         trapped_state(
             original,
@@ -1661,7 +1670,7 @@ fn check_case(
     } else if let Some(state) = case.required_retained_state {
         retained_state(original, &bound, &mut budget, state)?;
     }
-    Ok(())
+    Ok(relation)
 }
 
 /// Short and wide have their own proved cut ledgers. This pass consumes their
@@ -1861,6 +1870,17 @@ fn check_physical_custody(
         }
         _ => (),
     }
+    if matches!(original.admitted.contract().entry(), ROOT | TRAP) {
+        return invocation::check(
+            original,
+            evidence,
+            terminal,
+            &results,
+            budget,
+            (controls, control == CustodyControl::RejectInvocationEdge),
+        )
+        .map(Some);
+    }
     Ok(None)
 }
 
@@ -2048,6 +2068,7 @@ pub(super) fn check_with_controls(
         let original = Original::new(admitted)?;
         let mut count = 0usize;
         let mut controlled = false;
+        let mut paths = None;
         for case in cases {
             attempt.work(1)?;
             if case.boundary != Boundary::Semantic {
@@ -2058,13 +2079,14 @@ pub(super) fn check_with_controls(
             if nominal && std::mem::replace(&mut controlled, true) {
                 return Err(mismatch());
             }
-            check_case(
+            let relation = check_case(
                 &original,
                 Ledger::Compute(expected),
                 case,
                 &issuer,
                 CustodyControl::from_probe(controls && nominal),
             )?;
+            merge_path(&original, &mut paths, relation)?;
             if controls && nominal {
                 for fuel in [14, 37, 38] {
                     check_case(
@@ -2080,7 +2102,7 @@ pub(super) fn check_with_controls(
         if count != LAWFUL_CASES || !controlled {
             return Err(mismatch());
         }
-        Ok(())
+        invocation::check_abstract_assignment(&original, &paths.ok_or_else(mismatch)?, controls)
     })();
     result.map_err(|error| attempt.fail(error))
 }
@@ -2097,6 +2119,26 @@ pub(super) fn reject_fa10_compute_source_control(
     expected: &[ComputeCut],
 ) -> Result<(), ExecutionError> {
     reject_compute_custody_control(admitted, expected, CustodyControl::RejectFa10Source)
+}
+
+pub(super) fn reject_invocation_edge_control(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &TrapCutLedger,
+) -> Result<(), ExecutionError> {
+    reject_trap_custody_control(admitted, expected, CustodyControl::RejectInvocationEdge)
+}
+
+fn merge_path(
+    original: &Original<'_, '_, '_>,
+    accumulated: &mut Option<interference_graph::Relation>,
+    relation: interference_graph::Relation,
+) -> Result<(), ExecutionError> {
+    if let Some(paths) = accumulated {
+        paths.merge(original, &relation)
+    } else {
+        *accumulated = Some(relation);
+        Ok(())
+    }
 }
 
 pub(super) fn reject_fa10_trap_source_control(
@@ -2132,6 +2174,7 @@ fn reject_compute_custody_control(
             &issuer,
             control,
         )
+        .map(|_| ())
     })();
     result.map_err(|error| attempt.fail(error))
 }
@@ -2155,11 +2198,12 @@ pub(super) fn check_trap(
         let issuer = NonceIssuer::new(LAWFUL_CASES).map_err(|_| mismatch())?;
         let original = Original::new(admitted)?;
         let mut count = 0usize;
+        let mut paths = None;
         for case in cases {
             attempt.work(1)?;
             if case.boundary == Boundary::Semantic {
                 count = count.checked_add(1).ok_or_else(mismatch)?;
-                check_case(
+                let relation = check_case(
                     &original,
                     Ledger::Trap(expected),
                     case,
@@ -2168,12 +2212,13 @@ pub(super) fn check_trap(
                         controls && case.dimension == "fuel" && case.controls.fuel == 18,
                     ),
                 )?;
+                merge_path(&original, &mut paths, relation)?;
             }
         }
         if count != LAWFUL_CASES {
             return Err(mismatch());
         }
-        Ok(())
+        invocation::check_abstract_assignment(&original, &paths.ok_or_else(mismatch)?, controls)
     })();
     result.map_err(|error| attempt.fail(error))
 }
@@ -2229,6 +2274,7 @@ fn reject_trap_custody_control(
             &issuer,
             control,
         )
+        .map(|_| ())
     })();
     result.map_err(|error| attempt.fail(error))
 }

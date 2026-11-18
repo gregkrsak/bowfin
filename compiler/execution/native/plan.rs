@@ -362,6 +362,34 @@ mod accounted_core_tests {
     }
 
     #[test]
+    fn ev2_invocation_missing_edge_poisons_attempt_and_releases_storage() {
+        let retained = request(FunctionId(3));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let mut checked = None;
+        let constructed = lower_accounted_with(&admitted, |view| {
+            if let CandidateFault::CheckedTrapCuts(ledger) = view {
+                checked = Some(
+                    super::super::interpreter_ordered_cuts::reject_invocation_edge_control(
+                        &admitted, ledger,
+                    ),
+                );
+            }
+        });
+        let expected = ExecutionError::integrity("N1 invocation missing interference edge");
+        assert_eq!(
+            constructed.and(checked.expect("the checked trap ledger was offered")),
+            Err(expected.clone())
+        );
+        let remaining = owner.remaining();
+        assert_eq!(lower_accounted(&admitted), Err(expected.clone()));
+        assert_eq!(owner.remaining(), remaining);
+        drop(admitted);
+        assert_eq!(owner.finish_closed(), Err(expected));
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
     fn ev2_interpreter_record_custody_failure_poisons_attempt_and_releases_storage() {
         let retained = request(FunctionId(3));
         let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
@@ -6493,7 +6521,15 @@ fn check_interpreter_cuts(root: FunctionId, controls: bool) -> Result<(), Execut
         interpreter_ordered_cuts,
     };
     let request = Request::new(Fixture::prepare(Fixture::frozen_bytes())?, root)?;
-    let attempt = request.begin_attempt(4_000_000, 20_000_000)?;
+    // The independent lifetime projections and overlap reconstruction add
+    // work for each complete compute capture. The diagnostic request still
+    // meters each step and leaves the execution limits and storage unchanged.
+    let work = if root == FunctionId(2) {
+        5_000_000
+    } else {
+        4_000_000
+    };
+    let attempt = request.begin_attempt(work, 20_000_000)?;
     let result = {
         let admitted = admit_accounted(&attempt)?;
         let mut checked = None;
