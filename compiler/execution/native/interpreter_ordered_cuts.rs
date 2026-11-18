@@ -42,6 +42,9 @@ mod operand_custody;
 #[path = "interpreter_call_holds.rs"]
 mod call_holds;
 
+#[path = "interpreter_fa9.rs"]
+mod fa9;
+
 #[path = "interpreter_interference.rs"]
 mod interference;
 #[path = "interpreter_interference_graph.rs"]
@@ -1466,6 +1469,8 @@ enum CustodyControl {
     RejectRecordOwner,
     RejectCallResult,
     RejectHeldLifetime,
+    Fa9Fuel(u64),
+    RejectFa9Source,
 }
 
 impl CustodyControl {
@@ -1492,8 +1497,21 @@ fn check_case(
     let nonce = issued.value();
     let guard =
         SyntheticCaptureGuard::arm_synthetic(issued, compare.work).map_err(|_| mismatch())?;
+    let fixed_fuel = if let CustodyControl::Fa9Fuel(fuel) = control {
+        // The source-bound FA9 neighbors use the nominal comparison envelope.
+        // Only the fixed execution fuel changes, before creating the Session.
+        if expected.is_trap()
+            || case.controls.fuel != u64::from(REACHES)
+            || !matches!(fuel, 37 | 38)
+        {
+            return Err(mismatch());
+        }
+        Some(fuel)
+    } else {
+        None
+    };
     let limits = ExecutionLimits {
-        steps: case.controls.fuel,
+        steps: fixed_fuel.unwrap_or(case.controls.fuel),
         working_storage: usize::try_from(case.controls.logical_storage).map_err(|_| mismatch())?,
         call_depth: usize::try_from(case.controls.call_depth).map_err(|_| mismatch())?,
         expression_depth: usize::try_from(case.controls.expression_depth)
@@ -1577,7 +1595,9 @@ fn check_case(
         (None, None) => (None, 2),
         _ => return Err(mismatch()),
     };
-    let matrix_outcome = if case.delivery_expected() {
+    let matrix_outcome = if fixed_fuel.is_some() {
+        4
+    } else if case.delivery_expected() {
         2
     } else if case.expected_trap().is_some() {
         3
@@ -1599,15 +1619,6 @@ fn check_case(
     {
         return Err(mismatch());
     }
-    check_physical_custody(
-        original,
-        &bound,
-        (projection, enqueues.rows()),
-        &terminal,
-        &mut budget,
-        fit.maximum_tasks(),
-        control,
-    )?;
     if let Ledger::Compute(rows) = expected {
         let resources = super::interpreter_next_custody::check(
             original.admitted,
@@ -1619,6 +1630,15 @@ fn check_case(
         )?;
         budget.charge(resources)?;
     }
+    check_physical_custody(
+        original,
+        &bound,
+        (projection, enqueues.rows()),
+        &terminal,
+        &mut budget,
+        fit.maximum_tasks(),
+        control,
+    )?;
     if let Some(transition) = prefix.trap_transition {
         trapped_state(
             original,
@@ -1813,11 +1833,19 @@ fn check_physical_custody(
         &results,
         (controls, control == CustodyControl::RejectHeldLifetime),
     )?;
-    if matches!(
-        original.admitted.contract().entry(),
-        FunctionId(4) | FunctionId(6)
-    ) {
-        return interference::check(original, evidence, terminal, budget, controls).map(Some);
+    match original.admitted.contract().entry() {
+        ROOT => fa9::check(
+            original,
+            evidence,
+            terminal,
+            budget,
+            &results,
+            (controls, control == CustodyControl::RejectFa9Source),
+        )?,
+        FunctionId(4) | FunctionId(6) => {
+            return interference::check(original, evidence, terminal, budget, controls).map(Some);
+        }
+        _ => (),
     }
     Ok(None)
 }
@@ -2001,7 +2029,8 @@ pub(super) fn check_with_controls(
     let result = (|| {
         const LAWFUL_CASES: usize = 12;
         let cases = FixtureApproval::case_rows("compute").ok_or_else(mismatch)?;
-        let issuer = NonceIssuer::new(LAWFUL_CASES).map_err(|_| mismatch())?;
+        let issuer = NonceIssuer::new(LAWFUL_CASES + if controls { 2 } else { 0 })
+            .map_err(|_| mismatch())?;
         let original = Original::new(admitted)?;
         let mut count = 0usize;
         let mut controlled = false;
@@ -2022,11 +2051,51 @@ pub(super) fn check_with_controls(
                 &issuer,
                 CustodyControl::from_probe(controls && nominal),
             )?;
+            if controls && nominal {
+                for fuel in [37, 38] {
+                    check_case(
+                        &original,
+                        Ledger::Compute(expected),
+                        case,
+                        &issuer,
+                        CustodyControl::Fa9Fuel(fuel),
+                    )?;
+                }
+            }
         }
         if count != LAWFUL_CASES || !controlled {
             return Err(mismatch());
         }
         Ok(())
+    })();
+    result.map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn reject_fa9_source_control(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &[ComputeCut],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    let result = (|| {
+        let original = Original::new(admitted)?;
+        let cases = FixtureApproval::case_rows("compute").ok_or_else(mismatch)?;
+        let issuer = NonceIssuer::new(1).map_err(|_| mismatch())?;
+        attempt.work(cases.len())?;
+        let nominal = cases
+            .into_iter()
+            .find(|case| {
+                case.boundary == Boundary::Semantic
+                    && case.dimension == "fuel"
+                    && case.controls.fuel == u64::from(REACHES)
+            })
+            .ok_or_else(mismatch)?;
+        check_case(
+            &original,
+            Ledger::Compute(expected),
+            nominal,
+            &issuer,
+            CustodyControl::RejectFa9Source,
+        )
     })();
     result.map_err(|error| attempt.fail(error))
 }
