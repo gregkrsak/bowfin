@@ -42,6 +42,9 @@ mod operand_custody;
 #[path = "interpreter_call_holds.rs"]
 mod call_holds;
 
+#[path = "interpreter_fa10.rs"]
+mod fa10;
+
 #[path = "interpreter_fa9.rs"]
 mod fa9;
 
@@ -1469,8 +1472,9 @@ enum CustodyControl {
     RejectRecordOwner,
     RejectCallResult,
     RejectHeldLifetime,
-    Fa9Fuel(u64),
+    BindingFuel(u64),
     RejectFa9Source,
+    RejectFa10Source,
 }
 
 impl CustodyControl {
@@ -1497,12 +1501,12 @@ fn check_case(
     let nonce = issued.value();
     let guard =
         SyntheticCaptureGuard::arm_synthetic(issued, compare.work).map_err(|_| mismatch())?;
-    let fixed_fuel = if let CustodyControl::Fa9Fuel(fuel) = control {
-        // The source-bound FA9 neighbors use the nominal comparison envelope.
+    let fixed_fuel = if let CustodyControl::BindingFuel(fuel) = control {
+        // The source-bound FA9/FA10 stops use the nominal comparison envelope.
         // Only the fixed execution fuel changes, before creating the Session.
         if expected.is_trap()
             || case.controls.fuel != u64::from(REACHES)
-            || !matches!(fuel, 37 | 38)
+            || !matches!(fuel, 14 | 37 | 38)
         {
             return Err(mismatch());
         }
@@ -1833,6 +1837,16 @@ fn check_physical_custody(
         &results,
         (controls, control == CustodyControl::RejectHeldLifetime),
     )?;
+    if matches!(original.admitted.contract().entry(), ROOT | TRAP) {
+        fa10::check(
+            original,
+            evidence,
+            terminal,
+            budget,
+            &results,
+            (controls, control == CustodyControl::RejectFa10Source),
+        )?;
+    }
     match original.admitted.contract().entry() {
         ROOT => fa9::check(
             original,
@@ -2029,7 +2043,7 @@ pub(super) fn check_with_controls(
     let result = (|| {
         const LAWFUL_CASES: usize = 12;
         let cases = FixtureApproval::case_rows("compute").ok_or_else(mismatch)?;
-        let issuer = NonceIssuer::new(LAWFUL_CASES + if controls { 2 } else { 0 })
+        let issuer = NonceIssuer::new(LAWFUL_CASES + if controls { 3 } else { 0 })
             .map_err(|_| mismatch())?;
         let original = Original::new(admitted)?;
         let mut count = 0usize;
@@ -2052,13 +2066,13 @@ pub(super) fn check_with_controls(
                 CustodyControl::from_probe(controls && nominal),
             )?;
             if controls && nominal {
-                for fuel in [37, 38] {
+                for fuel in [14, 37, 38] {
                     check_case(
                         &original,
                         Ledger::Compute(expected),
                         case,
                         &issuer,
-                        CustodyControl::Fa9Fuel(fuel),
+                        CustodyControl::BindingFuel(fuel),
                     )?;
                 }
             }
@@ -2074,6 +2088,28 @@ pub(super) fn check_with_controls(
 pub(super) fn reject_fa9_source_control(
     admitted: &AdmittedAttempt<'_, '_>,
     expected: &[ComputeCut],
+) -> Result<(), ExecutionError> {
+    reject_compute_custody_control(admitted, expected, CustodyControl::RejectFa9Source)
+}
+
+pub(super) fn reject_fa10_compute_source_control(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &[ComputeCut],
+) -> Result<(), ExecutionError> {
+    reject_compute_custody_control(admitted, expected, CustodyControl::RejectFa10Source)
+}
+
+pub(super) fn reject_fa10_trap_source_control(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &TrapCutLedger,
+) -> Result<(), ExecutionError> {
+    reject_trap_custody_control(admitted, expected, CustodyControl::RejectFa10Source)
+}
+
+fn reject_compute_custody_control(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &[ComputeCut],
+    control: CustodyControl,
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
     let result = (|| {
@@ -2094,7 +2130,7 @@ pub(super) fn reject_fa9_source_control(
             Ledger::Compute(expected),
             nominal,
             &issuer,
-            CustodyControl::RejectFa9Source,
+            control,
         )
     })();
     result.map_err(|error| attempt.fail(error))

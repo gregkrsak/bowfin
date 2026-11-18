@@ -329,6 +329,39 @@ mod accounted_core_tests {
     }
 
     #[test]
+    fn ev2_fa10_first_use_source_substitution_poisons_attempt_and_releases_storage() {
+        use super::super::interpreter_ordered_cuts::{
+            reject_fa10_compute_source_control, reject_fa10_trap_source_control,
+        };
+        for root in [FunctionId(2), FunctionId(3)] {
+            let retained = request(root);
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut checked = None;
+            let constructed = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::CheckedComputeCuts(rows) => {
+                    checked = Some(reject_fa10_compute_source_control(&admitted, rows));
+                }
+                CandidateFault::CheckedTrapCuts(ledger) => {
+                    checked = Some(reject_fa10_trap_source_control(&admitted, ledger));
+                }
+                _ => {}
+            });
+            let expected = ExecutionError::integrity("N1 FA10 first-use source substitution");
+            assert_eq!(
+                constructed.and(checked.expect("the checked cut ledger was offered")),
+                Err(expected.clone())
+            );
+            let remaining = owner.remaining();
+            assert_eq!(lower_accounted(&admitted), Err(expected.clone()));
+            assert_eq!(owner.remaining(), remaining);
+            drop(admitted);
+            assert_eq!(owner.finish_closed(), Err(expected));
+            assert_eq!(retained.attempt_storage_snapshot().0, 0);
+        }
+    }
+
+    #[test]
     fn ev2_interpreter_record_custody_failure_poisons_attempt_and_releases_storage() {
         let retained = request(FunctionId(3));
         let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
