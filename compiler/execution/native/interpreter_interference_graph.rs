@@ -472,18 +472,17 @@ fn lifecycle_controls(
             &[Change::Begin(hold), Change::Convert(hold, result)],
             &[result],
         )?;
+        let crossed_result = Generation {
+            frame: result.frame ^ 1,
+            ..result
+        };
         for invalid_suffix in [
             [Change::Begin(result), Change::End(hold)],
             [Change::Convert(hold, result), Change::End(hold)],
+            // End the same generation so only the conversion can reject its frame.
             [
-                Change::Convert(
-                    hold,
-                    Generation {
-                        frame: result.frame ^ 1,
-                        ..result
-                    },
-                ),
-                Change::End(result),
+                Change::Convert(hold, crossed_result),
+                Change::End(crossed_result),
             ],
         ] {
             reject(
