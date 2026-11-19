@@ -10444,13 +10444,14 @@ pub(super) fn populate_trap_initial_let(plan: &mut NativePlanV1<'_>) -> Result<(
         pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(child.operation))),
         pack32(EventOperand::Constant(u64::from(number)), EventOperand::Constant(1)));
     suspend.child = Some(shape.seed_call); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    // FA10: a denied binding-publication cut leaves the LOCAL generation absent.
+    let mut publish = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
+    publish.cut = Some(CutKind::LogicalStorage); template.push(publish);
     let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(destination)|(1u64<<16)),
         EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(destination)), Box::new(EventOperand::Constant(2)),Box::new(EventOperand::Constant(1))),
         pack32(EventOperand::Constant(u64::from(subject)), EventOperand::Constant(0x8000_0000)));
     reserve.destination_slot = Some(destination); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut publish = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    publish.cut = Some(CutKind::LogicalStorage); template.push(publish);
     let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnMove,
         EventOperand::Constant(u64::from(source)|(u64::from(destination)<<16)),
         pack32(EventOperand::SlotGeneration(source),EventOperand::SlotGeneration(destination)),
@@ -10857,6 +10858,7 @@ pub(super) fn populate_trap_nominal_fragments(plan: &mut NativePlanV1<'_>) -> Re
         populate_trap_root_entry(plan)?;
         populate_trap_seed_call(plan)?;
         populate_trap_initial_let(plan)?;
+        super::validate::trap_seed_call_and_let(plan)?;
         populate_trap_assignment(plan)?;
         populate_trap_nominal_leaves(plan)?;
         populate_trap_step_call_and_entry(plan)?;

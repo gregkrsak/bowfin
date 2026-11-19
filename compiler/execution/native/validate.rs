@@ -1411,11 +1411,27 @@ pub(super) fn trap_seed_call_and_let(plan: &NativePlanV1<'_>) -> Result<(), Exec
     let shape = super::plan::trap_structure(plan)?;
     let call_op = plan.operations.get(shape.seed_call).ok_or_else(mismatch)?;
     let let_op = plan.operations.get(shape.initial_let).ok_or_else(mismatch)?;
-    if !call_op.children.is_empty() || !matches!(call_op.expression.as_ref(), Some(expr)
-        if expr.ty == ExprType::Record(RecordId(0)) && matches!(&expr.kind,
-            ExprKind::Call { function, arguments } if function.0 == 0 && arguments.is_empty())) { return Err(mismatch()); }
-    let block = plan.executable.function(let_op.function)?.block(let_op.block);
-    let Statement::Let { local, .. } = block.statements().get(let_op.statement).ok_or_else(mismatch)? else { return Err(mismatch()); };
+    let block = plan
+        .executable
+        .function(let_op.function)?
+        .block(let_op.block);
+    let Statement::Let {
+        local, initializer, ..
+    } = block
+        .statements()
+        .get(let_op.statement)
+        .ok_or_else(mismatch)?
+    else {
+        return Err(mismatch());
+    };
+    if !call_op.children.is_empty()
+        || call_op.expression.as_ref() != Some(initializer)
+        || initializer.ty != ExprType::Record(RecordId(0))
+        || !matches!(&initializer.kind, ExprKind::Call { function, arguments }
+            if function.0 == 0 && arguments.is_empty())
+    {
+        return Err(mismatch());
+    }
     let local_id = u32::try_from(local.0).map_err(|_| mismatch())?;
     let let_id = u32::try_from(shape.initial_let).map_err(|_| mismatch())?;
     let call_id = u32::try_from(shape.seed_call).map_err(|_| mismatch())?;
@@ -1429,6 +1445,67 @@ pub(super) fn trap_seed_call_and_let(plan: &NativePlanV1<'_>) -> Result<(), Exec
     if !terminal || book.rows().iter().any(|cut| cut.operation == shape.seed_call && cut.publication == P::Task)
         || book.rows().iter().filter(|cut| cut.operation == shape.initial_let && cut.publication == P::Task).count() != 2
         || book.rows().iter().filter(|cut| cut.operation == shape.initial_let && cut.publication == P::FrameSlot).count() != 2 { return Err(mismatch()); }
+    let call = call_op.facts.as_ref().ok_or_else(mismatch)?;
+    let let_facts = let_op.facts.as_ref().ok_or_else(mismatch)?;
+    if call.slots.first().map(|slot| slot.operation) != Some(shape.seed_call)
+        || call.structural_depth != 1
+        || call.continuation != Some(shape.initial_let)
+        || let_facts.slots.first().map(|slot| slot.operation) != Some(shape.initial_let)
+        || let_facts.structural_depth != 0
+        || let_facts.continuation != Some(shape.root_entry)
+    {
+        return Err(mismatch());
+    }
+    let call_signature = [
+        (E::Cut, C::Always, Some(K::Fuel)),
+        (E::OpReached, C::Always, None),
+        (E::Cut, C::Always, Some(K::ExpressionDepth)),
+        (E::OpSuspend, C::OnSuccess, None),
+        (E::OpComplete, C::OnSuccess, None),
+    ];
+    let let_signature = [
+        (E::Cut, C::Always, Some(K::Fuel)),
+        (E::OpReached, C::Always, None),
+        (E::Cut, C::Always, Some(K::LogicalStorage)),
+        (E::Cut, C::OnGrowth, Some(K::LogicalStorage)),
+        (E::Cut, C::OnGrowth, Some(K::LogicalStorage)),
+        (E::OpSuspend, C::OnSuccess, None),
+        (E::Cut, C::OnSuccess, Some(K::LogicalStorage)),
+        (E::SlotWrite, C::OnSuccess, None),
+        (E::SlotTransfer, C::OnMove, None),
+        (E::OpComplete, C::OnSuccess, None),
+    ];
+
+    // Check the source-owned operation order and both exits before deriving
+    // colors. Only the publication cut's success may reach LOCAL reserve.
+    for (facts, signature) in [
+        (call, call_signature.as_slice()),
+        (let_facts, let_signature.as_slice()),
+    ] {
+        if facts.template.len() != signature.len() {
+            return Err(mismatch());
+        }
+        for (i, (step, expected)) in facts.template.iter().zip(signature).enumerate() {
+            let next = if i + 1 == signature.len() {
+                ExitTarget::Return
+            } else {
+                ExitTarget::Continue(i + 1)
+            };
+            let denied = if i == 0 {
+                ExitTarget::Continue(1)
+            } else if i == 1 || expected.0 == E::Cut {
+                ExitTarget::LimitUnwind
+            } else {
+                next
+            };
+            if (step.kind, step.condition, step.cut) != *expected
+                || step.success_target != next
+                || step.failure_target != denied
+            {
+                return Err(mismatch());
+            }
+        }
+    }
     let (sites, graph) = super::liveness::trap_structural_success_interference(plan).map_err(|_| mismatch())?;
     let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| mismatch())?;
     keys.extend(sites.iter().map(|site| site.key));
@@ -1454,55 +1531,94 @@ pub(super) fn trap_seed_call_and_let(plan: &NativePlanV1<'_>) -> Result<(), Exec
             || site.activation!=ActivationSource::Current || site.generation!=GenerationRule::FirstForSemanticIdentity
             || site.exits.as_slice()!=[exit] { return Err(mismatch()); }
     }
-    let call = call_op.facts.as_ref().ok_or_else(mismatch)?;
-    let let_facts = let_op.facts.as_ref().ok_or_else(mismatch)?;
-    if call.slots[0].operation != shape.seed_call || call.structural_depth!=1 || call.continuation!=Some(shape.initial_let) || call.template.len()!=5
-        || let_facts.slots[0].operation != shape.initial_let || let_facts.structural_depth!=0
-        || let_facts.continuation!=Some(shape.root_entry) || let_facts.template.len()!=10 { return Err(mismatch()); }
     let pack = |a,b| O::Pack32(Box::new(a),Box::new(b));
     let reached = |ordinal, arity| O::Pack32_16_16(Box::new(O::ParentWorkId),Box::new(O::Constant(ordinal)),Box::new(O::Constant(arity)));
-    let call_signature = [(E::Cut,C::Always,Some(K::Fuel)),(E::OpReached,C::Always,None),
-        (E::Cut,C::Always,Some(K::ExpressionDepth)),(E::OpSuspend,C::OnSuccess,None),(E::OpComplete,C::OnSuccess,None)];
     let call_values = [(O::Constant(1),O::CurrentFuel,O::AttemptedFuel),
         (O::WorkId,reached(0,1),pack(O::ContinuationOperation,O::ProducerOperation)),
         (O::Constant(3),O::PriorExpressionDepth,O::ExpressionDepth),
         (O::WorkId,pack(O::ChildWorkId,O::Constant(u64::from(callee.operation))),pack(O::Constant(u64::from(call_id)),O::Constant(2))),
         (O::WorkId,pack(O::Constant(1),O::Constant(u64::from(source))),pack(O::ParentWorkId,O::Constant(u64::from(let_id))))];
-    let let_signature = [(E::Cut,C::Always,Some(K::Fuel)),(E::OpReached,C::Always,None),
-        (E::Cut,C::Always,Some(K::LogicalStorage)),(E::Cut,C::OnGrowth,Some(K::LogicalStorage)),
-        (E::Cut,C::OnGrowth,Some(K::LogicalStorage)),(E::OpSuspend,C::OnSuccess,None),
-        (E::SlotWrite,C::OnSuccess,None),(E::Cut,C::OnSuccess,Some(K::LogicalStorage)),
-        (E::SlotTransfer,C::OnMove,None),(E::OpComplete,C::OnSuccess,None)];
     let let_values = [(O::Constant(1),O::CurrentFuel,O::AttemptedFuel),
         (O::WorkId,reached(u64::from(u16::MAX),0),pack(O::ContinuationOperation,O::ProducerOperation)),
         (O::Constant(4),O::CurrentStorage,O::AttemptedStorage),(O::Constant(4),O::CurrentStorage,O::AttemptedStorage),
         (O::Constant(4),O::CurrentStorage,O::AttemptedStorage),
         (O::WorkId,pack(O::ChildWorkId,O::Constant(u64::from(call_id))),pack(O::Constant(u64::from(let_id)),O::Constant(1))),
-        (O::Constant(u64::from(destination)|(1u64<<16)),O::Pack32_16_16(Box::new(O::NextSlotGeneration(destination)),Box::new(O::Constant(2)),Box::new(O::Constant(1))),pack(O::Constant(u64::from(local_id)),O::Constant(0x8000_0000))),
         (O::Constant(4),O::CurrentStorage,O::AttemptedStorage),
+        (O::Constant(u64::from(destination)|(1u64<<16)),O::Pack32_16_16(Box::new(O::NextSlotGeneration(destination)),Box::new(O::Constant(2)),Box::new(O::Constant(1))),pack(O::Constant(u64::from(local_id)),O::Constant(0x8000_0000))),
         (O::Constant(u64::from(source)|(u64::from(destination)<<16)),pack(O::SlotGeneration(source),O::SlotGeneration(destination)),pack(O::ActivationId,O::Constant(2))),
         (O::WorkId,pack(O::Constant(3),O::Constant(u64::from(u32::MAX))),pack(O::NextWorkId,O::Constant(u64::from(next.operation))))];
-    for (is_call, facts, signature, values) in [(true,call,call_signature.as_slice(),call_values.as_slice()),(false,let_facts,let_signature.as_slice(),let_values.as_slice())] {
-        for (i,step) in facts.template.iter().enumerate() {
-            let len = signature.len();
-            let suspension = if is_call && i==3 { Some((shape.seed_entry,SuspensionReason::Call)) }
-                else if !is_call && i==5 { Some((shape.seed_call,SuspensionReason::Child)) } else { None };
-            let completion = if is_call && i==4 { Some(Completion { disposition: CompletionDisposition::Value,
-                result_slot: Some(source), target: CompletionTarget::ResumeParent { parent_operation: let_id } }) }
-                else if !is_call && i==9 { Some(Completion { disposition: CompletionDisposition::NoValue,
-                    result_slot: None, target: CompletionTarget::Fresh { relationship: next } }) } else { None };
-            if (step.kind,step.condition,step.cut)!=signature[i] || (step.subject.clone(),step.payload0.clone(),step.payload1.clone())!=values[i]
-                || step.activation!=O::ActivationId || step.child!=suspension.map(|v| v.0) || step.suspension_reason!=suspension.map(|v| v.1)
-                || step.completion!=completion || step.growth_component!=if !is_call && (i==3 || i==4) { Some(0) } else { None }
-                || step.source_slot!=if !is_call && i==8 { Some(source) } else { None }
-                || step.destination_slot!=if !is_call && (i==6 || i==8) { Some(destination) } else { None }
-                || step.slot_action!=if !is_call && i==6 { Some(A::Reserve) } else { None }
-                || step.transfer!=if !is_call && i==8 { Some(Transfer::Move) } else { None }
-                || (step.mask_before,step.mask_after,step.detail)!=(0,0,0)
-                || step.success_target!=if i+1==len { ExitTarget::Return } else { ExitTarget::Continue(i+1) }
-                || step.failure_target!=if i==0 { ExitTarget::Continue(1) } else if i==1 || step.kind==E::Cut { ExitTarget::LimitUnwind }
-                    else if i+1==len { ExitTarget::Return } else { ExitTarget::Continue(i+1) }
-            { return Err(mismatch()); }
+    for (is_call, facts, values) in [
+        (true, call, call_values.as_slice()),
+        (false, let_facts, let_values.as_slice()),
+    ] {
+        for (i, step) in facts.template.iter().enumerate() {
+            let suspension = if is_call && i == 3 {
+                Some((shape.seed_entry, SuspensionReason::Call))
+            } else if !is_call && i == 5 {
+                Some((shape.seed_call, SuspensionReason::Child))
+            } else {
+                None
+            };
+            let completion = if is_call && i == 4 {
+                Some(Completion {
+                    disposition: CompletionDisposition::Value,
+                    result_slot: Some(source),
+                    target: CompletionTarget::ResumeParent {
+                        parent_operation: let_id,
+                    },
+                })
+            } else if !is_call && i == 9 {
+                Some(Completion {
+                    disposition: CompletionDisposition::NoValue,
+                    result_slot: None,
+                    target: CompletionTarget::Fresh { relationship: next },
+                })
+            } else {
+                None
+            };
+            if (
+                step.subject.clone(),
+                step.payload0.clone(),
+                step.payload1.clone(),
+            ) != values[i]
+                || step.activation != O::ActivationId
+                || step.child != suspension.map(|v| v.0)
+                || step.suspension_reason != suspension.map(|v| v.1)
+                || step.completion != completion
+                || step.growth_component
+                    != if !is_call && (i == 3 || i == 4) {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                || step.source_slot
+                    != if !is_call && i == 8 {
+                        Some(source)
+                    } else {
+                        None
+                    }
+                || step.destination_slot
+                    != if !is_call && (i == 7 || i == 8) {
+                        Some(destination)
+                    } else {
+                        None
+                    }
+                || step.slot_action
+                    != if !is_call && i == 7 {
+                        Some(A::Reserve)
+                    } else {
+                        None
+                    }
+                || step.transfer
+                    != if !is_call && i == 8 {
+                        Some(Transfer::Move)
+                    } else {
+                        None
+                    }
+                || (step.mask_before, step.mask_after, step.detail) != (0, 0, 0)
+            {
+                return Err(mismatch());
+            }
         }
     }
     Ok(())
@@ -3561,31 +3677,234 @@ mod tests {
     }
 
     #[test]
-    fn nominal_trap_seed_call_and_let_reject_local_mutations() {
-        use super::super::plan::{EventOperand, Transfer};
+    fn trap_seed_let_publication_paths_follow_fa10() {
+        use plan::{CutKind, EventKind, ExitTarget, Publication, SlotAction, Transfer};
+
         let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
         let root = fixture.executable().entry("trap").unwrap();
-        let contract = admit::admit(&fixture,root).unwrap();
-        let mut candidate = plan::lower(&fixture,&contract).unwrap();
+        let contract = admit::admit(&fixture, root).unwrap();
+        let mut candidate = plan::lower(&fixture, &contract).unwrap();
+        plan::populate_trap_seed_call(&mut candidate).unwrap();
+        plan::populate_trap_initial_let(&mut candidate).unwrap();
+        trap_seed_call_and_let(&candidate).unwrap();
+
+        let shape = plan::trap_structure(&candidate).unwrap();
+        let call = candidate.operations[shape.seed_call]
+            .facts
+            .as_ref()
+            .unwrap();
+        let binding = candidate.operations[shape.initial_let]
+            .facts
+            .as_ref()
+            .unwrap();
+        let source = call.slots[0].color;
+        let destination = binding.slots[0].color;
+        let steps = &binding.template;
+        assert_eq!(steps.len(), 10);
+        assert_eq!(steps[5].success_target, ExitTarget::Continue(6));
+        let publication = &steps[6];
+        assert_eq!(publication.cut, Some(CutKind::LogicalStorage));
+
+        let (ledger, complete) = super::super::geometry::trap_neighbors(&candidate, 1264).unwrap();
+        trap_neighbors(&candidate, 1264, &ledger, complete).unwrap();
+        let return_publication = ledger
+            .rows()
+            .iter()
+            .position(|cut| {
+                cut.operation == shape.seed_return && cut.publication == Publication::Value
+            })
+            .unwrap();
+        let binding_publication = &ledger.rows()[return_publication + 1];
+        assert_eq!(binding_publication.operation, shape.initial_let);
+        assert_eq!(binding_publication.cut_ordinal, 3);
+        assert_eq!(binding_publication.publication, Publication::FrameSlot);
+        assert_eq!(
+            binding_publication.prospective_bytes,
+            ledger.rows()[return_publication].prospective_bytes
+        );
+
+        // Conditional denial of this detached template. The actual fixed-limit
+        // path cannot deny here after the preceding Return publication succeeds.
+        // The prefix never touches either binding slot, and the denied edge
+        // cannot reach a later binding step. The exact initializer stays live.
+        assert_eq!(
+            call.template
+                .last()
+                .unwrap()
+                .completion
+                .unwrap()
+                .result_slot,
+            Some(source)
+        );
+        for step in &steps[..=6] {
+            assert_eq!(step.source_slot, None);
+            assert_eq!(step.destination_slot, None);
+            assert_eq!(step.slot_action, None);
+            assert_eq!(step.transfer, None);
+        }
+        assert_eq!(publication.failure_target, ExitTarget::LimitUnwind);
+
+        let ExitTarget::Continue(reserve_index) = publication.success_target else {
+            panic!("binding-publication success must reach LOCAL reserve");
+        };
+        assert_eq!(reserve_index, 7);
+        let reserve = &steps[reserve_index];
+        assert_eq!(reserve.slot_action, Some(SlotAction::Reserve));
+        assert_eq!(reserve.destination_slot, Some(destination));
+        let ExitTarget::Continue(move_index) = reserve.success_target else {
+            panic!("LOCAL reserve must reach the binding Move");
+        };
+        assert_eq!(move_index, 8);
+        let transfer = &steps[move_index];
+        assert_eq!(transfer.kind, EventKind::SlotTransfer);
+        assert_eq!(transfer.transfer, Some(Transfer::Move));
+        assert_eq!(transfer.source_slot, Some(source));
+        assert_eq!(transfer.destination_slot, Some(destination));
+        assert_eq!(transfer.success_target, ExitTarget::Continue(9));
+        assert_eq!(steps[9].kind, EventKind::OpComplete);
+        assert_eq!(steps[9].success_target, ExitTarget::Return);
+    }
+
+    #[test]
+    fn nominal_trap_seed_call_and_let_reject_local_mutations() {
+        use plan::{
+            CutKind, EventCondition, EventKind, EventOperand, ExitTarget, SlotAction, TemplateStep,
+            Transfer,
+        };
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("trap").unwrap();
+        let contract = admit::admit(&fixture, root).unwrap();
+        let mut candidate = plan::lower(&fixture, &contract).unwrap();
         plan::populate_trap_seed_call(&mut candidate).unwrap();
         plan::populate_trap_initial_let(&mut candidate).unwrap();
         assert!(trap_seed_call_and_let(&candidate).is_ok());
         let shape = plan::trap_structure(&candidate).unwrap();
-        let original = candidate.operations[shape.initial_let].facts.clone().unwrap();
-        candidate.operations[shape.initial_let].facts.as_mut().unwrap().template[8].transfer = Some(Transfer::Copy);
-        assert!(trap_seed_call_and_let(&candidate).is_err());
-        candidate.operations[shape.initial_let].facts = Some(original.clone());
-        candidate.operations[shape.initial_let].facts.as_mut().unwrap().template.swap(6,7);
-        assert!(trap_seed_call_and_let(&candidate).is_err());
-        candidate.operations[shape.initial_let].facts = Some(original.clone());
-        candidate.operations[shape.initial_let].facts.as_mut().unwrap().template[9].payload1 = EventOperand::Constant(0);
-        assert!(trap_seed_call_and_let(&candidate).is_err());
+        let original = candidate.operations[shape.initial_let]
+            .facts
+            .clone()
+            .unwrap();
+        type Edit = fn(&mut Vec<TemplateStep>);
+        let edits: &[(&str, Edit)] = &[
+            (
+                "legacy reserve before cut with valid successor links",
+                |steps| {
+                    steps.swap(6, 7);
+                    steps[6].success_target = ExitTarget::Continue(7);
+                    steps[6].failure_target = ExitTarget::Continue(7);
+                    steps[7].success_target = ExitTarget::Continue(8);
+                    steps[7].failure_target = ExitTarget::LimitUnwind;
+                },
+            ),
+            ("denied cut reaches reserve", |steps| {
+                steps[6].failure_target = ExitTarget::Continue(7);
+            }),
+            ("initializer completion bypasses cut", |steps| {
+                steps[5].success_target = ExitTarget::Continue(7);
+            }),
+            ("reserve reachable on failure", |steps| {
+                steps[7].condition = EventCondition::OnFailure;
+            }),
+            ("wrong publication kind", |steps| {
+                steps[6].cut = Some(CutKind::ExpressionDepth);
+            }),
+            ("reserve before resumption", |steps| {
+                steps[4].slot_action = Some(SlotAction::Reserve);
+            }),
+            ("Move before reserve", |steps| {
+                steps.swap(7, 8);
+                steps[7].success_target = ExitTarget::Continue(8);
+                steps[7].failure_target = ExitTarget::Continue(8);
+                steps[8].success_target = ExitTarget::Continue(9);
+                steps[8].failure_target = ExitTarget::Continue(9);
+            }),
+            ("missing reserve", |steps| {
+                steps.remove(7);
+            }),
+            ("duplicate reserve", |steps| {
+                steps.insert(8, steps[7].clone());
+            }),
+            ("wrong LOCAL identity", |steps| {
+                steps[7].payload1 = EventOperand::Pack32(
+                    Box::new(EventOperand::Constant(u64::from(u32::MAX))),
+                    Box::new(EventOperand::Constant(0x8000_0000)),
+                );
+            }),
+            ("wrong source", |steps| {
+                steps[8].source_slot = steps[8].destination_slot;
+            }),
+            ("wrong activation", |steps| {
+                steps[7].activation = EventOperand::ParentActivationId;
+            }),
+            ("wrong generation", |steps| {
+                let destination = steps[7].destination_slot.unwrap();
+                steps[7].payload0 = EventOperand::Pack32_16_16(
+                    Box::new(EventOperand::SlotGeneration(destination)),
+                    Box::new(EventOperand::Constant(2)),
+                    Box::new(EventOperand::Constant(1)),
+                );
+            }),
+            ("event between cut and reserve", |steps| {
+                steps.insert(7, steps[9].clone());
+            }),
+            ("event between reserve and Move", |steps| {
+                steps.insert(8, steps[9].clone());
+            }),
+            ("cut merged with reserve", |steps| {
+                steps[6].destination_slot = steps[7].destination_slot;
+                steps[6].slot_action = Some(SlotAction::Reserve);
+            }),
+            ("reserve merged with Move", |steps| {
+                steps[8].slot_action = Some(SlotAction::Reserve);
+            }),
+            ("cut merged with Move", |steps| {
+                steps[6].transfer = Some(Transfer::Move);
+            }),
+            ("Copy instead of Move", |steps| {
+                steps[8].transfer = Some(Transfer::Copy);
+            }),
+            ("post-Move source vacancy", |steps| {
+                steps[9].slot_action = Some(SlotAction::Vacate);
+                steps[9].source_slot = steps[8].source_slot;
+            }),
+            ("extra destination publication", |steps| {
+                steps[9].kind = EventKind::SlotWrite;
+                steps[9].destination_slot = steps[8].destination_slot;
+                steps[9].slot_action = Some(SlotAction::Available);
+            }),
+            ("denied cut terminates source", |steps| {
+                steps[6].source_slot = steps[8].source_slot;
+                steps[6].slot_action = Some(SlotAction::Vacate);
+            }),
+            ("wrong completion", |steps| {
+                steps[9].payload1 = EventOperand::Constant(0);
+            }),
+        ];
+        for (label, edit) in edits {
+            let mut changed = original.clone();
+            edit(&mut changed.template);
+            candidate.operations[shape.initial_let].facts = Some(changed);
+            assert_eq!(
+                trap_seed_call_and_let(&candidate),
+                Err(mismatch()),
+                "{label}"
+            );
+        }
         candidate.operations[shape.initial_let].facts = Some(original);
         let original_call = candidate.operations[shape.seed_call].facts.clone().unwrap();
-        candidate.operations[shape.seed_call].facts.as_mut().unwrap().template[3].child = Some(shape.step_entry);
+        candidate.operations[shape.seed_call]
+            .facts
+            .as_mut()
+            .unwrap()
+            .template[3]
+            .child = Some(shape.step_entry);
         assert!(trap_seed_call_and_let(&candidate).is_err());
         candidate.operations[shape.seed_call].facts = Some(original_call.clone());
-        candidate.operations[shape.seed_call].facts.as_mut().unwrap().slots[0].subject = u32::MAX;
+        candidate.operations[shape.seed_call]
+            .facts
+            .as_mut()
+            .unwrap()
+            .slots[0]
+            .subject = u32::MAX;
         assert!(trap_seed_call_and_let(&candidate).is_err());
         candidate.operations[shape.seed_call].facts = Some(original_call);
         assert!(trap_seed_call_and_let(&candidate).is_ok());
