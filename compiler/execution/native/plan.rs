@@ -10874,6 +10874,67 @@ pub(super) fn populate_trap_nominal_fragments(plan: &mut NativePlanV1<'_>) -> Re
     result
 }
 
+/// The root Return stops here while it waits for its direct operand. The
+/// fourth row links to a suffix only on a lawful child return.
+fn propose_trap_root_return_prefix(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+) -> Result<[TemplateStep; 4], ExecutionError> {
+    let return_id = u32::try_from(operation).map_err(|_| relation_error())?;
+    let child = operand_relationship(plan, operation, 0)?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    let reached = template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    );
+    let mut growth = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    growth.cut = Some(CutKind::LogicalStorage);
+    growth.growth_component = Some(0);
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(child.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(return_id)),
+            EventOperand::Constant(1),
+        ),
+    );
+    suspend.child = Some(child.operation as usize);
+    suspend.suspension_reason = Some(SuspensionReason::Child);
+    let mut prefix = [fuel, reached, growth, suspend];
+    finish_template(&mut prefix);
+    prefix[3].success_target = ExitTarget::Continue(4);
+    prefix[3].failure_target = ExitTarget::Continue(4);
+    Ok(prefix)
+}
+
 /// Source-bound structural proposal for the three remaining trap operations.
 /// This owns proposed facts separately from `NativePlanV1`: it cannot populate
 /// a plan or create an emission grant. Its coloring input has passed only the
@@ -10901,12 +10962,12 @@ pub(super) fn propose_trap_tail(
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
+    let shape = trap_structure(plan)?;
+    let root_prefix = propose_trap_root_return_prefix(plan, shape.root_return)?;
+    let original = super::admit::admit(plan.fixture, plan.root)?;
+    super::validate::trap_root_return_prefix(plan, &original, shape.root_return, &root_prefix)?;
     super::liveness::validate_trap_structural_colors(plan, sites, edges, colors)
         .map_err(|_| relation_error())?;
-    let shape = trap_structure(plan)?;
-    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
-    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
-    if !terminal { return Err(relation_error()); }
     let binary = plan.operations.get(shape.step_binary).ok_or_else(relation_error)?;
     let [left, right] = binary.children.as_slice() else { return Err(relation_error()); };
     let (left, right) = (*left, *right);
@@ -11032,10 +11093,7 @@ pub(super) fn propose_trap_tail(
         generation: GenerationRule::FirstForSemanticIdentity, color: delivery,
         exits: delivery_exits });
     let mut r = Vec::new(); r.try_reserve_exact(13).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel); fuel.cut = Some(CutKind::Fuel); r.push(fuel);
-    r.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId, EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))), pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); r.push(task);
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId, pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(root_child.operation))), pack32(EventOperand::Constant(u64::from(rid)), EventOperand::Constant(1))); suspend.child = Some(shape.step_call); suspend.suspension_reason = Some(SuspensionReason::Child); r.push(suspend);
+    r.extend(root_prefix);
     let mut cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); cut.cut = Some(CutKind::LogicalStorage); r.push(cut);
     let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(delivery)|(1u64<<16)), EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(delivery)), Box::new(EventOperand::Constant(7)), Box::new(EventOperand::Constant(1))), pack32(EventOperand::Constant(u64::from(rid)), EventOperand::Constant(0))); reserve.destination_slot = Some(delivery); reserve.slot_action = Some(SlotAction::Reserve); r.push(reserve);
     let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy, EventOperand::Constant(u64::from(call_result)|(u64::from(delivery)<<16)), pack32(EventOperand::SlotGeneration(call_result), EventOperand::SlotGeneration(delivery)), pack32(EventOperand::ActivationId, EventOperand::Constant(1))); transfer.source_slot = Some(call_result); transfer.destination_slot = Some(delivery); transfer.transfer = Some(Transfer::Copy); r.push(transfer);
@@ -11260,6 +11318,156 @@ mod descriptor_tests {
         assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
         plan.geometry[0] = original_cut;
         assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+    }
+
+    #[test]
+    fn ev2_trap_root_return_prefix_checks_suspension_before_coloring() {
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("trap").unwrap();
+        let contract = admit::admit(&fixture, root).unwrap();
+        let mut plan = lower(&fixture, &contract).unwrap();
+        let shape = trap_structure(&plan).unwrap();
+        let check = |plan: &NativePlanV1<'_>, prefix: &[TemplateStep]| {
+            super::super::validate::trap_root_return_prefix(
+                plan,
+                &contract,
+                shape.root_return,
+                prefix,
+            )
+        };
+        let prefix = propose_trap_root_return_prefix(&plan, shape.root_return).unwrap();
+        check(&plan, &prefix).unwrap();
+        assert_eq!(prefix[0].failure_target, ExitTarget::Continue(1));
+        assert_eq!(prefix[1].failure_target, ExitTarget::LimitUnwind);
+        assert_eq!(prefix[2].condition, EventCondition::OnGrowth);
+        assert_eq!(prefix[2].failure_target, ExitTarget::LimitUnwind);
+        assert_eq!(prefix[3].child, Some(shape.step_call));
+        // Nominal geometry selects no growth here. The root owns only its
+        // fuel, reach and suspension before the descendant range trap.
+        assert_eq!(
+            prefix
+                .iter()
+                .filter(|step| step.condition != EventCondition::OnGrowth)
+                .map(|step| step.kind)
+                .collect::<Vec<_>>(),
+            [EventKind::Cut, EventKind::OpReached, EventKind::OpSuspend],
+        );
+        assert!(prefix.iter().all(|step| step.completion.is_none()
+            && step.source_slot.is_none()
+            && step.destination_slot.is_none()));
+        assert!(plan.operations[shape.root_return].facts.is_none());
+
+        let error = ExecutionError::integrity("N1 trap root Return prefix");
+        assert_eq!(check(&plan, &prefix[..3]), Err(error.clone()));
+        let mut extra = prefix.to_vec();
+        extra.push(prefix[3].clone());
+        assert_eq!(check(&plan, &extra), Err(error.clone()));
+
+        type Edit = fn(&mut [TemplateStep; 4], &TrapStructure);
+        let edits: &[(&str, Edit)] = &[
+            ("skip reached on fuel denial", |rows, _| {
+                rows[0].failure_target = ExitTarget::LimitUnwind;
+            }),
+            ("schedule child after growth denial", |rows, _| {
+                rows[2].failure_target = ExitTarget::Continue(3);
+            }),
+            ("unexpected growth", |rows, _| {
+                rows[2].condition = EventCondition::Always
+            }),
+            ("wrong growth component", |rows, _| {
+                rows[2].growth_component = Some(1)
+            }),
+            ("storage with slot effect", |rows, _| {
+                rows[2].slot_action = Some(SlotAction::Reserve)
+            }),
+            ("wrong storage amount operand", |rows, _| {
+                rows[2].payload1 = EventOperand::CurrentStorage
+            }),
+            ("swap open parent and completed producer", |rows, _| {
+                rows[1].payload1 = pack32(
+                    EventOperand::ProducerOperation,
+                    EventOperand::ContinuationOperation,
+                );
+            }),
+            ("caller substituted for current activation", |rows, _| {
+                rows[3].activation = EventOperand::ParentActivationId;
+            }),
+            ("resume without operand", |rows, _| {
+                rows[3].success_target = ExitTarget::Return
+            }),
+            (
+                "wrong child field with exact packed payload",
+                |rows, shape| {
+                    rows[3].child = Some(shape.seed_call);
+                },
+            ),
+            (
+                "wrong packed child with exact child field",
+                |rows, shape| {
+                    rows[3].payload0 = pack32(
+                        EventOperand::ChildWorkId,
+                        EventOperand::Constant(shape.seed_call as u64),
+                    );
+                },
+            ),
+            (
+                "call suspension substituted for operand suspension",
+                |rows, _| {
+                    rows[3].suspension_reason = Some(SuspensionReason::Call);
+                },
+            ),
+            ("reuse parent work for child", |rows, shape| {
+                rows[3].payload0 = pack32(
+                    EventOperand::ParentWorkId,
+                    EventOperand::Constant(shape.step_call as u64),
+                );
+            }),
+            ("early generation", |rows, _| {
+                rows[3].destination_slot = Some(0);
+                rows[3].slot_action = Some(SlotAction::Reserve);
+            }),
+            ("terminally suspended work completes", |rows, _| {
+                rows[3].kind = EventKind::OpComplete;
+            }),
+            ("suspension before growth with coherent links", |rows, _| {
+                rows.swap(2, 3);
+                rows[2].success_target = ExitTarget::Continue(3);
+                rows[2].failure_target = ExitTarget::Continue(3);
+                rows[3].success_target = ExitTarget::Continue(4);
+                rows[3].failure_target = ExitTarget::LimitUnwind;
+            }),
+        ];
+        for (label, edit) in edits {
+            let mut malformed = prefix.clone();
+            edit(&mut malformed, &shape);
+            assert_eq!(check(&plan, &malformed), Err(error.clone()), "{label}");
+        }
+
+        let parent = plan
+            .relationships
+            .iter_mut()
+            .find(|row| row.operation as usize == shape.root_return)
+            .unwrap();
+        let original = *parent;
+        parent.producer_operation = original.parent_operation;
+        assert_eq!(check(&plan, &prefix), Err(error.clone()));
+        *plan
+            .relationships
+            .iter_mut()
+            .find(|row| row.operation == original.operation)
+            .unwrap() = original;
+        check(&plan, &prefix).unwrap();
+
+        let other = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let foreign = admit::admit(&other, root).unwrap();
+        assert!(super::super::validate::trap_root_return_prefix(
+            &plan,
+            &foreign,
+            shape.root_return,
+            &prefix,
+        )
+        .is_err());
+        assert!(plan.operations[shape.root_return].facts.is_none());
     }
 
     #[test]

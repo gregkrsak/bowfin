@@ -1399,6 +1399,191 @@ pub(super) fn trap_assignment_pair_bindings(plan: &NativePlanV1<'_>) -> Result<(
     Ok(())
 }
 
+fn trap_return_prefix_error() -> ExecutionError {
+    ExecutionError::integrity("N1 trap root Return prefix")
+}
+
+/// Check the detached Return prefix, including the open suspension exit.
+/// Storage and completion facts here apply to the nominal trap path.
+pub(super) fn trap_root_return_prefix(
+    plan: &NativePlanV1<'_>,
+    original: &super::super::contract::Contract<'_>,
+    operation: usize,
+    prefix: &[super::plan::TemplateStep],
+) -> Result<(), ExecutionError> {
+    use super::plan::{
+        CutKind as K, EventCondition as C, EventKind as E, EventOperand as O, ExitTarget as X,
+        Publication, ReachRelationship, SuspensionReason,
+    };
+    use crate::hir::ExprType;
+
+    let root = FunctionId(3);
+    structural_approval(plan, original, root)?;
+    let function = original.executable.function(root)?;
+    let block_id = function.entry();
+    let block = function.block(block_id);
+    let [Statement::Let { .. }, Statement::CopyFieldAssign { .. }] = block.statements() else {
+        return Err(trap_return_prefix_error());
+    };
+    let Terminator::Return { value } = block.terminator() else {
+        return Err(trap_return_prefix_error());
+    };
+    let ExprKind::Call {
+        function,
+        arguments,
+    } = &value.kind
+    else {
+        return Err(trap_return_prefix_error());
+    };
+    if *function != FunctionId(1)
+        || arguments.len() != 1
+        || value.ty != ExprType::Range(crate::hir::RangeTypeId(0))
+    {
+        return Err(trap_return_prefix_error());
+    }
+    let find = |role, statement| {
+        // structural_approval binds each of these positions to original MIR,
+        // including the Contract site, ordered operand and exact source span.
+        let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| {
+            (op.function, op.block, op.statement, op.role) == (root, block_id, statement, role)
+        });
+        let (id, _) = matches.next().ok_or_else(trap_return_prefix_error)?;
+        if matches.next().is_some() {
+            return Err(trap_return_prefix_error());
+        }
+        u32::try_from(id).map_err(|_| trap_return_prefix_error())
+    };
+    let entry = find(PlanRole::Entry, usize::MAX)?;
+    let assignment = find(PlanRole::Statement, 1)?;
+    let returned = find(PlanRole::Terminator, block.statements().len())?;
+    // The Call is the outer operand, with its own argument subtree.
+    let [child] = plan.operations[returned as usize].children.as_slice() else {
+        return Err(trap_return_prefix_error());
+    };
+    let child = u32::try_from(*child).map_err(|_| trap_return_prefix_error())?;
+    if operation != returned as usize {
+        return Err(trap_return_prefix_error());
+    }
+
+    // Derive both relationships locally. The completed assignment schedules
+    // Return, but the still-open root Entry owns its continuation.
+    for expected in [
+        ReachRelationship {
+            operation: returned,
+            parent_operation: entry,
+            operand_ordinal: u16::MAX,
+            parent_operand_arity: 0,
+            continuation_operation: entry,
+            producer_operation: assignment,
+            selected_target: None,
+        },
+        ReachRelationship {
+            operation: child,
+            parent_operation: returned,
+            operand_ordinal: 0,
+            parent_operand_arity: 1,
+            continuation_operation: returned,
+            producer_operation: returned,
+            selected_target: None,
+        },
+    ] {
+        let mut actual = plan
+            .relationships
+            .iter()
+            .filter(|row| row.operation == expected.operation);
+        if actual.next() != Some(&expected) || actual.next().is_some() {
+            return Err(trap_return_prefix_error());
+        }
+    }
+
+    let [fuel, reached, growth, suspend] = prefix else {
+        return Err(trap_return_prefix_error());
+    };
+    let expected = [
+        (E::Cut, C::Always, Some(K::Fuel), None, X::Continue(1)),
+        (E::OpReached, C::Always, None, None, X::LimitUnwind),
+        (
+            E::Cut,
+            C::OnGrowth,
+            Some(K::LogicalStorage),
+            Some(0),
+            X::LimitUnwind,
+        ),
+        (E::OpSuspend, C::OnSuccess, None, None, X::Continue(4)),
+    ];
+    for (index, (step, shape)) in prefix.iter().zip(expected).enumerate() {
+        if (
+            step.kind,
+            step.condition,
+            step.cut,
+            step.growth_component,
+            step.failure_target,
+        ) != shape
+            || step.success_target != X::Continue(index + 1)
+            || step.activation != O::ActivationId
+            || step.completion.is_some()
+            || step.source_slot.is_some()
+            || step.destination_slot.is_some()
+            || step.slot_action.is_some()
+            || step.transfer.is_some()
+            || (step.mask_before, step.mask_after, step.detail) != (0, 0, 0)
+            || step.child != (index == 3).then_some(child as usize)
+            || step.suspension_reason != (index == 3).then_some(SuspensionReason::Child)
+        {
+            return Err(trap_return_prefix_error());
+        }
+    }
+
+    let pack = |actual: &O, low: O, high: O| matches!(actual, O::Pack32(a, b) if **a == low && **b == high);
+    let nonoperand = matches!(&reached.payload0, O::Pack32_16_16(a, b, c)
+        if **a == O::ParentWorkId && **b == O::Constant(u64::from(u16::MAX))
+            && **c == O::Constant(0));
+    if (&fuel.subject, &fuel.payload0, &fuel.payload1)
+        != (&O::Constant(1), &O::CurrentFuel, &O::AttemptedFuel)
+        || (&growth.subject, &growth.payload0, &growth.payload1)
+            != (&O::Constant(4), &O::CurrentStorage, &O::AttemptedStorage)
+        || reached.subject != O::WorkId
+        || !nonoperand
+        || !pack(
+            &reached.payload1,
+            O::ContinuationOperation,
+            O::ProducerOperation,
+        )
+        || suspend.subject != O::WorkId
+        || !pack(
+            &suspend.payload0,
+            O::ChildWorkId,
+            O::Constant(u64::from(child)),
+        )
+        || !pack(
+            &suspend.payload1,
+            O::Constant(u64::from(returned)),
+            O::Constant(1),
+        )
+    {
+        return Err(trap_return_prefix_error());
+    }
+
+    // The independent ledger has no storage cut owned by this Return.
+    // The nominal projection skips OnGrowth and stops at suspension. FA5
+    // abandons this work on the descendant trap, so it has no completion.
+    let (book, terminal) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| trap_return_prefix_error())?;
+    trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal
+        || book.rows().iter().any(|cut| cut.operation == operation)
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| cut.publication == Publication::Task)
+            .count()
+            != 6
+    {
+        return Err(trap_return_prefix_error());
+    }
+    Ok(())
+}
+
 /// Necessary-only nominal trap seed call and initial Let guard. Other paths,
 /// event replay and the all-path liveness proof remain separate obligations.
 pub(super) fn trap_seed_call_and_let(plan: &NativePlanV1<'_>) -> Result<(), ExecutionError> {
