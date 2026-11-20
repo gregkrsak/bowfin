@@ -517,7 +517,7 @@ mod accounted_core_tests {
         use super::super::accounted_trap_cut_ledger::TrapCutSite;
 
         for (case, label) in [
-            "omit right value-publication cut",
+            "omit final value-publication cut (ledger cardinality)",
             "duplicate left fuel over left depth",
             "relocate right depth before right fuel",
             "merge Binary fuel and depth accounting",
@@ -543,6 +543,7 @@ mod accounted_core_tests {
                     assert_eq!(rows[last].site, TrapCutSite::ValuePublication);
                     match case {
                         0 => {
+                            // This exercises the length check before the ledger cursor.
                             rows.pop();
                         }
                         1 => rows[first + 3] = rows[first + 2],
@@ -581,6 +582,46 @@ mod accounted_core_tests {
                 _ => (),
             });
         }
+    }
+
+    #[test]
+    fn ev2_trap_step_binary_stb_repair_final_publication_owner() {
+        use super::super::accounted_machine_next::NextGate;
+        use super::super::accounted_trap_cut_ledger::{TrapCut, TrapCutSite};
+
+        check_step_binary_accounted_rejection(
+            "N1 nominal trap cut ledger",
+            "STB-02 final right publication owner",
+            |view, done| match view {
+                CandidateFault::TrapCutLedger(mut rows) => {
+                    assert_eq!(rows.len(), 52);
+                    let left = *rows
+                        .iter()
+                        .find(|row| row.ordinal == 16 && row.site == TrapCutSite::ValuePublication)
+                        .unwrap();
+                    let right = rows[51];
+                    assert_eq!(right.ordinal, 17);
+                    assert_eq!(right.site, TrapCutSite::ValuePublication);
+                    assert_eq!(right.kind, NextGate::Storage);
+                    assert_eq!((right.before, right.prospective), (1264, 1264));
+                    assert_ne!(left.operation, right.operation);
+                    rows[51].operation = left.operation;
+                    assert_eq!(rows.len(), 52);
+                    assert_eq!(
+                        TrapCut {
+                            operation: right.operation,
+                            ..rows[51]
+                        },
+                        right,
+                    );
+                    *done = true;
+                }
+                CandidateFault::TrapLiveCuts(_) => {
+                    panic!("STB-02 ledger admitted wrong final owner before occupancy")
+                }
+                _ => (),
+            },
+        );
     }
 
     #[test]
@@ -12769,7 +12810,7 @@ mod descriptor_tests {
                 p.rows[1].success_target = X::Continue(2);
                 p.rows[2].success_target = X::Continue(3);
             }),
-            ("duplicate storage and omit depth", |p, _, _, _| {
+            ("growth over depth (composite)", |p, _, _, _| {
                 p.rows[2] = p.rows[3].clone()
             }),
             ("wrong prospective depth", |p, _, _, _| {
@@ -12935,6 +12976,56 @@ mod descriptor_tests {
             Err(ExecutionError::integrity("N1 plan correspondence")),
         );
         check(&plan, &nominal).unwrap();
+    }
+
+    #[test]
+    fn ev2_trap_step_binary_stb_repair_depth_cut_kind() {
+        use super::super::{liveness, validate};
+
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("trap").unwrap();
+        let original = admit::admit(&fixture, root).unwrap();
+        let plan = lower(&fixture, &original).unwrap();
+        let shape = trap_structure(&plan).unwrap();
+        let [left, right] = plan.operations[shape.step_binary].children.as_slice() else {
+            panic!("two original subtraction operands");
+        };
+        let (sites, edges) = liveness::trap_structural_success_interference(&plan).unwrap();
+        let keys: Vec<_> = sites.iter().map(|site| site.key).collect();
+        let colors = liveness::color(&keys, &edges).unwrap();
+        let color = |operation, role| {
+            sites
+                .iter()
+                .zip(&colors)
+                .find(|(site, _)| site.key.operation as usize == operation && site.role == role)
+                .map(|(_, color)| *color)
+                .unwrap()
+        };
+        let mut proposal = propose_trap_step_binary_terminal(
+            &plan,
+            &shape,
+            color(*left, liveness::SiteRole::Expression),
+            color(*right, liveness::SiteRole::Expression),
+            color(shape.step_binary, liveness::SiteRole::TrapOperand),
+        )
+        .unwrap();
+        let check = |proposal: &TrapBinaryTerminal| {
+            validate::trap_step_binary_terminal(&plan, &original, proposal, &sites, &edges, &colors)
+        };
+        check(&proposal).unwrap();
+        let prior = proposal.rows[2].clone();
+        assert_eq!(prior.cut, Some(CutKind::ExpressionDepth));
+        assert_eq!(prior.success_target, ExitTarget::Continue(3));
+        assert_eq!(prior.failure_target, ExitTarget::LimitUnwind);
+        proposal.rows[2].cut = Some(CutKind::LogicalStorage);
+        let mut restored = proposal.rows[2].clone();
+        restored.cut = prior.cut;
+        assert_eq!(restored, prior);
+        assert_eq!(
+            check(&proposal),
+            Err(ExecutionError::integrity("N1 trap step Binary terminal")),
+            "STB-01 isolated cut-kind mutant was admitted",
+        );
     }
 
     #[test]
