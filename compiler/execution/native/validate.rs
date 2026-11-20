@@ -1812,6 +1812,388 @@ pub(super) fn trap_step_return_prefix(
     Ok(())
 }
 
+/// Independently check the selected nominal trap Binary and its terminal
+/// suffix against the original approved MIR. The rows are detached: this
+/// check does not install facts or establish actual carrier events.
+pub(super) fn trap_step_binary_terminal(
+    plan: &NativePlanV1<'_>,
+    original: &super::super::contract::Contract<'_>,
+    proposal: &super::plan::TrapBinaryTerminal,
+    sites: &[super::liveness::Site],
+    edges: &[(u16, u16)],
+    colors: &[u16],
+) -> Result<(), ExecutionError> {
+    use super::liveness::SiteRole;
+    use super::plan::{
+        ActivationSource, GenerationRule, LifetimeExit, LifetimeExitKind, LifetimePath,
+        Publication, SlotRole, SlotValueKind,
+    };
+    use crate::hir::{BinaryOp, ExprType, ParameterType, ValueType};
+
+    let rejected = || ExecutionError::integrity("N1 trap step Binary terminal");
+    let root = FunctionId(3);
+    structural_approval(plan, original, root)?;
+    let executable = original.executable;
+    let root_mir = executable.function(root)?;
+    let root_block = root_mir.block(root_mir.entry());
+    let [Statement::Let { local, .. }, Statement::CopyFieldAssign { .. }] = root_block.statements()
+    else {
+        return Err(rejected());
+    };
+    let Terminator::Return { value: invocation } = root_block.terminator() else {
+        return Err(rejected());
+    };
+    let ExprKind::Call {
+        function,
+        arguments,
+    } = &invocation.kind
+    else {
+        return Err(rejected());
+    };
+    let [argument] = arguments.as_slice() else {
+        return Err(rejected());
+    };
+    let (ExprKind::FormedRangeLiteral(input), ExprType::Range(range)) =
+        (&argument.kind, argument.ty)
+    else {
+        return Err(rejected());
+    };
+    if *function != FunctionId(1)
+        || invocation.ty != argument.ty
+        || original.schema().fuel_unit() != 1
+    {
+        return Err(rejected());
+    }
+
+    let step_mir = executable.function(*function)?;
+    let step_block = step_mir.block(step_mir.entry());
+    let Terminator::Return { value: subtraction } = step_block.terminator() else {
+        return Err(rejected());
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::Subtract,
+        left,
+        right,
+    } = &subtraction.kind
+    else {
+        return Err(rejected());
+    };
+    let (ExprKind::Parameter(parameter), ExprKind::IntegerLiteral(delta)) =
+        (&left.kind, &right.kind)
+    else {
+        return Err(rejected());
+    };
+    let callee = executable
+        .program
+        .function(*function)
+        .as_ordinary()
+        .ok_or_else(rejected)?;
+    let param = executable
+        .program
+        .parameters()
+        .get(parameter.0)
+        .ok_or_else(rejected)?;
+    let bounds = executable
+        .program
+        .ranges()
+        .get(range.0)
+        .ok_or_else(rejected)?;
+    if callee.parameters.as_slice() != [*parameter]
+        || callee.id != *function
+        || callee.return_type != Some(ValueType::Range(range))
+        || param.id != *parameter
+        || param.function != *function
+        || param.ty != ParameterType::Value(ValueType::Range(range))
+        || subtraction.ty != argument.ty
+        || left.ty != argument.ty
+        || right.ty != ExprType::IntegerLiteral
+        || bounds.id != range
+        || !(bounds.min..=bounds.max).contains(input)
+    {
+        return Err(rejected());
+    }
+    let mathematical = i128::from(*input) - i128::from(*delta);
+    if (i128::from(bounds.min)..=i128::from(bounds.max)).contains(&mathematical)
+        || proposal.range != range
+        || proposal.mathematical != mathematical
+    {
+        return Err(rejected());
+    }
+
+    let find_root = |role, statement| {
+        let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| {
+            (op.function, op.block, op.role, op.statement)
+                == (root, root_mir.entry(), role, statement)
+        });
+        let (operation, _) = matches.next().ok_or_else(rejected)?;
+        if matches.next().is_some() {
+            return Err(rejected());
+        }
+        u32::try_from(operation).map_err(|_| rejected())
+    };
+    let root_entry = find_root(PlanRole::Entry, usize::MAX)?;
+    let root_return = find_root(PlanRole::Terminator, root_block.statements().len())?;
+    let local_operation = find_root(PlanRole::Statement, 0)?;
+    let [call] = plan.operations[root_return as usize].children.as_slice() else {
+        return Err(rejected());
+    };
+    // This rederives the complete FA3 relationship table before identifying
+    // the Call, Entry and Return that own the exclusive future-result hold.
+    let hold = derive_hold_static_association(plan, *call)?;
+    let [operation] = plan.operations[hold.return_operation as usize]
+        .children
+        .as_slice()
+    else {
+        return Err(rejected());
+    };
+    let [lhs, rhs] = plan.operations[*operation].children.as_slice() else {
+        return Err(rejected());
+    };
+    let id = |operation| u32::try_from(operation).map_err(|_| rejected());
+    let (binary, lhs, rhs) = (id(*operation)?, id(*lhs)?, id(*rhs)?);
+    if proposal.operation != *operation || hold.callee != *function || hold.arguments != 1 {
+        return Err(rejected());
+    }
+
+    let chain = [
+        binary,
+        hold.return_operation,
+        hold.entry,
+        hold.call,
+        root_return,
+        root_entry,
+    ];
+    for (child, parent) in chain
+        .into_iter()
+        .zip(chain.into_iter().skip(1).chain([u32::MAX]))
+    {
+        if !plan
+            .relationships
+            .iter()
+            .any(|row| row.operation == child && row.parent_operation == parent)
+        {
+            return Err(rejected());
+        }
+    }
+
+    // The predecessor geometry fixes the stopped extent: both children
+    // publish, their cut order is left then right, and this Binary never owns
+    // a nominal Task-grow or successful-result publication cut. The trap
+    // suffix consumes the two values without manufacturing another cut.
+    let (book, complete) = super::geometry::trap_neighbors(plan, 1_264).map_err(|_| rejected())?;
+    trap_neighbors(plan, 1_264, &book, complete)?;
+    let [.., left_cut, right_cut] = book.rows() else {
+        return Err(rejected());
+    };
+    if !complete
+        || (left_cut.operation, left_cut.publication) != (lhs as usize, Publication::Value)
+        || (right_cut.operation, right_cut.publication) != (rhs as usize, Publication::Value)
+        || book.rows().iter().any(|cut| cut.operation == *operation)
+    {
+        return Err(rejected());
+    }
+
+    // Reconcile the proposed colors with the independently checked graph
+    // and the exact six coexisting sites at trap reserve. The hold overlaps
+    // the trap operand but has no materialized generation. No full-plan
+    // interference or physical carrier fit follows from these pairs.
+    super::liveness::validate_trap_structural_colors(plan, sites, edges, colors)
+        .map_err(|_| rejected())?;
+    let color = |operation, within_operation, role, subject| {
+        let mut matches = sites.iter().zip(colors).filter(|(site, _)| {
+            (
+                site.key.operation,
+                site.key.within_operation,
+                site.role,
+                site.subject,
+            ) == (operation, within_operation, role, subject)
+        });
+        let (_, &selected) = matches.next().ok_or_else(rejected)?;
+        if matches.next().is_some() {
+            return Err(rejected());
+        }
+        Ok(selected)
+    };
+    let (left_color, right_color, trap_color) = (
+        color(lhs, 0, SiteRole::Expression, lhs)?,
+        color(rhs, 0, SiteRole::Expression, rhs)?,
+        color(binary, 1, SiteRole::TrapOperand, binary)?,
+    );
+    let mut live_colors = [
+        color(local_operation, 0, SiteRole::Local, id(local.0)?)?,
+        color(hold.entry, 0, SiteRole::Parameter, id(parameter.0)?)?,
+        color(hold.call, 0, SiteRole::CallResult, hold.call)?,
+        left_color,
+        right_color,
+        trap_color,
+    ];
+    live_colors.sort_unstable();
+    let nominal = id(range.0)?;
+    let site = &proposal.slot;
+    if live_colors.windows(2).any(|pair| pair[0] == pair[1])
+        || site.operation != *operation
+        || site.role != SlotRole::TrapOperand
+        || site.subject != binary
+        || site.owner_function != *function
+        || site.value_kind != SlotValueKind::WideSigned
+        || site.nominal_type != nominal
+        || site.activation != ActivationSource::Current
+        || site.generation != GenerationRule::FirstForSemanticIdentity
+        || site.color != trap_color
+        || site.exits.as_slice()
+            != [LifetimeExit {
+                path: LifetimePath::RangeTrap,
+                operation: *operation,
+                kind: LifetimeExitKind::RetainedAtTerminal,
+            }]
+        || !trap_step_binary_rows(
+            &proposal.rows,
+            binary,
+            hold.return_operation,
+            hold.call,
+            [lhs, rhs],
+            [left_color, right_color, trap_color],
+            nominal,
+        )
+    {
+        return Err(rejected());
+    }
+    Ok(())
+}
+
+fn trap_step_binary_rows(
+    rows: &[super::plan::TemplateStep; 15],
+    binary: u32,
+    step_return: u32,
+    call: u32,
+    children: [u32; 2],
+    [left, right, trap]: [u16; 3],
+    nominal: u32,
+) -> bool {
+    use super::plan::{
+        CutKind as K, EventCondition as C, EventKind as E, EventOperand as O, ExitTarget as X,
+        SlotAction as A, SuspensionReason,
+    };
+
+    let shape = [
+        (E::Cut, C::Always, Some(K::Fuel)),
+        (E::OpReached, C::Always, None),
+        (E::Cut, C::Always, Some(K::ExpressionDepth)),
+        (E::Cut, C::OnGrowth, Some(K::LogicalStorage)),
+        (E::Cut, C::OnGrowth, Some(K::LogicalStorage)),
+        (E::OpSuspend, C::OnSuccess, None),
+        (E::OpSuspend, C::OnSuccess, None),
+        (E::SlotWrite, C::OnTrap, None),
+        (E::SlotWrite, C::OnTrap, None),
+        (E::SlotWrite, C::OnTrap, None),
+        (E::SlotWrite, C::OnTrap, None),
+        (E::RangeTrap, C::OnTrap, None),
+        (E::ActivationLeave, C::OnTrap, None),
+        (E::ActivationLeave, C::OnTrap, None),
+        (E::Terminal, C::OnTrap, None),
+    ];
+    let constant = |n: u32| O::Constant(u64::from(n));
+    let slot_write = |slot: u16, action: u16| constant(u32::from(slot) | (u32::from(action) << 16));
+    let pack = |actual: &O, low: O, high: O| matches!(actual, O::Pack32(a, b) if **a == low && **b == high);
+    let triple = |actual: &O, low: O, middle: O, high: O| matches!(actual, O::Pack32_16_16(a, b, c) if **a == low && **b == middle && **c == high);
+    for (index, (row, expected)) in rows.iter().zip(shape).enumerate() {
+        let child = match index {
+            5 => Some(children[0]),
+            6 => Some(children[1]),
+            _ => None,
+        };
+        let (action, source, destination) = match index {
+            7 => (Some(A::Reserve), None, Some(trap)),
+            8 => (Some(A::Available), None, Some(trap)),
+            9 => (Some(A::Vacate), Some(right), None),
+            10 => (Some(A::Vacate), Some(left), None),
+            11 => (None, Some(trap), None),
+            _ => (None, None, None),
+        };
+        let next = if index == 14 {
+            X::TrapUnwind
+        } else {
+            X::Continue(index + 1)
+        };
+        let denied = match index {
+            0 => X::Continue(1),
+            1..=4 => X::LimitUnwind,
+            _ => next,
+        };
+        let activation = match index {
+            12 => O::ParentActivationId,
+            13 => constant(0),
+            _ => O::ActivationId,
+        };
+        if (row.kind, row.condition, row.cut) != expected
+            || (row.success_target, row.failure_target) != (next, denied)
+            || row.activation != activation
+            || row.child != child.map(|operation| operation as usize)
+            || row.suspension_reason != child.map(|_| SuspensionReason::Child)
+            || row.growth_component != matches!(index, 3 | 4).then_some(0)
+            || (row.slot_action, row.source_slot, row.destination_slot)
+                != (action, source, destination)
+            || row.completion.is_some()
+            || row.transfer.is_some()
+            || (row.mask_before, row.mask_after, row.detail) != (0, 0, 0)
+        {
+            return false;
+        }
+
+        let (subject, low, high) = (&row.subject, &row.payload0, &row.payload1);
+        let matches = match index {
+            0 => (subject, low, high) == (&constant(1), &O::CurrentFuel, &O::AttemptedFuel),
+            1 => {
+                *subject == O::WorkId
+                    && triple(low, O::ParentWorkId, constant(0), constant(1))
+                    && pack(high, O::ContinuationOperation, O::ProducerOperation)
+            }
+            2 => {
+                (subject, low, high)
+                    == (&constant(3), &O::PriorExpressionDepth, &O::ExpressionDepth)
+            }
+            3 | 4 => {
+                (subject, low, high) == (&constant(4), &O::CurrentStorage, &O::AttemptedStorage)
+            }
+            5 | 6 => {
+                *subject == O::WorkId
+                    && pack(low, O::ChildWorkId, constant(children[index - 5]))
+                    && pack(high, constant(binary), constant(1))
+            }
+            7 => {
+                *subject == slot_write(trap, 1)
+                    && triple(low, O::NextSlotGeneration(trap), constant(8), constant(1))
+                    && pack(high, constant(binary), constant(nominal))
+            }
+            8 => (subject, low, high) == (&slot_write(trap, 3), &O::TrapLow, &O::TrapHigh),
+            9 | 10 => {
+                (subject, low, high)
+                    == (
+                        &slot_write([right, left][index - 9], 4),
+                        &constant(0),
+                        &constant(0),
+                    )
+            }
+            11 => (subject, low, high) == (&constant(u32::from(trap)), &O::TrapLow, &O::TrapHigh),
+            12 | 13 => {
+                *subject == [O::ActivationId, O::ParentActivationId][index - 12]
+                    && pack(
+                        low,
+                        constant(binary),
+                        constant([step_return, call][index - 12]),
+                    )
+                    && pack(high, constant(u32::MAX), constant(2))
+            }
+            14 => (subject, low, high) == (&constant(3), &O::CurrentFuel, &O::StorageHighWater),
+            _ => false,
+        };
+        if !matches {
+            return false;
+        }
+    }
+    true
+}
+
 /// Necessary-only nominal trap seed call and initial Let guard. Other paths,
 /// event replay and the all-path liveness proof remain separate obligations.
 pub(super) fn trap_seed_call_and_let(plan: &NativePlanV1<'_>) -> Result<(), ExecutionError> {

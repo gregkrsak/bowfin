@@ -2645,6 +2645,381 @@ fn ev2_trap_step_return_fuel_denial_retains_callee_without_queuing_operand() {
 }
 
 #[test]
+fn ev2_trap_step_binary_observes_actual_fuel_neighbors_and_range_trap() {
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
+
+    let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), TRAP).unwrap();
+    let attempt = request.begin_attempt(4_000_000, 20_000_000).unwrap();
+    {
+        let admitted = admit_accounted(&attempt).unwrap();
+        let contract = admitted.contract();
+        let original = Original::new(&admitted).unwrap();
+        let root = contract.executable.function(TRAP).unwrap();
+        let root_body = original.body(TRAP, root.entry()).unwrap();
+        let Terminator::Return { value: call } = root_body.terminator() else {
+            panic!("expected the original trap Return");
+        };
+        let ExprKind::Call {
+            function,
+            arguments,
+        } = &call.kind
+        else {
+            panic!("expected the pending step Call");
+        };
+        let [argument] = arguments.as_slice() else {
+            panic!("expected one admitted argument");
+        };
+        let ExprKind::FormedRangeLiteral(input) = argument.kind else {
+            panic!("expected a formed range argument");
+        };
+        let function = *function;
+        let callee = contract.executable.function(function).unwrap();
+        let body = original.body(function, callee.entry()).unwrap();
+        let declaration = contract.executable.program.function(function);
+        let [parameter] = declaration.as_ordinary().unwrap().parameters.as_slice() else {
+            panic!("expected the admitted step parameter");
+        };
+        let Terminator::Return { value: binary } = body.terminator() else {
+            panic!("expected the original step Return");
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::Subtract,
+            left,
+            right,
+        } = &binary.kind
+        else {
+            panic!("expected the pending subtraction");
+        };
+        let (ExprType::Range(range), ExprKind::IntegerLiteral(raw)) = (binary.ty, &right.kind)
+        else {
+            panic!("expected the formed subtraction type and lowered literal");
+        };
+        assert!(matches!(left.kind, ExprKind::Parameter(actual) if actual == *parameter));
+        assert_eq!(left.ty, binary.ty);
+        assert_eq!(argument.ty, binary.ty);
+        assert_eq!(right.ty, ExprType::IntegerLiteral);
+        let range_def = &contract.executable.program.ranges()[range.0];
+        let result = i128::from(input) - i128::from(*raw);
+        assert_eq!(range_def.id, range);
+        assert!((range_def.min..=range_def.max).contains(&input));
+        assert!(result > i128::from(range_def.max));
+
+        // On this admitted straight-line path every Contract site and every
+        // entry is charged once. The arithmetic continuation adds no charge.
+        for &function in contract.functions() {
+            let body = contract.executable.function(function).unwrap();
+            assert_eq!(body.blocks().len(), 1);
+            assert!(matches!(
+                body.block(body.entry()).terminator(),
+                Terminator::Return { .. }
+            ));
+        }
+        assert!(body.statements().is_empty());
+        let unit = contract.schema().fuel_unit();
+        let reaches = u64::try_from(contract.functions().len() + contract.sites().len()).unwrap();
+        let nominal_fuel = reaches * unit;
+        let before_binary = nominal_fuel - 3 * unit;
+        let nominal = FixtureApproval::case_rows("trap")
+            .unwrap()
+            .into_iter()
+            .find(|case| {
+                case.boundary == Boundary::Semantic
+                    && case.dimension == "fuel"
+                    && case.controls.fuel == nominal_fuel
+            })
+            .unwrap();
+        let [frame_bytes, task_bytes, value_bytes, slot_bytes, _, field_bytes, ..] =
+            contract.schedule().machine;
+        // Seed has already left. Retained capacities are two frames, six
+        // Tasks and two values, plus the root record and callee parameter.
+        let storage =
+            2 * frame_bytes + 6 * task_bytes + 2 * value_bytes + 2 * slot_bytes + 2 * field_bytes;
+        assert_eq!(
+            u64::try_from(storage).unwrap(),
+            nominal.controls.logical_storage
+        );
+        let fit = interpreter_capture_fit::advice(&admitted, nominal).unwrap();
+        let comparison = fit.comparison();
+        let issuer = NonceIssuer::new(4).unwrap();
+        let operands = [binary, left.as_ref(), right.as_ref()];
+        let ordinals = operands.map(|expr| original.expression_ordinal(expr).unwrap());
+        let source_sites = ordinals.map(|ordinal| original.ordinal(ordinal).unwrap());
+
+        for (stage, (pending_tasks, live_values)) in
+            [(2, 0), (4, 0), (3, 1), (2, 0)].into_iter().enumerate()
+        {
+            let fuel = before_binary + (stage as u64) * unit;
+            let limits = ExecutionLimits {
+                steps: fuel,
+                working_storage: storage,
+                call_depth: 2,
+                expression_depth: 2,
+                ..ExecutionLimits::default()
+            };
+            let issued = issuer.issue_synthetic().unwrap();
+            let nonce = issued.value();
+            let guard = SyntheticCaptureGuard::arm_synthetic(issued, comparison.work).unwrap();
+            let mut session = Session::new(contract, limits, fit.observation()).unwrap();
+            assert!(session.advance().is_err(), "fuel {fuel}");
+            let bound = guard
+                .validate(&session, contract, nonce, comparison)
+                .unwrap();
+            assert!(std::ptr::eq(bound.contract(), contract));
+            let mut budget = ProjectionBudget {
+                work: comparison.work,
+                storage: comparison.storage,
+            };
+            budget.charge(bound.resources()).unwrap();
+            let cuts = bound
+                .project_cuts(fit.maximum_cuts(), budget.work, budget.storage)
+                .unwrap();
+            budget.charge(cuts.resources()).unwrap();
+            let tasks = bound
+                .project_tasks(fit.maximum_tasks(), budget.work, budget.storage)
+                .unwrap();
+            budget.charge(tasks.resources()).unwrap();
+            let enqueues = bound
+                .project_enqueues(fit.maximum_tasks(), budget.work, budget.storage)
+                .unwrap();
+            budget.charge(enqueues.resources()).unwrap();
+            let publications = bound
+                .project_publications(fit.maximum_tasks(), budget.work, budget.storage)
+                .unwrap();
+            budget.charge(publications.resources()).unwrap();
+            let terminal = bound
+                .project_terminal(fit.maximum_cuts(), budget.work, budget.storage)
+                .unwrap();
+            budget.charge((terminal.work, terminal.storage)).unwrap();
+
+            let mut owners = budget.buffer(tasks.rows().len()).unwrap();
+            let mut occurrence = 1;
+            for _ in tasks.rows() {
+                let selection = select_task(&original, tasks.rows(), &owners, occurrence).unwrap();
+                owners.push(selection.owner);
+                occurrence += u32::from(selection.reaches);
+            }
+            budget.charge((0, queue_custody::SCRATCH_BYTES)).unwrap();
+            queue_custody::validate(
+                &original,
+                cuts.rows(),
+                tasks.rows(),
+                &owners,
+                enqueues.rows(),
+                terminal.failed_cut.map(|cut| cut.record_index),
+            )
+            .unwrap();
+
+            let final_frame = terminal.final_frame.unwrap();
+            assert_eq!(
+                (
+                    final_frame.function,
+                    final_frame.block,
+                    final_frame.parent_frame
+                ),
+                (function, callee.entry(), Some(0))
+            );
+            let mut evals = [None; 3];
+            for (child, (&site, &ordinal)) in source_sites.iter().zip(&ordinals).enumerate() {
+                let depth = if child == 0 { 1 } else { 2 };
+                let expected = ObservedTaskKind::Eval {
+                    expression: ordinal,
+                    depth,
+                };
+                let mut observed =
+                    tasks
+                        .rows()
+                        .iter()
+                        .zip(&owners)
+                        .enumerate()
+                        .filter(|(_, (task, owner))| {
+                            task.kind == expected && owner.source == Source::Site(site)
+                        });
+                if child > stage {
+                    assert!(observed.next().is_none());
+                    continue;
+                }
+                let (position, (task, owner)) = observed.next().unwrap();
+                assert!(observed.next().is_none());
+                assert_eq!(
+                    (task.frame, task.parent_frame),
+                    (final_frame.raw_frame, Some(0))
+                );
+                evals[child] = Some(*task);
+                let next_task = tasks
+                    .rows()
+                    .get(position + 1)
+                    .map_or(terminal.final_cut.record_index, |next| next.record_index);
+                let mut selected_cuts = cuts.rows().iter().filter(|cut| {
+                    task.record_index < cut.record_index
+                        && cut.record_index < next_task
+                        && !matches!(cut.kind, ObservedCutKind::Transition)
+                });
+                let charged = selected_cuts.next().unwrap();
+                assert_eq!(charged.kind, ObservedCutKind::Fuel);
+                assert_eq!(charged.fuel_observed, before_binary + (child as u64) * unit);
+                assert_eq!(
+                    (charged.origin, charged.expression, charged.limits),
+                    (owner.origin.span, owner.expression, limits)
+                );
+                assert_eq!(charged.actual_storage, storage);
+                if child < stage {
+                    let admitted = selected_cuts.next().unwrap();
+                    assert_eq!(
+                        admitted.kind,
+                        ObservedCutKind::ExpressionDepth(depth as usize)
+                    );
+                    assert_eq!(admitted.fuel_observed, charged.fuel_observed + unit);
+                    if child != 0 {
+                        let publish = selected_cuts.next().unwrap();
+                        assert_eq!(publish.kind, ObservedCutKind::Storage(0));
+                        assert_eq!(publish.actual_storage, storage);
+                        assert_eq!(publish.value_count, child - 1);
+                    }
+                } else {
+                    assert_eq!(
+                        terminal.failed_cut.unwrap().record_index,
+                        charged.record_index
+                    );
+                }
+                assert!(
+                    selected_cuts.next().is_none(),
+                    "extra eval cut at fuel {fuel}"
+                );
+            }
+
+            let binary_eval = evals[0].unwrap();
+            let producer = binary_eval.enqueued_by_task_record.unwrap();
+            let position = tasks
+                .rows()
+                .iter()
+                .position(|task| task.record_index == producer)
+                .unwrap();
+            assert!(matches!(owners[position].source, Source::Site(site)
+                if site.role == Role::Terminator && site.function == function
+                    && site.block == callee.entry() && site.statement == body.statements().len()));
+            assert_eq!(tasks.rows()[position].kind, ObservedTaskKind::Drive);
+            let pending = cuts
+                .rows()
+                .iter()
+                .find(|cut| {
+                    cut.kind == ObservedCutKind::Transition
+                        && binary_eval.enqueued_record < cut.record_index
+                        && cut.record_index < binary_eval.record_index
+                })
+                .unwrap();
+            assert_eq!(
+                (
+                    pending.fuel_observed,
+                    pending.frame_count,
+                    pending.task_count,
+                    pending.value_count,
+                    pending.actual_storage
+                ),
+                (before_binary, 2, 3, 0, storage)
+            );
+            if let Some(left) = evals[1] {
+                assert_eq!(left.enqueued_by_task_record, Some(binary_eval.record_index));
+                assert_eq!(left.top_operands, [None; 2]);
+                if let Some(right) = evals[2] {
+                    assert_eq!(
+                        right.enqueued_by_task_record,
+                        Some(binary_eval.record_index)
+                    );
+                    assert!(left.record_index < right.record_index);
+                    assert_eq!(
+                        right.top_operands,
+                        [None, Some(ObservedOperand::Range(range, input))]
+                    );
+                }
+            }
+
+            let final_cut = terminal.final_cut;
+            assert!(final_cut.terminal);
+            assert_eq!(
+                (
+                    final_cut.fuel_observed,
+                    final_cut.frame_count,
+                    final_cut.task_count,
+                    final_cut.value_count,
+                    final_cut.actual_storage
+                ),
+                (fuel, 2, pending_tasks, live_values, storage)
+            );
+            assert_eq!(terminal.successful_call_depth_max, 2);
+            assert_eq!(terminal.successful_expression_depth_max, 2);
+            let slots = bound
+                .project_final_slots(2, budget.work, budget.storage)
+                .unwrap();
+            budget.charge(slots.resources()).unwrap();
+            assert!(slots
+                .rows()
+                .iter()
+                .any(|slot| slot.frame == final_frame.raw_frame
+                    && slot.place == Place::Parameter(*parameter)
+                    && slot.state == 1
+                    && slot.value == FinalSlotValue::Range(range, input)));
+
+            let last = tasks.rows().last().unwrap();
+            if stage == operands.len() {
+                assert_eq!(terminal.primary_tag, 3);
+                assert!(terminal.failed_cut.is_none());
+                let transition = cuts
+                    .rows()
+                    .iter()
+                    .find(|cut| {
+                        cut.kind == ObservedCutKind::Transition
+                            && cut.terminal
+                            && last.record_index < cut.record_index
+                    })
+                    .unwrap();
+                trapped_state(
+                    &original,
+                    &bound,
+                    nominal,
+                    &terminal,
+                    (last, *owners.last().unwrap()),
+                    transition.record_index,
+                )
+                .unwrap();
+                assert_eq!(last.enqueued_by_task_record, Some(binary_eval.record_index));
+            } else {
+                assert_eq!(terminal.primary_tag, 4);
+                assert_eq!(*last, evals[stage].unwrap());
+            }
+            check_physical_custody(
+                &original,
+                &bound,
+                (
+                    Projection {
+                        cuts: cuts.rows(),
+                        tasks: tasks.rows(),
+                        publications: publications.rows(),
+                    },
+                    enqueues.rows(),
+                ),
+                &terminal,
+                &mut budget,
+                fit.maximum_tasks(),
+                CustodyControl::Ordinary,
+            )
+            .unwrap();
+            eprintln!(
+                "step Binary fuel {fuel}: primary {}, frames {}, pending tasks {}, values {}, storage {}",
+                terminal.primary_tag,
+                final_cut.frame_count,
+                final_cut.task_count,
+                final_cut.value_count,
+                final_cut.actual_storage,
+            );
+        }
+    }
+    attempt.finish_closed().unwrap();
+}
+
+#[test]
 fn ev2_no_let_interference_checks_each_prefix_and_canonical_assignment() {
     use super::{
         admit::admit_accounted,

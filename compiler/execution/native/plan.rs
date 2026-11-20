@@ -31,6 +31,559 @@ mod accounted_core_tests {
     }
 
     #[test]
+    fn ev2_trap_step_binary_accounted_operand_custody_and_abandonment() {
+        use super::super::accounted_machine_callee::{CalleeGate, CalleeValue};
+        use super::super::accounted_machine_next::{NextGate, NextPayload, NextTaskKind};
+        use super::super::accounted_machine_trap::TrapPhase as P;
+        use crate::ast::BinaryOp;
+        use crate::hir::{ExprKind, ExprType};
+
+        let retained = request(FunctionId(3));
+        let attempt = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&attempt).unwrap();
+        let executable = admitted.contract().executable;
+        let root = executable.function(attempt.root()).unwrap();
+        let Terminator::Return { value: call } = root.block(root.entry()).terminator() else {
+            panic!("missing original trap Return")
+        };
+        let ExprKind::Call {
+            function,
+            arguments,
+        } = &call.kind
+        else {
+            panic!("missing original step Call")
+        };
+        let [argument] = arguments.as_slice() else {
+            panic!("missing original step argument")
+        };
+        let ExprKind::FormedRangeLiteral(argument) = argument.kind else {
+            panic!("missing exact formed argument")
+        };
+        let callee = executable.function(*function).unwrap();
+        let Terminator::Return { value: binary } = callee.block(callee.entry()).terminator() else {
+            panic!("missing original step Return")
+        };
+        let ExprKind::Binary { op, left, right } = &binary.kind else {
+            panic!("missing original Binary")
+        };
+        let ExprKind::Parameter(parameter) = left.kind else {
+            panic!("missing original parameter")
+        };
+        let ExprKind::IntegerLiteral(literal) = right.kind else {
+            panic!("missing original signed literal")
+        };
+        let ExprType::Range(range) = binary.ty else {
+            panic!("missing original Binary result range")
+        };
+        let bounds = &executable.program.ranges()[range.0];
+        let computed = i128::from(argument) - i128::from(literal);
+        let trap = P::RangeTrap {
+            range,
+            min: bounds.min,
+            max: bounds.max,
+            computed,
+        };
+        let rhs = CalleeValue::Raw(literal);
+        let lhs = CalleeValue::Range(range, argument);
+        let operation = |expression: &TypedExpr| {
+            let contract = admitted.contract();
+            let function_index = contract
+                .functions()
+                .iter()
+                .position(|id| id == function)
+                .unwrap();
+            let (_, site) = contract
+                .expressions()
+                .iter()
+                .find(|(candidate, _)| std::ptr::eq(*candidate, expression))
+                .unwrap();
+            u32::try_from(site + function_index + 1).unwrap()
+        };
+        let binary_op = operation(binary);
+        let left_op = operation(left);
+        let right_op = operation(right);
+        let mut checked = false;
+        lower_accounted_with(&admitted, |view| {
+            let CandidateFault::TrapTail(rows) = view else {
+                return;
+            };
+            checked = true;
+            let start = rows
+                .iter()
+                .position(|row| row.task.operation == binary_op && row.phase == P::PopTask)
+                .unwrap();
+            let suffix = &rows[start..];
+            let expected = [
+                (P::PopTask, binary_op),
+                (P::Fuel, binary_op),
+                (P::ExpressionDepth, binary_op),
+                (P::QueueTask, binary_op),
+                (P::QueueTask, binary_op),
+                (P::QueueTask, binary_op),
+                (P::PopTask, left_op),
+                (P::Fuel, left_op),
+                (P::ExpressionDepth, left_op),
+                (P::CopyParameter, left_op),
+                (P::PublishValue, left_op),
+                (P::PopTask, right_op),
+                (P::Fuel, right_op),
+                (P::ExpressionDepth, right_op),
+                (P::PublishValue, right_op),
+                (P::PopTask, binary_op),
+                (P::TakeRight, binary_op),
+                (P::TakeLeft, binary_op),
+                (trap, binary_op),
+            ];
+            assert_eq!(suffix.len(), expected.len());
+            let frames = suffix[0].before.frame.unwrap();
+            assert_eq!(
+                (frames.function, frames.block, frames.parameter),
+                (*function, callee.entry(), parameter)
+            );
+            assert_eq!(frames.parameter_value, Some(lhs));
+            let returns = &suffix[0].before.machine.queue[..2];
+            let caller = returns[0].unwrap();
+            let callee_return = returns[1].unwrap();
+            assert_eq!((caller.kind, caller.frame), (NextTaskKind::Return, 0));
+            assert_eq!(
+                (callee_return.kind, callee_return.frame),
+                (NextTaskKind::Return, frames.frame)
+            );
+            let units = admitted.contract().schedule().machine;
+            let storage = u64::try_from(
+                2 * units[0] + 6 * units[1] + 2 * units[2] + 2 * units[3] + 2 * units[5],
+            )
+            .unwrap();
+            for (row, (phase, operation)) in suffix.iter().zip(expected) {
+                assert_eq!((row.phase, row.task.operation), (phase, operation));
+                assert_eq!(
+                    (row.task.frame, row.task.request_id, row.task.attempt_id),
+                    (frames.frame, attempt.request_identity(), attempt.identity())
+                );
+                for state in [row.before, row.after] {
+                    assert_eq!(state.frame, Some(frames));
+                    assert_eq!(&state.machine.queue[..2], returns);
+                    assert_eq!(
+                        (state.machine.frame_count, state.machine.queue_capacity),
+                        (2, 6)
+                    );
+                    assert_eq!(
+                        (state.machine.storage, state.machine.values_capacity),
+                        (storage, 2)
+                    );
+                }
+            }
+
+            let binary_fuel = suffix[1];
+            assert_eq!(
+                (
+                    binary_fuel.before.machine.steps,
+                    binary_fuel.after.machine.steps
+                ),
+                (15, 16)
+            );
+            let gate = |kind, prospective| Some(CalleeGate { kind, prospective });
+            use NextGate as G;
+            let expected_cuts = [
+                gate(G::Fuel, 16),
+                gate(G::ExpressionDepth, 1),
+                gate(G::Fuel, 17),
+                gate(G::ExpressionDepth, 2),
+                gate(G::Storage, storage),
+                gate(G::Fuel, 18),
+                gate(G::ExpressionDepth, 2),
+                gate(G::Storage, storage),
+            ];
+            assert!(suffix
+                .iter()
+                .filter_map(|row| row.gate)
+                .map(Some)
+                .eq(expected_cuts));
+            assert_eq!(
+                [3, 4, 5].map(|row| suffix[row].after.machine.queue_len),
+                [3, 4, 5]
+            );
+            let continuation = suffix[3].after.machine.queue[2].unwrap();
+            assert_eq!(
+                continuation.payload,
+                NextPayload::Binary {
+                    op: BinaryOp::Subtract,
+                    ty: binary.ty
+                }
+            );
+            assert_eq!(*op, BinaryOp::Subtract);
+            assert_eq!(suffix[4].after.machine.queue[3], Some(suffix[11].task));
+            assert_eq!(suffix[5].after.machine.queue[4], Some(suffix[6].task));
+            assert_eq!(suffix[10].after.machine.values, [Some(lhs), None]);
+            assert_eq!(suffix[14].after.machine.values, [Some(lhs), Some(rhs)]);
+            assert_eq!(suffix[16].after.machine.held, Some(rhs));
+            assert_eq!(suffix[17].after.machine.left_operand, Some(lhs));
+            let terminal = suffix.last().unwrap();
+            assert_eq!(terminal.task, continuation);
+            assert_eq!(
+                (
+                    terminal.before.machine.left_operand,
+                    terminal.before.machine.held
+                ),
+                (Some(lhs), Some(rhs))
+            );
+            assert_eq!(
+                (
+                    terminal.after.machine.left_operand,
+                    terminal.after.machine.held
+                ),
+                (None, None)
+            );
+            assert_eq!(terminal.after.machine.queue_len, 2);
+            assert_eq!(
+                (
+                    terminal.after.machine.values,
+                    terminal.after.machine.values_len
+                ),
+                ([None; 2], 0)
+            );
+            assert!(computed > i128::from(bounds.max));
+        })
+        .unwrap();
+        assert!(checked);
+        drop(admitted);
+        attempt.finish_closed().unwrap();
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    fn check_step_binary_accounted_rejection(
+        diagnostic: &'static str,
+        label: &str,
+        mut fault: impl FnMut(CandidateFault<'_>, &mut bool),
+    ) -> usize {
+        let retained = request(FunctionId(3));
+        let attempt = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&attempt).unwrap();
+        let mut edited = false;
+        let error = ExecutionError::integrity(diagnostic);
+        let result = lower_accounted_with(&admitted, |view| fault(view, &mut edited));
+        assert!(edited, "{label}");
+        assert_eq!(result, Err(error.clone()), "{label}");
+        let remaining = attempt.remaining();
+        assert_eq!(lower_accounted(&admitted), Err(error.clone()), "{label}");
+        assert_eq!(attempt.remaining(), remaining, "{label}");
+        drop(admitted);
+        assert_eq!(attempt.finish_closed(), Err(error), "{label}");
+        assert_eq!(retained.attempt_storage_snapshot().0, 0, "{label}");
+        remaining.0
+    }
+
+    #[test]
+    fn ev2_trap_step_binary_accounted_rejects_corruptions_at_their_own_rows() {
+        use super::super::accounted_machine_callee::CalleeValue;
+        use super::super::accounted_machine_next::{NextPayload, NextTask, NextTaskKind};
+        use super::super::accounted_machine_trap::{TrapPhase as P, TrapRow};
+        use crate::ast::BinaryOp;
+        use crate::hir::{ExprType, ParameterId, RangeTypeId};
+
+        type Edit = fn(&mut TrapRow, NextTask);
+        let terminal = |row: &mut TrapRow, transform: fn(i128) -> i128| {
+            let P::RangeTrap {
+                range,
+                min,
+                max,
+                computed,
+            } = row.phase
+            else {
+                panic!("expected terminal Binary")
+            };
+            row.phase = P::RangeTrap {
+                range,
+                min,
+                max,
+                computed: transform(computed),
+            };
+        };
+        // Offset is measured from selection of the pending Binary, after the
+        // already checked two Return queues. Each edit changes one row only.
+        let controls: &[(usize, &str, Edit)] = &[
+            (0, "wrong Binary operation (task)", |row, caller| {
+                row.task.operation = caller.operation
+            }),
+            (0, "caller substituted for callee (task)", |row, caller| {
+                row.task = caller
+            }),
+            (0, "wrong attempt (task)", |row, _| row.task.attempt_id ^= 1),
+            (0, "wrong root custody (task)", |row, _| {
+                row.task.root = FunctionId(2)
+            }),
+            (0, "wrong origin (row)", |row, caller| {
+                row.origin.span = caller.origin
+            }),
+            (0, "wrong occurrence (task)", |row, _| {
+                row.task.nominal_ordinal = Some(16)
+            }),
+            (1, "wrong prospective fuel (gate)", |row, _| {
+                row.gate.as_mut().unwrap().prospective += 1
+            }),
+            (2, "wrong prospective expression depth (gate)", |row, _| {
+                row.gate.as_mut().unwrap().prospective += 1
+            }),
+            (3, "wrong operator (queued continuation)", |row, _| {
+                let payload = &mut row.after.machine.queue[2].as_mut().unwrap().payload;
+                let NextPayload::Binary { op, .. } = payload else {
+                    unreachable!()
+                };
+                *op = BinaryOp::LessEqual;
+            }),
+            (3, "wrong result type (queued continuation)", |row, _| {
+                let payload = &mut row.after.machine.queue[2].as_mut().unwrap().payload;
+                let NextPayload::Binary { ty, .. } = payload else {
+                    unreachable!()
+                };
+                *ty = ExprType::IntegerLiteral;
+            }),
+            (5, "reversed operand scheduling (queue)", |row, _| {
+                row.after.machine.queue.swap(3, 4)
+            }),
+            (5, "fabricated Task growth (queue)", |row, _| {
+                row.after.machine.queue_capacity += 1
+            }),
+            (6, "wrong callee frame (task)", |row, caller| {
+                row.task.frame = caller.frame
+            }),
+            (
+                9,
+                "value-equal wrong parameter source (predecessor frame)",
+                |row, _| {
+                    let frame = row.before.frame.as_mut().unwrap();
+                    frame.parameter = ParameterId(frame.parameter.0 + 1);
+                },
+            ),
+            (
+                9,
+                "premature parameter vacancy (successor frame)",
+                |row, _| row.after.frame.as_mut().unwrap().parameter_value = None,
+            ),
+            (
+                10,
+                "wrong prospective left-publication storage (gate)",
+                |row, _| row.gate.as_mut().unwrap().prospective += 48,
+            ),
+            (
+                12,
+                "lost left value before right admission (predecessor custody)",
+                |row, _| row.before.machine.values[0] = None,
+            ),
+            (14, "wrong sign (right publication)", |row, _| {
+                row.after.machine.values[1] = Some(CalleeValue::Raw(3))
+            }),
+            (
+                14,
+                "wrong signed-literal type (right publication)",
+                |row, _| row.after.machine.values[1] = Some(CalleeValue::Range(RangeTypeId(0), -3)),
+            ),
+            (
+                16,
+                "missing detached right operand (after custody)",
+                |row, _| row.after.machine.held = None,
+            ),
+            (
+                17,
+                "fabricated detached left operand (after custody)",
+                |row, _| row.after.machine.left_operand = Some(CalleeValue::Raw(999)),
+            ),
+            (18, "wrong abandonment owner frame (task)", |row, caller| {
+                row.task.frame = caller.frame
+            }),
+            (18, "wrong abandonment operation (task)", |row, caller| {
+                row.task.operation = caller.operation
+            }),
+            (18, "wrong admitted maximum (terminal range)", |row, _| {
+                let P::RangeTrap { max, .. } = &mut row.phase else {
+                    unreachable!()
+                };
+                *max += 1;
+            }),
+            (
+                18,
+                "wrong admitted range identity (terminal range)",
+                |row, _| {
+                    let P::RangeTrap { range, .. } = &mut row.phase else {
+                        unreachable!()
+                    };
+                    range.0 += 1;
+                },
+            ),
+            (
+                18,
+                "fabricated result publication (terminal state)",
+                |row, _| {
+                    row.after.machine.values =
+                        [Some(CalleeValue::Range(RangeTypeId(0), 1002)), None];
+                    row.after.machine.values_len = 1;
+                },
+            ),
+            (18, "normal callee retirement (terminal state)", |row, _| {
+                row.after.machine.frame_count -= 1;
+                row.after.frame = None;
+            }),
+            (
+                18,
+                "premature callee Return resumption (terminal state)",
+                |row, _| {
+                    assert_eq!(
+                        row.after.machine.queue[1].unwrap().kind,
+                        NextTaskKind::Return
+                    );
+                    row.after.machine.queue[1] = None;
+                    row.after.machine.queue_len -= 1;
+                },
+            ),
+            (
+                18,
+                "leaked detached right operand (terminal state)",
+                |row, _| row.after.machine.held = row.before.machine.held,
+            ),
+        ];
+        let run = |offset, label, mutate: &dyn Fn(&mut TrapRow, NextTask)| {
+            check_step_binary_accounted_rejection(
+                "N1 original trap Machine tail",
+                label,
+                |view, done| {
+                    if let CandidateFault::TrapTail(mut rows) = view {
+                        // The exact ordered suffix was separately derived from
+                        // the original Contract and checked in the positive.
+                        let start = rows.len() - 19;
+                        let caller = rows[start].before.machine.queue[0].unwrap();
+                        mutate(&mut rows[start + offset], caller);
+                        *done = true;
+                    }
+                },
+            )
+        };
+        let sentinel = |row: &mut TrapRow, _| row.phase = P::AdvanceStatement;
+        for &(offset, label, mutate) in controls {
+            // Every later row consumes new work. Matching a corrupted phase
+            // at the same row detects any false green from a stale successor.
+            assert_eq!(
+                run(offset, label, &mutate),
+                run(offset, "same-row phase sentinel", &sentinel),
+                "{label}"
+            );
+        }
+        for (label, transform) in [
+            ("clamp at admitted maximum", (|_| 1000) as fn(i128) -> i128),
+            ("wrap into nominal range", |_| 1),
+            ("truncate to 8 bits", |computed| i128::from(computed as u8)),
+        ] {
+            let mutate = |row: &mut TrapRow, _| terminal(row, transform);
+            assert_eq!(
+                run(18, label, &mutate),
+                run(18, "terminal phase sentinel", &sentinel),
+                "{label}"
+            );
+        }
+        for (offset, length, label) in [
+            (6, 5, "omit left evaluation and publication"),
+            (11, 4, "omit right evaluation and publication"),
+            (11, 0, "duplicate left publication"),
+            (15, 0, "duplicate right publication"),
+        ] {
+            let remaining = check_step_binary_accounted_rejection(
+                "N1 original trap Machine tail",
+                label,
+                |view, done| {
+                    if let CandidateFault::TrapTail(mut rows) = view {
+                        let position = rows.len() - 19 + offset;
+                        if length == 0 {
+                            rows[position] = rows[position - 1];
+                        } else {
+                            rows.copy_within(position + length.., position);
+                            for _ in 0..length {
+                                rows.pop();
+                            }
+                        }
+                        *done = true;
+                    }
+                },
+            );
+            assert_eq!(
+                remaining,
+                run(offset, "operand-row phase sentinel", &sentinel),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn ev2_trap_step_binary_accounted_rejects_cut_chronology_and_hold_corruptions() {
+        use super::super::accounted_machine_next::NextGate;
+        use super::super::accounted_trap_cut_ledger::TrapCutSite;
+
+        for (case, label) in [
+            "omit right value-publication cut",
+            "duplicate left fuel over left depth",
+            "relocate right depth before right fuel",
+            "merge Binary fuel and depth accounting",
+            "claim storage growth at zero-growth right publication",
+            "erase caller result-index hold at right fuel denial",
+            "erase live left operand at right fuel denial",
+            "fabricate held left operand at right fuel denial",
+            "erase first fuel failure",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let diagnostic = if case < 5 {
+                "N1 nominal trap cut ledger"
+            } else {
+                "N1 nominal trap cut occupancy"
+            };
+            check_step_binary_accounted_rejection(diagnostic, label, |view, done| match view {
+                CandidateFault::TrapCutLedger(mut rows) if case < 5 => {
+                    let first = rows.iter().position(|row| row.ordinal == 15).unwrap();
+                    assert_eq!(rows.len() - first, 8);
+                    let last = rows.len() - 1;
+                    assert_eq!(rows[last].site, TrapCutSite::ValuePublication);
+                    match case {
+                        0 => {
+                            rows.pop();
+                        }
+                        1 => rows[first + 3] = rows[first + 2],
+                        2 => rows.swap(first + 5, first + 6),
+                        3 => {
+                            rows[first].kind = NextGate::ExpressionDepth;
+                            rows[first].prospective = rows[first + 1].prospective;
+                        }
+                        4 => rows[last].prospective += 48,
+                        _ => unreachable!(),
+                    }
+                    *done = true;
+                }
+                CandidateFault::TrapLiveCuts(mut rows) if case >= 5 => {
+                    let index = rows
+                        .iter()
+                        .position(|row| row.cut.ordinal == 17 && row.cut.kind == NextGate::Fuel)
+                        .unwrap();
+                    let stop = &mut rows[index];
+                    let left = 1 << 9;
+                    assert_eq!(stop.first_stop.unwrap().limits, (17, 17));
+                    assert_eq!(stop.boundary.held, 1 << 7);
+                    assert_ne!(stop.boundary.live & left, 0);
+                    match case {
+                        5 => stop.boundary.held = 0,
+                        6 => stop.boundary.live &= !left,
+                        7 => stop.boundary.held |= left,
+                        8 => stop.first_stop = None,
+                        _ => unreachable!(),
+                    }
+                    *done = true;
+                }
+                CandidateFault::CheckedTrapCuts(_) => {
+                    panic!("accepted corrupted Binary cuts: {label}")
+                }
+                _ => (),
+            });
+        }
+    }
+
+    #[test]
     fn ev2_compute_full_ordered_cuts_match_original_and_keep_root_custody_boundaries() {
         use super::super::accounted_compute_cut_ledger::CutSite;
         use super::super::accounted_machine_next::NextGate;
@@ -11157,6 +11710,258 @@ fn propose_trap_step_return_prefix(
     propose_trap_return_prefix(plan, operation)
 }
 
+/// Detached description of the fixed `trap` Binary's terminal path.
+pub(super) struct TrapBinaryTerminal {
+    pub(super) operation: usize,
+    pub(super) range: crate::hir::RangeTypeId,
+    pub(super) mathematical: i128,
+    pub(super) slot: SlotSite,
+    pub(super) rows: [TemplateStep; 15],
+}
+
+fn propose_trap_step_binary_terminal(
+    plan: &NativePlanV1<'_>,
+    shape: &TrapStructure,
+    lhs: u16,
+    rhs: u16,
+    trap_slot: u16,
+) -> Result<TrapBinaryTerminal, ExecutionError> {
+    use crate::{
+        ast::BinaryOp,
+        hir::{ExprKind, ExprType},
+    };
+
+    let binary = &plan.operations[shape.step_binary];
+    let expression = binary.expression.as_ref().ok_or_else(relation_error)?;
+    let (
+        ExprType::Range(range),
+        ExprKind::Binary {
+            op: BinaryOp::Subtract,
+            right: source_right,
+            ..
+        },
+    ) = (expression.ty, &expression.kind)
+    else {
+        return Err(relation_error());
+    };
+    let argument = plan.operations[shape.call_argument]
+        .expression
+        .as_ref()
+        .ok_or_else(relation_error)?;
+    let (ExprKind::FormedRangeLiteral(input), ExprKind::IntegerLiteral(subtrahend)) =
+        (&argument.kind, &source_right.kind)
+    else {
+        return Err(relation_error());
+    };
+    let bounds = plan
+        .executable
+        .program
+        .ranges()
+        .get(range.0)
+        .ok_or_else(relation_error)?;
+    let mathematical = i128::from(*input)
+        .checked_sub(i128::from(*subtrahend))
+        .ok_or_else(relation_error)?;
+    if argument.ty != expression.ty
+        || bounds.id != range
+        || (i128::from(bounds.min)..=i128::from(bounds.max)).contains(&mathematical)
+    {
+        return Err(relation_error());
+    }
+
+    let bid = u32::try_from(shape.step_binary).map_err(|_| relation_error())?;
+    let sid = u32::try_from(shape.step_return).map_err(|_| relation_error())?;
+    let cid = u32::try_from(shape.step_call).map_err(|_| relation_error())?;
+    let nominal_type = u32::try_from(range.0).map_err(|_| relation_error())?;
+    let step_child = operand_relationship(plan, shape.step_return, 0)?;
+    let left_rel = operand_relationship(plan, shape.step_binary, 0)?;
+    let right_rel = operand_relationship(plan, shape.step_binary, 1)?;
+    let (left, right) = (left_rel.operation as usize, right_rel.operation as usize);
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit {
+        path: LifetimePath::RangeTrap,
+        operation: shape.step_binary,
+        kind: LifetimeExitKind::RetainedAtTerminal,
+    });
+    let slot = SlotSite {
+        operation: shape.step_binary,
+        role: SlotRole::TrapOperand,
+        subject: bid,
+        owner_function: binary.function,
+        value_kind: SlotValueKind::WideSigned,
+        nominal_type,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: trap_slot,
+        exits,
+    };
+    let mut b = Vec::new();
+    b.try_reserve_exact(15).map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    b.push(fuel);
+    b.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(
+                step_child.operand_ordinal,
+            ))),
+            Box::new(EventOperand::Constant(u64::from(
+                step_child.parent_operand_arity,
+            ))),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    b.push(depth);
+    for _ in 0..2 {
+        let mut cut = template_base(
+            EventKind::Cut,
+            EventCondition::OnGrowth,
+            EventOperand::Constant(4),
+            EventOperand::CurrentStorage,
+            EventOperand::AttemptedStorage,
+        );
+        cut.cut = Some(CutKind::LogicalStorage);
+        cut.growth_component = Some(0);
+        b.push(cut);
+    }
+    for (child, relation) in [(left, left_rel), (right, right_rel)] {
+        let mut suspend = template_base(
+            EventKind::OpSuspend,
+            EventCondition::OnSuccess,
+            EventOperand::WorkId,
+            pack32(
+                EventOperand::ChildWorkId,
+                EventOperand::Constant(u64::from(relation.operation)),
+            ),
+            pack32(
+                EventOperand::Constant(u64::from(bid)),
+                EventOperand::Constant(1),
+            ),
+        );
+        suspend.child = Some(child);
+        suspend.suspension_reason = Some(SuspensionReason::Child);
+        b.push(suspend);
+    }
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_slot) | (1u64 << 16)),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(trap_slot)),
+            Box::new(EventOperand::Constant(8)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(bid)),
+            EventOperand::Constant(u64::from(nominal_type)),
+        ),
+    );
+    reserve.destination_slot = Some(trap_slot);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    b.push(reserve);
+    let mut available = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_slot) | (3u64 << 16)),
+        EventOperand::TrapLow,
+        EventOperand::TrapHigh,
+    );
+    available.destination_slot = Some(trap_slot);
+    available.slot_action = Some(SlotAction::Available);
+    b.push(available);
+    for color in [rhs, lhs] {
+        let mut vacancy = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnTrap,
+            EventOperand::Constant(u64::from(color) | (4u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacancy.source_slot = Some(color);
+        vacancy.slot_action = Some(SlotAction::Vacate);
+        b.push(vacancy);
+    }
+    let mut trap = template_base(
+        EventKind::RangeTrap,
+        EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_slot)),
+        EventOperand::TrapLow,
+        EventOperand::TrapHigh,
+    );
+    trap.source_slot = Some(trap_slot);
+    b.push(trap);
+    let mut leave_step = template_base(
+        EventKind::ActivationLeave,
+        EventCondition::OnTrap,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(u64::from(bid)),
+            EventOperand::Constant(u64::from(sid)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+            EventOperand::Constant(2),
+        ),
+    );
+    leave_step.activation = EventOperand::ParentActivationId;
+    b.push(leave_step);
+    let mut leave_root = template_base(
+        EventKind::ActivationLeave,
+        EventCondition::OnTrap,
+        EventOperand::ParentActivationId,
+        pack32(
+            EventOperand::Constant(u64::from(bid)),
+            EventOperand::Constant(u64::from(cid)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+            EventOperand::Constant(2),
+        ),
+    );
+    leave_root.activation = EventOperand::Constant(0);
+    b.push(leave_root);
+    b.push(template_base(
+        EventKind::Terminal,
+        EventCondition::OnTrap,
+        EventOperand::Constant(3),
+        EventOperand::CurrentFuel,
+        EventOperand::StorageHighWater,
+    ));
+    let mut rows: [TemplateStep; 15] = b.try_into().map_err(|_| relation_error())?;
+    finish_template(&mut rows);
+    rows[14].success_target = ExitTarget::TrapUnwind;
+    rows[14].failure_target = ExitTarget::TrapUnwind;
+    Ok(TrapBinaryTerminal {
+        operation: shape.step_binary,
+        range,
+        mathematical,
+        slot,
+        rows,
+    })
+}
+
 /// Source-bound structural proposal for the three remaining trap operations.
 /// This owns proposed facts separately from `NativePlanV1`: it cannot populate
 /// a plan or create an emission grant. Its coloring input has passed only the
@@ -11235,48 +12040,16 @@ pub(super) fn propose_trap_tail(
     let cid = u32::try_from(shape.step_call).map_err(|_| relation_error())?;
     let mut result_exits = Vec::new(); result_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
     result_exits.push(LifetimeExit { path: LifetimePath::Normal, operation: shape.step_return, kind: LifetimeExitKind::Vacant });
-    let mut trap_exits = Vec::new(); trap_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    trap_exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: shape.step_binary, kind: LifetimeExitKind::RetainedAtTerminal });
     let mut binary_slots = Vec::new(); binary_slots.try_reserve_exact(2).map_err(|_| relation_error())?;
     binary_slots.push(SlotSite { operation: shape.step_binary, role: SlotRole::Expression, subject: bid,
         owner_function: binary.function, value_kind: SlotValueKind::Range, nominal_type: 0,
         activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
         color: result, exits: result_exits });
-    binary_slots.push(SlotSite { operation: shape.step_binary, role: SlotRole::TrapOperand, subject: bid,
-        owner_function: binary.function, value_kind: SlotValueKind::WideSigned, nominal_type: 0,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: trap_slot, exits: trap_exits });
+    let terminal = propose_trap_step_binary_terminal(plan, &shape, lhs, rhs, trap_slot)?;
+    super::validate::trap_step_binary_terminal(plan, &original, &terminal, sites, edges, colors)?;
+    binary_slots.push(terminal.slot);
     let mut b = Vec::new(); b.try_reserve_exact(21).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); b.push(fuel);
-    b.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(u64::from(step_child.operand_ordinal))), Box::new(EventOperand::Constant(u64::from(step_child.parent_operand_arity)))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3), EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); b.push(depth);
-    for _ in 0..2 { let mut cut = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); cut.cut = Some(CutKind::LogicalStorage); cut.growth_component = Some(0); b.push(cut); }
-    for (child, relation) in [(left, left_rel), (right, right_rel)] {
-        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
-            pack32(EventOperand::Constant(u64::from(bid)), EventOperand::Constant(1)));
-        suspend.child = Some(child); suspend.suspension_reason = Some(SuspensionReason::Child); b.push(suspend);
-    }
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnTrap, EventOperand::Constant(u64::from(trap_slot)|(1u64<<16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(trap_slot)), Box::new(EventOperand::Constant(8)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(bid)), EventOperand::Constant(0)));
-    reserve.destination_slot = Some(trap_slot); reserve.slot_action = Some(SlotAction::Reserve); b.push(reserve);
-    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnTrap, EventOperand::Constant(u64::from(trap_slot)|(3u64<<16)), EventOperand::TrapLow, EventOperand::TrapHigh);
-    available.destination_slot = Some(trap_slot); available.slot_action = Some(SlotAction::Available); b.push(available);
-    for color in [rhs, lhs] { let mut vacancy = template_base(EventKind::SlotWrite, EventCondition::OnTrap, EventOperand::Constant(u64::from(color)|(4u64<<16)), EventOperand::Constant(0), EventOperand::Constant(0)); vacancy.source_slot = Some(color); vacancy.slot_action = Some(SlotAction::Vacate); b.push(vacancy); }
-    let mut trap = template_base(EventKind::RangeTrap, EventCondition::OnTrap, EventOperand::Constant(u64::from(trap_slot)), EventOperand::TrapLow, EventOperand::TrapHigh);
-    trap.source_slot = Some(trap_slot); b.push(trap);
-    let mut leave_step = template_base(EventKind::ActivationLeave, EventCondition::OnTrap, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(u64::from(bid)), EventOperand::Constant(u64::from(sid))), pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(2)));
-    leave_step.activation = EventOperand::ParentActivationId; b.push(leave_step);
-    let mut leave_root = template_base(EventKind::ActivationLeave, EventCondition::OnTrap, EventOperand::ParentActivationId,
-        pack32(EventOperand::Constant(u64::from(bid)), EventOperand::Constant(u64::from(cid))), pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(2)));
-    leave_root.activation = EventOperand::Constant(0); b.push(leave_root);
-    b.push(template_base(EventKind::Terminal, EventCondition::OnTrap, EventOperand::Constant(3), EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    b.extend(terminal.rows);
     let trap_terminal = b.len() - 1;
     for color in [rhs, lhs] { let mut vacancy = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(color)|(4u64<<16)), EventOperand::Constant(0), EventOperand::Constant(0)); vacancy.source_slot = Some(color); vacancy.slot_action = Some(SlotAction::Vacate); b.push(vacancy); }
     let mut result_cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
@@ -11887,6 +12660,281 @@ mod descriptor_tests {
         )
         .is_err());
         check(&plan, &prefix).unwrap();
+    }
+
+    #[test]
+    fn ev2_trap_step_binary_detached_checks_source_and_terminal_fields() {
+        use super::super::{liveness, validate};
+        use crate::hir::{ExprKind, ExprType, ParameterId, RangeTypeId};
+        use EventCondition as C;
+        use EventKind as E;
+        use EventOperand as O;
+        use ExitTarget as X;
+
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("trap").unwrap();
+        let original = admit::admit(&fixture, root).unwrap();
+        let mut plan = lower(&fixture, &original).unwrap();
+        let shape = trap_structure(&plan).unwrap();
+        let [left, right] = plan.operations[shape.step_binary].children.as_slice() else {
+            panic!("two original subtraction operands");
+        };
+        let (left, right) = (*left, *right);
+        let (sites, edges) = liveness::trap_structural_success_interference(&plan).unwrap();
+        let keys: Vec<_> = sites.iter().map(|site| site.key).collect();
+        let colors = liveness::color(&keys, &edges).unwrap();
+        let color = |operation, role| {
+            sites
+                .iter()
+                .zip(&colors)
+                .find(|(site, _)| site.key.operation as usize == operation && site.role == role)
+                .map(|(_, color)| *color)
+                .unwrap()
+        };
+        let lhs = color(left, liveness::SiteRole::Expression);
+        let rhs = color(right, liveness::SiteRole::Expression);
+        let trap = color(shape.step_binary, liveness::SiteRole::TrapOperand);
+        let make = |plan: &NativePlanV1<'_>| {
+            propose_trap_step_binary_terminal(plan, &shape, lhs, rhs, trap).unwrap()
+        };
+        let check = |plan: &NativePlanV1<'_>, proposal: &TrapBinaryTerminal| {
+            validate::trap_step_binary_terminal(plan, &original, proposal, &sites, &edges, &colors)
+        };
+        let nominal = make(&plan);
+        check(&plan, &nominal).unwrap();
+        assert_eq!(nominal.mathematical, 1002);
+        assert_eq!(
+            nominal
+                .rows
+                .iter()
+                .filter(|row| row.condition != C::OnGrowth)
+                .count(),
+            13
+        );
+        assert_eq!(nominal.rows[14].success_target, X::TrapUnwind);
+        assert!(plan
+            .operations
+            .iter()
+            .all(|operation| operation.facts.is_none()));
+
+        type Edit = fn(&mut TrapBinaryTerminal, &TrapStructure, usize, u16);
+        let cases: &[(&str, Edit)] = &[
+            ("wrong selected operation", |p, s, _, _| {
+                p.operation = s.step_call
+            }),
+            ("wrong admitted range", |p, _, _, _| {
+                p.range = RangeTypeId(1)
+            }),
+            ("clamp to upper bound", |p, _, _, _| p.mathematical = 1000),
+            ("wrap into admitted range", |p, _, _, _| p.mathematical = 1),
+            ("truncate widened result", |p, _, _, _| p.mathematical = 234),
+            ("mistype the trap value", |p, _, _, _| {
+                p.slot.value_kind = SlotValueKind::Range
+            }),
+            ("wrong trap nominal type", |p, _, _, _| {
+                p.slot.nominal_type = 1
+            }),
+            ("wrong trap lifetime", |p, _, _, _| p.slot.exits.clear()),
+            ("alias the live left operand", |p, _, _, lhs| {
+                p.slot.color = lhs
+            }),
+            ("skip selected work on fuel denial", |p, _, _, _| {
+                p.rows[0].failure_target = X::LimitUnwind
+            }),
+            ("use current fuel as prospective", |p, _, _, _| {
+                p.rows[0].payload1 = O::CurrentFuel
+            }),
+            ("work from caller activation", |p, _, _, _| {
+                p.rows[1].activation = O::ParentActivationId
+            }),
+            ("wrong operand arity", |p, _, _, _| {
+                p.rows[1].payload0 = O::Pack32_16_16(
+                    Box::new(O::ParentWorkId),
+                    Box::new(O::Constant(0)),
+                    Box::new(O::Constant(2)),
+                );
+            }),
+            ("wrong operand ordinal", |p, _, _, _| {
+                p.rows[1].payload0 = O::Pack32_16_16(
+                    Box::new(O::ParentWorkId),
+                    Box::new(O::Constant(1)),
+                    Box::new(O::Constant(1)),
+                );
+            }),
+            ("merge fuel and reach", |p, _, _, _| {
+                p.rows[1].cut = Some(CutKind::Fuel)
+            }),
+            ("relocate depth ahead of reach", |p, _, _, _| {
+                p.rows.swap(1, 2);
+                p.rows[1].success_target = X::Continue(2);
+                p.rows[2].success_target = X::Continue(3);
+            }),
+            ("duplicate storage and omit depth", |p, _, _, _| {
+                p.rows[2] = p.rows[3].clone()
+            }),
+            ("wrong prospective depth", |p, _, _, _| {
+                p.rows[2].payload1 = O::PriorExpressionDepth
+            }),
+            ("fabricate unconditional growth", |p, _, _, _| {
+                p.rows[3].condition = C::Always
+            }),
+            ("wrong growth component", |p, _, _, _| {
+                p.rows[4].growth_component = Some(1)
+            }),
+            ("ignore growth denial", |p, _, _, _| {
+                p.rows[4].failure_target = X::Continue(5)
+            }),
+            ("wrong prospective storage", |p, _, _, _| {
+                p.rows[4].payload1 = O::CurrentStorage
+            }),
+            ("omit structured left child", |p, _, _, _| {
+                p.rows[5].child = None
+            }),
+            ("omit structured right child", |p, _, _, _| {
+                p.rows[6].child = None
+            }),
+            ("substitute only structured left child", |p, _, right, _| {
+                p.rows[5].child = Some(right)
+            }),
+            ("substitute only packed left child", |p, _, right, _| {
+                p.rows[5].payload0 = pack32(O::ChildWorkId, O::Constant(right as u64));
+            }),
+            ("duplicate left suspension", |p, _, _, _| {
+                p.rows[6] = p.rows[5].clone();
+                p.rows[6].success_target = X::Continue(7);
+                p.rows[6].failure_target = X::Continue(7);
+            }),
+            ("take operand work ID from caller", |p, _, right, _| {
+                p.rows[6].payload0 = pack32(O::ParentWorkId, O::Constant(right as u64));
+            }),
+            ("fabricate successful result reserve", |p, _, _, _| {
+                p.rows[7].condition = C::OnSuccess
+            }),
+            ("substitute numerically equal high half", |p, _, _, _| {
+                p.rows[8].payload1 = O::Constant(0)
+            }),
+            ("vacate the left operand first", |p, _, _, _| {
+                p.rows.swap(9, 10);
+                p.rows[9].success_target = X::Continue(10);
+                p.rows[9].failure_target = X::Continue(10);
+                p.rows[10].success_target = X::Continue(11);
+                p.rows[10].failure_target = X::Continue(11);
+            }),
+            ("omit range validation outcome", |p, _, _, _| {
+                p.rows[11].kind = E::SlotWrite
+            }),
+            ("materialize a successful completion", |p, _, _, _| {
+                p.rows[11].kind = E::OpComplete
+            }),
+            ("wrong callee abandonment ancestor", |p, s, _, _| {
+                p.rows[12].payload0 = pack32(
+                    O::Constant(s.step_binary as u64),
+                    O::Constant(s.step_entry as u64),
+                );
+            }),
+            ("treat trap leave as normal retirement", |p, _, _, _| {
+                p.rows[12].payload1 = pack32(O::Constant(u64::from(NO_OPERATION)), O::Constant(1));
+            }),
+            ("wrong caller abandonment ancestor", |p, s, _, _| {
+                p.rows[13].payload0 = pack32(
+                    O::Constant(s.step_binary as u64),
+                    O::Constant(s.root_return as u64),
+                );
+            }),
+            ("fabricate delivery", |p, _, _, _| {
+                p.rows[13].kind = E::ReturnDeliver
+            }),
+            ("resume after terminal trap", |p, _, _, _| {
+                p.rows[14].success_target = X::Continue(15)
+            }),
+        ];
+        for (label, edit) in cases {
+            let mut proposal = make(&plan);
+            edit(&mut proposal, &shape, right, lhs);
+            assert_eq!(
+                check(&plan, &proposal),
+                Err(ExecutionError::integrity("N1 trap step Binary terminal")),
+                "{label}"
+            );
+        }
+
+        // The structural guard owns source identity and rejects these before
+        // comparing event rows. Restore the original expression for each edit.
+        type EditSource = fn(&mut crate::hir::TypedExpr);
+        let source_cases: &[(usize, EditSource)] = &[
+            (shape.step_binary, |expr| {
+                let ExprKind::Binary { op, .. } = &mut expr.kind else {
+                    unreachable!()
+                };
+                *op = crate::ast::BinaryOp::Equal;
+            }),
+            (shape.step_binary, |expr| {
+                let ExprKind::Binary { left, right, .. } = &mut expr.kind else {
+                    unreachable!()
+                };
+                std::mem::swap(left, right);
+            }),
+            (shape.step_binary, |expr| {
+                expr.ty = ExprType::Range(RangeTypeId(1))
+            }),
+            (left, |expr| expr.kind = ExprKind::Parameter(ParameterId(1))),
+            (right, |expr| expr.kind = ExprKind::IntegerLiteral(3)),
+            (right, |expr| expr.kind = ExprKind::IntegerLiteral(-2)),
+        ];
+        for (operation, edit) in source_cases {
+            let prior = plan.operations[*operation].expression.clone();
+            edit(plan.operations[*operation].expression.as_mut().unwrap());
+            assert_eq!(
+                check(&plan, &nominal),
+                Err(ExecutionError::integrity("N1 plan correspondence"))
+            );
+            plan.operations[*operation].expression = prior;
+        }
+        for field in 0..3 {
+            let at = plan
+                .relationships
+                .iter()
+                .position(|row| row.operation as usize == shape.step_binary)
+                .unwrap();
+            let prior = plan.relationships[at];
+            let wrong = shape.root_return as u32;
+            match field {
+                0 => plan.relationships[at].parent_operation = wrong,
+                1 => plan.relationships[at].continuation_operation = wrong,
+                _ => plan.relationships[at].producer_operation = wrong,
+            }
+            assert_eq!(
+                check(&plan, &nominal),
+                Err(ExecutionError::integrity("N1 plan correspondence"))
+            );
+            plan.relationships[at] = prior;
+        }
+        let wide_root = fixture.executable().entry("wide_trap").unwrap();
+        let wide_contract = admit::admit(&fixture, wide_root).unwrap();
+        let wide_plan = lower(&fixture, &wide_contract).unwrap();
+        let wide_binary = wide_plan
+            .operations
+            .iter()
+            .position(|op| {
+                matches!(
+                    op.expression.as_ref().map(|expr| &expr.kind),
+                    Some(ExprKind::Binary { .. })
+                )
+            })
+            .unwrap();
+        let mut substituted = make(&plan);
+        substituted.operation = wide_binary;
+        assert_eq!(
+            check(&plan, &substituted),
+            Err(ExecutionError::integrity("N1 trap step Binary terminal")),
+        );
+        let foreign = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let foreign = admit::admit(&foreign, root).unwrap();
+        assert_eq!(
+            validate::trap_step_binary_terminal(&plan, &foreign, &nominal, &sites, &edges, &colors),
+            Err(ExecutionError::integrity("N1 plan correspondence")),
+        );
+        check(&plan, &nominal).unwrap();
     }
 
     #[test]
