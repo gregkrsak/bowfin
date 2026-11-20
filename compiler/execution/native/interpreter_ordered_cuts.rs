@@ -2476,6 +2476,175 @@ fn ev2_seed_held_lifetimes_through_actual_storage_neighbors() {
 }
 
 #[test]
+fn ev2_trap_step_return_fuel_denial_retains_callee_without_queuing_operand() {
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
+
+    let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), TRAP).unwrap();
+    let nominal = FixtureApproval::case_rows("trap")
+        .unwrap()
+        .into_iter()
+        .find(|case| {
+            case.boundary == Boundary::Semantic
+                && case.dimension == "fuel"
+                && case.controls.fuel == 18
+        })
+        .unwrap();
+    let attempt = request.begin_attempt(4_000_000, 20_000_000).unwrap();
+    {
+        let admitted = admit_accounted(&attempt).unwrap();
+        let contract = admitted.contract();
+        let original = Original::new(&admitted).unwrap();
+        let fit = interpreter_capture_fit::advice(&admitted, nominal).unwrap();
+        let comparison = fit.comparison();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard = SyntheticCaptureGuard::arm_synthetic(issued, comparison.work).unwrap();
+        let limits = ExecutionLimits {
+            steps: 14,
+            working_storage: 1264,
+            call_depth: 2,
+            expression_depth: 2,
+            ..ExecutionLimits::default()
+        };
+        let mut session = Session::new(contract, limits, fit.observation()).unwrap();
+        assert!(session.advance().is_err());
+        let bound = guard
+            .validate(&session, contract, nonce, comparison)
+            .unwrap();
+        let mut budget = ProjectionBudget {
+            work: comparison.work,
+            storage: comparison.storage,
+        };
+        budget.charge(bound.resources()).unwrap();
+        let cuts = bound
+            .project_cuts(fit.maximum_cuts(), budget.work, budget.storage)
+            .unwrap();
+        budget.charge(cuts.resources()).unwrap();
+        let tasks = bound
+            .project_tasks(fit.maximum_tasks(), budget.work, budget.storage)
+            .unwrap();
+        budget.charge(tasks.resources()).unwrap();
+        let enqueues = bound
+            .project_enqueues(fit.maximum_tasks(), budget.work, budget.storage)
+            .unwrap();
+        budget.charge(enqueues.resources()).unwrap();
+        let terminal = bound
+            .project_terminal(fit.maximum_cuts(), budget.work, budget.storage)
+            .unwrap();
+        budget.charge((terminal.work, terminal.storage)).unwrap();
+
+        let mut owners = budget.buffer(tasks.rows().len()).unwrap();
+        let mut occurrence = 1;
+        for _ in tasks.rows() {
+            let selection = select_task(&original, tasks.rows(), &owners, occurrence).unwrap();
+            owners.push(selection.owner);
+            occurrence += u32::from(selection.reaches);
+        }
+        let failed = terminal.failed_cut.unwrap();
+        budget.charge((0, queue_custody::SCRATCH_BYTES)).unwrap();
+        queue_custody::validate(
+            &original,
+            cuts.rows(),
+            tasks.rows(),
+            &owners,
+            enqueues.rows(),
+            Some(failed.record_index),
+        )
+        .unwrap();
+
+        let selected = tasks.rows().last().unwrap();
+        let final_frame = terminal.final_frame.unwrap();
+        let owner = owners.last().unwrap();
+        let Source::Site(site) = owner.source else {
+            panic!("fuel denial did not select an original MIR site");
+        };
+        assert_eq!(site.role, Role::Terminator);
+        assert_eq!(site.function, FunctionId(1));
+        let body = original.body(site.function, site.block).unwrap();
+        let Terminator::Return { value } = body.terminator() else {
+            panic!("fuel denial did not select the callee Return");
+        };
+        assert!(matches!(
+            value.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Subtract,
+                ..
+            }
+        ));
+        assert_eq!(site.statement, body.statements().len());
+        assert_eq!(selected.kind, ObservedTaskKind::Drive);
+        // Drive was enqueued at the call site. The fuel cut belongs to the
+        // original callee terminator selected when Drive executes.
+        assert_eq!(owner.origin.span, failed.origin);
+        assert_eq!(owner.occurrence, 14);
+        assert_eq!(selected.frame, final_frame.raw_frame);
+        assert_eq!(final_frame.function, site.function);
+        assert_eq!(final_frame.parent_frame, selected.parent_frame);
+        assert_eq!(selected.parent_frame, Some(0));
+        assert!(selected.record_index < failed.record_index);
+        assert_eq!(terminal.primary_tag, 4);
+        assert_eq!(failed.kind, ObservedCutKind::Fuel);
+        assert_eq!(failed.fuel_observed, 14);
+        assert_eq!(failed.frame_count, 2);
+        assert_eq!((failed.value_count, failed.task_count), (0, 1));
+        assert_eq!(failed.actual_storage, 1264);
+        assert_eq!(terminal.final_cut.fuel_observed, failed.fuel_observed);
+        assert_eq!(terminal.final_cut.frame_count, failed.frame_count);
+        assert_eq!(terminal.final_cut.value_count, failed.value_count);
+        assert_eq!(terminal.final_cut.task_count, failed.task_count);
+        assert_eq!(terminal.final_cut.actual_storage, failed.actual_storage);
+        assert!(enqueues
+            .rows()
+            .iter()
+            .all(|row| row.enqueued_by_task_record != Some(selected.record_index)));
+
+        let slots = bound
+            .project_final_slots(2, budget.work, budget.storage)
+            .unwrap();
+        budget.charge(slots.resources()).unwrap();
+        let definition = contract.executable.program.functions()[site.function.0]
+            .as_ordinary()
+            .unwrap();
+        let [parameter] = definition.parameters.as_slice() else {
+            panic!("expected the original step parameter");
+        };
+        assert!(slots.rows().iter().any(|slot| {
+            slot.frame == final_frame.raw_frame
+                && slot.place == Place::Parameter(*parameter)
+                && slot.state == 1
+                && slot.value == FinalSlotValue::Range(crate::hir::RangeTypeId(0), 999)
+        }));
+
+        let publications = bound
+            .project_publications(fit.maximum_tasks(), budget.work, budget.storage)
+            .unwrap();
+        budget.charge(publications.resources()).unwrap();
+        check_physical_custody(
+            &original,
+            &bound,
+            (
+                Projection {
+                    cuts: cuts.rows(),
+                    tasks: tasks.rows(),
+                    publications: publications.rows(),
+                },
+                enqueues.rows(),
+            ),
+            &terminal,
+            &mut budget,
+            fit.maximum_tasks(),
+            CustodyControl::Ordinary,
+        )
+        .unwrap();
+    }
+    attempt.finish_closed().unwrap();
+}
+
+#[test]
 fn ev2_no_let_interference_checks_each_prefix_and_canonical_assignment() {
     use super::{
         admit::admit_accounted,

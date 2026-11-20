@@ -249,6 +249,208 @@ mod accounted_core_tests {
     }
 
     #[test]
+    fn ev2_trap_step_return_rejects_corrupted_accounted_prefix_and_releases_storage() {
+        use super::super::accounted_machine_callee::{CalleeGate, CalleeValue};
+        use super::super::accounted_machine_next::{NextGate, NextTaskKind};
+        use super::super::accounted_machine_trap::TrapPhase;
+        use super::super::accounted_trap_cut_ledger::TrapCutSite;
+
+        let cases = [
+            "lawful",
+            "duplicate drive or continuation",
+            "relocate the two pushes",
+            "wrong operation",
+            "wrong occurrence",
+            "wrong frame",
+            "wrong task origin",
+            "wrong attempt",
+            "wrong operand operation",
+            "wrong operand expression",
+            "wrong operand attempt",
+            "missing parameter custody",
+            "premature operand publication",
+            "deny fuel at a different limit",
+            "lose caller result-index hold at denial",
+        ];
+        for (case, label) in cases.into_iter().enumerate() {
+            let retained = request(FunctionId(3));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut prefix_seen = false;
+            let mut stop_seen = false;
+            let result = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::TrapTail(mut rows) => {
+                    let fuel_at = rows
+                        .iter()
+                        .position(|row| {
+                            row.phase == TrapPhase::Fuel && row.task.nominal_ordinal == Some(14)
+                        })
+                        .unwrap();
+                    let resume_at = fuel_at + 1;
+                    let suspend_at = fuel_at + 2;
+                    let fuel = rows[fuel_at];
+                    let resume = rows[resume_at];
+                    let suspend = rows[suspend_at];
+                    prefix_seen = true;
+
+                    assert_eq!(
+                        (fuel.before.machine.steps, fuel.after.machine.steps),
+                        (14, 15)
+                    );
+                    assert_eq!(
+                        fuel.gate,
+                        Some(CalleeGate {
+                            kind: NextGate::Fuel,
+                            prospective: 15,
+                        }),
+                    );
+                    assert_eq!(
+                        (resume.phase, suspend.phase),
+                        (TrapPhase::QueueTask, TrapPhase::QueueTask)
+                    );
+                    assert_eq!(resume.task, fuel.task);
+                    assert_eq!(suspend.task, fuel.task);
+                    assert_eq!(fuel.task.frame, 2);
+                    assert_eq!(fuel.task.request_id, owner.request_identity());
+                    assert_eq!(fuel.task.attempt_id, owner.identity());
+                    assert_eq!(suspend.origin, fuel.origin);
+                    assert_eq!((resume.gate, suspend.gate), (None, None));
+                    assert_eq!(
+                        [fuel.before, fuel.after, resume.after, suspend.after]
+                            .map(|state| state.machine.queue_len),
+                        [1, 1, 2, 3],
+                    );
+                    let caller = fuel.before.machine.queue[0].unwrap();
+                    let continuation = suspend.after.machine.queue[1].unwrap();
+                    let operand = suspend.after.machine.queue[2].unwrap();
+                    assert_eq!(
+                        (caller.kind, caller.frame, caller.nominal_ordinal),
+                        (NextTaskKind::Return, 0, Some(10))
+                    );
+                    assert_eq!(
+                        continuation,
+                        super::super::accounted_machine_next::NextTask {
+                            kind: NextTaskKind::Return,
+                            ..fuel.task
+                        },
+                    );
+                    assert_eq!(
+                        (operand.kind, operand.frame, operand.nominal_ordinal),
+                        (NextTaskKind::Eval, 2, Some(15))
+                    );
+                    assert_ne!(operand.operation, fuel.task.operation);
+                    assert!(operand.expression.is_some());
+                    let parameter = fuel.before.frame.unwrap();
+                    assert_eq!(parameter.function, FunctionId(1));
+                    assert_eq!(
+                        parameter.parameter_value,
+                        Some(CalleeValue::Range(crate::hir::RangeTypeId(0), 999))
+                    );
+                    for state in [fuel.before, fuel.after, resume.after, suspend.after] {
+                        assert_eq!(state.frame, Some(parameter));
+                        assert_eq!(state.machine.queue[0], Some(caller));
+                        assert_eq!(state.machine.queue_capacity, 6);
+                        assert_eq!(state.machine.frame_count, 2);
+                        assert_eq!(state.machine.storage, 1264);
+                        assert_eq!(state.machine.values, [None; 2]);
+                        assert_eq!(state.machine.values_len, 0);
+                        assert_eq!(state.machine.held, None);
+                        assert_eq!(state.machine.left_operand, None);
+                        assert!(!state.argument_completion);
+                    }
+
+                    match case {
+                        0 | 13 | 14 => (),
+                        1 => rows[suspend_at] = resume,
+                        2 => rows.swap(resume_at, suspend_at),
+                        3 => rows[suspend_at].task.operation = operand.operation,
+                        4 => rows[suspend_at].task.nominal_ordinal = Some(13),
+                        5 => rows[suspend_at].task.frame = caller.frame,
+                        6 => rows[suspend_at].task.origin = caller.origin,
+                        7 => rows[suspend_at].task.attempt_id ^= 1,
+                        8 => {
+                            rows[suspend_at].after.machine.queue[2]
+                                .as_mut()
+                                .unwrap()
+                                .operation = caller.operation
+                        }
+                        9 => {
+                            rows[suspend_at].after.machine.queue[2]
+                                .as_mut()
+                                .unwrap()
+                                .expression = Some(caller.origin)
+                        }
+                        10 => {
+                            rows[suspend_at].after.machine.queue[2]
+                                .as_mut()
+                                .unwrap()
+                                .attempt_id ^= 1
+                        }
+                        11 => {
+                            rows[suspend_at]
+                                .after
+                                .frame
+                                .as_mut()
+                                .unwrap()
+                                .parameter_value = None
+                        }
+                        12 => {
+                            rows[suspend_at].after.machine.values[0] = parameter.parameter_value;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                CandidateFault::TrapLiveCuts(mut rows) => {
+                    let mut matching = rows.iter().filter(|row| row.cut.ordinal == 14);
+                    let stop = *matching.next().unwrap();
+                    assert!(
+                        matching.next().is_none(),
+                        "Return owns no nominal storage cut"
+                    );
+                    stop_seen = true;
+                    assert_eq!(
+                        (stop.cut.site, stop.cut.kind),
+                        (TrapCutSite::Fuel, NextGate::Fuel)
+                    );
+                    assert_eq!((stop.cut.before, stop.cut.prospective), (14, 15));
+                    assert_eq!(stop.first_stop.unwrap().limits, (14, 14));
+                    // Original site order: the caller's local and callee's
+                    // parameter are live, while the call-result index is held.
+                    assert_eq!(stop.boundary.live, (1 << 4) | (1 << 8));
+                    assert_eq!(stop.boundary.held, 1 << 7);
+                    match case {
+                        0 => (),
+                        13 => rows[stop.index].first_stop.as_mut().unwrap().limits = (15, 15),
+                        14 => rows[stop.index].boundary.held = 0,
+                        _ => panic!("corrupted Return reached the cut checker: {label}"),
+                    }
+                }
+                _ => (),
+            });
+            assert!(prefix_seen, "{label}");
+            assert_eq!(stop_seen, matches!(case, 0 | 13 | 14), "{label}");
+            if case == 0 {
+                result.unwrap();
+                drop(admitted);
+                owner.finish_closed().unwrap();
+            } else {
+                let error = ExecutionError::integrity(if case < 13 {
+                    "N1 original trap Machine tail"
+                } else {
+                    "N1 nominal trap cut occupancy"
+                });
+                assert_eq!(result, Err(error.clone()), "{label}");
+                let balance = owner.remaining();
+                assert_eq!(lower_accounted(&admitted), Err(error.clone()), "{label}");
+                assert_eq!(owner.remaining(), balance, "{label}");
+                drop(admitted);
+                assert_eq!(owner.finish_closed(), Err(error), "{label}");
+            }
+            assert_eq!(retained.attempt_storage_snapshot().0, 0, "{label}");
+        }
+    }
+
+    #[test]
     fn ev2_trap_nominal_interference_checks_exact_edges_and_least_free_colors() {
         for case in 0..4 {
             let retained = request(FunctionId(3));
@@ -10874,9 +11076,9 @@ pub(super) fn populate_trap_nominal_fragments(plan: &mut NativePlanV1<'_>) -> Re
     result
 }
 
-/// The root Return stops here while it waits for its direct operand. The
-/// fourth row links to a suffix only on a lawful child return.
-fn propose_trap_root_return_prefix(
+/// A Return stops here while it waits for its direct operand. The fourth row
+/// links to a suffix only on a lawful child return.
+fn propose_trap_return_prefix(
     plan: &NativePlanV1<'_>,
     operation: usize,
 ) -> Result<[TemplateStep; 4], ExecutionError> {
@@ -10935,6 +11137,26 @@ fn propose_trap_root_return_prefix(
     Ok(prefix)
 }
 
+fn propose_trap_root_return_prefix(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+) -> Result<[TemplateStep; 4], ExecutionError> {
+    propose_trap_return_prefix(plan, operation)
+}
+
+/// Suspend the nominal callee Return for its direct subtraction operand.
+/// This proposal owns no slot and does not construct any child work rows.
+fn propose_trap_step_return_prefix(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+) -> Result<[TemplateStep; 4], ExecutionError> {
+    let shape = trap_structure(plan)?;
+    if operation != shape.step_return {
+        return Err(relation_error());
+    }
+    propose_trap_return_prefix(plan, operation)
+}
+
 /// Source-bound structural proposal for the three remaining trap operations.
 /// This owns proposed facts separately from `NativePlanV1`: it cannot populate
 /// a plan or create an emission grant. Its coloring input has passed only the
@@ -10966,6 +11188,8 @@ pub(super) fn propose_trap_tail(
     let root_prefix = propose_trap_root_return_prefix(plan, shape.root_return)?;
     let original = super::admit::admit(plan.fixture, plan.root)?;
     super::validate::trap_root_return_prefix(plan, &original, shape.root_return, &root_prefix)?;
+    let step_prefix = propose_trap_step_return_prefix(plan, shape.step_return)?;
+    super::validate::trap_step_return_prefix(plan, &original, shape.step_return, &step_prefix)?;
     super::liveness::validate_trap_structural_colors(plan, sites, edges, colors)
         .map_err(|_| relation_error())?;
     let binary = plan.operations.get(shape.step_binary).ok_or_else(relation_error)?;
@@ -11072,10 +11296,7 @@ pub(super) fn propose_trap_tail(
     let binary_facts = OperationFacts { fuel_charge: 1, structural_depth: 1, continuation: Some(shape.step_return), slots: binary_slots, template: b, responsibility: Responsibility::Generated };
 
     let mut s = Vec::new(); s.try_reserve_exact(11).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel); fuel.cut = Some(CutKind::Fuel); s.push(fuel);
-    s.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId, EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))), pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); s.push(task);
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId, pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(step_child.operation))), pack32(EventOperand::Constant(u64::from(sid)), EventOperand::Constant(1))); suspend.child = Some(shape.step_binary); suspend.suspension_reason = Some(SuspensionReason::Child); s.push(suspend);
+    s.extend(step_prefix);
     let mut cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); cut.cut = Some(CutKind::LogicalStorage); s.push(cut);
     let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(call_result)|(1u64<<16)), EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(call_result)), Box::new(EventOperand::Constant(6)), Box::new(EventOperand::Constant(1))), pack32(EventOperand::Constant(u64::from(cid)), EventOperand::Constant(0))); reserve.destination_slot = Some(call_result); reserve.slot_action = Some(SlotAction::Reserve); reserve.activation = EventOperand::ParentActivationId; s.push(reserve);
     let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy, EventOperand::Constant(u64::from(result)|(u64::from(call_result)<<16)), pack32(EventOperand::SlotGeneration(result), EventOperand::SlotGeneration(call_result)), pack32(EventOperand::ParentActivationId, EventOperand::Constant(1))); transfer.source_slot = Some(result); transfer.destination_slot = Some(call_result); transfer.transfer = Some(Transfer::Copy); s.push(transfer);
@@ -11468,6 +11689,204 @@ mod descriptor_tests {
         )
         .is_err());
         assert!(plan.operations[shape.root_return].facts.is_none());
+    }
+
+    #[test]
+    fn ev2_trap_step_return_prefix_rejects_changed_rows_and_source_links() {
+        use CutKind as K;
+        use EventCondition as C;
+        use EventKind as E;
+        use EventOperand as O;
+        use ExitTarget as X;
+
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("trap").unwrap();
+        let retained = admit::admit(&fixture, root).unwrap();
+        let mut plan = lower(&fixture, &retained).unwrap();
+        let shape = trap_structure(&plan).unwrap();
+        let check = |plan: &NativePlanV1<'_>, prefix: &[TemplateStep]| {
+            super::super::validate::trap_step_return_prefix(
+                plan,
+                &retained,
+                shape.step_return,
+                prefix,
+            )
+        };
+        let prefix = propose_trap_step_return_prefix(&plan, shape.step_return).unwrap();
+        check(&plan, &prefix).unwrap();
+        assert_eq!(
+            prefix
+                .each_ref()
+                .map(|row| (row.kind, row.condition, row.failure_target)),
+            [
+                (E::Cut, C::Always, X::Continue(1)),
+                (E::OpReached, C::Always, X::LimitUnwind),
+                (E::Cut, C::OnGrowth, X::LimitUnwind),
+                (E::OpSuspend, C::OnSuccess, X::Continue(4)),
+            ],
+        );
+        assert_eq!(prefix[3].child, Some(shape.step_binary));
+        assert!(prefix.iter().all(|row| row.completion.is_none()
+            && row.source_slot.is_none()
+            && row.destination_slot.is_none()
+            && row.slot_action.is_none()));
+        assert!(plan.operations[shape.step_return].facts.is_none());
+        assert!(plan.operations[shape.step_binary].facts.is_none());
+
+        let expected = ExecutionError::integrity("N1 trap step Return prefix");
+        for index in 0..4 {
+            let mut omitted = prefix.to_vec();
+            omitted.remove(index);
+            assert_eq!(
+                check(&plan, &omitted),
+                Err(expected.clone()),
+                "omit {index}"
+            );
+        }
+        let mut extra = prefix.to_vec();
+        extra.push(prefix[3].clone());
+        assert_eq!(check(&plan, &extra), Err(expected.clone()));
+
+        type Edit = fn(&mut [TemplateStep; 4], &TrapStructure);
+        let edits: &[(&str, Edit)] = &[
+            ("duplicate reach instead of growth", |rows, _| {
+                rows[2] = rows[1].clone();
+            }),
+            ("merge fuel and selected-work reach", |rows, _| {
+                rows[1].cut = Some(K::Fuel);
+            }),
+            (
+                "relocate suspension ahead of growth with rewired targets",
+                |rows, _| {
+                    rows.swap(2, 3);
+                    rows[2].success_target = X::Continue(3);
+                    rows[2].failure_target = X::Continue(3);
+                    rows[3].success_target = X::Continue(4);
+                    rows[3].failure_target = X::LimitUnwind;
+                },
+            ),
+            ("skip selected work after fuel denial", |rows, _| {
+                rows[0].failure_target = X::LimitUnwind;
+            }),
+            ("start task scheduling after denied reach", |rows, _| {
+                rows[1].failure_target = X::Continue(2);
+            }),
+            ("suspend after denied growth", |rows, _| {
+                rows[2].failure_target = X::Continue(3);
+            }),
+            ("unconditionally claim storage growth", |rows, _| {
+                rows[2].condition = C::Always;
+            }),
+            ("wrong Task growth component", |rows, _| {
+                rows[2].growth_component = Some(1);
+            }),
+            ("wrong storage cut operand", |rows, _| {
+                rows[2].payload1 = O::CurrentStorage;
+            }),
+            (
+                "retarget the packed continuation to the call",
+                |rows, shape| {
+                    rows[1].payload1 =
+                        pack32(O::Constant(shape.step_call as u64), O::ProducerOperation);
+                },
+            ),
+            ("reach owned by caller activation", |rows, _| {
+                rows[1].activation = O::ParentActivationId;
+            }),
+            (
+                "wrong structured child with exact packed payload",
+                |rows, shape| {
+                    rows[3].child = Some(shape.step_call);
+                },
+            ),
+            (
+                "wrong packed child with exact structured child",
+                |rows, shape| {
+                    rows[3].payload0 = pack32(O::ChildWorkId, O::Constant(shape.step_call as u64));
+                },
+            ),
+            (
+                "reuse the parent's work identity for the operand",
+                |rows, shape| {
+                    rows[3].payload0 =
+                        pack32(O::ParentWorkId, O::Constant(shape.step_binary as u64));
+                },
+            ),
+            ("wrong suspension reason", |rows, _| {
+                rows[3].suspension_reason = Some(SuspensionReason::Call);
+            }),
+            (
+                "publish a result generation before the operand exists",
+                |rows, _| {
+                    rows[3].slot_action = Some(SlotAction::Reserve);
+                    rows[3].destination_slot = Some(0);
+                },
+            ),
+            ("resume without the operand", |rows, _| {
+                rows[3].success_target = X::Return;
+            }),
+            ("complete abandoned Return", |rows, _| {
+                rows[3].kind = E::OpComplete;
+            }),
+            ("deliver a result before completion", |rows, _| {
+                rows[3].kind = E::ReturnDeliver;
+            }),
+            ("retire the suspended callee", |rows, _| {
+                rows[3].kind = E::ActivationLeave;
+            }),
+        ];
+        for (label, edit) in edits {
+            let mut malformed = prefix.clone();
+            edit(&mut malformed, &shape);
+            assert_eq!(check(&plan, &malformed), Err(expected.clone()), "{label}");
+        }
+
+        for (owner, field, replacement) in [
+            (shape.step_entry, 0, shape.root_entry),
+            (shape.step_return, 0, shape.step_call),
+            (shape.step_return, 1, shape.step_call),
+            (shape.step_return, 2, shape.step_call),
+            (shape.step_binary, 0, shape.step_entry),
+        ] {
+            let at = plan
+                .relationships
+                .iter()
+                .position(|row| row.operation as usize == owner)
+                .unwrap();
+            let original = plan.relationships[at];
+            let relationship = &mut plan.relationships[at];
+            match field {
+                0 => relationship.parent_operation = replacement as u32,
+                1 => relationship.continuation_operation = replacement as u32,
+                2 => relationship.producer_operation = replacement as u32,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                check(&plan, &prefix),
+                Err(expected.clone()),
+                "operation {owner}, field {field}"
+            );
+            plan.relationships[at] = original;
+        }
+        assert_eq!(
+            super::super::validate::trap_step_return_prefix(
+                &plan,
+                &retained,
+                shape.root_return,
+                &prefix
+            ),
+            Err(expected),
+        );
+        let foreign_fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let foreign = admit::admit(&foreign_fixture, root).unwrap();
+        assert!(super::super::validate::trap_step_return_prefix(
+            &plan,
+            &foreign,
+            shape.step_return,
+            &prefix,
+        )
+        .is_err());
+        check(&plan, &prefix).unwrap();
     }
 
     #[test]

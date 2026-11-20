@@ -1584,6 +1584,234 @@ pub(super) fn trap_root_return_prefix(
     Ok(())
 }
 
+/// Check the callee's Return through scheduling its sole operand. The
+/// accounted Machine checker supplies attempt-bound task and frame custody.
+/// The open suspension does not establish child evaluation or Return delivery.
+pub(super) fn trap_step_return_prefix(
+    plan: &NativePlanV1<'_>,
+    original: &super::super::contract::Contract<'_>,
+    operation: usize,
+    prefix: &[super::plan::TemplateStep],
+) -> Result<(), ExecutionError> {
+    use super::geometry::VectorKey;
+    use super::plan::{
+        CutKind as K, EventCondition as C, EventKind as E, EventOperand as O, ExitTarget as X,
+        GeometryVector, Publication, ReachRelationship, SuspensionReason,
+    };
+    use crate::hir::{BinaryOp, ExprType, ParameterType, ValueType};
+
+    let rejected = || ExecutionError::integrity("N1 trap step Return prefix");
+    let root = FunctionId(3);
+    structural_approval(plan, original, root)?;
+    let root_mir = original.executable.function(root)?;
+    let root_block = root_mir.block(root_mir.entry());
+    let Terminator::Return { value: call } = root_block.terminator() else {
+        return Err(rejected());
+    };
+    let ExprKind::Call {
+        function,
+        arguments,
+    } = &call.kind
+    else {
+        return Err(rejected());
+    };
+    let [argument] = arguments.as_slice() else {
+        return Err(rejected());
+    };
+    let ExprType::Range(range) = call.ty else {
+        return Err(rejected());
+    };
+    if *function != FunctionId(1)
+        || argument.ty != call.ty
+        || !matches!(argument.kind, ExprKind::FormedRangeLiteral(999))
+        || original.schema().fuel_unit() != 1
+    {
+        return Err(rejected());
+    }
+
+    let program = &original.executable.program;
+    let callee = program
+        .function(*function)
+        .as_ordinary()
+        .ok_or_else(rejected)?;
+    let [parameter] = callee.parameters.as_slice() else {
+        return Err(rejected());
+    };
+    let parameter_def = program.parameters().get(parameter.0).ok_or_else(rejected)?;
+    let step_mir = original.executable.function(*function)?;
+    let step_block = step_mir.block(step_mir.entry());
+    let Terminator::Return { value: operand } = step_block.terminator() else {
+        return Err(rejected());
+    };
+    if step_mir.blocks().len() != 1
+        || !step_block.statements().is_empty()
+        || callee.id != *function
+        || callee.return_type != Some(ValueType::Range(range))
+        || parameter_def.id != *parameter
+        || parameter_def.function != *function
+        || parameter_def.ty != ParameterType::Value(ValueType::Range(range))
+        || operand.ty != call.ty
+        || !matches!(&operand.kind, ExprKind::Binary { op: BinaryOp::Subtract, left, .. }
+            if left.ty == call.ty && matches!(&left.kind, ExprKind::Parameter(id) if id == parameter))
+    {
+        return Err(rejected());
+    }
+
+    let find = |function, block, role, statement| {
+        let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| {
+            (op.function, op.block, op.role, op.statement) == (function, block, role, statement)
+        });
+        let (id, _) = matches.next().ok_or_else(rejected)?;
+        if matches.next().is_some() {
+            return Err(rejected());
+        }
+        u32::try_from(id).map_err(|_| rejected())
+    };
+    let only_operand = |parent: u32| {
+        // The independent structural walk binds this edge to the exact
+        // original expression, Contract site, order, and origin.
+        let [child] = plan.operations[parent as usize].children.as_slice() else {
+            return Err(rejected());
+        };
+        u32::try_from(*child).map_err(|_| rejected())
+    };
+    let root_return = find(
+        root,
+        root_mir.entry(),
+        PlanRole::Terminator,
+        root_block.statements().len(),
+    )?;
+    let call = only_operand(root_return)?;
+    let argument = only_operand(call)?;
+    let entry = find(*function, step_mir.entry(), PlanRole::Entry, usize::MAX)?;
+    let returned = find(*function, step_mir.entry(), PlanRole::Terminator, 0)?;
+    let child = only_operand(returned)?;
+    if operation != returned as usize {
+        return Err(rejected());
+    }
+
+    // The Call owns non-operand callee entry. With no preceding statement,
+    // the callee entry itself owns and schedules the first Drive's Return.
+    for (operation, parent_operation, operand) in [
+        (call, root_return, true),
+        (argument, call, true),
+        (entry, call, false),
+        (returned, entry, false),
+        (child, returned, true),
+    ] {
+        let (operand_ordinal, parent_operand_arity) = if operand { (0, 1) } else { (u16::MAX, 0) };
+        let expected = ReachRelationship {
+            operation,
+            parent_operation,
+            operand_ordinal,
+            parent_operand_arity,
+            continuation_operation: parent_operation,
+            producer_operation: parent_operation,
+            selected_target: None,
+        };
+        let mut actual = plan
+            .relationships
+            .iter()
+            .filter(|row| row.operation == operation);
+        if actual.next() != Some(&expected) || actual.next().is_some() {
+            return Err(rejected());
+        }
+    }
+
+    let [fuel, reached, growth, suspend] = prefix else {
+        return Err(rejected());
+    };
+    let shape = [
+        (E::Cut, C::Always, Some(K::Fuel), None, X::Continue(1)),
+        (E::OpReached, C::Always, None, None, X::LimitUnwind),
+        (
+            E::Cut,
+            C::OnGrowth,
+            Some(K::LogicalStorage),
+            Some(0),
+            X::LimitUnwind,
+        ),
+        (E::OpSuspend, C::OnSuccess, None, None, X::Continue(4)),
+    ];
+    for (index, (row, expected)) in prefix.iter().zip(shape).enumerate() {
+        let suspension = index == 3;
+        if (
+            row.kind,
+            row.condition,
+            row.cut,
+            row.growth_component,
+            row.failure_target,
+        ) != expected
+            || row.success_target != X::Continue(index + 1)
+            || row.activation != O::ActivationId
+            || row.child != suspension.then_some(child as usize)
+            || row.suspension_reason != suspension.then_some(SuspensionReason::Child)
+            || row.completion.is_some()
+            || row.source_slot.is_some()
+            || row.destination_slot.is_some()
+            || row.slot_action.is_some()
+            || row.transfer.is_some()
+            || (row.mask_before, row.mask_after, row.detail) != (0, 0, 0)
+        {
+            return Err(rejected());
+        }
+    }
+    let pack = |actual: &O, low: O, high: O| matches!(actual, O::Pack32(a, b) if **a == low && **b == high);
+    if (&fuel.subject, &fuel.payload0, &fuel.payload1)
+        != (&O::Constant(1), &O::CurrentFuel, &O::AttemptedFuel)
+        || (&growth.subject, &growth.payload0, &growth.payload1)
+            != (&O::Constant(4), &O::CurrentStorage, &O::AttemptedStorage)
+        || reached.subject != O::WorkId
+        || !matches!(&reached.payload0, O::Pack32_16_16(a, b, c)
+            if **a == O::ParentWorkId && **b == O::Constant(u64::from(u16::MAX))
+                && **c == O::Constant(0))
+        || !pack(
+            &reached.payload1,
+            O::ContinuationOperation,
+            O::ProducerOperation,
+        )
+        || suspend.subject != O::WorkId
+        || !pack(
+            &suspend.payload0,
+            O::ChildWorkId,
+            O::Constant(u64::from(child)),
+        )
+        || !pack(
+            &suspend.payload1,
+            O::Constant(u64::from(returned)),
+            O::Constant(1),
+        )
+    {
+        return Err(rejected());
+    }
+
+    // Use the already scoped lower storage neighbor: its last cut attempts
+    // the callee frame, before any callee body work. Passing that reserve on
+    // the nominal path affects no Task capacity. The Entry's Drive push and
+    // pop leave the same length, then Return pushes its continuation and Eval.
+    // No growth row is emitted here and no operand value is available yet.
+    let (book, completed) = super::geometry::trap_neighbors(plan, 1_263).map_err(|_| rejected())?;
+    trap_neighbors(plan, 1_263, &book, completed)?;
+    let reserve = book.rows().last().ok_or_else(rejected)?;
+    let tasks = book.state(VectorKey {
+        vector: GeometryVector::Tasks,
+        instance: 0,
+    });
+    if reserve.operation != entry as usize
+        || reserve.publication != Publication::Frame
+        || reserve.succeeded
+        || reserve.live_tasks_before != tasks.length
+        || reserve.live_values_before != 1
+        || tasks.length.checked_add(2).ok_or_else(rejected)? > tasks.capacity
+    {
+        return Err(rejected());
+    }
+    // Fuel denial still has OP_REACHED, then unwinds. A denied conditional
+    // growth also unwinds before suspension. On the nominal path three rows
+    // are selected; FA5 gives this abandoned Return no completion.
+    Ok(())
+}
+
 /// Necessary-only nominal trap seed call and initial Let guard. Other paths,
 /// event replay and the all-path liveness proof remain separate obligations.
 pub(super) fn trap_seed_call_and_let(plan: &NativePlanV1<'_>) -> Result<(), ExecutionError> {
