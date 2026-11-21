@@ -18,6 +18,8 @@ mod accounted_facts;
 #[cfg(test)]
 mod accounted_fault_view;
 #[cfg(test)]
+mod accounted_first_scalar_commit;
+#[cfg(test)]
 mod accounted_machine_callee;
 #[cfg(test)]
 mod accounted_machine_callee_check;

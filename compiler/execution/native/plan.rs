@@ -21,6 +21,134 @@ mod accounted_core_tests {
     };
     use super::*;
 
+    mod first_scalar_commit_controls {
+        include!("accounted_machine_scalar_commit_controls.rs");
+    }
+
+    #[test]
+    fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
+        use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
+        use super::super::accounted_machine_callee::CalleeValue;
+
+        type Edit = fn(&mut FirstScalarCommit);
+        let cases: &[(&str, usize, Edit)] = &[
+            ("wrong source invocation", 1, |s| {
+                s.source.invoke.operation ^= 1
+            }),
+            ("wrong source frame", 1, |s| {
+                s.source.returned.frame = s.drive.frame
+            }),
+            ("wrong source position", 1, |s| s.source.value_position = 1),
+            ("wrong local", 2, |s| s.local.local.0 += 1),
+            ("wrong Let", 2, |s| s.local.operation ^= 1),
+            ("wrong local origin", 2, |s| s.local.origin.span.start ^= 1),
+            ("wrong local type", 2, |s| {
+                let CalleeValue::Range(mut ty, value) = s.local.value else {
+                    unreachable!();
+                };
+                ty.0 ^= 1;
+                s.local.value = CalleeValue::Range(ty, value);
+            }),
+            ("wrong local occurrence", 2, |s| s.local.occurrence = 2),
+            ("wrong local attempt", 2, |s| s.local.attempt_id ^= 1),
+            ("wrong continuation", 3, |s| s.drive.operation ^= 1),
+            ("wrong cut owner", 4, |s| s.cut_owner = s.source.returned),
+            ("wrong cut cost", 5, |s| s.storage[1] += 1),
+            ("wrong selected Commit", 6, |s| {
+                s.success[0] = Some(B::Select(s.drive))
+            }),
+            ("consumed before destination validation", 7, |s| {
+                s.success[1] = Some(B::TakeValue)
+            }),
+            ("consumed before publication", 8, |s| {
+                s.success[2] = Some(B::TakeValue)
+            }),
+            ("reserve before publication", 8, |s| {
+                s.success[2] = Some(B::ReserveLocal)
+            }),
+            ("unrelated Drive before reserve", 9, |s| {
+                s.success[3] = Some(B::Drive)
+            }),
+            ("reserve omitted", 9, |s| s.success[3] = None),
+            ("reserve delayed until after Copy", 9, |s| {
+                s.success[3] = Some(B::Bind(Transfer::Copy, s.source));
+            }),
+            ("reserve duplicated", 10, |s| {
+                s.success[4] = Some(B::ReserveLocal)
+            }),
+            ("Move in place of Copy", 10, |s| {
+                s.success[4] = Some(B::Bind(Transfer::Move, s.source))
+            }),
+            ("Copy from equal-valued wrong generation", 10, |s| {
+                let mut wrong = s.source;
+                wrong.occurrence = 2;
+                s.success[4] = Some(B::Bind(Transfer::Copy, wrong));
+            }),
+            ("Copy omitted", 10, |s| s.success[4] = None),
+            ("vacancy substituted for Copy", 10, |s| {
+                s.success[4] = Some(B::VacateSource(s.source))
+            }),
+            ("Copy repeated instead of separate vacancy", 11, |s| {
+                s.success[5] = Some(B::Bind(Transfer::Copy, s.source));
+            }),
+            ("vacancy omitted", 11, |s| s.success[5] = None),
+            ("vacancy for wrong source", 11, |s| {
+                let mut wrong = s.source;
+                wrong.invoke.operation ^= 1;
+                s.success[5] = Some(B::VacateSource(wrong));
+            }),
+            ("completion before vacancy", 11, |s| {
+                s.success[5] = Some(B::Complete(s.cut_owner))
+            }),
+            ("wrong completion owner", 12, |s| {
+                s.success[6] = Some(B::Complete(s.drive))
+            }),
+            ("completion omitted", 12, |s| s.success[6] = None),
+            ("duplicate destination availability", 12, |s| {
+                s.success[6] = Some(B::PublishAvailable)
+            }),
+            ("repeated source vacancy", 12, |s| {
+                s.success[6] = Some(B::VacateSource(s.source))
+            }),
+            ("Drive before Commit completion", 12, |s| {
+                s.success[6] = Some(B::Drive)
+            }),
+            ("reserve after denial", 16, |s| {
+                s.stopped[3] = Some(B::ReserveLocal)
+            }),
+            ("completion after denial", 17, |s| {
+                s.stopped[4] = Some(B::Complete(s.cut_owner))
+            }),
+            ("Drive after denial", 18, |s| s.stopped[5] = Some(B::Drive)),
+        ];
+        for (label, comparisons, edit) in cases {
+            let retained = request(FunctionId(2));
+            let attempt = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&attempt).unwrap();
+            let mut before = None;
+            let result = lower_accounted_with(&admitted, |fault| match fault {
+                CandidateFault::FirstScalarCommit(proposal) => {
+                    assert!(before.replace(attempt.remaining().0).is_none());
+                    edit(proposal);
+                }
+                CandidateFault::FirstScalarCommitChecked(_) => {
+                    panic!("admitted first scalar Commit mutation before caller Drive: {label}")
+                }
+                _ => (),
+            });
+            let failure = ExecutionError::integrity("N1 first scalar Commit custody");
+            assert_eq!(result, Err(failure.clone()), "{label}");
+            let budget = attempt.remaining();
+            assert_eq!(before.unwrap() - budget.0, *comparisons, "{label}");
+            let retry = lower_accounted_with(&admitted, |_| panic!("rejected Commit resumed"));
+            assert_eq!(retry, Err(failure.clone()), "{label}");
+            assert_eq!(attempt.remaining(), budget, "{label}");
+            drop(admitted);
+            assert_eq!(attempt.finish_closed(), Err(failure), "{label}");
+            assert_eq!(retained.attempt_storage_snapshot().0, 0, "{label}");
+        }
+    }
+
     // This harness funds all 64 checked occurrences. Exact and one-unit-short
     // attempts below still use the measured cost of the full diagnostic.
     const WORK: usize = 4_000_000;
@@ -7562,6 +7690,9 @@ enum CandidateFault<'c> {
     StepEntryCuts(FaultRows<'c, super::accounted_machine_step_entry_cuts::StepEntryCut>),
     StepBody(FaultRows<'c, super::accounted_machine_step_body::StepBodyRow>),
     StepReturnSuffix(&'c mut super::accounted_step_return_suffix::StepReturnSuffix),
+    FirstScalarCommitRows(FaultRows<'c, super::accounted_machine_scalar_commit::ScalarCommitRow>),
+    FirstScalarCommit(&'c mut super::accounted_first_scalar_commit::FirstScalarCommit),
+    FirstScalarCommitChecked(&'c super::accounted_machine_scalar_commit::ScalarCommit),
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
@@ -8357,9 +8488,29 @@ fn lower_accounted_with(
                                 &mut queued,
                                 local_cleanup,
                             )?);
-                        let scalar = candidate.scalar_commit.as_ref().ok_or_else(|| {
+                        let scalar = candidate.scalar_commit.as_mut().ok_or_else(|| {
                             attempt.fail(ExecutionError::integrity("N1 missing scalar publication"))
                         })?;
+                        fault(CandidateFault::FirstScalarCommitRows(FaultRows::new(
+                            &mut scalar.rows,
+                        )));
+                        let checked =
+                            super::accounted_machine_scalar_commit::validate_first_publication(
+                                admitted,
+                                &checked_return,
+                                body,
+                                scalar,
+                                local_cleanup,
+                            )?;
+                        let mut binding = super::accounted_first_scalar_commit::propose(
+                            admitted, step, body, scalar,
+                        )?;
+                        fault(CandidateFault::FirstScalarCommit(&mut binding));
+                        super::accounted_first_scalar_commit::validate(
+                            admitted, &checked, &binding,
+                        )?;
+                        fault(CandidateFault::FirstScalarCommitChecked(scalar));
+                        attempt.work(0)?;
                         candidate.backedge = Some(super::accounted_machine_first_backedge::build(
                             admitted,
                             scalar,

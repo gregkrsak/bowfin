@@ -9,6 +9,7 @@ use super::accounted_machine_loop_entry::LoopEntryState;
 use super::accounted_machine_next::{NextGate, NextPayload, NextTask, NextTaskKind};
 use super::accounted_machine_reused_next::{ReusePhase, ReusedNext};
 use super::accounted_machine_step_body::{StepBody, StepBodyPhase, StepBodyRow};
+use super::accounted_machine_step_body_check::CheckedFirstStepReturn;
 use super::accounted_machine_step_entry::{StepEntryState, StepFrame};
 use super::admit::AdmittedAttempt;
 use super::fixture::{Attempt, CleanupScope};
@@ -910,31 +911,82 @@ pub(super) fn validate_publication(
     step.require(admitted)?;
     proposal.require(admitted)?;
     cleanup.require_attempt(attempt)?;
-    publication_inner(admitted, reused, step, &proposal.rows).map_err(|error| attempt.fail(error))
+    publication_inner(admitted, Some(reused), step, &proposal.rows, None)
+        .map(|_| ())
+        .map_err(|error| attempt.fail(error))
+}
+
+pub(super) struct CheckedFirstScalarCommit {
+    pub(super) receiver: NextTask,
+    pub(super) drive: NextTask,
+    pub(super) invoke: NextTask,
+    pub(super) returned: NextTask,
+    pub(super) publication: LocalPublication,
+    pub(super) storage: u64,
+}
+
+pub(super) fn validate_first_publication(
+    admitted: &AdmittedAttempt<'_, '_>,
+    returned: &CheckedFirstStepReturn<'_>,
+    step: &StepBody,
+    proposal: &ScalarCommit,
+    cleanup: &CleanupScope<'_, '_>,
+) -> Result<CheckedFirstScalarCommit, ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        step.require(admitted)?;
+        proposal.require(admitted)?;
+        cleanup.require_attempt(attempt)?;
+        let (occurrence, invoke, [.., retire]) = returned.evidence(admitted)?;
+        check(attempt, || {
+            step.rows
+                .last()
+                .is_some_and(|row| std::ptr::eq(row, retire))
+        })?;
+        let start = &retire.after;
+        let machine = start.next.machine.machine;
+        let publication = publication_inner(admitted, None, step, &proposal.rows, Some(start))?;
+        check(attempt, || occurrence == publication.occurrence)?;
+        Ok(CheckedFirstScalarCommit {
+            receiver: machine.queue[1].ok_or_else(mismatch)?,
+            drive: machine.queue[0].ok_or_else(mismatch)?,
+            invoke,
+            returned: retire.task,
+            publication,
+            storage: machine.storage,
+        })
+    })()
+    .map_err(|error| attempt.fail(error))
 }
 
 fn publication_inner(
     admitted: &AdmittedAttempt<'_, '_>,
-    reused: &ReusedNext,
+    reused: Option<&ReusedNext>,
     step: &StepBody,
     rows: &[ScalarCommitRow],
-) -> Result<(), ExecutionError> {
+    checked_start: Option<&StepEntryState>,
+) -> Result<LocalPublication, ExecutionError> {
     use ScalarCommitPhase::*;
     let attempt = admitted.attempt();
     attempt.work(1)?;
     let [pop, take, reserve, store] = rows else {
         return Err(mismatch());
     };
+    let start = checked_start.copied().unwrap_or(pop.before.machine);
     let CheckedCommit {
         task,
         destination,
         occurrence,
-    } = guarded_destination(admitted, step, &pop.before.machine, Some(reused))?;
+    } = guarded_destination(admitted, step, &start, reused)?;
 
-    attempt.work(1)?;
-    let endpoint = reused.rows.last().ok_or_else(mismatch)?;
-    let old = endpoint.after.vacancy.ok_or_else(mismatch)?;
-    let start = pop.before.machine;
+    if let Some(reused) = reused {
+        attempt.work(1)?;
+        let endpoint = reused.rows.last().ok_or_else(mismatch)?;
+        let old = endpoint.after.vacancy.ok_or_else(mismatch)?;
+        check(attempt, || {
+            old.occurrence.checked_add(1) == Some(occurrence)
+        })?;
+    }
     let machine = start.next.machine.machine;
     let [Some(value), None] = machine.values else {
         return Err(mismatch());
@@ -951,10 +1003,6 @@ fn publication_inner(
         occurrence,
         value,
     };
-    check(attempt, || {
-        old.occurrence.checked_add(1) == Some(occurrence)
-    })?;
-
     let mut popped = start;
     popped.next.machine.machine = CalleeState {
         queue: [machine.queue[0], None, None, None, None, None],
@@ -1006,5 +1054,5 @@ fn publication_inner(
         state_matches(attempt, &row.before.machine, prior)?;
         state_matches(attempt, &row.after.machine, next)?;
     }
-    Ok(())
+    Ok(published)
 }
