@@ -893,11 +893,20 @@ pub(super) fn build(
     operations: &[PlanOperation],
     cleanup: &mut CleanupScope<'_, '_>,
     occurrence: u8,
+    check_branch: impl FnOnce(&mut Vec<BackedgeRow>) -> Result<(), ExecutionError>,
 ) -> Result<Backedge, ExecutionError> {
     scalar.require(admitted)?;
     cleanup.require_attempt(admitted.attempt())?;
-    build_inner(admitted, scalar, functions, operations, cleanup, occurrence)
-        .map_err(|error| admitted.attempt().fail(error))
+    build_inner(
+        admitted,
+        scalar,
+        functions,
+        operations,
+        cleanup,
+        occurrence,
+        check_branch,
+    )
+    .map_err(|error| admitted.attempt().fail(error))
 }
 
 fn build_inner(
@@ -907,6 +916,7 @@ fn build_inner(
     operations: &[PlanOperation],
     cleanup: &mut CleanupScope<'_, '_>,
     occurrence: u8,
+    check_branch: impl FnOnce(&mut Vec<BackedgeRow>) -> Result<(), ExecutionError>,
 ) -> Result<Backedge, ExecutionError> {
     let attempt = admitted.attempt();
     let root = attempt.root();
@@ -976,10 +986,10 @@ fn build_inner(
         return Err(mismatch());
     };
     attempt.work(1)?;
-    let (expected_arm, stage, row_count) = if value <= *bound {
-        (*then_target, FieldCommitStage::InnerThen, THEN_ROWS)
+    let (expected_arm, row_count) = if value <= *bound {
+        (*then_target, THEN_ROWS)
     } else {
-        (*else_target, FieldCommitStage::InnerElse, ELSE_ROWS)
+        (*else_target, ELSE_ROWS)
     };
     let terminal = occurrence == COMPUTE_OCCURRENCES;
     let row_count = if terminal {
@@ -1004,7 +1014,13 @@ fn build_inner(
     attempt.reserve_vec(&mut producer.rows, row_count, cleanup)?;
     let selected = producer.branch(body)?;
     require(attempt, || selected == expected_arm)?;
+    check_branch(&mut producer.rows)?;
     let arm = block(attempt, function, selected)?;
+    let stage = if selected == *then_target {
+        FieldCommitStage::InnerThen
+    } else {
+        FieldCommitStage::InnerElse
+    };
     producer.field_assignment(arm, stage)?;
     let join = block(attempt, function, producer.goto(arm)?)?;
     producer.field_assignment(join, FieldCommitStage::LoopJoin)?;

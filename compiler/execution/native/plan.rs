@@ -25,6 +25,10 @@ mod accounted_core_tests {
         include!("accounted_machine_scalar_commit_controls.rs");
     }
 
+    mod first_caller_drive_controls {
+        include!("accounted_first_caller_drive_controls.rs");
+    }
+
     #[test]
     fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
         use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
@@ -7693,6 +7697,8 @@ enum CandidateFault<'c> {
     FirstScalarCommitRows(FaultRows<'c, super::accounted_machine_scalar_commit::ScalarCommitRow>),
     FirstScalarCommit(&'c mut super::accounted_first_scalar_commit::FirstScalarCommit),
     FirstScalarCommitChecked(&'c super::accounted_machine_scalar_commit::ScalarCommit),
+    FirstCallerDriveRows(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
+    FirstCallerDriveChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
@@ -8518,6 +8524,14 @@ fn lower_accounted_with(
                             &candidate.operations,
                             local_cleanup,
                             1,
+                            |rows| {
+                                fault(CandidateFault::FirstCallerDriveRows(FaultRows::new(rows)));
+                                super::accounted_machine_first_backedge_check::validate_first_branch(
+                                    admitted, scalar, &checked, rows,
+                                )?;
+                                fault(CandidateFault::FirstCallerDriveChecked(rows));
+                                attempt.work(0)
+                            },
                         )?);
                         let backedge = candidate.backedge.as_mut().ok_or_else(|| {
                             attempt.fail(ExecutionError::integrity("N1 missing first backedge"))
@@ -8734,7 +8748,13 @@ fn advance_accounted_compute(
     scalar::validate_publication(admitted, reused, &body, &commit, cleanup)?;
 
     let mut backedge = backedge::build(
-        admitted, &commit, functions, operations, cleanup, occurrence,
+        admitted,
+        &commit,
+        functions,
+        operations,
+        cleanup,
+        occurrence,
+        |_| Ok(()),
     )?;
     fault(CandidateFault::ReusedBackedge(
         occurrence,

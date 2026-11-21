@@ -8,7 +8,9 @@ use super::accounted_machine_first_backedge::{
 };
 use super::accounted_machine_first_next::FirstNextSlot;
 use super::accounted_machine_next::{NextGate, NextPayload, NextTask, NextTaskKind};
-use super::accounted_machine_scalar_commit::{LocalPublication, ScalarCommit, ScalarCommitPhase};
+use super::accounted_machine_scalar_commit::{
+    CheckedFirstScalarCommit, LocalPublication, ScalarCommit, ScalarCommitPhase,
+};
 use super::admit::AdmittedAttempt;
 use super::fixture::{Attempt, CleanupScope};
 use crate::ast::BinaryOp;
@@ -62,7 +64,6 @@ struct Source<'a, 's> {
     exit: BasicBlockId,
     then: BasicBlockId,
     otherwise: BasicBlockId,
-    join: BasicBlockId,
     let_origin: Origin,
     state_local: LocalId,
     next_local: LocalId,
@@ -250,11 +251,8 @@ impl<'a, 's> Source<'a, 's> {
             return Err(mismatch());
         };
         equal(attempt, then != else_target, true)?;
-        let then_block = block(attempt, original, *then)?;
-        let else_block = block(attempt, original, *else_target)?;
-        let join = goto(attempt, then_block)?;
-        equal(attempt, goto(attempt, else_block)?, join)?;
-        block(attempt, original, join)?;
+        block(attempt, original, *then)?;
+        block(attempt, original, *else_target)?;
         Ok(Self {
             attempt,
             contract,
@@ -264,7 +262,6 @@ impl<'a, 's> Source<'a, 's> {
             exit,
             then: *then,
             otherwise: *else_target,
-            join,
             let_origin: origin(*span),
             state_local: *state_local,
             next_local: *next_local,
@@ -272,6 +269,14 @@ impl<'a, 's> Source<'a, 's> {
             x: *x,
             left: *left,
         })
+    }
+
+    fn join(&self) -> Result<BasicBlockId, ExecutionError> {
+        let join = goto(self.attempt, block(self.attempt, self.original, self.then)?)?;
+        let otherwise = block(self.attempt, self.original, self.otherwise)?;
+        equal(self.attempt, goto(self.attempt, otherwise)?, join)?;
+        block(self.attempt, self.original, join)?;
+        Ok(join)
     }
 
     fn terminator(&self, id: BasicBlockId) -> Result<(Position, &'a Terminator), ExecutionError> {
@@ -296,7 +301,7 @@ impl<'a, 's> Source<'a, 's> {
         let (id, expected_field) = match stage {
             FieldCommitStage::InnerThen => (self.then, self.x),
             FieldCommitStage::InnerElse => (self.otherwise, self.x),
-            FieldCommitStage::LoopJoin => (self.join, self.left),
+            FieldCommitStage::LoopJoin => (self.join()?, self.left),
         };
         self.attempt.work(1)?;
         let [Statement::CopyFieldAssign {
@@ -1442,21 +1447,15 @@ pub(super) fn validate(
         .map_err(|error| attempt.fail(error))
 }
 
-fn validate_inner(
-    admitted: &AdmittedAttempt<'_, '_>,
+fn start<'a, 's, 'r>(
+    admitted: &'s AdmittedAttempt<'a, '_>,
     scalar: &ScalarCommit,
-    rows: &[BackedgeRow],
+    rows: &'r [BackedgeRow],
     occurrence: u8,
-) -> Result<(), ExecutionError> {
+) -> Result<(Checker<'a, 's, 'r>, NextTask, LocalPublication), ExecutionError> {
     let source = Source::new(admitted)?;
     let attempt = source.attempt;
-    let (body, then, otherwise, join, header) = (
-        source.body,
-        source.then,
-        source.otherwise,
-        source.join,
-        source.header,
-    );
+    let body = source.body;
     // Scalar publication already passed independent validation. Bind its
     // surviving Drive to the original lexical Let and its advanced cursor.
     attempt.work(1)?;
@@ -1524,15 +1523,157 @@ fn validate_inner(
         true,
     )?;
     let publication = source.prior_publication(&state, occurrence)?;
-    let initial_storage = context.machine.storage;
-    let initial_steps = context.machine.steps;
     let position = source.let_origin;
-    let mut check = Checker {
-        source,
-        rows: rows.iter(),
-        state,
-        origin: position,
-    };
+    Ok((
+        Checker {
+            source,
+            rows: rows.iter(),
+            state,
+            origin: position,
+        },
+        previous,
+        publication,
+    ))
+}
+
+pub(super) fn validate_first_branch(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    checked_commit: &CheckedFirstScalarCommit,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        scalar.require(admitted)?;
+        let (mut check, previous, publication) = start(admitted, scalar, rows, 1)?;
+        equal(attempt, previous, checked_commit.drive)?;
+        equal(attempt, publication, checked_commit.publication)?;
+        let initial = *check.state.original_loop();
+        let CalleeValue::Record(record, fields) = initial.slot_value else {
+            return Err(mismatch());
+        };
+        equal(attempt, record, check.source.record)?;
+        let machine = initial.machine;
+        let schedule = check.source.contract.schedule().machine;
+        let storage = [
+            (0, usize::from(machine.frame_capacity)),
+            (1, usize::from(machine.queue_capacity)),
+            (2, usize::from(machine.values_capacity)),
+            (3, usize::from(machine.slot_capacity)),
+            (5, fields.len()),
+        ]
+        .into_iter()
+        .try_fold(0_u64, |total, (component, count)| {
+            attempt.work(1)?;
+            let bytes = schedule[component]
+                .checked_mul(count)
+                .ok_or_else(mismatch)?;
+            total
+                .checked_add(u64::try_from(bytes).map_err(|_| mismatch())?)
+                .ok_or_else(mismatch)
+        })?;
+        equal(
+            attempt,
+            (machine.storage, checked_commit.storage),
+            (storage, storage),
+        )?;
+        equal(attempt, initial.machine.values, [None; 2])?;
+        equal(
+            attempt,
+            (initial.machine.held, initial.machine.left_operand),
+            (None, None),
+        )?;
+
+        let body = check.source.body;
+        let (_, terminator) = check.source.terminator(body)?;
+        let Terminator::Branch { condition, .. } = terminator else {
+            return Err(mismatch());
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::LessEqual,
+            left,
+            right,
+        } = &condition.kind
+        else {
+            return Err(mismatch());
+        };
+        equal(attempt, &left.kind, &ExprKind::Local(publication.local))?;
+        equal(
+            attempt,
+            (&right.kind, right.ty),
+            (&ExprKind::IntegerLiteral(16), ExprType::IntegerLiteral),
+        )?;
+
+        // The checked continuation walks only the condition. The checker
+        // advances its own state and never takes a proposed row's successor.
+        let drive = check.branch(body, previous)?;
+        let end = check.state.original_loop();
+        equal(
+            attempt,
+            (end.block, end.machine.statement_cursor),
+            (check.source.then, 0),
+        )?;
+        equal(
+            attempt,
+            end.machine.queue,
+            [Some(drive), None, None, None, None, None],
+        )?;
+        equal(attempt, end.machine.queue_len, 1)?;
+        equal(
+            attempt,
+            (end.predicate, end.pending_predicate, end.machine.values_len),
+            (None, None, 0),
+        )?;
+        equal(
+            attempt,
+            (
+                end.machine.values,
+                end.machine.held,
+                end.machine.left_operand,
+            ),
+            ([None; 2], None, None),
+        )?;
+        equal(attempt, end.slot_value, initial.slot_value)?;
+        equal(
+            attempt,
+            check.source.prior_publication(&check.state, 1)?,
+            publication,
+        )?;
+        equal(attempt, end.machine.storage, initial.machine.storage)?;
+        let spent = check
+            .source
+            .contract
+            .schema()
+            .fuel_unit()
+            .checked_mul(4)
+            .ok_or_else(mismatch)?;
+        equal(
+            attempt,
+            end.machine.steps.checked_sub(initial.machine.steps),
+            Some(spent),
+        )?;
+        equal(attempt, check.rows.len(), 0)
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+fn validate_inner(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    rows: &[BackedgeRow],
+    occurrence: u8,
+) -> Result<(), ExecutionError> {
+    let (mut check, previous, publication) = start(admitted, scalar, rows, occurrence)?;
+    let attempt = check.source.attempt;
+    let (body, then, otherwise, join, header) = (
+        check.source.body,
+        check.source.then,
+        check.source.otherwise,
+        check.source.join()?,
+        check.source.header,
+    );
+    let initial_storage = check.state.original_loop().machine.storage;
+    let initial_steps = check.state.original_loop().machine.steps;
     let inner_drive = check.branch(body, previous)?;
     let arm = check.state.original_loop().block;
     let (stage, fuel_steps) = if arm == then {

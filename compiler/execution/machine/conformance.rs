@@ -953,6 +953,224 @@ mod tests {
         }
     }
     #[test]
+    fn first_caller_drive_fuel_neighbors_preserve_branch_and_local_custody() {
+        let source = include_str!("../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let root = executable.entry("compute").unwrap();
+        let mir = executable.function(root).unwrap();
+        let entry = mir.block(mir.entry());
+        let [Statement::Let { local: state, .. }] = entry.statements() else {
+            panic!("missing original compute state binding");
+        };
+        let Terminator::Goto { target: header } = entry.terminator() else {
+            panic!("missing original compute loop entry");
+        };
+        let Terminator::Branch {
+            then_target: body, ..
+        } = mir.block(*header).terminator()
+        else {
+            panic!("missing original compute loop body");
+        };
+        let body_block = mir.block(*body);
+        let [Statement::Let { local: next, .. }] = body_block.statements() else {
+            panic!("missing original first scalar binding");
+        };
+        let Terminator::Branch {
+            condition,
+            then_target,
+            else_target,
+        } = body_block.terminator()
+        else {
+            panic!("missing original next comparison Branch");
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::LessEqual,
+            left,
+            right,
+        } = &condition.kind
+        else {
+            panic!("missing original next comparison");
+        };
+        assert!(matches!(left.kind, ExprKind::Local(local) if local == *next));
+        assert!(matches!(right.kind, ExprKind::IntegerLiteral(16)));
+        let ExprType::Range(word) = left.ty else {
+            panic!("missing original Word identity");
+        };
+        assert_eq!(executable.program.ranges()[word.0].name, "Word");
+        let origin = executable.origin(root, *body).unwrap();
+        let contract =
+            contract::Contract::extract(&executable, root, contract::Limits::default()).unwrap();
+        assert_eq!(contract.schema().fuel_unit(), 1);
+        let local = Place::Local(*next);
+        let exact_word = |value: &Value| {
+            matches!(value, Value::Public(RuntimeValue::Range(value))
+                if value.ty == word && value.value == 13)
+        };
+
+        // The literal's attempted charge at 24 is the final positive-fuel
+        // neighbor. No run reaches its publication, Binary, or Select.
+        for (steps, stop, queue_len) in [
+            (21, None, 0),
+            (22, Some(condition.span), 1),
+            (23, Some(left.span), 3),
+            (24, Some(right.span), 2),
+        ] {
+            let limits = ExecutionLimits {
+                steps,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 1328,
+                ..ExecutionLimits::default()
+            };
+            let mut session = Session::new(&contract, limits, Limits::default()).unwrap();
+            let failure = session.advance().unwrap_err();
+            assert_eq!(failure.kind, ErrorKind::ConfiguredLimit("steps"));
+            assert_eq!((failure.origin, failure.expression), (origin.span, stop));
+            assert_eq!(session.completeness(), Ok(()));
+            let machine = session.machine();
+            assert!(machine.terminal);
+            assert_eq!((machine.steps, machine.next_frame), (steps, 3));
+            assert_eq!(
+                (machine.storage(), machine.max_storage.get()),
+                (Some(1264), 1328)
+            );
+            let [frame] = machine.frames.as_slice() else {
+                panic!("missing sole retained caller");
+            };
+            assert_eq!(
+                (frame.id, frame.function, frame.block, frame.statement),
+                (0, root, *body, 1)
+            );
+            assert_eq!(frame.slots.len(), 2);
+            assert!(exact_word(
+                machine
+                    .slot(Location {
+                        frame: 0,
+                        place: local
+                    })
+                    .unwrap()
+            ));
+            let Value::Public(RuntimeValue::Record { fields, .. }) = machine
+                .slot(Location {
+                    frame: 0,
+                    place: Place::Local(*state),
+                })
+                .unwrap()
+            else {
+                panic!("missing retained caller state");
+            };
+            assert_eq!(fields.len(), 2);
+            for (name, expected) in [("x", 10), ("left", 64)] {
+                assert!(fields
+                    .iter()
+                    .any(
+                        |(field, value)| executable.program.fields()[field.0].name == name
+                            && value.value == expected
+                    ));
+            }
+            assert_eq!(machine.tasks.len(), queue_len);
+            assert!(machine
+                .tasks
+                .iter()
+                .all(|task| task.frame == 0 && task.origin == origin));
+            if steps >= 22 {
+                let select = &machine.tasks[0];
+                assert!(matches!(select.action, Action::Select(yes, no)
+                    if (yes, no) == (*then_target, *else_target)));
+                assert_eq!(select.expression, None);
+            }
+            if steps >= 23 {
+                let binary = &machine.tasks[1];
+                assert!(matches!(
+                    binary.action,
+                    Action::Binary(BinaryOp::LessEqual, ExprType::Bool)
+                ));
+                assert_eq!(binary.expression, Some(condition.span));
+            }
+            if steps == 23 {
+                let literal = &machine.tasks[2];
+                assert!(matches!(literal.action, Action::Eval(expr, 2)
+                    if std::ptr::eq(expr, right.as_ref())));
+                assert_eq!(literal.expression, Some(right.span));
+            }
+            if steps == 24 {
+                assert!(matches!(machine.values.as_slice(), [value] if exact_word(value)));
+            } else {
+                assert!(machine.values.is_empty());
+            }
+
+            // Check the observed suffix itself. Fuel is recorded before its
+            // attempted charge. Depth and the left publication are observed only
+            // after their corresponding successful fuel cuts.
+            let capture = session.capture();
+            let first = Record::Cut(Cut::Fuel, 21, 1, origin.span, None, false);
+            let begin = capture
+                .records
+                .iter()
+                .position(|record| *record == first)
+                .unwrap();
+            let suffix = &capture.records[begin..];
+            let mut cuts = suffix
+                .iter()
+                .copied()
+                .filter(|record| matches!(record, Record::Cut(..)));
+            let mut check = |kind, fuel, expression, terminal| {
+                assert_eq!(
+                    cuts.next(),
+                    Some(Record::Cut(
+                        kind,
+                        fuel,
+                        1,
+                        origin.span,
+                        expression,
+                        terminal
+                    ))
+                );
+            };
+            check(Cut::Fuel, 21, None, false);
+            if steps >= 22 {
+                check(Cut::Transition, 22, None, false);
+                check(Cut::Fuel, 22, Some(condition.span), false);
+            }
+            if steps >= 23 {
+                check(Cut::ExpressionDepth(1), 23, Some(condition.span), false);
+                check(Cut::Transition, 23, Some(condition.span), false);
+                check(Cut::Fuel, 23, Some(left.span), false);
+            }
+            if steps == 24 {
+                check(Cut::ExpressionDepth(2), 24, Some(left.span), false);
+                check(Cut::Storage(0), 24, Some(left.span), false);
+                check(Cut::Transition, 24, Some(left.span), false);
+                check(Cut::Fuel, 24, Some(right.span), false);
+            }
+            check(Cut::Transition, steps, stop, true);
+            check(Cut::Final, steps, stop, true);
+            assert!(cuts.next().is_none());
+            assert_eq!(
+                suffix
+                    .iter()
+                    .filter(|row| **row == Record::Executing)
+                    .count() as u64,
+                steps - 21
+            );
+            let mut accounting_rows = 0;
+            for row in suffix {
+                if let Record::Accounting(configured, current) = row {
+                    assert_eq!((*configured, *current), (limits, Some(1264)));
+                    accounting_rows += 1;
+                }
+            }
+            assert_eq!(
+                accounting_rows,
+                suffix
+                    .iter()
+                    .filter(|row| matches!(row, Record::Cut(..)))
+                    .count()
+            );
+        }
+    }
+
+    #[test]
     fn selected_completion_census_preserves_real_delivery_and_repeat() {
         use crate::trusted::{Grants, Scenario, Selection};
         for scenario in [
