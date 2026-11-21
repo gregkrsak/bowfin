@@ -625,6 +625,82 @@ mod accounted_core_tests {
     }
 
     #[test]
+    fn ev2_first_step_return_suffix_rejects_substitutions_at_the_delivery_boundary() {
+        use super::super::accounted_step_return_suffix::{Boundary as B, StepReturnSuffix};
+
+        type Edit = fn(&mut StepReturnSuffix);
+        let cases: &[(&str, Edit)] = &[
+            ("operand operation", |s| s.operand.operation ^= 1),
+            ("operand occurrence", |s| {
+                s.operand.nominal_ordinal = Some(18)
+            }),
+            ("operand frame", |s| s.operand.frame = s.caller.frame),
+            ("return occurrence", |s| s.occurrence = 2),
+            ("invoking call", |s| s.invoke.operation ^= 1),
+            ("caller activation", |s| s.caller.frame = s.returned.frame),
+            ("caller attempt", |s| s.caller.attempt_id ^= 1),
+            ("equal-cost publication owner", |s| {
+                s.publication.owner = s.operand
+            }),
+            ("omitted operand lookup", |s| s.success[0] = None),
+            ("merged hold and lookup", |s| {
+                s.success[1] = Some(B::OperandLookup)
+            }),
+            ("premature reserve", |s| {
+                s.success[2] = Some(B::ConvertHoldAndReserve)
+            }),
+            ("transfer without reserve", |s| {
+                s.success[3] = Some(B::CopyIntoResult)
+            }),
+            ("copy replaced by source termination", |s| {
+                s.success[4] = Some(B::VacateOperand)
+            }),
+            ("missing source vacancy", |s| s.success[5] = None),
+            ("premature retirement", |s| {
+                s.success[6] = Some(B::LeaveCallee)
+            }),
+            ("missing leave", |s| s.success[7] = None),
+            ("duplicate availability at completion", |s| {
+                s.success[8] = Some(B::CopyIntoResult)
+            }),
+            ("missing caller custody", |s| s.success[9] = None),
+            ("delivery after denial", |s| {
+                s.stopped[4] = Some(B::CallerCustody)
+            }),
+            ("normal retirement after denial", |s| {
+                s.stopped[5] = Some(B::LeaveCallee)
+            }),
+        ];
+        for (label, edit) in cases {
+            let retained = request(FunctionId(2));
+            let attempt = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&attempt).unwrap();
+            let mut changed = false;
+            let result = lower_accounted_with(&admitted, |fault| match fault {
+                CandidateFault::StepReturnSuffix(suffix) => {
+                    assert_eq!(suffix.value, suffix.delivered);
+                    edit(suffix);
+                    changed = true;
+                }
+                CandidateFault::ScalarCommitQueue(..) => {
+                    panic!("admitted Return suffix mutation before caller computation: {label}")
+                }
+                _ => (),
+            });
+            let failure = ExecutionError::integrity("N1 first step Return suffix custody");
+            assert!(changed, "{label}");
+            assert_eq!(result, Err(failure.clone()), "{label}");
+            let budget = attempt.remaining();
+            let retry = lower_accounted_with(&admitted, |_| panic!("rejected Return resumed"));
+            assert_eq!(retry, Err(failure.clone()), "{label}");
+            assert_eq!(attempt.remaining(), budget, "{label}");
+            drop(admitted);
+            assert_eq!(attempt.finish_closed(), Err(failure), "{label}");
+            assert_eq!(retained.attempt_storage_snapshot().0, 0, "{label}");
+        }
+    }
+
+    #[test]
     fn ev2_compute_full_ordered_cuts_match_original_and_keep_root_custody_boundaries() {
         use super::super::accounted_compute_cut_ledger::CutSite;
         use super::super::accounted_machine_next::NextGate;
@@ -4787,6 +4863,237 @@ mod accounted_core_tests {
         }
     }
     #[test]
+    fn ev2_first_step_return_suffix_preserves_publication_and_caller_custody() {
+        use super::super::accounted_machine_callee::{CalleeGate, CalleeValue};
+        use super::super::accounted_machine_first_next::FirstNextSlot;
+        use super::super::accounted_machine_next::{NextGate, NextTaskKind};
+        use super::super::accounted_machine_step_body::StepBodyPhase as P;
+
+        let retained = request(FunctionId(2));
+        let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+        let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+        let schedule = admitted.contract().schedule().machine;
+        let slot_bytes = u64::try_from(schedule[3]).unwrap();
+        let full_storage = u64::try_from(
+            2 * schedule[0] + 6 * schedule[1] + 2 * schedule[2] + 3 * schedule[3] + 2 * schedule[5],
+        )
+        .unwrap();
+        let mut caller_queue = None;
+        let mut stopped = false;
+        let cutoff = ExecutionError::integrity("N1 test stopped at first step caller custody");
+        let result = lower_accounted_with(&admitted, |view| {
+            let rows = match view {
+                CandidateFault::StepBody(rows) => rows,
+                CandidateFault::ScalarCommitQueue(queue, check_destination) => {
+                    assert_eq!(Some(*queue), caller_queue);
+                    check_destination(queue).unwrap();
+                    stopped = true;
+                    // End this test at the checked custody boundary, before
+                    // the Commit claims or consumes the caller's result.
+                    owner.fail(cutoff.clone());
+                    return;
+                }
+                _ => return,
+            };
+            let [.., operand, pop, take, publish, retire] = &*rows else {
+                panic!("missing first successful step Return")
+            };
+            assert_eq!(
+                [operand, pop, take, publish, retire].map(|r| r.phase),
+                [
+                    P::PublishValue,
+                    P::PopTask,
+                    P::TakeReturn,
+                    P::PublishValue,
+                    P::RetireFrame
+                ],
+            );
+            let frame = pop.before.frame.unwrap();
+            let Some(CalleeValue::Range(ty, 10)) = frame.parameter_value else {
+                panic!("missing original first step parameter custody")
+            };
+            let result = CalleeValue::Range(ty, 13);
+            assert_eq!(operand.task.kind, NextTaskKind::Binary);
+            assert_eq!(pop.task.kind, NextTaskKind::Return);
+            assert_eq!(pop.task.frame, frame.frame);
+            assert_ne!(operand.task.operation, pop.task.operation);
+            assert_eq!(take.task, pop.task);
+            assert_eq!(publish.task, pop.task);
+            assert_eq!(retire.task, pop.task);
+            assert_eq!(pop.before, operand.after);
+            let pre = pop.before.next.machine.machine;
+            let caller_drive = pre.queue[0].unwrap();
+            let caller_commit = pre.queue[1].unwrap();
+            assert_eq!(
+                (caller_drive.kind, caller_commit.kind),
+                (NextTaskKind::Drive, NextTaskKind::Commit)
+            );
+            assert_eq!((caller_drive.frame, caller_commit.frame), (0, 0));
+            assert_eq!(pre.queue[2], Some(pop.task));
+            assert_eq!((pre.steps, pre.storage), (21, full_storage));
+            assert_eq!((pre.values_len, pre.values_capacity), (1, 2));
+            assert_eq!(
+                (pre.values, pre.held, pre.left_operand),
+                ([Some(result), None], None, None)
+            );
+
+            let mut expected = pop.before;
+            expected.next.machine.machine.queue[2] = None;
+            expected.next.machine.machine.queue_len = 2;
+            assert_eq!((pop.after, take.before), (expected, expected));
+            expected.next.machine.machine.values[0] = None;
+            expected.next.machine.machine.values_len = 0;
+            expected.next.machine.machine.held = Some(result);
+            assert_eq!((take.after, publish.before), (expected, expected));
+            assert_eq!(
+                publish.gate,
+                Some(CalleeGate {
+                    kind: NextGate::Storage,
+                    prospective: full_storage
+                })
+            );
+            assert_eq!([pop.gate, take.gate, retire.gate], [None; 3]);
+            expected.next.machine.machine.values[0] = Some(result);
+            expected.next.machine.machine.values_len = 1;
+            expected.next.machine.machine.held = None;
+            assert_eq!((publish.after, retire.before), (expected, expected));
+            expected.frame = None;
+            expected.next.machine.machine.frame_count = 1;
+            expected.next.machine.machine.storage -= slot_bytes;
+            assert_eq!(retire.after, expected);
+            assert_eq!(retire.after.next.local_state, FirstNextSlot::Uninitialized);
+            assert_eq!(
+                retire.after.next.machine.machine.queue[1],
+                Some(caller_commit)
+            );
+            caller_queue = Some(expected.next.machine.machine.queue);
+        });
+        assert!(stopped);
+        assert_eq!(result, Err(cutoff.clone()));
+        drop(admitted);
+        assert_eq!(owner.finish_closed(), Err(cutoff));
+        assert_eq!(retained.attempt_storage_snapshot().0, 0);
+    }
+
+    #[test]
+    fn ev2_first_step_return_suffix_rejects_corruption_before_caller_custody() {
+        use super::super::accounted_machine_next::{NextGate, NextPayload};
+        use super::super::accounted_machine_step_body::{StepBodyPhase as P, StepBodyRow};
+
+        type Edit = fn(&mut StepBodyRow);
+        let cases: &[(usize, &str, Edit)] = &[
+            (0, "Return takes another attempt's value", |r| {
+                r.task.attempt_id ^= 1
+            }),
+            (0, "Return takes in the caller frame", |r| r.task.frame = 0),
+            (0, "Return uses another operation", |r| {
+                r.task.operation ^= 1
+            }),
+            (0, "Return substitutes task origin", |r| {
+                r.origin.span.start += 1
+            }),
+            (0, "Return loses its detached source", |r| {
+                r.after.next.machine.machine.held = None
+            }),
+            (1, "publication omits its storage cut", |r| r.gate = None),
+            (1, "publication merges storage into fuel", |r| {
+                r.gate.as_mut().unwrap().kind = NextGate::Fuel
+            }),
+            (1, "publication invents growth", |r| {
+                r.gate.as_mut().unwrap().prospective += 48
+            }),
+            (
+                1,
+                "publication substitutes an equal-valued parameter's identity",
+                |r| {
+                    r.before.frame.as_mut().unwrap().parameter.0 ^= 1;
+                },
+            ),
+            (1, "publication leaks a detached source copy", |r| {
+                r.after.next.machine.machine.held = r.before.next.machine.machine.held
+            }),
+            (
+                1,
+                "publication loses the callee parameter prematurely",
+                |r| r.after.frame.as_mut().unwrap().parameter_value = None,
+            ),
+            (1, "publication retires the callee prematurely", |r| {
+                r.after.frame = None
+            }),
+            (1, "publication duplicates the value", |r| {
+                let machine = &mut r.after.next.machine.machine;
+                machine.values[1] = machine.values[0];
+                machine.values_len = 2;
+            }),
+            (2, "retirement retains the callee frame", |r| {
+                r.after.frame = r.before.frame
+            }),
+            (2, "retirement drops retained frame capacity", |r| {
+                r.after.next.machine.machine.frame_capacity -= 1
+            }),
+            (2, "retirement omits parameter storage release", |r| {
+                r.after.next.machine.machine.storage = r.before.next.machine.machine.storage
+            }),
+            (2, "retirement loses the published result", |r| {
+                r.after.next.machine.machine.values[0] = None
+            }),
+            (
+                2,
+                "retirement offers the same result to a different continuation",
+                |r| {
+                    let task = r.after.next.machine.machine.queue[1].as_mut().unwrap();
+                    let NextPayload::Commit(destination) = &mut task.payload else {
+                        unreachable!()
+                    };
+                    destination.continuation_statement += 1;
+                },
+            ),
+        ];
+        let run = |offset, label, edit: Edit| {
+            let retained = request(FunctionId(2));
+            let owner = retained.begin_attempt(WORK, STORAGE).unwrap();
+            let admitted = super::super::admit::admit_accounted(&owner).unwrap();
+            let mut before = None;
+            let expected = ExecutionError::integrity("N1 original first step Return");
+            let result = lower_accounted_with(&admitted, |view| match view {
+                CandidateFault::StepBody(mut rows) => {
+                    let start = rows.len() - 3;
+                    assert_eq!(rows[start].phase, P::TakeReturn);
+                    assert_eq!(rows[start + 1].phase, P::PublishValue);
+                    assert_eq!(rows[start + 2].phase, P::RetireFrame);
+                    before = Some(owner.remaining().0);
+                    edit(&mut rows[start + offset]);
+                }
+                CandidateFault::ScalarCommitQueue(..) => {
+                    panic!("corrupted Return reached caller custody: {label}");
+                }
+                _ => (),
+            });
+            assert_eq!(result, Err(expected.clone()), "{label}");
+            let remaining = owner.remaining();
+            let consumed = before.unwrap() - remaining.0;
+            assert_eq!(lower_accounted(&admitted), Err(expected.clone()), "{label}");
+            assert_eq!(owner.remaining(), remaining, "{label}");
+            drop(admitted);
+            assert_eq!(owner.finish_closed(), Err(expected), "{label}");
+            assert_eq!(retained.attempt_storage_snapshot().0, 0, "{label}");
+            consumed
+        };
+        let sentinel = |r: &mut StepBodyRow| r.phase = P::Calculate;
+        let sentinel_costs = [0, 1, 2].map(|offset| run(offset, "phase-only sentinel", sentinel));
+        for &(offset, label, edit) in cases {
+            let consumed = run(offset, label, edit);
+            assert!(
+                consumed >= sentinel_costs[offset],
+                "rejected before intended row: {label}"
+            );
+            if let Some(next) = sentinel_costs.get(offset + 1) {
+                assert!(consumed < *next, "rejected only on the next row: {label}");
+            }
+        }
+    }
+
+    #[test]
     fn first_reuse_cut_partitions_preserve_exact_fuel_neighbors_and_storage_boundary() {
         use super::super::accounted_machine_callee::CalleeValue;
         use super::super::accounted_machine_first_next::FirstNextSlot;
@@ -7254,6 +7561,7 @@ enum CandidateFault<'c> {
     StepEntry(FaultRows<'c, super::accounted_machine_step_entry::StepEntryRow>),
     StepEntryCuts(FaultRows<'c, super::accounted_machine_step_entry_cuts::StepEntryCut>),
     StepBody(FaultRows<'c, super::accounted_machine_step_body::StepBodyRow>),
+    StepReturnSuffix(&'c mut super::accounted_step_return_suffix::StepReturnSuffix),
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
@@ -8007,11 +8315,19 @@ fn lower_accounted_with(
                             attempt.fail(ExecutionError::integrity("N1 missing step return"))
                         })?;
                         fault(CandidateFault::StepBody(FaultRows::new(&mut body.rows)));
-                        super::accounted_machine_step_body_check::validate(
+                        let checked_return = super::accounted_machine_step_body_check::validate(
                             admitted,
                             step,
                             body,
                             local_cleanup,
+                        )?;
+                        let mut suffix =
+                            super::accounted_step_return_suffix::propose(admitted, step, body)?;
+                        fault(CandidateFault::StepReturnSuffix(&mut suffix));
+                        super::accounted_step_return_suffix::validate(
+                            admitted,
+                            &checked_return,
+                            &suffix,
                         )?;
                         attempt.work(1)?;
                         let mut queued = body

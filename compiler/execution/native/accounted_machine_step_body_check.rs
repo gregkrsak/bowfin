@@ -575,12 +575,36 @@ pub(super) fn reused_guard(
     })
 }
 
-pub(super) fn validate(
+/// Attempt-bound predecessor evidence through the first callee Return's
+/// caller-custody boundary. The body owns these rows for this borrow.
+/// Carrier generations, result-index holds, and caller execution are outside
+/// the receipt.
+pub(super) struct CheckedFirstStepReturn<'a> {
+    body: &'a StepBody,
+    invoke: NextTask,
+    phases: [&'a StepBodyRow; 5],
+}
+
+impl<'a> CheckedFirstStepReturn<'a> {
+    /// The invocation occurrence and selected Invoke, followed by the
+    /// checked Binary publication, Return selection and source take,
+    /// Return publication, and callee frame retirement.
+    pub(super) fn evidence(
+        &self,
+        admitted: &AdmittedAttempt<'_, '_>,
+    ) -> Result<(u8, NextTask, [&'a StepBodyRow; 5]), ExecutionError> {
+        self.body.require(admitted)?;
+        admitted.attempt().work(1)?;
+        Ok((self.body.occurrence(), self.invoke, self.phases))
+    }
+}
+
+pub(super) fn validate<'a>(
     admitted: &AdmittedAttempt<'_, '_>,
     entry: &StepEntry,
-    proposal: &StepBody,
+    proposal: &'a StepBody,
     cleanup: &mut CleanupScope<'_, '_>,
-) -> Result<(), ExecutionError> {
+) -> Result<CheckedFirstStepReturn<'a>, ExecutionError> {
     let attempt = admitted.attempt();
     entry.require(admitted)?;
     proposal.require(admitted)?;
@@ -597,7 +621,31 @@ pub(super) fn validate(
             .fuel_unit()
             .checked_mul(17)
             .ok_or_else(mismatch)?;
-        validate_inner(&source, entry, &proposal.rows, 2, start_fuel)
+        validate_inner(&source, entry, &proposal.rows, 2, start_fuel)?;
+        attempt.work(1)?;
+        // The body checker matched this exact entry task against the Invoke
+        // independently derived from the caller's initializer in original MIR.
+        let invoke = entry.rows.last().ok_or_else(mismatch)?.task;
+        let [.., produced, selected, taken, published, retired] = proposal.rows.as_slice() else {
+            return Err(mismatch());
+        };
+        let phases = [produced, selected, taken, published, retired];
+        equal(
+            attempt,
+            phases.map(|row| (row.phase, row.task.kind)),
+            [
+                (StepBodyPhase::PublishValue, NextTaskKind::Binary),
+                (StepBodyPhase::PopTask, NextTaskKind::Return),
+                (StepBodyPhase::TakeReturn, NextTaskKind::Return),
+                (StepBodyPhase::PublishValue, NextTaskKind::Return),
+                (StepBodyPhase::RetireFrame, NextTaskKind::Return),
+            ],
+        )?;
+        Ok(CheckedFirstStepReturn {
+            body: proposal,
+            invoke,
+            phases,
+        })
     })()
     .map_err(|error| attempt.fail(error))
 }

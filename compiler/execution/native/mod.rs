@@ -88,6 +88,8 @@ mod accounted_relations;
 #[cfg(test)]
 mod accounted_short_cut_ledger;
 #[cfg(test)]
+mod accounted_step_return_suffix;
+#[cfg(test)]
 mod accounted_trap_cut_ledger;
 #[cfg(test)]
 mod accounted_trap_live_cuts;

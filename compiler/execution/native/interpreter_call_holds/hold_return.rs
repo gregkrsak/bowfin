@@ -491,3 +491,185 @@ fn corruption_controls(
     }
     Ok(())
 }
+
+#[test]
+fn ev2_step_return_suffix_projection_requires_exact_copy_and_caller_custody() {
+    use super::super::super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
+    use crate::{hir::FunctionId, mir::Statement};
+
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
+    let attempt = request.begin_attempt(4_000_000, 20_000_000).unwrap();
+    {
+        let admitted = admit_accounted(&attempt).unwrap();
+        let original = Original::new(&admitted).unwrap();
+        let contract = admitted.contract();
+        let root = contract.executable.function(contract.entry()).unwrap();
+        let Terminator::Goto { target } = root.block(root.entry()).terminator() else {
+            panic!("expected compute's initial loop edge");
+        };
+        let Terminator::Branch { then_target, .. } = root.block(*target).terminator() else {
+            panic!("expected compute's first loop branch");
+        };
+        let [Statement::Let { initializer, .. }] = root.block(*then_target).statements() else {
+            panic!("expected the first caller's Let");
+        };
+        let ExprKind::Call { function, .. } = &initializer.kind else {
+            panic!("expected that let's original Call");
+        };
+        let callee = contract.executable.function(*function).unwrap();
+        let Terminator::Return { value: operand } = callee.block(callee.entry()).terminator()
+        else {
+            panic!("expected the original callee Return");
+        };
+        let declaration = contract.executable.program.function(*function);
+        let [parameter] = declaration.as_ordinary().unwrap().parameters.as_slice() else {
+            panic!("expected the exact callee parameter");
+        };
+        let ExprType::Range(range) = operand.ty else {
+            panic!("expected the checked range operand");
+        };
+        assert_eq!(initializer.ty, operand.ty);
+
+        // Record positions are fixed diagnostic anchors, without executing
+        // the Machine. The original source and attempt supply the identities.
+        let input = Input {
+            hold: Hold {
+                site: original.expression_ordinal(initializer).unwrap(),
+                call: 20,
+                invoke: 30,
+                caller: 0,
+                continuation: 10,
+            },
+            source: Generation {
+                expression: original.expression_ordinal(operand).unwrap(),
+                selected: 50,
+                frame: 2,
+                birth: 60,
+                publication: Some(70),
+                value: PhysicalValue::Range(range, 13),
+            },
+            parameter: Some((*parameter, 40)),
+        };
+        let identity = ReturnIdentity {
+            attempt: attempt.identity(),
+            call: input.hold.call,
+            site: input.hold.site,
+            invoke: input.hold.invoke,
+            callee: input.source.frame,
+            caller: input.hold.caller,
+            returned: 80,
+            publication_cut: 90,
+            continuation: input.hold.continuation,
+        };
+        let completion = Completion {
+            reserve_anchor: 100,
+            pushed: 101,
+            retired: 104,
+        };
+        let result = ResultGeneration {
+            owner: identity,
+            reserve_anchor: completion.reserve_anchor,
+        };
+        let reserve = Boundary::Reserve(result);
+        let transfer = |source, kind| Boundary::Transfer(result, source, kind, completion.pushed);
+        let source_vacancy = |source| Boundary::VacateSource(source, completion.pushed);
+        let lawful = [
+            Some(reserve),
+            Some(transfer(input.source, Transfer::Copy)),
+            Some(source_vacancy(input.source)),
+            Some(Boundary::VacateParameter(*parameter, 40, 104)),
+            Some(Boundary::CallerCustody(result, 104)),
+        ];
+        let same_value_wrong_source = Generation {
+            selected: 49,
+            ..input.source
+        };
+        let wrong_caller = ResultGeneration {
+            owner: ReturnIdentity {
+                caller: 1,
+                ..identity
+            },
+            ..result
+        };
+        let compare = |rows, retained, completion| {
+            let trace = Trace { rows, retained };
+            check_trace(
+                &original,
+                &trace,
+                &input,
+                identity,
+                Transfer::Copy,
+                completion,
+            )
+        };
+        let success = |rows| compare(rows, None, Some(completion));
+        success(lawful).unwrap();
+        let reject = |index, replacement, reason| {
+            let mut rows = lawful;
+            rows[index] = replacement;
+            assert_eq!(success(rows), Err(invalid()), "{reason}");
+        };
+        reject(0, None, "omitted reserve");
+        let wrong_transfer = transfer(input.source, Transfer::Move);
+        let wrong_source = transfer(same_value_wrong_source, Transfer::Copy);
+        reject(1, Some(wrong_transfer), "wrong transfer kind");
+        reject(1, Some(wrong_source), "wrong source");
+        reject(2, None, "omitted Copy-source vacancy");
+        reject(3, None, "omitted parameter vacancy");
+        let wrong_parameter = Boundary::VacateParameter(*parameter, 41, 104);
+        let early_custody = Boundary::CallerCustody(result, 101);
+        reject(3, Some(wrong_parameter), "wrong parameter generation");
+        reject(4, Some(early_custody), "early caller custody");
+        reject(
+            4,
+            Some(Boundary::CallerCustody(wrong_caller, 104)),
+            "wrong caller",
+        );
+        for index in [0, 2, 3] {
+            let mut rows = lawful;
+            rows.swap(index, index + 1);
+            assert_eq!(success(rows), Err(invalid()), "swap at row {index}");
+        }
+
+        let held = Retained {
+            source: input.source,
+            parameter: input.parameter,
+            unconverted: identity,
+        };
+        let denial = |rows, retained| compare(rows, retained, None);
+        denial([None; 5], Some(held)).unwrap();
+        for retained in [
+            None,
+            Some(Retained {
+                source: same_value_wrong_source,
+                ..held
+            }),
+            Some(Retained {
+                parameter: None,
+                ..held
+            }),
+            Some(Retained {
+                unconverted: ReturnIdentity {
+                    attempt: identity.attempt ^ 1,
+                    ..identity
+                },
+                ..held
+            }),
+        ] {
+            assert_eq!(denial([None; 5], retained), Err(invalid()));
+        }
+        for (index, completed_boundary) in lawful.into_iter().enumerate() {
+            let mut rows = [None; 5];
+            rows[index] = completed_boundary;
+            assert_eq!(denial(rows, Some(held)), Err(invalid()));
+        }
+    }
+    attempt.finish_closed().unwrap();
+}
