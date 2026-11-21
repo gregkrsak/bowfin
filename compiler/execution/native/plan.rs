@@ -29,6 +29,10 @@ mod accounted_core_tests {
         include!("accounted_first_caller_drive_controls.rs");
     }
 
+    mod first_true_assignment_controls {
+        include!("accounted_first_true_assignment_controls.rs");
+    }
+
     #[test]
     fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
         use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
@@ -7699,6 +7703,8 @@ enum CandidateFault<'c> {
     FirstScalarCommitChecked(&'c super::accounted_machine_scalar_commit::ScalarCommit),
     FirstCallerDriveRows(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     FirstCallerDriveChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstTrueAssignmentRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstTrueAssignmentChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
@@ -8517,6 +8523,8 @@ fn lower_accounted_with(
                         )?;
                         fault(CandidateFault::FirstScalarCommitChecked(scalar));
                         attempt.work(0)?;
+                        use super::accounted_machine_first_backedge::CheckedBoundary;
+                        let mut branch = None;
                         candidate.backedge = Some(super::accounted_machine_first_backedge::build(
                             admitted,
                             scalar,
@@ -8524,12 +8532,29 @@ fn lower_accounted_with(
                             &candidate.operations,
                             local_cleanup,
                             1,
-                            |rows| {
-                                fault(CandidateFault::FirstCallerDriveRows(FaultRows::new(rows)));
-                                super::accounted_machine_first_backedge_check::validate_first_branch(
-                                    admitted, scalar, &checked, rows,
-                                )?;
-                                fault(CandidateFault::FirstCallerDriveChecked(rows));
+                            |boundary| {
+                                use super::accounted_machine_first_backedge_check as check;
+                                match boundary {
+                                    CheckedBoundary::Branch(rows) => {
+                                        fault(CandidateFault::FirstCallerDriveRows(
+                                            FaultRows::new(rows),
+                                        ));
+                                        branch = Some(check::validate_first_branch(
+                                            admitted, scalar, &checked, rows,
+                                        )?);
+                                        fault(CandidateFault::FirstCallerDriveChecked(rows));
+                                    }
+                                    CheckedBoundary::Assignment(rows) => {
+                                        let branch = branch.take().ok_or_else(|| {
+                                            attempt.fail(ExecutionError::integrity(
+                                                "N1 missing checked first Branch",
+                                            ))
+                                        })?;
+                                        fault(CandidateFault::FirstTrueAssignmentRows(rows));
+                                        check::validate_first_assignment(admitted, &branch, rows)?;
+                                        fault(CandidateFault::FirstTrueAssignmentChecked(rows));
+                                    }
+                                }
                                 attempt.work(0)
                             },
                         )?);

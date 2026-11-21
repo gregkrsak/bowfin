@@ -886,6 +886,11 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
     }
 }
 
+pub(super) enum CheckedBoundary<'a> {
+    Branch(&'a mut Vec<BackedgeRow>),
+    Assignment(&'a mut [BackedgeRow]),
+}
+
 pub(super) fn build(
     admitted: &AdmittedAttempt<'_, '_>,
     scalar: &ScalarCommit,
@@ -893,18 +898,12 @@ pub(super) fn build(
     operations: &[PlanOperation],
     cleanup: &mut CleanupScope<'_, '_>,
     occurrence: u8,
-    check_branch: impl FnOnce(&mut Vec<BackedgeRow>) -> Result<(), ExecutionError>,
+    check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
 ) -> Result<Backedge, ExecutionError> {
     scalar.require(admitted)?;
     cleanup.require_attempt(admitted.attempt())?;
     build_inner(
-        admitted,
-        scalar,
-        functions,
-        operations,
-        cleanup,
-        occurrence,
-        check_branch,
+        admitted, scalar, functions, operations, cleanup, occurrence, check,
     )
     .map_err(|error| admitted.attempt().fail(error))
 }
@@ -916,7 +915,7 @@ fn build_inner(
     operations: &[PlanOperation],
     cleanup: &mut CleanupScope<'_, '_>,
     occurrence: u8,
-    check_branch: impl FnOnce(&mut Vec<BackedgeRow>) -> Result<(), ExecutionError>,
+    mut check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
 ) -> Result<Backedge, ExecutionError> {
     let attempt = admitted.attempt();
     let root = attempt.root();
@@ -1014,7 +1013,8 @@ fn build_inner(
     attempt.reserve_vec(&mut producer.rows, row_count, cleanup)?;
     let selected = producer.branch(body)?;
     require(attempt, || selected == expected_arm)?;
-    check_branch(&mut producer.rows)?;
+    check(CheckedBoundary::Branch(&mut producer.rows))?;
+    let branch_end = producer.rows.len();
     let arm = block(attempt, function, selected)?;
     let stage = if selected == *then_target {
         FieldCommitStage::InnerThen
@@ -1022,6 +1022,11 @@ fn build_inner(
         FieldCommitStage::InnerElse
     };
     producer.field_assignment(arm, stage)?;
+    // The bounded first assignment is checked before even inspecting its
+    // successor terminator. The same buffer remains under the cleanup scope.
+    check(CheckedBoundary::Assignment(
+        &mut producer.rows[branch_end..],
+    ))?;
     let join = block(attempt, function, producer.goto(arm)?)?;
     producer.field_assignment(join, FieldCommitStage::LoopJoin)?;
     let backedge = producer.goto(join)?;

@@ -1171,6 +1171,325 @@ mod tests {
     }
 
     #[test]
+    fn first_true_assignment_actual_fuel_neighbors_and_checked_commit() {
+        use Cut::{ExpressionDepth, Final, Fuel, Storage, Transition};
+
+        let source = include_str!("../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let root = executable.entry("compute").unwrap();
+        let mir = executable.function(root).unwrap();
+        let entry = mir.block(mir.entry());
+        let [Statement::Let { local: state, .. }] = entry.statements() else {
+            panic!("missing original caller state binding");
+        };
+        let Terminator::Goto { target: header } = entry.terminator() else {
+            panic!("missing original loop entry");
+        };
+        let Terminator::Branch {
+            then_target: body, ..
+        } = mir.block(*header).terminator()
+        else {
+            panic!("missing original loop body");
+        };
+        let body_block = mir.block(*body);
+        let [Statement::Let { local: next, .. }] = body_block.statements() else {
+            panic!("missing original scalar binding");
+        };
+        let Terminator::Branch {
+            then_target: yes,
+            else_target: no,
+            ..
+        } = body_block.terminator()
+        else {
+            panic!("missing original inner Branch");
+        };
+        let branch_origin = executable.origin(root, *body).unwrap();
+        let [Statement::CopyFieldAssign {
+            owner,
+            record,
+            field,
+            value: rhs,
+            span,
+            ..
+        }] = mir.block(*yes).statements()
+        else {
+            panic!("missing original true-arm CopyFieldAssign");
+        };
+        assert_eq!(owner, state);
+        assert!(matches!(rhs.kind, ExprKind::Local(local) if local == *next));
+        let ExprType::Range(word) = rhs.ty else {
+            panic!("missing original Word identity");
+        };
+        let definition = &executable.program.fields()[field.0];
+        assert_eq!(
+            (
+                definition.record,
+                definition.name.as_str(),
+                definition.range_type()
+            ),
+            (*record, "x", Some(word))
+        );
+        let origin = Origin {
+            span: *span,
+            kind: OriginKind::Statement,
+        };
+        let state_at = Location {
+            frame: 0,
+            place: Place::Local(*state),
+        };
+        let next_at = Location {
+            frame: 0,
+            place: Place::Local(*next),
+        };
+        let contract =
+            contract::Contract::extract(&executable, root, contract::Limits::default()).unwrap();
+        assert_eq!(contract.schema().fuel_unit(), 1);
+        let limits = ExecutionLimits {
+            steps: 27,
+            call_depth: 2,
+            expression_depth: 2,
+            working_storage: 1328,
+            ..ExecutionLimits::default()
+        };
+        let exact_word = |value: &Value| matches!(value, Value::Public(RuntimeValue::Range(value)) if value.ty == word && value.value == 13);
+        let inspect = |machine: &Machine<'_>, steps, cursor, x| {
+            let [frame] = machine.frames.as_slice() else {
+                panic!("expected the sole caller frame");
+            };
+            assert_eq!(
+                (frame.id, frame.function, frame.block, frame.statement),
+                (0, root, *yes, cursor)
+            );
+            assert_eq!(
+                (machine.steps, machine.next_frame, frame.slots.len()),
+                (steps, 3, 2)
+            );
+            assert_eq!(
+                (machine.storage(), machine.max_storage.get()),
+                (Some(1264), 1328)
+            );
+            assert!(exact_word(machine.slot(next_at).unwrap()));
+            let Value::Public(RuntimeValue::Record {
+                record: actual,
+                fields,
+            }) = machine.slot(state_at).unwrap()
+            else {
+                panic!("expected the original caller-owned record");
+            };
+            assert_eq!((actual, fields.len()), (record, 2));
+            for (name, number) in [("x", x), ("left", 64)] {
+                assert!(fields.iter().any(|(field_id, value)| {
+                    let declared = &executable.program.fields()[field_id.0];
+                    declared.record == *record
+                        && declared.name == name
+                        && declared.range_type() == Some(value.ty)
+                        && value.value == number
+                }));
+            }
+        };
+        let drive = |task: &Task<'_>, expected| {
+            assert_eq!(
+                (task.frame, task.origin, task.expression),
+                (0, expected, None)
+            );
+            assert!(matches!(task.action, Action::Drive));
+        };
+        let commit = |task: &Task<'_>| {
+            assert_eq!(
+                (task.frame, task.origin, task.expression),
+                (0, origin, None)
+            );
+            assert!(
+                matches!(task.action, Action::Commit(Destination::Field(at, r, f))
+                if (at, r, f) == (state_at, *record, *field))
+            );
+        };
+        let check_capture = |capture: &Capture,
+                             limits,
+                             expected: &[(Cut, u64, Option<Span>, bool)],
+                             selected,
+                             final_x| {
+            assert_eq!(capture.incomplete, None);
+            let first = Record::Cut(Fuel, 25, 1, *span, None, false);
+            let start = capture
+                .records
+                .iter()
+                .position(|row| *row == first)
+                .unwrap();
+            let suffix = &capture.records[start..];
+            let cuts = suffix
+                .iter()
+                .copied()
+                .filter(|row| matches!(row, Record::Cut(..)));
+            assert!(cuts.eq(expected.iter().map(
+                |&(cut, fuel, expression, terminal)| Record::Cut(
+                    cut, fuel, 1, *span, expression, terminal
+                )
+            )));
+            assert_eq!(
+                suffix
+                    .iter()
+                    .filter(|row| **row == Record::Executing)
+                    .count(),
+                selected
+            );
+            let mut accounting = 0;
+            for row in suffix {
+                if let Record::Accounting(configured, actual) = row {
+                    assert_eq!((*configured, *actual), (limits, Some(1264)));
+                    accounting += 1;
+                }
+            }
+            assert_eq!(accounting, expected.len());
+            for (index, snapshot) in suffix
+                .split(|row| matches!(row, Record::Cut(..)))
+                .skip(1)
+                .enumerate()
+            {
+                let x = if index + 1 == expected.len() {
+                    final_x
+                } else {
+                    10
+                };
+                assert!(snapshot.windows(2).any(|rows| matches!(rows,
+                        [Record::Meta(Part::Field, words), Record::Range(ty, value)]
+                            if words[0] == field.0 as u64 && *ty == word && *value == x)));
+                assert!(snapshot.windows(2).any(|rows| matches!(rows,
+                        [Record::Slot(place, 1), Record::Range(ty, 13)]
+                            if *place == next_at.place && *ty == word)));
+            }
+        };
+
+        for (steps, expression) in [(25, None), (26, Some(rhs.span))] {
+            let limits = ExecutionLimits { steps, ..limits };
+            let mut session = Session::new(&contract, limits, Limits::default()).unwrap();
+            let failure = session.advance().unwrap_err();
+            assert_eq!(failure.kind, ErrorKind::ConfiguredLimit("steps"));
+            assert_eq!((failure.origin, failure.expression), (*span, expression));
+            assert_eq!(session.completeness(), Ok(()));
+            let machine = session.machine();
+            assert!(machine.terminal && machine.values.is_empty());
+            inspect(machine, steps, usize::from(steps == 26), 10);
+            if steps == 25 {
+                assert!(machine.tasks.is_empty());
+                check_capture(
+                    &session.capture(),
+                    limits,
+                    &[
+                        (Fuel, 25, None, false),
+                        (Transition, 25, None, true),
+                        (Final, 25, None, true),
+                    ],
+                    0,
+                    10,
+                );
+            } else {
+                let [pending, stored] = machine.tasks.as_slice() else {
+                    panic!("denied RHS leaves exact Drive and field Commit queued");
+                };
+                drive(pending, origin);
+                commit(stored);
+                check_capture(
+                    &session.capture(),
+                    limits,
+                    &[
+                        (Fuel, 25, None, false),
+                        (Transition, 26, None, false),
+                        (Fuel, 26, expression, false),
+                        (Transition, 26, expression, true),
+                        (Final, 26, expression, true),
+                    ],
+                    1,
+                    10,
+                );
+            }
+        }
+
+        // Bounded ordinary positive. At fuel 27 an unrestricted resume would
+        // select the successor Drive. Use exact private Machine steps instead.
+        let mut session = Session::new(&contract, limits, Limits::default()).unwrap();
+        let machine = session.machine_mut();
+        machine.start(root).unwrap();
+        loop {
+            let caller = machine.frames.first().unwrap();
+            assert!([mir.entry(), *header, *body].contains(&caller.block));
+            let task = machine.tasks.last().unwrap();
+            let branch = task.frame == 0
+                && task.origin == branch_origin
+                && matches!(task.action, Action::Select(a, b) if (a, b) == (*yes, *no));
+            if branch {
+                assert_eq!((machine.steps, caller.block), (25, *body));
+                assert!(matches!(
+                    machine.values.as_slice(),
+                    [Value::Public(RuntimeValue::Bool(true))]
+                ));
+            }
+            let selected = machine.tasks.pop().unwrap();
+            machine.step(selected).unwrap();
+            if branch {
+                break;
+            }
+        }
+        inspect(machine, 25, 0, 10);
+        let [incoming] = machine.tasks.as_slice() else {
+            panic!("missing exact true-arm Drive");
+        };
+        drive(incoming, branch_origin);
+        assert!(machine.values.is_empty());
+        let selected = machine.tasks.pop().unwrap();
+        machine.step(selected).unwrap();
+
+        inspect(machine, 26, 1, 10);
+        let [pending, stored, eval] = machine.tasks.as_slice() else {
+            panic!("missing true-arm work");
+        };
+        drive(pending, origin);
+        commit(stored);
+        assert_eq!(
+            (eval.frame, eval.origin, eval.expression),
+            (0, origin, Some(rhs.span))
+        );
+        assert!(matches!(eval.action, Action::Eval(expr, 1) if std::ptr::eq(expr, rhs)));
+        assert!(machine.values.is_empty());
+        let selected = machine.tasks.pop().unwrap();
+        machine.step(selected).unwrap();
+
+        inspect(machine, 27, 1, 10);
+        let [pending, stored] = machine.tasks.as_slice() else {
+            panic!("missing pending field Commit");
+        };
+        drive(pending, origin);
+        commit(stored);
+        assert!(matches!(machine.values.as_slice(), [value] if exact_word(value)));
+        let selected = machine.tasks.pop().unwrap();
+        machine.step(selected).unwrap();
+
+        inspect(machine, 27, 1, 13);
+        let [pending] = machine.tasks.as_slice() else {
+            panic!("expected unselected successor Drive");
+        };
+        drive(pending, origin);
+        assert!(!machine.terminal && machine.values.is_empty());
+        let rhs_span = Some(rhs.span);
+        check_capture(
+            &session.capture(),
+            limits,
+            &[
+                (Fuel, 25, None, false),
+                (Transition, 26, None, false),
+                (Fuel, 26, rhs_span, false),
+                (ExpressionDepth(1), 27, rhs_span, false),
+                (Storage(0), 27, rhs_span, false),
+                (Transition, 27, rhs_span, false),
+                (Storage(0), 27, None, false),
+                (Transition, 27, None, false),
+            ],
+            2,
+            13,
+        );
+    }
+
+    #[test]
     fn selected_completion_census_preserves_real_delivery_and_repeat() {
         use crate::trusted::{Grants, Scenario, Selection};
         for scenario in [

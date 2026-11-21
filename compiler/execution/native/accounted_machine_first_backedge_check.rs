@@ -1536,12 +1536,19 @@ fn start<'a, 's, 'r>(
     ))
 }
 
+pub(super) struct CheckedFirstBranch {
+    state: BackedgeState,
+    drive: NextTask,
+    publication: LocalPublication,
+    origin: Origin,
+}
+
 pub(super) fn validate_first_branch(
     admitted: &AdmittedAttempt<'_, '_>,
     scalar: &ScalarCommit,
     checked_commit: &CheckedFirstScalarCommit,
     rows: &[BackedgeRow],
-) -> Result<(), ExecutionError> {
+) -> Result<CheckedFirstBranch, ExecutionError> {
     let attempt = admitted.attempt();
     (|| {
         scalar.require(admitted)?;
@@ -1651,6 +1658,91 @@ pub(super) fn validate_first_branch(
             attempt,
             end.machine.steps.checked_sub(initial.machine.steps),
             Some(spent),
+        )?;
+        equal(attempt, check.rows.len(), 0)?;
+        Ok(CheckedFirstBranch {
+            state: check.state,
+            drive,
+            publication,
+            origin: check.origin,
+        })
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn validate_first_assignment(
+    admitted: &AdmittedAttempt<'_, '_>,
+    checked: &CheckedFirstBranch,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        let source = Source::new(admitted)?;
+        let initial = checked.state;
+        equal(
+            attempt,
+            source.prior_publication(&initial, 1)?,
+            checked.publication,
+        )?;
+        let (branch, _) = source.terminator(source.body)?;
+        let drive = source.task(branch, NextTaskKind::Drive, NextPayload::None, None)?;
+        equal(attempt, checked.drive, drive)?;
+        equal(attempt, checked.origin, branch.origin)?;
+        let initial_context = initial.original_loop();
+        let initial_machine = initial_context.machine;
+        let mut check = Checker {
+            source,
+            rows: rows.iter(),
+            state: initial,
+            origin: branch.origin,
+        };
+        // Derive the true-arm statement, RHS and exact Commit from original
+        // MIR. In particular no proposed row can choose the field or advance
+        // the expected state, and no successor terminator is inspected here.
+        let drive = check.assign(FieldCommitStage::InnerThen, checked.drive)?;
+        let end = check.state.original_loop();
+        let field = |state, id| {
+            check
+                .source
+                .field_value(
+                    state,
+                    Place::Local(check.source.state_local),
+                    check.source.record,
+                    id,
+                )
+                .map(|(_, value)| value)
+        };
+        equal(
+            attempt,
+            field(&check.state, check.source.x)?,
+            checked.publication.value,
+        )?;
+        equal(
+            attempt,
+            field(&check.state, check.source.left)?,
+            field(&initial, check.source.left)?,
+        )?;
+        equal(
+            attempt,
+            check.source.prior_publication(&check.state, 1)?,
+            checked.publication,
+        )?;
+        let fuel = check
+            .source
+            .contract
+            .schema()
+            .fuel_unit()
+            .checked_mul(2)
+            .ok_or_else(mismatch)?;
+        let mut expected = initial_machine;
+        expected.statement_cursor = 1;
+        expected.steps = expected.steps.checked_add(fuel).ok_or_else(mismatch)?;
+        expected.queue[0] = Some(drive);
+        equal(attempt, end.machine, expected)?;
+        equal(
+            attempt,
+            (end.block, end.predicate, end.pending_predicate),
+            (initial_context.block, None, None),
         )?;
         equal(attempt, check.rows.len(), 0)
     })()
