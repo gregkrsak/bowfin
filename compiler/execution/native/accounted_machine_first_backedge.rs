@@ -889,6 +889,7 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
 pub(super) enum CheckedBoundary<'a> {
     Branch(&'a mut Vec<BackedgeRow>),
     Assignment(&'a mut [BackedgeRow]),
+    ArmGoto(&'a mut [BackedgeRow]),
 }
 
 pub(super) fn build(
@@ -1027,7 +1028,13 @@ fn build_inner(
     check(CheckedBoundary::Assignment(
         &mut producer.rows[branch_end..],
     ))?;
-    let join = block(attempt, function, producer.goto(arm)?)?;
+    let assignment_end = producer.rows.len();
+    let join_target = producer.goto(arm)?;
+    // Check the enqueue before looking up or selecting any work at the join.
+    check(CheckedBoundary::ArmGoto(
+        &mut producer.rows[assignment_end..],
+    ))?;
+    let join = block(attempt, function, join_target)?;
     producer.field_assignment(join, FieldCommitStage::LoopJoin)?;
     let backedge = producer.goto(join)?;
     require(attempt, || backedge == header.id)?;

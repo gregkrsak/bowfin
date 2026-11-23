@@ -33,6 +33,10 @@ mod accounted_core_tests {
         include!("accounted_first_true_assignment_controls.rs");
     }
 
+    mod first_true_goto_controls {
+        include!("accounted_first_true_goto_controls.rs");
+    }
+
     #[test]
     fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
         use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
@@ -7705,6 +7709,8 @@ enum CandidateFault<'c> {
     FirstCallerDriveChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstTrueAssignmentRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstTrueAssignmentChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstTrueGotoRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstTrueGotoChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
@@ -8525,6 +8531,7 @@ fn lower_accounted_with(
                         attempt.work(0)?;
                         use super::accounted_machine_first_backedge::CheckedBoundary;
                         let mut branch = None;
+                        let mut assignment = None;
                         candidate.backedge = Some(super::accounted_machine_first_backedge::build(
                             admitted,
                             scalar,
@@ -8551,8 +8558,20 @@ fn lower_accounted_with(
                                             ))
                                         })?;
                                         fault(CandidateFault::FirstTrueAssignmentRows(rows));
-                                        check::validate_first_assignment(admitted, &branch, rows)?;
+                                        assignment = Some(check::validate_first_assignment(
+                                            admitted, &branch, rows,
+                                        )?);
                                         fault(CandidateFault::FirstTrueAssignmentChecked(rows));
+                                    }
+                                    CheckedBoundary::ArmGoto(rows) => {
+                                        let assignment = assignment.take().ok_or_else(|| {
+                                            attempt.fail(ExecutionError::integrity(
+                                                "N1 missing checked first true assignment",
+                                            ))
+                                        })?;
+                                        fault(CandidateFault::FirstTrueGotoRows(rows));
+                                        check::validate_first_arm_goto(admitted, assignment, rows)?;
+                                        fault(CandidateFault::FirstTrueGotoChecked(rows));
                                     }
                                 }
                                 attempt.work(0)

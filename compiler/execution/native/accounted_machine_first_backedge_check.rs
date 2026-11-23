@@ -1670,11 +1670,16 @@ pub(super) fn validate_first_branch(
     .map_err(|error| attempt.fail(error))
 }
 
+pub(super) struct CheckedFirstAssignment {
+    state: BackedgeState,
+    drive: NextTask,
+}
+
 pub(super) fn validate_first_assignment(
     admitted: &AdmittedAttempt<'_, '_>,
     checked: &CheckedFirstBranch,
     rows: &[BackedgeRow],
-) -> Result<(), ExecutionError> {
+) -> Result<CheckedFirstAssignment, ExecutionError> {
     let attempt = admitted.attempt();
     (|| {
         let source = Source::new(admitted)?;
@@ -1744,6 +1749,56 @@ pub(super) fn validate_first_assignment(
             (end.block, end.predicate, end.pending_predicate),
             (initial_context.block, None, None),
         )?;
+        equal(attempt, check.rows.len(), 0)?;
+        Ok(CheckedFirstAssignment {
+            state: check.state,
+            drive,
+        })
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn validate_first_arm_goto(
+    admitted: &AdmittedAttempt<'_, '_>,
+    checked: CheckedFirstAssignment,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        let source = Source::new(admitted)?;
+        let arm = source.then;
+        let join = source.join()?;
+        let assignment = source.assignment(FieldCommitStage::InnerThen)?;
+        let incoming = source.task(
+            assignment.position,
+            NextTaskKind::Drive,
+            NextPayload::None,
+            None,
+        )?;
+        equal(attempt, checked.drive, incoming)?;
+        let (terminator, _) = source.terminator(arm)?;
+        let successor = source.task(terminator, NextTaskKind::Drive, NextPayload::None, None)?;
+        let mut check = Checker {
+            source,
+            rows: rows.iter(),
+            state: checked.state,
+            origin: assignment.position.origin,
+        };
+        equal(attempt, check.follow_goto(arm, incoming)?, successor)?;
+
+        // Compare the complete stopped image against the checked assignment.
+        // Only the block/cursor, fuel and sole queued Drive may change here.
+        let mut expected = checked.state;
+        let end = expected.original_loop_mut();
+        end.block = join;
+        end.machine.statement_cursor = 0;
+        end.machine.steps = end
+            .machine
+            .steps
+            .checked_add(check.source.contract.schema().fuel_unit())
+            .ok_or_else(mismatch)?;
+        end.machine.queue[0] = Some(successor);
+        compare_state(attempt, &check.state, &expected)?;
         equal(attempt, check.rows.len(), 0)
     })()
     .map_err(|error| attempt.fail(error))
