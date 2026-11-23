@@ -37,6 +37,10 @@ mod accounted_core_tests {
         include!("accounted_first_true_goto_controls.rs");
     }
 
+    mod first_joined_statement_controls {
+        include!("accounted_first_joined_statement_controls.rs");
+    }
+
     #[test]
     fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
         use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
@@ -7711,6 +7715,8 @@ enum CandidateFault<'c> {
     FirstTrueAssignmentChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstTrueGotoRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstTrueGotoChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstJoinedStatementRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstJoinedStatementChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
@@ -8532,6 +8538,7 @@ fn lower_accounted_with(
                         use super::accounted_machine_first_backedge::CheckedBoundary;
                         let mut branch = None;
                         let mut assignment = None;
+                        let mut arm_goto = None;
                         candidate.backedge = Some(super::accounted_machine_first_backedge::build(
                             admitted,
                             scalar,
@@ -8570,8 +8577,22 @@ fn lower_accounted_with(
                                             ))
                                         })?;
                                         fault(CandidateFault::FirstTrueGotoRows(rows));
-                                        check::validate_first_arm_goto(admitted, assignment, rows)?;
+                                        arm_goto = Some(check::validate_first_arm_goto(
+                                            admitted, assignment, rows,
+                                        )?);
                                         fault(CandidateFault::FirstTrueGotoChecked(rows));
+                                    }
+                                    CheckedBoundary::JoinDispatch(rows) => {
+                                        let arm_goto = arm_goto.take().ok_or_else(|| {
+                                            attempt.fail(ExecutionError::integrity(
+                                                "N1 missing checked first true-arm Goto",
+                                            ))
+                                        })?;
+                                        fault(CandidateFault::FirstJoinedStatementRows(rows));
+                                        check::validate_first_join_dispatch(
+                                            admitted, arm_goto, rows,
+                                        )?;
+                                        fault(CandidateFault::FirstJoinedStatementChecked(rows));
                                     }
                                 }
                                 attempt.work(0)

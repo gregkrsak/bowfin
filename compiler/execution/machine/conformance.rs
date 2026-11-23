@@ -1172,15 +1172,27 @@ mod tests {
 
     #[test]
     fn first_true_assignment_actual_fuel_neighbors_and_checked_commit() {
-        check_first_true_arm(false);
+        check_first_true_arm(FirstTrueArmStop::AssignmentCommit);
     }
 
     #[test]
     fn first_true_arm_goto_actual_fuel_neighbor_and_checked_enqueue() {
-        check_first_true_arm(true);
+        check_first_true_arm(FirstTrueArmStop::GotoEnqueue);
     }
 
-    fn check_first_true_arm(through_goto: bool) {
+    #[test]
+    fn first_joined_statement_actual_fuel_neighbor_and_unselected_rhs() {
+        check_first_true_arm(FirstTrueArmStop::JoinedRhsEnqueue);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FirstTrueArmStop {
+        AssignmentCommit,
+        GotoEnqueue,
+        JoinedRhsEnqueue,
+    }
+
+    fn check_first_true_arm(stop: FirstTrueArmStop) {
         use Cut::{ExpressionDepth, Final, Fuel, Storage, Transition};
 
         let source = include_str!("../../tests/bed_038_n1_data/computational.bow");
@@ -1419,7 +1431,11 @@ mod tests {
 
         // Step the live interpreter to the authorized endpoint without resume.
         let actual_limits = ExecutionLimits {
-            steps: if through_goto { 28 } else { 27 },
+            steps: match stop {
+                FirstTrueArmStop::AssignmentCommit => 27,
+                FirstTrueArmStop::GotoEnqueue => 28,
+                FirstTrueArmStop::JoinedRhsEnqueue => 29,
+            },
             ..limits
         };
         let mut session = Session::new(&contract, actual_limits, Limits::default()).unwrap();
@@ -1502,7 +1518,7 @@ mod tests {
             2,
             13,
         );
-        if !through_goto {
+        if stop == FirstTrueArmStop::AssignmentCommit {
             return;
         }
 
@@ -1523,17 +1539,19 @@ mod tests {
         );
         assert_eq!(goto_origin, branch_origin);
 
-        let check_goto_capture = |suffix: &[Record], limits, steps, terminal| {
+        let check_drive_capture = |suffix: &[Record], limits, point, terminal: bool| {
+            let (before, origin, tasks_after): (u64, Origin, usize) = point;
             let cuts = suffix.iter().copied().filter_map(|row| {
                 if let Record::Cut(cut, fuel, 1, span, None, terminal) = row {
-                    assert_eq!(span, goto_origin.span);
+                    assert_eq!(span, origin.span);
                     Some((cut, fuel, terminal))
                 } else {
                     assert!(!matches!(row, Record::Cut(..)));
                     None
                 }
             });
-            let mut expected = vec![(Fuel, 27, false), (Transition, steps, terminal)];
+            let steps = before + u64::from(!terminal);
+            let mut expected = vec![(Fuel, before, false), (Transition, steps, terminal)];
             if terminal {
                 expected.push((Final, steps, true));
             }
@@ -1549,7 +1567,7 @@ mod tests {
                 Record::OriginKind(kind) => Some(*kind),
                 _ => None,
             });
-            assert!(origins.eq(expected.iter().map(|_| goto_origin.kind)));
+            assert!(origins.eq(expected.iter().map(|_| origin.kind)));
             assert!(suffix
                 .iter()
                 .filter_map(|row| match row {
@@ -1563,9 +1581,14 @@ mod tests {
                 }
                 _ => None,
             });
-            assert!(inventory.eq(expected
-                .iter()
-                .map(|(cut, _, _)| { (2, 0, usize::from(*cut == Transition && !terminal), 0) })));
+            assert!(inventory.eq(expected.iter().map(|(cut, _, _)| {
+                let tasks = if *cut == Transition && !terminal {
+                    tasks_after
+                } else {
+                    0
+                };
+                (2, 0, tasks, 0)
+            })));
             let buffers = suffix.iter().filter_map(|row| match row {
                 Record::Meta(Part::Buffers, words) => Some(&words[..6]),
                 _ => None,
@@ -1586,32 +1609,148 @@ mod tests {
             panic!("expected only the unselected Goto-owned Drive");
         };
         drive(queued, goto_origin);
+        {
+            let capture = session.capture();
+            assert_eq!(capture.incomplete, None);
+            check_drive_capture(
+                &capture.records[start..],
+                actual_limits,
+                (27, goto_origin, 1),
+                false,
+            );
+        }
+
+        let check_denied_drive = |at, cursor, steps, origin: Origin| {
+            let limits = ExecutionLimits { steps, ..limits };
+            let mut denied = Session::new(&contract, limits, Limits::default()).unwrap();
+            let failure = denied.advance().unwrap_err();
+            assert_eq!(failure.kind, ErrorKind::ConfiguredLimit("steps"));
+            assert_eq!((failure.origin, failure.expression), (origin.span, None));
+            assert_eq!(denied.completeness(), Ok(()));
+            let machine = denied.machine();
+            inspect_at(machine, steps, at, cursor, 13);
+            assert!(machine.terminal && machine.values.is_empty() && machine.tasks.is_empty());
+            assert_eq!(machine.staged_return, None);
+            let capture = denied.capture();
+            let fuel = Record::Cut(Fuel, steps, 1, origin.span, None, false);
+            let start = capture.records.iter().position(|row| *row == fuel).unwrap();
+            let selection = capture.records[..start]
+                .iter()
+                .rposition(|row| *row == Record::Executing)
+                .unwrap();
+            check_drive_capture(
+                &capture.records[selection..],
+                limits,
+                (steps, origin, 0),
+                true,
+            );
+        };
+        if stop == FirstTrueArmStop::GotoEnqueue {
+            check_denied_drive(*yes, 1, 27, goto_origin);
+            return;
+        }
+
+        let [Statement::CopyFieldAssign {
+            owner,
+            record: joined_record,
+            field: joined_field,
+            value: joined_rhs,
+            span: joined_span,
+            ..
+        }] = mir.block(*join).statements()
+        else {
+            panic!("expected the original joined CopyFieldAssign");
+        };
+        let joined_origin = Origin {
+            span: *joined_span,
+            kind: OriginKind::Statement,
+        };
+        assert_eq!((owner, joined_record), (state, record));
+        let definition = &executable.program.fields()[joined_field.0];
+        let steps_type = definition.range_type().unwrap();
+        assert_eq!(
+            (definition.record, definition.name.as_str()),
+            (*record, "left")
+        );
+        assert_eq!(joined_rhs.ty, ExprType::Range(steps_type));
+        let ExprKind::Binary {
+            op: BinaryOp::Subtract,
+            left,
+            right,
+        } = &joined_rhs.kind
+        else {
+            panic!("expected the original joined RHS Binary");
+        };
+        assert!(
+            matches!(left.kind, ExprKind::CopyFieldRead { owner, record: r, field: f }
+            if (owner, r, f) == (state_at.place, *record, *joined_field))
+        );
+        assert!(matches!(right.kind, ExprKind::IntegerLiteral(1)));
+        let mut sites = contract
+            .sites()
+            .iter()
+            .filter(|site| (site.function, site.block, site.statement) == (root, *join, 0));
+        let statement_site = sites.next().unwrap();
+        assert_eq!(
+            (
+                statement_site.ordinal,
+                statement_site.role,
+                statement_site.origin
+            ),
+            (24, contract::Role::Statement, joined_origin.span)
+        );
+        for (ordinal, expression) in [(25, joined_rhs), (26, left.as_ref()), (27, right.as_ref())] {
+            let site = sites.next().unwrap();
+            assert_eq!(
+                (site.ordinal, site.role, site.origin),
+                (ordinal, contract::Role::Expression, expression.span)
+            );
+            assert!(contract
+                .expressions()
+                .iter()
+                .any(|(original, id)| std::ptr::eq(*original, expression) && *id == ordinal));
+        }
+        assert!(sites.next().is_none());
+
+        check_denied_drive(*join, 0, 28, joined_origin);
+
+        let start = session.capture().records.len();
+        let machine = session.machine_mut();
+        let selected = machine.tasks.pop().unwrap();
+        drive(&selected, goto_origin);
+        machine.step(selected).unwrap();
+        inspect_at(machine, 29, *join, 1, 13);
+        assert!(!machine.terminal && machine.values.is_empty());
+        assert_eq!(machine.staged_return, None);
+        let [pending, commit, eval] = machine.tasks.as_slice() else {
+            panic!("expected joined Drive, field Commit and the unselected RHS");
+        };
+        drive(pending, joined_origin);
+        assert_eq!(
+            (commit.frame, commit.origin, commit.expression),
+            (0, joined_origin, None)
+        );
+        assert!(
+            matches!(commit.action, Action::Commit(Destination::Field(at, r, f))
+            if (at, r, f) == (state_at, *record, *joined_field))
+        );
+        assert_eq!(
+            (eval.frame, eval.origin, eval.expression),
+            (0, joined_origin, Some(joined_rhs.span))
+        );
+        assert!(matches!(eval.action, Action::Eval(expr, 1) if std::ptr::eq(expr, joined_rhs)));
         let capture = session.capture();
         assert_eq!(capture.incomplete, None);
-        check_goto_capture(&capture.records[start..], actual_limits, 28, false);
-
-        // A real fixed fuel-27 run selects the assignment-owned Drive, then
-        // denies the terminator charge before moving the caller to the join.
-        let mut denied = Session::new(&contract, limits, Limits::default()).unwrap();
-        let failure = denied.advance().unwrap_err();
-        assert_eq!(failure.kind, ErrorKind::ConfiguredLimit("steps"));
-        assert_eq!(
-            (failure.origin, failure.expression),
-            (goto_origin.span, None)
-        );
-        assert_eq!(denied.completeness(), Ok(()));
-        let machine = denied.machine();
-        inspect(machine, 27, 1, 13);
-        assert!(machine.terminal && machine.values.is_empty() && machine.tasks.is_empty());
-        assert_eq!(machine.staged_return, None);
-        let capture = denied.capture();
-        let fuel = Record::Cut(Fuel, 27, 1, goto_origin.span, None, false);
-        let start = capture.records.iter().position(|row| *row == fuel).unwrap();
-        let selection = capture.records[..start]
+        let suffix = &capture.records[start..];
+        check_drive_capture(suffix, actual_limits, (28, joined_origin, 3), false);
+        assert!(suffix
             .iter()
-            .rposition(|row| *row == Record::Executing)
-            .unwrap();
-        check_goto_capture(&capture.records[selection..], limits, 27, true);
+            .filter_map(|row| match row {
+                Record::Frame(0, function, block, cursor, None, _) =>
+                    Some((*function, *block, *cursor)),
+                _ => None,
+            })
+            .eq([(root, *join, 0), (root, *join, 1)]));
     }
 
     #[test]

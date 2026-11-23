@@ -635,7 +635,9 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         &mut self,
         source: &PlanBlock,
         stage: FieldCommitStage,
+        check_dispatch: impl FnOnce(&mut [BackedgeRow]) -> Result<(), ExecutionError>,
     ) -> Result<(), ExecutionError> {
+        let dispatch_start = self.rows.len();
         self.attempt().work(1)?;
         let [Statement::CopyFieldAssign {
             owner,
@@ -688,6 +690,7 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         self.queue(BackedgePhase::QueueTask, drive, continuing)?;
         self.queue(BackedgePhase::QueueTask, drive, commit)?;
         self.queue(BackedgePhase::QueueTask, drive, eval)?;
+        check_dispatch(&mut self.rows[dispatch_start..])?;
         match stage {
             FieldCommitStage::InnerThen => self.leaf(eval, value)?,
             FieldCommitStage::InnerElse | FieldCommitStage::LoopJoin => {
@@ -890,6 +893,7 @@ pub(super) enum CheckedBoundary<'a> {
     Branch(&'a mut Vec<BackedgeRow>),
     Assignment(&'a mut [BackedgeRow]),
     ArmGoto(&'a mut [BackedgeRow]),
+    JoinDispatch(&'a mut [BackedgeRow]),
 }
 
 pub(super) fn build(
@@ -1022,7 +1026,7 @@ fn build_inner(
     } else {
         FieldCommitStage::InnerElse
     };
-    producer.field_assignment(arm, stage)?;
+    producer.field_assignment(arm, stage, |_| Ok(()))?;
     // The bounded first assignment is checked before even inspecting its
     // successor terminator. The same buffer remains under the cleanup scope.
     check(CheckedBoundary::Assignment(
@@ -1035,7 +1039,10 @@ fn build_inner(
         &mut producer.rows[assignment_end..],
     ))?;
     let join = block(attempt, function, join_target)?;
-    producer.field_assignment(join, FieldCommitStage::LoopJoin)?;
+    // A Drive dispatch ends with the original RHS queued but unselected.
+    producer.field_assignment(join, FieldCommitStage::LoopJoin, |rows| {
+        check(CheckedBoundary::JoinDispatch(rows))
+    })?;
     let backedge = producer.goto(join)?;
     require(attempt, || backedge == header.id)?;
     let selected = producer.branch(header)?;

@@ -1308,12 +1308,11 @@ impl Checker<'_, '_, '_> {
         self.row(BackedgePhase::DeliverRootReturn, ret, delivered, None)
     }
 
-    fn assign(
+    fn queue_field_assignment(
         &mut self,
-        stage: FieldCommitStage,
+        assignment: &FieldAssignment<'_>,
         incoming: NextTask,
     ) -> Result<NextTask, ExecutionError> {
-        let assignment = self.source.assignment(stage)?;
         let position = assignment.position;
         equal(
             self.source.attempt,
@@ -1350,6 +1349,17 @@ impl Checker<'_, '_, '_> {
         for queued in [drive, commit, rhs] {
             self.push(incoming, queued, BackedgePhase::QueueTask)?;
         }
+        Ok(drive)
+    }
+
+    fn assign(
+        &mut self,
+        stage: FieldCommitStage,
+        incoming: NextTask,
+    ) -> Result<NextTask, ExecutionError> {
+        let assignment = self.source.assignment(stage)?;
+        let position = assignment.position;
+        let drive = self.queue_field_assignment(&assignment, incoming)?;
         let result = match stage {
             FieldCommitStage::InnerThen => self.leaf(position, assignment.rhs, 1)?,
             FieldCommitStage::InnerElse | FieldCommitStage::LoopJoin => {
@@ -1371,7 +1381,7 @@ impl Checker<'_, '_, '_> {
             .source
             .verify_pending_field(&self.state, stage, &assignment)?;
         self.pop(expected_commit)?;
-        after = self.state;
+        let mut after = self.state;
         let machine = &mut after.original_loop_mut().machine;
         machine.held = machine.values[0].take();
         equal(self.source.attempt, machine.held, Some(result))?;
@@ -1758,11 +1768,16 @@ pub(super) fn validate_first_assignment(
     .map_err(|error| attempt.fail(error))
 }
 
+pub(super) struct CheckedFirstArmGoto {
+    state: BackedgeState,
+    drive: NextTask,
+}
+
 pub(super) fn validate_first_arm_goto(
     admitted: &AdmittedAttempt<'_, '_>,
     checked: CheckedFirstAssignment,
     rows: &[BackedgeRow],
-) -> Result<(), ExecutionError> {
+) -> Result<CheckedFirstArmGoto, ExecutionError> {
     let attempt = admitted.attempt();
     (|| {
         let source = Source::new(admitted)?;
@@ -1799,6 +1814,45 @@ pub(super) fn validate_first_arm_goto(
             .ok_or_else(mismatch)?;
         end.machine.queue[0] = Some(successor);
         compare_state(attempt, &check.state, &expected)?;
+        equal(attempt, check.rows.len(), 0)?;
+        Ok(CheckedFirstArmGoto {
+            state: check.state,
+            drive: successor,
+        })
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn validate_first_join_dispatch(
+    admitted: &AdmittedAttempt<'_, '_>,
+    checked: CheckedFirstArmGoto,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        let source = Source::new(admitted)?;
+        let (terminator, _) = source.terminator(source.then)?;
+        let incoming = source.task(terminator, NextTaskKind::Drive, NextPayload::None, None)?;
+        equal(attempt, checked.drive, incoming)?;
+        let assignment = source.assignment(FieldCommitStage::LoopJoin)?;
+        attempt.work(1)?;
+        if !matches!(
+            assignment.rhs.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Subtract,
+                ..
+            }
+        ) {
+            return Err(mismatch());
+        }
+        let mut check = Checker {
+            source,
+            rows: rows.iter(),
+            state: checked.state,
+            origin: terminator.origin,
+        };
+        // The complete modeled queue is the endpoint. Leave its RHS untouched.
+        check.queue_field_assignment(&assignment, incoming)?;
         equal(attempt, check.rows.len(), 0)
     })()
     .map_err(|error| attempt.fail(error))
