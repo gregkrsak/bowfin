@@ -41,6 +41,10 @@ mod accounted_core_tests {
         include!("accounted_first_joined_statement_controls.rs");
     }
 
+    mod first_joined_binary_controls {
+        include!("accounted_first_joined_binary_controls.rs");
+    }
+
     #[test]
     fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
         use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
@@ -7717,6 +7721,8 @@ enum CandidateFault<'c> {
     FirstTrueGotoChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstJoinedStatementRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstJoinedStatementChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstJoinedBinaryRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstJoinedBinaryChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
@@ -8539,6 +8545,7 @@ fn lower_accounted_with(
                         let mut branch = None;
                         let mut assignment = None;
                         let mut arm_goto = None;
+                        let mut join_dispatch = None;
                         candidate.backedge = Some(super::accounted_machine_first_backedge::build(
                             admitted,
                             scalar,
@@ -8589,10 +8596,25 @@ fn lower_accounted_with(
                                             ))
                                         })?;
                                         fault(CandidateFault::FirstJoinedStatementRows(rows));
-                                        check::validate_first_join_dispatch(
+                                        join_dispatch = Some(check::validate_first_join_dispatch(
                                             admitted, arm_goto, rows,
-                                        )?;
+                                        )?);
                                         fault(CandidateFault::FirstJoinedStatementChecked(rows));
+                                    }
+                                    CheckedBoundary::JoinBinary(rows) => {
+                                        let join_dispatch =
+                                            join_dispatch.take().ok_or_else(|| {
+                                                attempt.fail(ExecutionError::integrity(
+                                                    "N1 missing checked first joined statement",
+                                                ))
+                                            })?;
+                                        fault(CandidateFault::FirstJoinedBinaryRows(rows));
+                                        check::validate_first_join_binary(
+                                            admitted,
+                                            join_dispatch,
+                                            rows,
+                                        )?;
+                                        fault(CandidateFault::FirstJoinedBinaryChecked(rows));
                                     }
                                 }
                                 attempt.work(0)

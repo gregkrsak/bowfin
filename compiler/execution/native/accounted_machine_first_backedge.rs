@@ -484,7 +484,9 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         eval: NextTask,
         expr: &TypedExpr,
         expected: BinaryOp,
+        check_dispatch: impl FnOnce(&mut [BackedgeRow]) -> Result<(), ExecutionError>,
     ) -> Result<(NextTask, i64, i64), ExecutionError> {
+        let dispatch_start = self.rows.len();
         self.begin_eval(eval)?;
         self.attempt().work(1)?;
         let ExprKind::Binary {
@@ -508,6 +510,7 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         self.queue(BackedgePhase::QueueTask, eval, binary)?;
         self.queue(BackedgePhase::QueueTask, eval, rhs)?;
         self.queue(BackedgePhase::QueueTask, eval, lhs)?;
+        check_dispatch(&mut self.rows[dispatch_start..])?;
         self.leaf(lhs, left)?;
         self.leaf(rhs, right)?;
         self.pop(binary)?;
@@ -551,7 +554,8 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         let eval = self.eval_task(condition, 1)?;
         self.queue(BackedgePhase::QueueTask, drive, select)?;
         self.queue(BackedgePhase::QueueTask, drive, eval)?;
-        let (binary, left, right) = self.binary_operands(eval, condition, BinaryOp::LessEqual)?;
+        let (binary, left, right) =
+            self.binary_operands(eval, condition, BinaryOp::LessEqual, |_| Ok(()))?;
         self.attempt().work(1)?;
         let predicate = left <= right;
         let mut after = self.state;
@@ -603,8 +607,14 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         Ok(target)
     }
 
-    fn subtract(&mut self, eval: NextTask, expr: &TypedExpr) -> Result<(), ExecutionError> {
-        let (binary, left, right) = self.binary_operands(eval, expr, BinaryOp::Subtract)?;
+    fn subtract(
+        &mut self,
+        eval: NextTask,
+        expr: &TypedExpr,
+        check_dispatch: impl FnOnce(&mut [BackedgeRow]) -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        let (binary, left, right) =
+            self.binary_operands(eval, expr, BinaryOp::Subtract, check_dispatch)?;
         self.attempt().work(1)?;
         let ExprType::Range(ty) = expr.ty else {
             return Err(mismatch());
@@ -635,7 +645,7 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         &mut self,
         source: &PlanBlock,
         stage: FieldCommitStage,
-        check_dispatch: impl FnOnce(&mut [BackedgeRow]) -> Result<(), ExecutionError>,
+        mut check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
     ) -> Result<(), ExecutionError> {
         let dispatch_start = self.rows.len();
         self.attempt().work(1)?;
@@ -690,11 +700,16 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         self.queue(BackedgePhase::QueueTask, drive, continuing)?;
         self.queue(BackedgePhase::QueueTask, drive, commit)?;
         self.queue(BackedgePhase::QueueTask, drive, eval)?;
-        check_dispatch(&mut self.rows[dispatch_start..])?;
+        if matches!(stage, FieldCommitStage::LoopJoin) {
+            check(CheckedBoundary::JoinDispatch(
+                &mut self.rows[dispatch_start..],
+            ))?;
+        }
         match stage {
             FieldCommitStage::InnerThen => self.leaf(eval, value)?,
-            FieldCommitStage::InnerElse | FieldCommitStage::LoopJoin => {
-                self.subtract(eval, value)?
+            FieldCommitStage::InnerElse => self.subtract(eval, value, |_| Ok(()))?,
+            FieldCommitStage::LoopJoin => {
+                self.subtract(eval, value, |rows| check(CheckedBoundary::JoinBinary(rows)))?
             }
         }
         if let Some(publication) = self.reused {
@@ -894,6 +909,7 @@ pub(super) enum CheckedBoundary<'a> {
     Assignment(&'a mut [BackedgeRow]),
     ArmGoto(&'a mut [BackedgeRow]),
     JoinDispatch(&'a mut [BackedgeRow]),
+    JoinBinary(&'a mut [BackedgeRow]),
 }
 
 pub(super) fn build(
@@ -1040,9 +1056,7 @@ fn build_inner(
     ))?;
     let join = block(attempt, function, join_target)?;
     // A Drive dispatch ends with the original RHS queued but unselected.
-    producer.field_assignment(join, FieldCommitStage::LoopJoin, |rows| {
-        check(CheckedBoundary::JoinDispatch(rows))
-    })?;
+    producer.field_assignment(join, FieldCommitStage::LoopJoin, &mut check)?;
     let backedge = producer.goto(join)?;
     require(attempt, || backedge == header.id)?;
     let selected = producer.branch(header)?;

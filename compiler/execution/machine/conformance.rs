@@ -1185,11 +1185,17 @@ mod tests {
         check_first_true_arm(FirstTrueArmStop::JoinedRhsEnqueue);
     }
 
+    #[test]
+    fn first_joined_binary_actual_fuel_neighbor_and_unselected_operands() {
+        check_first_true_arm(FirstTrueArmStop::JoinedOperandsEnqueue);
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FirstTrueArmStop {
         AssignmentCommit,
         GotoEnqueue,
         JoinedRhsEnqueue,
+        JoinedOperandsEnqueue,
     }
 
     fn check_first_true_arm(stop: FirstTrueArmStop) {
@@ -1435,6 +1441,7 @@ mod tests {
                 FirstTrueArmStop::AssignmentCommit => 27,
                 FirstTrueArmStop::GotoEnqueue => 28,
                 FirstTrueArmStop::JoinedRhsEnqueue => 29,
+                FirstTrueArmStop::JoinedOperandsEnqueue => 30,
             },
             ..limits
         };
@@ -1726,14 +1733,17 @@ mod tests {
             panic!("expected joined Drive, field Commit and the unselected RHS");
         };
         drive(pending, joined_origin);
-        assert_eq!(
-            (commit.frame, commit.origin, commit.expression),
-            (0, joined_origin, None)
-        );
-        assert!(
-            matches!(commit.action, Action::Commit(Destination::Field(at, r, f))
-            if (at, r, f) == (state_at, *record, *joined_field))
-        );
+        let joined_commit = |task: &Task<'_>| {
+            assert_eq!(
+                (task.frame, task.origin, task.expression),
+                (0, joined_origin, None)
+            );
+            assert!(
+                matches!(task.action, Action::Commit(Destination::Field(at, r, f))
+                if (at, r, f) == (state_at, *record, *joined_field))
+            );
+        };
+        joined_commit(commit);
         assert_eq!(
             (eval.frame, eval.origin, eval.expression),
             (0, joined_origin, Some(joined_rhs.span))
@@ -1751,6 +1761,143 @@ mod tests {
                 _ => None,
             })
             .eq([(root, *join, 0), (root, *join, 1)]));
+        if stop == FirstTrueArmStop::JoinedRhsEnqueue {
+            return;
+        }
+        let eval_begin = capture.records.len();
+        drop(capture);
+
+        let joined_expression = Some(joined_rhs.span);
+        let check_eval_capture = |suffix: &[Record], limits, terminal: bool| {
+            let expected = if terminal {
+                [(Fuel, 29, false), (Transition, 29, true), (Final, 29, true)]
+            } else {
+                [
+                    (Fuel, 29, false),
+                    (ExpressionDepth(1), 30, false),
+                    (Transition, 30, false),
+                ]
+            };
+            let cuts = suffix
+                .iter()
+                .copied()
+                .filter(|row| matches!(row, Record::Cut(..)));
+            assert!(cuts.eq(expected.into_iter().map(|(cut, fuel, terminal)| {
+                Record::Cut(
+                    cut,
+                    fuel,
+                    1,
+                    joined_origin.span,
+                    joined_expression,
+                    terminal,
+                )
+            })));
+            let mut execution = suffix
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| **row == Record::Executing);
+            let (selected, _) = execution.next().unwrap();
+            assert!(execution.next().is_none());
+            assert!(matches!(
+                &suffix[selected + 1..selected + 4],
+                [Record::Continuation(0), Record::Meta(Part::Task, words), Record::Expression(25)]
+                    if words[..2] == [1, 1]
+            ));
+            let inventories = suffix.iter().filter_map(|row| match row {
+                Record::Inventory(_, slots, values, tasks, engine) => {
+                    Some((*slots, *values, *tasks, *engine))
+                }
+                _ => None,
+            });
+            let final_tasks = if terminal { 2 } else { 5 };
+            assert!(inventories.eq([2, 2, final_tasks].map(|tasks| (2, 0, tasks, 0))));
+            let accounting = suffix.iter().filter_map(|row| match row {
+                Record::Accounting(configured, actual) => Some((*configured, *actual)),
+                _ => None,
+            });
+            assert!(accounting.eq([(limits, Some(1264)); 3]));
+            let buffers = suffix.iter().filter_map(|row| match row {
+                Record::Meta(Part::Buffers, words) => Some(&words[..6]),
+                _ => None,
+            });
+            let retained = [2, 6, 2, ABSENT, ABSENT, ABSENT];
+            assert!(buffers.eq([retained.as_slice(); 3]));
+            let frames = suffix.iter().filter_map(|row| match row {
+                Record::Frame(0, function, block, cursor, None, _) => {
+                    Some((*function, *block, *cursor))
+                }
+                _ => None,
+            });
+            assert!(frames.eq([(root, *join, 1); 3]));
+        };
+
+        // Fixed fuel 29 reaches selection of E26 and denies its charge.
+        let denied_limits = ExecutionLimits {
+            steps: 29,
+            ..limits
+        };
+        let mut denied = Session::new(&contract, denied_limits, Limits::default()).unwrap();
+        let failure = denied.advance().unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::ConfiguredLimit("steps"));
+        assert_eq!(
+            (failure.origin, failure.expression),
+            (joined_origin.span, joined_expression)
+        );
+        assert_eq!(denied.completeness(), Ok(()));
+        let denied_machine = denied.machine();
+        inspect_at(denied_machine, 29, *join, 1, 13);
+        assert!(denied_machine.terminal && denied_machine.values.is_empty());
+        assert_eq!(denied_machine.staged_return, None);
+        let [pending, commit] = denied_machine.tasks.as_slice() else {
+            panic!("E26 fuel denial must retain only D25 and C25");
+        };
+        drive(pending, joined_origin);
+        joined_commit(commit);
+        {
+            let capture = denied.capture();
+            let denied_fuel =
+                Record::Cut(Fuel, 29, 1, joined_origin.span, joined_expression, false);
+            let fuel_at = capture
+                .records
+                .iter()
+                .position(|row| *row == denied_fuel)
+                .unwrap();
+            let selected = capture.records[..fuel_at]
+                .iter()
+                .rposition(|row| *row == Record::Executing)
+                .unwrap();
+            check_eval_capture(&capture.records[selected..], denied_limits, true);
+        }
+
+        // Dispatch exactly E26. The left operand is topmost and remains unselected.
+        let machine = session.machine_mut();
+        let selected = machine.tasks.pop().unwrap();
+        machine.step(selected).unwrap();
+        inspect_at(machine, 30, *join, 1, 13);
+        assert!(!machine.terminal && machine.values.is_empty());
+        assert_eq!(machine.staged_return, None);
+        let [pending, commit, binary, right_eval, left_eval] = machine.tasks.as_slice() else {
+            panic!("expected D25, C25, Binary, right Eval and left Eval");
+        };
+        drive(pending, joined_origin);
+        joined_commit(commit);
+        assert_eq!(
+            (binary.frame, binary.origin, binary.expression),
+            (0, joined_origin, joined_expression)
+        );
+        assert!(
+            matches!(binary.action, Action::Binary(BinaryOp::Subtract, ty) if ty == joined_rhs.ty)
+        );
+        for (task, expression) in [(right_eval, right.as_ref()), (left_eval, left.as_ref())] {
+            assert_eq!(
+                (task.frame, task.origin, task.expression),
+                (0, joined_origin, Some(expression.span))
+            );
+            assert!(matches!(task.action, Action::Eval(expr, 2) if std::ptr::eq(expr, expression)));
+        }
+        let capture = session.capture();
+        assert_eq!(capture.incomplete, None);
+        check_eval_capture(&capture.records[eval_begin..], actual_limits, false);
     }
 
     #[test]

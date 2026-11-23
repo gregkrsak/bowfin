@@ -1020,12 +1020,12 @@ impl Checker<'_, '_, '_> {
         Ok(value)
     }
 
-    fn eager(
+    fn queue_eager<'expr>(
         &mut self,
         position: Position,
-        expression: &TypedExpr,
+        expression: &'expr TypedExpr,
         operator: BinaryOp,
-    ) -> Result<(NextTask, i128, i128), ExecutionError> {
+    ) -> Result<(NextTask, &'expr TypedExpr, &'expr TypedExpr), ExecutionError> {
         self.source.attempt.work(1)?;
         let ExprKind::Binary { op, left, right } = &expression.kind else {
             return Err(mismatch());
@@ -1064,6 +1064,16 @@ impl Checker<'_, '_, '_> {
         ] {
             self.push(expr_task, task, BackedgePhase::QueueTask)?;
         }
+        Ok((continuation, left, right))
+    }
+
+    fn eager(
+        &mut self,
+        position: Position,
+        expression: &TypedExpr,
+        operator: BinaryOp,
+    ) -> Result<(NextTask, i128, i128), ExecutionError> {
+        let (continuation, left, right) = self.queue_eager(position, expression, operator)?;
         let left_value = self.leaf(position, left, 2)?;
         let right_value = self.leaf(position, right, 2)?;
         self.pop(continuation)?;
@@ -1823,11 +1833,15 @@ pub(super) fn validate_first_arm_goto(
     .map_err(|error| attempt.fail(error))
 }
 
+pub(super) struct CheckedFirstJoinDispatch {
+    state: BackedgeState,
+}
+
 pub(super) fn validate_first_join_dispatch(
     admitted: &AdmittedAttempt<'_, '_>,
     checked: CheckedFirstArmGoto,
     rows: &[BackedgeRow],
-) -> Result<(), ExecutionError> {
+) -> Result<CheckedFirstJoinDispatch, ExecutionError> {
     let attempt = admitted.attempt();
     (|| {
         let source = Source::new(admitted)?;
@@ -1853,6 +1867,36 @@ pub(super) fn validate_first_join_dispatch(
         };
         // The complete modeled queue is the endpoint. Leave its RHS untouched.
         check.queue_field_assignment(&assignment, incoming)?;
+        equal(attempt, check.rows.len(), 0)?;
+        Ok(CheckedFirstJoinDispatch { state: check.state })
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn validate_first_join_binary(
+    admitted: &AdmittedAttempt<'_, '_>,
+    checked: CheckedFirstJoinDispatch,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        let source = Source::new(admitted)?;
+        let assignment = source.assignment(FieldCommitStage::LoopJoin)?;
+        let position = assignment.position;
+        let context = checked.state.original_loop();
+        equal(attempt, context.block, position.block)?;
+        equal(
+            attempt,
+            Some(usize::from(context.machine.statement_cursor)),
+            position.cursor.checked_add(1),
+        )?;
+        let mut check = Checker {
+            source,
+            rows: rows.iter(),
+            state: checked.state,
+            origin: position.origin,
+        };
+        check.queue_eager(position, assignment.rhs, BinaryOp::Subtract)?;
         equal(attempt, check.rows.len(), 0)
     })()
     .map_err(|error| attempt.fail(error))
