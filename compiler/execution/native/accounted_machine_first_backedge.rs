@@ -484,7 +484,7 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         eval: NextTask,
         expr: &TypedExpr,
         expected: BinaryOp,
-        check_dispatch: impl FnOnce(&mut [BackedgeRow]) -> Result<(), ExecutionError>,
+        mut check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
     ) -> Result<(NextTask, i64, i64), ExecutionError> {
         let dispatch_start = self.rows.len();
         self.begin_eval(eval)?;
@@ -510,8 +510,12 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         self.queue(BackedgePhase::QueueTask, eval, binary)?;
         self.queue(BackedgePhase::QueueTask, eval, rhs)?;
         self.queue(BackedgePhase::QueueTask, eval, lhs)?;
-        check_dispatch(&mut self.rows[dispatch_start..])?;
+        check(CheckedBoundary::BinaryDispatch(
+            &mut self.rows[dispatch_start..],
+        ))?;
+        let left_start = self.rows.len();
         self.leaf(lhs, left)?;
+        check(CheckedBoundary::LeftPublished(&mut self.rows[left_start..]))?;
         self.leaf(rhs, right)?;
         self.pop(binary)?;
         let rhs = self.take_value(BackedgePhase::TakeRight, binary)?;
@@ -611,10 +615,9 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         &mut self,
         eval: NextTask,
         expr: &TypedExpr,
-        check_dispatch: impl FnOnce(&mut [BackedgeRow]) -> Result<(), ExecutionError>,
+        check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
     ) -> Result<(), ExecutionError> {
-        let (binary, left, right) =
-            self.binary_operands(eval, expr, BinaryOp::Subtract, check_dispatch)?;
+        let (binary, left, right) = self.binary_operands(eval, expr, BinaryOp::Subtract, check)?;
         self.attempt().work(1)?;
         let ExprType::Range(ty) = expr.ty else {
             return Err(mismatch());
@@ -708,9 +711,7 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         match stage {
             FieldCommitStage::InnerThen => self.leaf(eval, value)?,
             FieldCommitStage::InnerElse => self.subtract(eval, value, |_| Ok(()))?,
-            FieldCommitStage::LoopJoin => {
-                self.subtract(eval, value, |rows| check(CheckedBoundary::JoinBinary(rows)))?
-            }
+            FieldCommitStage::LoopJoin => self.subtract(eval, value, &mut check)?,
         }
         if let Some(publication) = self.reused {
             check_reused_field_destination(self.admitted, &self.state, stage, publication)?;
@@ -909,7 +910,8 @@ pub(super) enum CheckedBoundary<'a> {
     Assignment(&'a mut [BackedgeRow]),
     ArmGoto(&'a mut [BackedgeRow]),
     JoinDispatch(&'a mut [BackedgeRow]),
-    JoinBinary(&'a mut [BackedgeRow]),
+    BinaryDispatch(&'a mut [BackedgeRow]),
+    LeftPublished(&'a mut [BackedgeRow]),
 }
 
 pub(super) fn build(

@@ -1873,11 +1873,15 @@ pub(super) fn validate_first_join_dispatch(
     .map_err(|error| attempt.fail(error))
 }
 
+pub(super) struct CheckedFirstJoinBinary {
+    state: BackedgeState,
+}
+
 pub(super) fn validate_first_join_binary(
     admitted: &AdmittedAttempt<'_, '_>,
     checked: CheckedFirstJoinDispatch,
     rows: &[BackedgeRow],
-) -> Result<(), ExecutionError> {
+) -> Result<CheckedFirstJoinBinary, ExecutionError> {
     let attempt = admitted.attempt();
     (|| {
         let source = Source::new(admitted)?;
@@ -1897,6 +1901,57 @@ pub(super) fn validate_first_join_binary(
             origin: position.origin,
         };
         check.queue_eager(position, assignment.rhs, BinaryOp::Subtract)?;
+        equal(attempt, check.rows.len(), 0)?;
+        Ok(CheckedFirstJoinBinary { state: check.state })
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn validate_first_join_left(
+    admitted: &AdmittedAttempt<'_, '_>,
+    checked: CheckedFirstJoinBinary,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        let source = Source::new(admitted)?;
+        let assignment = source.assignment(FieldCommitStage::LoopJoin)?;
+        attempt.work(1)?;
+        let ExprKind::Binary {
+            op: BinaryOp::Subtract,
+            left,
+            ..
+        } = &assignment.rhs.kind
+        else {
+            return Err(mismatch());
+        };
+        attempt.work(1)?;
+        let ExprKind::CopyFieldRead {
+            owner,
+            record,
+            field,
+        } = left.kind
+        else {
+            return Err(mismatch());
+        };
+        equal(
+            attempt,
+            (owner, record, field, left.ty),
+            (
+                Place::Local(source.state_local),
+                source.record,
+                assignment.field.0,
+                ExprType::Range(assignment.field.1),
+            ),
+        )?;
+        let position = assignment.position;
+        let mut check = Checker {
+            source,
+            rows: rows.iter(),
+            state: checked.state,
+            origin: position.origin,
+        };
+        check.leaf(position, left, 2)?;
         equal(attempt, check.rows.len(), 0)
     })()
     .map_err(|error| attempt.fail(error))

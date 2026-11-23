@@ -20,16 +20,16 @@ use crate::{
     mir::{BasicBlockId, Origin, OriginKind, Statement, Terminator},
 };
 
-struct JoinedBinary {
-    block: BasicBlockId,
-    origin: Origin,
-    before_dispatch: [NextTask; 3],
-    pushes: [NextTask; 3],
-    retained_record: CalleeValue,
-    publication: LocalPublication,
+pub(super) struct JoinedBinary {
+    pub(super) block: BasicBlockId,
+    pub(super) origin: Origin,
+    pub(super) before_dispatch: [NextTask; 3],
+    pub(super) pushes: [NextTask; 3],
+    pub(super) retained_record: CalleeValue,
+    pub(super) publication: LocalPublication,
 }
 
-fn original_binary(admitted: &AdmittedAttempt<'_, '_>) -> JoinedBinary {
+pub(super) fn original_binary(admitted: &AdmittedAttempt<'_, '_>) -> JoinedBinary {
     let attempt = admitted.attempt();
     let contract = admitted.contract();
     let executable = contract.executable;
