@@ -516,7 +516,11 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         let left_start = self.rows.len();
         self.leaf(lhs, left)?;
         check(CheckedBoundary::LeftPublished(&mut self.rows[left_start..]))?;
+        let right_start = self.rows.len();
         self.leaf(rhs, right)?;
+        check(CheckedBoundary::RightPublished(
+            &mut self.rows[right_start..],
+        ))?;
         self.pop(binary)?;
         let rhs = self.take_value(BackedgePhase::TakeRight, binary)?;
         let lhs = self.take_value(BackedgePhase::TakeLeft, binary)?;
@@ -912,6 +916,7 @@ pub(super) enum CheckedBoundary<'a> {
     JoinDispatch(&'a mut [BackedgeRow]),
     BinaryDispatch(&'a mut [BackedgeRow]),
     LeftPublished(&'a mut [BackedgeRow]),
+    RightPublished(&'a mut [BackedgeRow]),
 }
 
 pub(super) fn build(

@@ -1907,11 +1907,15 @@ pub(super) fn validate_first_join_binary(
     .map_err(|error| attempt.fail(error))
 }
 
+pub(super) struct CheckedFirstJoinLeft {
+    state: BackedgeState,
+}
+
 pub(super) fn validate_first_join_left(
     admitted: &AdmittedAttempt<'_, '_>,
     checked: CheckedFirstJoinBinary,
     rows: &[BackedgeRow],
-) -> Result<(), ExecutionError> {
+) -> Result<CheckedFirstJoinLeft, ExecutionError> {
     let attempt = admitted.attempt();
     (|| {
         let source = Source::new(admitted)?;
@@ -1952,6 +1956,43 @@ pub(super) fn validate_first_join_left(
             origin: position.origin,
         };
         check.leaf(position, left, 2)?;
+        equal(attempt, check.rows.len(), 0)?;
+        Ok(CheckedFirstJoinLeft { state: check.state })
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn validate_first_join_right(
+    admitted: &AdmittedAttempt<'_, '_>,
+    checked: CheckedFirstJoinLeft,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        let source = Source::new(admitted)?;
+        let assignment = source.assignment(FieldCommitStage::LoopJoin)?;
+        attempt.work(1)?;
+        let ExprKind::Binary {
+            op: BinaryOp::Subtract,
+            right,
+            ..
+        } = &assignment.rhs.kind
+        else {
+            return Err(mismatch());
+        };
+        equal(
+            attempt,
+            matches!(right.kind, ExprKind::IntegerLiteral(_)),
+            true,
+        )?;
+        let position = assignment.position;
+        let mut check = Checker {
+            source,
+            rows: rows.iter(),
+            state: checked.state,
+            origin: position.origin,
+        };
+        check.leaf(position, right, 2)?;
         equal(attempt, check.rows.len(), 0)
     })()
     .map_err(|error| attempt.fail(error))

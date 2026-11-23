@@ -1195,6 +1195,11 @@ mod tests {
         check_first_true_arm(FirstTrueArmStop::JoinedLeftPublication);
     }
 
+    #[test]
+    fn first_joined_right_actual_fuel_neighbor_and_raw_literal_publication() {
+        check_first_true_arm(FirstTrueArmStop::JoinedRightPublication);
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FirstTrueArmStop {
         AssignmentCommit,
@@ -1202,6 +1207,7 @@ mod tests {
         JoinedRhsEnqueue,
         JoinedOperandsEnqueue,
         JoinedLeftPublication,
+        JoinedRightPublication,
     }
 
     fn check_first_true_arm(stop: FirstTrueArmStop) {
@@ -1449,6 +1455,7 @@ mod tests {
                 FirstTrueArmStop::JoinedRhsEnqueue => 29,
                 FirstTrueArmStop::JoinedOperandsEnqueue => 30,
                 FirstTrueArmStop::JoinedLeftPublication => 31,
+                FirstTrueArmStop::JoinedRightPublication => 32,
             },
             ..limits
         };
@@ -1700,6 +1707,8 @@ mod tests {
             if (owner, r, f) == (state_at.place, *record, *joined_field))
         );
         assert!(matches!(right.kind, ExprKind::IntegerLiteral(1)));
+        assert_eq!(right.ty, ExprType::IntegerLiteral);
+        assert_eq!((right.span.start, right.span.end), (624, 625));
         let mut sites = contract
             .sites()
             .iter()
@@ -1883,9 +1892,9 @@ mod tests {
             );
             assert!(matches!(task.action, Action::Eval(expr, 2) if std::ptr::eq(expr, expression)));
         };
-        let check_joined_pending = |tasks: &[Task<'_>]| {
-            let [pending, commit, binary, right_eval] = tasks else {
-                panic!("expected D25, C25, Binary and right Eval");
+        let check_binary_pending = |tasks: &[Task<'_>]| {
+            let [pending, commit, binary] = tasks else {
+                panic!("expected D25, C25 and the unselected Binary");
             };
             drive(pending, joined_origin);
             joined_commit(commit);
@@ -1897,6 +1906,10 @@ mod tests {
                 binary.action,
                 Action::Binary(BinaryOp::Subtract, ty) if ty == joined_rhs.ty
             ));
+        };
+        let check_joined_pending = |tasks: &[Task<'_>]| {
+            let (right_eval, pending) = tasks.split_last().unwrap();
+            check_binary_pending(pending);
             check_operand_eval(right_eval, right);
         };
 
@@ -1920,14 +1933,18 @@ mod tests {
         drop(capture);
 
         let left_expression = Some(left.span);
-        let check_left_capture =
-            |suffix: &[Record], limits, expected: &[(Cut, u64, bool, usize)]| {
+        let check_operand_capture =
+            |suffix: &[Record],
+             limits,
+             (expression, ordinal),
+             task_count,
+             expected: &[(Cut, u64, bool, usize)]| {
                 let cuts = suffix
                     .iter()
                     .copied()
                     .filter(|row| matches!(row, Record::Cut(..)));
                 assert!(cuts.eq(expected.iter().map(|&(cut, fuel, terminal, _)| {
-                    Record::Cut(cut, fuel, 1, joined_origin.span, left_expression, terminal)
+                    Record::Cut(cut, fuel, 1, joined_origin.span, expression, terminal)
                 })));
                 let mut execution = suffix
                     .iter()
@@ -1937,16 +1954,20 @@ mod tests {
                 assert!(execution.next().is_none());
                 assert!(matches!(
                     &suffix[selected + 1..selected + 4],
-                    [Record::Continuation(0), Record::Meta(Part::Task, words), Record::Expression(26)]
-                        if words[..2] == [1, 2]
+                    [Record::Continuation(0), Record::Meta(Part::Task, words), Record::Expression(actual)]
+                        if words[..2] == [1, 2] && *actual == ordinal
                 ));
                 let snapshots = suffix.split(|row| matches!(row, Record::Cut(..))).skip(1);
                 let retained = [2, 6, 2, ABSENT, ABSENT, ABSENT];
-                let operand = [Record::Operand, Record::Range(steps_type, 64)];
+                let operands = [
+                    [Record::Operand, Record::Range(steps_type, 64)],
+                    [Record::Operand, Record::Raw(1)],
+                ];
                 for (snapshot, &(_, _, _, value_count)) in snapshots.zip(expected) {
                     assert!(snapshot.iter().any(|row| matches!(
                         row,
-                        Record::Inventory(_, 2, values, 4, 0) if *values == value_count
+                        Record::Inventory(_, 2, values, tasks, 0)
+                            if (*values, *tasks) == (value_count, task_count)
                     )));
                     assert!(snapshot.contains(&Record::Accounting(limits, Some(1264))));
                     assert!(snapshot.iter().any(|row| matches!(
@@ -1964,10 +1985,11 @@ mod tests {
                     assert!(snapshot.windows(2).any(|rows| matches!(rows,
                     [Record::Slot(place, 1), Record::Range(ty, 13)]
                         if (*place, *ty) == (next_at.place, word))));
-                    let operands = snapshot
+                    let captured_operands = snapshot
                         .windows(2)
                         .filter(|rows| rows[0] == Record::Operand);
-                    assert!(operands.eq(std::iter::repeat(operand.as_slice()).take(value_count)));
+                    assert!(captured_operands
+                        .eq(operands[..value_count].iter().map(|value| value.as_slice())));
                 }
             };
 
@@ -1996,9 +2018,11 @@ mod tests {
                 .iter()
                 .rposition(|row| *row == Record::Executing)
                 .unwrap();
-            check_left_capture(
+            check_operand_capture(
                 &capture.records[selected..],
                 denied_limits,
+                (left_expression, 26),
+                4,
                 &[
                     (Fuel, 30, false, 0),
                     (Transition, 30, true, 0),
@@ -2023,14 +2047,94 @@ mod tests {
         ));
         let capture = session.capture();
         assert_eq!(capture.incomplete, None);
-        check_left_capture(
+        check_operand_capture(
             &capture.records[left_begin..],
             actual_limits,
+            (left_expression, 26),
+            4,
             &[
                 (Fuel, 30, false, 0),
                 (ExpressionDepth(2), 31, false, 0),
                 (Storage(0), 31, false, 0),
                 (Transition, 31, false, 1),
+            ],
+        );
+        if stop == FirstTrueArmStop::JoinedLeftPublication {
+            return;
+        }
+        let right_begin = capture.records.len();
+        drop(capture);
+
+        let right_expression = Some(right.span);
+        let denied_limits = ExecutionLimits {
+            steps: 31,
+            ..limits
+        };
+        let mut denied = Session::new(&contract, denied_limits, Limits::default()).unwrap();
+        let failure = denied.advance().unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::ConfiguredLimit("steps"));
+        assert_eq!(
+            (failure.origin, failure.expression),
+            (joined_origin.span, right_expression)
+        );
+        assert_eq!(denied.completeness(), Ok(()));
+        let denied_machine = denied.machine();
+        inspect_at(denied_machine, 31, *join, 1, 13);
+        assert!(denied_machine.terminal);
+        assert_eq!(denied_machine.staged_return, None);
+        check_binary_pending(&denied_machine.tasks);
+        assert!(matches!(
+            denied_machine.values.as_slice(),
+            [Value::Public(RuntimeValue::Range(value))]
+                if value.ty == steps_type && value.value == 64
+        ));
+        {
+            let capture = denied.capture();
+            let fuel = Record::Cut(Fuel, 31, 1, joined_origin.span, right_expression, false);
+            let fuel_at = capture.records.iter().position(|row| *row == fuel).unwrap();
+            let selected = capture.records[..fuel_at]
+                .iter()
+                .rposition(|row| *row == Record::Executing)
+                .unwrap();
+            check_operand_capture(
+                &capture.records[selected..],
+                denied_limits,
+                (right_expression, 27),
+                3,
+                &[
+                    (Fuel, 31, false, 1),
+                    (Transition, 31, true, 1),
+                    (Final, 31, true, 1),
+                ],
+            );
+        }
+
+        // Select the original right literal once. Leave B26 on top.
+        let machine = session.machine_mut();
+        let selected = machine.tasks.pop().unwrap();
+        check_operand_eval(&selected, right);
+        machine.step(selected).unwrap();
+        inspect_at(machine, 32, *join, 1, 13);
+        assert!(!machine.terminal);
+        assert_eq!(machine.staged_return, None);
+        check_binary_pending(&machine.tasks);
+        assert!(matches!(
+            machine.values.as_slice(),
+            [Value::Public(RuntimeValue::Range(value)), Value::Raw(1)]
+                if value.ty == steps_type && value.value == 64
+        ));
+        let capture = session.capture();
+        assert_eq!(capture.incomplete, None);
+        check_operand_capture(
+            &capture.records[right_begin..],
+            actual_limits,
+            (right_expression, 27),
+            3,
+            &[
+                (Fuel, 31, false, 1),
+                (ExpressionDepth(2), 32, false, 1),
+                (Storage(0), 32, false, 1),
+                (Transition, 32, false, 2),
             ],
         );
     }

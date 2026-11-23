@@ -49,6 +49,10 @@ mod accounted_core_tests {
         include!("accounted_first_joined_left_controls.rs");
     }
 
+    mod first_joined_right_controls {
+        include!("accounted_first_joined_right_controls.rs");
+    }
+
     #[test]
     fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
         use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
@@ -7729,6 +7733,8 @@ enum CandidateFault<'c> {
     FirstJoinedBinaryChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstJoinedLeftRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstJoinedLeftChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstJoinedRightRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstJoinedRightChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
@@ -8553,6 +8559,7 @@ fn lower_accounted_with(
                         let mut arm_goto = None;
                         let mut join_dispatch = None;
                         let mut join_binary = None;
+                        let mut join_left = None;
                         candidate.backedge = Some(super::accounted_machine_first_backedge::build(
                             admitted,
                             scalar,
@@ -8630,8 +8637,20 @@ fn lower_accounted_with(
                                             ))
                                         })?;
                                         fault(CandidateFault::FirstJoinedLeftRows(rows));
-                                        check::validate_first_join_left(admitted, checked, rows)?;
+                                        join_left = Some(check::validate_first_join_left(
+                                            admitted, checked, rows,
+                                        )?);
                                         fault(CandidateFault::FirstJoinedLeftChecked(rows));
+                                    }
+                                    CheckedBoundary::RightPublished(rows) => {
+                                        let checked = join_left.take().ok_or_else(|| {
+                                            attempt.fail(ExecutionError::integrity(
+                                                "N1 missing checked first joined left publication",
+                                            ))
+                                        })?;
+                                        fault(CandidateFault::FirstJoinedRightRows(rows));
+                                        check::validate_first_join_right(admitted, checked, rows)?;
+                                        fault(CandidateFault::FirstJoinedRightChecked(rows));
                                     }
                                 }
                                 attempt.work(0)
