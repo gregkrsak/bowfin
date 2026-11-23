@@ -1200,6 +1200,11 @@ mod tests {
         check_first_true_arm(FirstTrueArmStop::JoinedRightPublication);
     }
 
+    #[test]
+    fn first_joined_subtraction_actual_step_and_nominal_publication() {
+        check_first_true_arm(FirstTrueArmStop::JoinedSubtractionPublication);
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FirstTrueArmStop {
         AssignmentCommit,
@@ -1208,6 +1213,7 @@ mod tests {
         JoinedOperandsEnqueue,
         JoinedLeftPublication,
         JoinedRightPublication,
+        JoinedSubtractionPublication,
     }
 
     fn check_first_true_arm(stop: FirstTrueArmStop) {
@@ -1455,7 +1461,8 @@ mod tests {
                 FirstTrueArmStop::JoinedRhsEnqueue => 29,
                 FirstTrueArmStop::JoinedOperandsEnqueue => 30,
                 FirstTrueArmStop::JoinedLeftPublication => 31,
-                FirstTrueArmStop::JoinedRightPublication => 32,
+                FirstTrueArmStop::JoinedRightPublication
+                | FirstTrueArmStop::JoinedSubtractionPublication => 32,
             },
             ..limits
         };
@@ -1708,6 +1715,7 @@ mod tests {
         );
         assert!(matches!(right.kind, ExprKind::IntegerLiteral(1)));
         assert_eq!(right.ty, ExprType::IntegerLiteral);
+        assert_eq!((joined_rhs.span.start, joined_rhs.span.end), (611, 625));
         assert_eq!((right.span.start, right.span.end), (624, 625));
         let mut sites = contract
             .sites()
@@ -2137,6 +2145,92 @@ mod tests {
                 (Transition, 32, false, 2),
             ],
         );
+        if stop == FirstTrueArmStop::JoinedRightPublication {
+            return;
+        }
+        let binary_begin = capture.records.len();
+        drop(capture);
+
+        // Step B26 explicitly. Its publication leaves both continuations pending.
+        let machine = session.machine_mut();
+        let selected = machine.tasks.pop().unwrap();
+        assert_eq!(
+            (selected.frame, selected.origin, selected.expression),
+            (0, joined_origin, joined_expression)
+        );
+        let result_type = ExprType::Range(steps_type);
+        assert!(matches!(
+            selected.action,
+            Action::Binary(BinaryOp::Subtract, ty) if ty == result_type
+        ));
+        machine.step(selected).unwrap();
+        inspect_at(machine, 32, *join, 1, 13);
+        assert!(!machine.terminal);
+        assert_eq!(machine.staged_return, None);
+        let [pending, commit] = machine.tasks.as_slice() else {
+            panic!("expected the unselected D25 and C25");
+        };
+        drive(pending, joined_origin);
+        joined_commit(commit);
+        assert!(matches!(
+            machine.values.as_slice(),
+            [Value::Public(RuntimeValue::Range(value))]
+                if value.ty == steps_type && value.value == 63
+        ));
+
+        let capture = session.capture();
+        assert_eq!(capture.incomplete, None);
+        let suffix = &capture.records[binary_begin..];
+        let mut execution = suffix
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| **row == Record::Executing);
+        let (selected, _) = execution.next().unwrap();
+        assert!(execution.next().is_none());
+        assert!(matches!(
+            &suffix[selected + 1..selected + 5],
+            [
+                Record::Continuation(0),
+                Record::Meta(Part::Task, words),
+                Record::Binary(BinaryOp::Subtract),
+                Record::ExprType(ty)
+            ] if words[0] == 7 && *ty == result_type
+        ));
+        let cuts = suffix
+            .iter()
+            .copied()
+            .filter(|row| matches!(row, Record::Cut(..)));
+        assert!(cuts.eq([Storage(0), Transition]
+            .map(|cut| { Record::Cut(cut, 32, 1, joined_origin.span, joined_expression, false) })));
+        let snapshots = suffix.split(|row| matches!(row, Record::Cut(..))).skip(1);
+        let retained = [2, 6, 2, ABSENT, ABSENT, ABSENT];
+        let result = [Record::Operand, Record::Range(steps_type, 63)];
+        for (snapshot, value_count) in snapshots.zip([0usize, 1]) {
+            assert!(snapshot.iter().any(|row| matches!(
+                row,
+                Record::Inventory(_, 2, values, 2, 0) if *values == value_count
+            )));
+            assert!(snapshot.contains(&Record::Accounting(actual_limits, Some(1264))));
+            assert!(snapshot.iter().any(|row| matches!(
+                row,
+                Record::Meta(Part::Buffers, words) if words[..6] == retained
+            )));
+            assert!(snapshot.iter().any(|row| matches!(
+                row,
+                Record::Frame(0, function, block, 1, None, _)
+                    if (*function, *block) == (root, *join)
+            )));
+            assert!(snapshot.windows(2).any(|rows| matches!(rows,
+                [Record::Meta(Part::Field, words), Record::Range(ty, 64)]
+                    if words[0] == joined_field.0 as u64 && *ty == steps_type)));
+            assert!(snapshot.windows(2).any(|rows| matches!(rows,
+                [Record::Slot(place, 1), Record::Range(ty, 13)]
+                    if (*place, *ty) == (next_at.place, word))));
+            let operands = snapshot
+                .windows(2)
+                .filter(|rows| rows[0] == Record::Operand);
+            assert!(operands.eq(std::iter::repeat(result.as_slice()).take(value_count)));
+        }
     }
 
     #[test]

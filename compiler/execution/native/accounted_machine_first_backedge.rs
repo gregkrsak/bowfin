@@ -479,13 +479,13 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         Ok(value)
     }
 
-    fn binary_operands(
+    fn evaluate_binary_operands(
         &mut self,
         eval: NextTask,
         expr: &TypedExpr,
         expected: BinaryOp,
         mut check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
-    ) -> Result<(NextTask, i64, i64), ExecutionError> {
+    ) -> Result<NextTask, ExecutionError> {
         let dispatch_start = self.rows.len();
         self.begin_eval(eval)?;
         self.attempt().work(1)?;
@@ -521,6 +521,10 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         check(CheckedBoundary::RightPublished(
             &mut self.rows[right_start..],
         ))?;
+        Ok(binary)
+    }
+
+    fn take_binary_operands(&mut self, binary: NextTask) -> Result<(i64, i64), ExecutionError> {
         self.pop(binary)?;
         let rhs = self.take_value(BackedgePhase::TakeRight, binary)?;
         let lhs = self.take_value(BackedgePhase::TakeLeft, binary)?;
@@ -531,7 +535,7 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
             }
         }
         self.attempt().work(1)?;
-        Ok((binary, number(lhs)?, number(rhs)?))
+        Ok((number(lhs)?, number(rhs)?))
     }
 
     fn branch(&mut self, source: &PlanBlock) -> Result<BasicBlockId, ExecutionError> {
@@ -562,8 +566,9 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         let eval = self.eval_task(condition, 1)?;
         self.queue(BackedgePhase::QueueTask, drive, select)?;
         self.queue(BackedgePhase::QueueTask, drive, eval)?;
-        let (binary, left, right) =
-            self.binary_operands(eval, condition, BinaryOp::LessEqual, |_| Ok(()))?;
+        let binary =
+            self.evaluate_binary_operands(eval, condition, BinaryOp::LessEqual, |_| Ok(()))?;
+        let (left, right) = self.take_binary_operands(binary)?;
         self.attempt().work(1)?;
         let predicate = left <= right;
         let mut after = self.state;
@@ -619,9 +624,11 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         &mut self,
         eval: NextTask,
         expr: &TypedExpr,
-        check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
+        mut check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
     ) -> Result<(), ExecutionError> {
-        let (binary, left, right) = self.binary_operands(eval, expr, BinaryOp::Subtract, check)?;
+        let binary = self.evaluate_binary_operands(eval, expr, BinaryOp::Subtract, &mut check)?;
+        let binary_start = self.rows.len();
+        let (left, right) = self.take_binary_operands(binary)?;
         self.attempt().work(1)?;
         let ExprType::Range(ty) = expr.ty else {
             return Err(mismatch());
@@ -645,7 +652,10 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         machine.left_operand = None;
         machine.held = Some(value);
         self.row(BackedgePhase::Subtract, binary, after, None)?;
-        self.publish_value(binary, value)
+        self.publish_value(binary, value)?;
+        check(CheckedBoundary::SubtractionPublished(
+            &mut self.rows[binary_start..],
+        ))
     }
 
     fn field_assignment(
@@ -917,6 +927,7 @@ pub(super) enum CheckedBoundary<'a> {
     BinaryDispatch(&'a mut [BackedgeRow]),
     LeftPublished(&'a mut [BackedgeRow]),
     RightPublished(&'a mut [BackedgeRow]),
+    SubtractionPublished(&'a mut [BackedgeRow]),
 }
 
 pub(super) fn build(

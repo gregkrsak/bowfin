@@ -1076,6 +1076,16 @@ impl Checker<'_, '_, '_> {
         let (continuation, left, right) = self.queue_eager(position, expression, operator)?;
         let left_value = self.leaf(position, left, 2)?;
         let right_value = self.leaf(position, right, 2)?;
+        let (left, right) = self.take_eager(continuation, left_value, right_value)?;
+        Ok((continuation, left, right))
+    }
+
+    fn take_eager(
+        &mut self,
+        continuation: NextTask,
+        left_value: CalleeValue,
+        right_value: CalleeValue,
+    ) -> Result<(i128, i128), ExecutionError> {
         self.pop(continuation)?;
         let mut after = self.state;
         {
@@ -1097,7 +1107,25 @@ impl Checker<'_, '_, '_> {
             machine.left_operand = Some(left_value);
         }
         self.row(BackedgePhase::TakeLeft, continuation, after, None)?;
-        Ok((continuation, number(left_value)?, number(right_value)?))
+        Ok((number(left_value)?, number(right_value)?))
+    }
+
+    fn publish_subtraction(
+        &mut self,
+        binary: NextTask,
+        ty: RangeTypeId,
+        left: i128,
+        right: i128,
+    ) -> Result<CalleeValue, ExecutionError> {
+        let computed = left.checked_sub(right).ok_or_else(mismatch)?;
+        let value = self.source.range(ty, computed)?;
+        let mut after = self.state;
+        let machine = &mut after.original_loop_mut().machine;
+        machine.held = Some(value);
+        machine.left_operand = None;
+        self.row(BackedgePhase::Subtract, binary, after, None)?;
+        self.publish(binary, value)?;
+        Ok(value)
     }
 
     fn branch(
@@ -1375,15 +1403,7 @@ impl Checker<'_, '_, '_> {
             FieldCommitStage::InnerElse | FieldCommitStage::LoopJoin => {
                 let (binary, left, right) =
                     self.eager(position, assignment.rhs, BinaryOp::Subtract)?;
-                let computed = left.checked_sub(right).ok_or_else(mismatch)?;
-                let value = self.source.range(assignment.field.1, computed)?;
-                let mut after = self.state;
-                let machine = &mut after.original_loop_mut().machine;
-                machine.held = Some(value);
-                machine.left_operand = None;
-                self.row(BackedgePhase::Subtract, binary, after, None)?;
-                self.publish(binary, value)?;
-                value
+                self.publish_subtraction(binary, assignment.field.1, left, right)?
             }
         };
 
@@ -1962,11 +1982,15 @@ pub(super) fn validate_first_join_left(
     .map_err(|error| attempt.fail(error))
 }
 
+pub(super) struct CheckedFirstJoinRight {
+    state: BackedgeState,
+}
+
 pub(super) fn validate_first_join_right(
     admitted: &AdmittedAttempt<'_, '_>,
     checked: CheckedFirstJoinLeft,
     rows: &[BackedgeRow],
-) -> Result<(), ExecutionError> {
+) -> Result<CheckedFirstJoinRight, ExecutionError> {
     let attempt = admitted.attempt();
     (|| {
         let source = Source::new(admitted)?;
@@ -1993,6 +2017,62 @@ pub(super) fn validate_first_join_right(
             origin: position.origin,
         };
         check.leaf(position, right, 2)?;
+        equal(attempt, check.rows.len(), 0)?;
+        Ok(CheckedFirstJoinRight { state: check.state })
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn validate_first_join_subtraction(
+    admitted: &AdmittedAttempt<'_, '_>,
+    checked: CheckedFirstJoinRight,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        let source = Source::new(admitted)?;
+        let assignment = source.assignment(FieldCommitStage::LoopJoin)?;
+        attempt.work(1)?;
+        let ExprKind::Binary {
+            op: BinaryOp::Subtract,
+            left,
+            right,
+        } = &assignment.rhs.kind
+        else {
+            return Err(mismatch());
+        };
+        let ExprType::Range(ty) = assignment.rhs.ty else {
+            return Err(mismatch());
+        };
+        attempt.work(1)?;
+        let ExprKind::IntegerLiteral(literal) = right.kind else {
+            return Err(mismatch());
+        };
+        let [Some(left_value @ CalleeValue::Range(left_ty, _)), Some(right_value)] =
+            checked.state.original_loop().machine.values
+        else {
+            return Err(mismatch());
+        };
+        equal(attempt, left.ty, ExprType::Range(left_ty))?;
+        equal(attempt, right_value, CalleeValue::Raw(literal))?;
+        let position = assignment.position;
+        let binary = source.task(
+            position,
+            NextTaskKind::Binary,
+            NextPayload::Binary {
+                op: BinaryOp::Subtract,
+                ty: assignment.rhs.ty,
+            },
+            Some((assignment.rhs, 0)),
+        )?;
+        let mut check = Checker {
+            source,
+            rows: rows.iter(),
+            state: checked.state,
+            origin: position.origin,
+        };
+        let (left, right) = check.take_eager(binary, left_value, right_value)?;
+        check.publish_subtraction(binary, ty, left, right)?;
         equal(attempt, check.rows.len(), 0)
     })()
     .map_err(|error| attempt.fail(error))
