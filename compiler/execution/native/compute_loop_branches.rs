@@ -128,6 +128,22 @@ fn vacate(slot: u16) -> TemplateStep {
     row
 }
 
+fn check_vacancy(row: &TemplateStep, source: u16) -> Result<(), ExecutionError> {
+    if row.kind != SlotWrite
+        || row.condition != OnSuccess
+        || row.slot_action != Some(SlotAction::Vacate)
+        || row.source_slot != Some(source)
+        || row.destination_slot.is_some()
+        || row.transfer.is_some()
+        || row.subject != c(u64::from(source) | (4 << 16))
+        || row.payload0 != c(0)
+        || row.payload1 != c(0)
+    {
+        return Err(ExecutionError::integrity("N1 Branch vacancy encoding"));
+    }
+    Ok(())
+}
+
 fn available(slot: u16, value: O) -> TemplateStep {
     let mut row = template_base(
         SlotWrite,
@@ -669,8 +685,8 @@ fn check_comparison(
     }
 
     let branch_rows = &control.template;
-    if branch_rows[4].source_slot != Some(predicate_slot)
-        || branch_rows[5].subject != O::SelectedEdge
+    check_vacancy(&branch_rows[4], predicate_slot)?;
+    if branch_rows[5].subject != O::SelectedEdge
         || branch_rows[5].payload0 != bits(predicate_slot, 0)
         || branch_rows[5].payload1 != O::SelectedBlock
     {
@@ -726,11 +742,9 @@ fn check_comparison(
             return Err(error());
         }
     }
-    if predicate.template[7].source_slot != Some(right_slot)
-        || predicate.template[8].source_slot != Some(left_slot)
-        || left_slot == right_slot
-        || predicate.template[11].payload0 != O::ComputedLow
-    {
+    check_vacancy(&predicate.template[7], right_slot)?;
+    check_vacancy(&predicate.template[8], left_slot)?;
+    if left_slot == right_slot || predicate.template[11].payload0 != O::ComputedLow {
         return Err(error());
     }
     if header {
@@ -998,6 +1012,36 @@ fn reject_controls(
     rejected(&original.facts, &suffixes)?;
 
     check(source, &original.facts, &original.suffixes, colors)
+}
+
+#[test]
+fn compute_cl_m01_rejects_each_nonzero_branch_vacancy_payload() {
+    use super::super::{admit, compute_loop_colors, fixture::Fixture};
+    let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+    let root = fixture.executable().entry("compute").unwrap();
+    let retained = admit::admit(&fixture, root).unwrap();
+    let plan = super::lower(&fixture, &retained).unwrap();
+    let colors = compute_loop_colors::colors(&plan, &retained).unwrap();
+    let original = propose(&plan, &retained, &colors).unwrap();
+    let comparisons = source(&plan, &retained).unwrap();
+    for (operation, row) in [(0, 4), (1, 7), (1, 8), (4, 4), (5, 7), (5, 8)] {
+        for high in [false, true] {
+            let mut facts = original.facts.clone();
+            let row = &mut facts[operation].1.template[row];
+            let payload = if high {
+                &mut row.payload1
+            } else {
+                &mut row.payload0
+            };
+            assert_eq!(*payload, c(0));
+            *payload = c(1);
+            assert_eq!(
+                check(comparisons, &facts, &original.suffixes, &colors),
+                Err(ExecutionError::integrity("N1 Branch vacancy encoding")),
+            );
+        }
+    }
+    check(comparisons, &original.facts, &original.suffixes, &colors).unwrap();
 }
 
 #[test]

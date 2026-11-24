@@ -112,7 +112,13 @@ mod canonical;
 #[cfg(test)]
 pub(super) mod carrier;
 #[cfg(test)]
+mod compute_candidate_binding;
+#[cfg(test)]
+mod compute_event_fit;
+#[cfg(test)]
 mod compute_inventory;
+#[cfg(test)]
+mod compute_limit_frontier;
 #[cfg(test)]
 mod compute_loop_colors;
 #[cfg(test)]
@@ -125,6 +131,8 @@ mod compute_return_evidence;
 mod compute_state_lifetime;
 #[cfg(test)]
 mod compute_storage_frontiers;
+#[cfg(test)]
+mod compute_work_evidence;
 #[cfg(test)]
 pub(super) mod events;
 #[cfg(test)]

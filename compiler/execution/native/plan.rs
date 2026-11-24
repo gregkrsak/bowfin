@@ -5,6 +5,8 @@
 use super::super::*;
 use crate::{hir::TypedExpr, mir::{BasicBlockId, Origin, Statement, Terminator}};
 
+#[path = "compute_exit_operations.rs"]
+pub(super) mod compute_exit_operations;
 #[path = "compute_initial_let.rs"]
 pub(super) mod compute_initial_let;
 #[path = "compute_loop_assignments.rs"]
@@ -7269,9 +7271,64 @@ pub(super) struct NativePlanV1<'a> {
     pub(super) relationships: Vec<ReachRelationship>,
     pub(super) geometry: Vec<GeometryCut>,
     pub(super) limit_suffixes: Vec<LimitSuffix>,
+    /// Operation 8 has two source-bound templates and exact visit-specific
+    /// generation and first-failure bindings. A static template cannot stand
+    /// in for this independently checked selector.
+    qualified_next_let: Option<compute_loop_next::QualifiedNextLet>,
     pub(super) maxima: Option<StaticMaxima>,
     /// Association facts are required before independent plan validation.
     pub(super) association: Option<PlanAssociation>,
+}
+
+impl NativePlanV1<'_> {
+    /// A one-based source operation occurrence. The caller must prove that
+    /// ordinary static templates are reached at the requested occurrence.
+    pub(super) fn operation_facts_at(
+        &self,
+        operation: usize,
+        occurrence: u32,
+    ) -> Option<&OperationFacts> {
+        if occurrence == 0 {
+            return None;
+        }
+        if let Some(next) = self
+            .qualified_next_let
+            .as_ref()
+            .filter(|next| next.operation() == operation)
+        {
+            return next.facts_at(occurrence);
+        }
+        self.operations.get(operation)?.facts.as_ref()
+    }
+
+    pub(super) fn operation_limit_suffix_at(
+        &self,
+        operation: usize,
+        occurrence: u32,
+        cut_template_index: usize,
+    ) -> Option<&LimitSuffix> {
+        if let Some(next) = self
+            .qualified_next_let
+            .as_ref()
+            .filter(|next| next.operation() == operation)
+        {
+            return next.suffix_at(occurrence, cut_template_index);
+        }
+        self.operation_facts_at(operation, occurrence)?;
+        self.limit_suffixes.iter().find(|suffix| {
+            suffix.operation == operation && suffix.cut_template_index == cut_template_index
+        })
+    }
+
+    pub(super) fn has_operation_facts(&self, operation: usize) -> bool {
+        self.operation_facts_at(operation, 1).is_some()
+    }
+
+    pub(super) fn next_let_qualification(&self) -> Option<(usize, usize, [usize; 2], usize)> {
+        self.qualified_next_let
+            .as_ref()
+            .map(compute_loop_next::QualifiedNextLet::summary)
+    }
 }
 
 /// Detached FA8 prefix vocabulary. Optional Drive growth denotes the
@@ -7663,8 +7720,20 @@ pub(super) fn lower<'a>(fixture: &'a super::fixture::Fixture, contract: &super::
         }
         operations[index].children = children;
     }
-    let mut plan = NativePlanV1 { fixture, executable, root: contract.entry(), functions, edges: Vec::new(), operations,
-        relationships: Vec::new(), geometry: Vec::new(), limit_suffixes: Vec::new(), maxima: None, association: None };
+    let mut plan = NativePlanV1 {
+        fixture,
+        executable,
+        root: contract.entry(),
+        functions,
+        edges: Vec::new(),
+        operations,
+        relationships: Vec::new(),
+        geometry: Vec::new(),
+        limit_suffixes: Vec::new(),
+        qualified_next_let: None,
+        maxima: None,
+        association: None,
+    };
     plan.edges = edge_table(&plan)?;
     plan.relationships = relationship_table(&plan)?;
     Ok(plan)
@@ -7880,6 +7949,35 @@ fn compute_loop_ordinary_configured_stops_preserve_source_custody() {
     attempt.finish_closed().unwrap();
 }
 
+#[test]
+fn compute_all_path_frontier_reconciles_configured_ordinary_stops() {
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+        interpreter_ordered_cuts,
+    };
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
+    let attempt = request.begin_attempt(9_000_000, 20_000_000).unwrap();
+    {
+        let admitted = admit_accounted(&attempt).unwrap();
+        let mut checked = None;
+        lower_accounted_with(&admitted, |view| {
+            if let CandidateFault::CheckedComputeCuts(rows) = view {
+                checked = Some(interpreter_ordered_cuts::check_compute_frontier_stops(
+                    &admitted, rows,
+                ));
+            }
+        })
+        .unwrap();
+        checked.expect("checked compute cut ledger").unwrap();
+    }
+    attempt.finish_closed().unwrap();
+}
+
 pub(super) fn check_frozen_nominal_paths() -> Result<(), ExecutionError> {
     accounted_core_tests::check_frozen_nominal_paths()
 }
@@ -7916,13 +8014,28 @@ fn check_interpreter_cuts(root: FunctionId, controls: bool) -> Result<(), Execut
                     super::compute_loop_geometry_evidence::check_checked_cuts(
                         &candidate, original, rows, controls,
                     )?;
-                    let scoped = super::test_gate::checked_compute_loop(candidate, original)?;
-                    super::compute_loop_geometry_evidence::check_template_cuts(
-                        &scoped.plan,
+                    let scoped = super::test_gate::checked_compute_plan(candidate, original)?;
+                    super::compute_loop_geometry_evidence::check_template_cuts(&scoped, rows)?;
+                    interpreter_ordered_cuts::check_with_controls(&admitted, rows, controls)?;
+                    super::compute_limit_frontier::check(&scoped, original, rows, controls)?;
+                    super::compute_work_evidence::check(
+                        &scoped,
+                        original,
                         rows,
-                        [&scoped.first_next, &scoped.reused_next],
+                        |operation, occurrence| scoped.operation_facts_at(operation, occurrence),
+                        |visit| super::compute_work_evidence::check_limit_suffix(&scoped, visit),
                     )?;
-                    interpreter_ordered_cuts::check_with_controls(&admitted, rows, controls)
+                    #[cfg(test)]
+                    if controls {
+                        super::compute_work_evidence::controls(&scoped, original, rows)?;
+                    }
+                    super::compute_loop_colors::check_source_row_history(&scoped, original)?;
+                    let (nominal, envelope, slack) =
+                        super::compute_event_fit::check(&scoped, rows)?;
+                    let association = super::compute_candidate_binding::digest(&scoped, original)?;
+                    #[cfg(test)]
+                    eprintln!("compute pre-emission candidate fit: {nominal} nominal events, EV2 envelope {envelope}, slack {slack}, diagnostic binding {association:02x?}");
+                    Ok(())
                 })(),
                 CandidateFault::CheckedTrapCuts(ledger) => {
                     interpreter_ordered_cuts::check_trap(&admitted, ledger, controls)

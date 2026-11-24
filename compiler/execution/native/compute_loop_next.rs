@@ -4,10 +4,11 @@
 use super::{
     contained_relationship, finish_template, operand_relationship, pack32, relationship_matches,
     template_base, ActivationSource, Completion, CompletionDisposition, CompletionTarget, CutKind,
-    EventCondition, EventKind, EventOperand as Operand, ExitTarget, GenerationRule, GeometryVector,
-    LifetimeExit, LifetimeExitKind, LifetimePath, LimitSuffix, NativePlanV1, OperationFacts,
-    PlanRole, Publication, ReachRelationship, Responsibility, SlotAction, SlotRole, SlotSite,
-    SlotValueKind, SuspensionReason, TemplateStep, Transfer, NO_OPERATION,
+    EventCondition, EventKind, EventOperand as Operand, ExitTarget, Fa8OccurrenceCase,
+    GenerationRule, GeometryVector, LifetimeExit, LifetimeExitKind, LifetimePath, LimitSuffix,
+    NativePlanV1, OperationFacts, PlanRole, Publication, ReachRelationship, Responsibility,
+    SlotAction, SlotRole, SlotSite, SlotValueKind, SuspensionReason, TemplateStep, Transfer,
+    NO_OPERATION,
 };
 use crate::{
     execution::{contract::Contract, ExecutionError},
@@ -23,12 +24,106 @@ use EventKind::{
 };
 
 pub(in crate::execution::native) struct NextOperations {
-    pub(in crate::execution::native) first: OperationFacts,
-    pub(in crate::execution::native) reused: OperationFacts,
+    pub(in crate::execution::native) binding: BindingTemplates,
     pub(in crate::execution::native) common: [(usize, OperationFacts); 2],
-    pub(in crate::execution::native) first_limits: Vec<LimitSuffix>,
-    pub(in crate::execution::native) reused_limits: Vec<LimitSuffix>,
     pub(in crate::execution::native) common_limits: Vec<LimitSuffix>,
+}
+
+#[derive(Clone)]
+pub(in crate::execution::native) struct BindingTemplates {
+    first: OperationFacts,
+    reused: OperationFacts,
+    first_limits: Vec<LimitSuffix>,
+    reused_limits: Vec<LimitSuffix>,
+}
+
+impl BindingTemplates {
+    fn select(&self, case: Fa8OccurrenceCase) -> (&OperationFacts, &[LimitSuffix]) {
+        match case {
+            Fa8OccurrenceCase::First => (&self.first, &self.first_limits),
+            Fa8OccurrenceCase::Reused => (&self.reused, &self.reused_limits),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorLocal {
+    Absent,
+    Available(u32),
+    Vacant(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FailedPrefix {
+    cut_index: usize,
+    prior_local: PriorLocal,
+    new_local: Option<u32>,
+    call_result: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BindingVisit {
+    occurrence: u32,
+    case: Fa8OccurrenceCase,
+    prior_local: Option<u32>,
+    new_local: u32,
+    call_result: u32,
+    child_activation: u32,
+    failures: [FailedPrefix; 3],
+}
+
+/// An installed source-plan fragment. These are semantic generation names
+/// and conditional failed prefixes, without a carrier or runtime work ID.
+#[derive(Clone)]
+pub(super) struct QualifiedNextLet {
+    operation: usize,
+    parent_activation: u32,
+    local: u32,
+    hold: super::super::validate::HoldStaticAssociation,
+    templates: BindingTemplates,
+    visits: Vec<BindingVisit>,
+}
+
+impl QualifiedNextLet {
+    pub(super) fn operation(&self) -> usize {
+        self.operation
+    }
+
+    fn visit(&self, occurrence: u32) -> Option<&BindingVisit> {
+        self.visits
+            .get(usize::try_from(occurrence).ok()?.checked_sub(1)?)
+            .filter(|visit| visit.occurrence == occurrence)
+    }
+
+    pub(super) fn facts_at(&self, occurrence: u32) -> Option<&OperationFacts> {
+        Some(self.templates.select(self.visit(occurrence)?.case).0)
+    }
+
+    pub(super) fn suffix_at(&self, occurrence: u32, index: usize) -> Option<&LimitSuffix> {
+        let visit = self.visit(occurrence)?;
+        let descriptor = visit
+            .failures
+            .iter()
+            .position(|prefix| prefix.cut_index == index)?;
+        self.templates
+            .select(visit.case)
+            .1
+            .get(descriptor)
+            .filter(|suffix| suffix.cut_template_index == index)
+    }
+
+    pub(super) fn summary(&self) -> (usize, usize, [usize; 2], usize) {
+        let templates = &self.templates;
+        (
+            self.operation,
+            self.visits.len(),
+            [
+                templates.first.template.len(),
+                templates.reused.template.len(),
+            ],
+            templates.first_limits.len() + templates.reused_limits.len(),
+        )
+    }
 }
 
 struct Source {
@@ -811,7 +906,10 @@ fn validate(
     let target = CompletionTarget::Fresh {
         relationship: s.successor,
     };
-    for (facts, reused) in [(&proposal.first, false), (&proposal.reused, true)] {
+    for (facts, reused) in [
+        (&proposal.binding.first, false),
+        (&proposal.binding.reused, true),
+    ] {
         let mut expected = vec![
             (Cut, Always, Some(Fuel)),
             (OpReached, Always, None),
@@ -860,9 +958,9 @@ fn validate(
         )?;
         check_suffixes(
             if reused {
-                &proposal.reused_limits
+                &proposal.binding.reused_limits
             } else {
-                &proposal.first_limits
+                &proposal.binding.first_limits
             },
             &[
                 (s.binding, binding_parent, 0, Fuel, None),
@@ -961,7 +1059,7 @@ fn validate(
 
     let rules = [
         (
-            &proposal.first,
+            &proposal.binding.first,
             s.binding,
             SlotRole::Local,
             NEXT_SUBJECT,
@@ -969,7 +1067,7 @@ fn validate(
             GenerationRule::FirstForSemanticIdentity,
         ),
         (
-            &proposal.reused,
+            &proposal.binding.reused,
             s.binding,
             SlotRole::Local,
             NEXT_SUBJECT,
@@ -1013,8 +1111,8 @@ fn validate(
     let limit = LifetimePath::ConfiguredLimit;
     let vacant = LifetimeExitKind::Vacant;
     let retained = LifetimeExitKind::RetainedAtTerminal;
-    require(proposal.first.slots[0].exits == proposal.reused.slots[0].exits)?;
-    let exits = &proposal.first.slots[0].exits;
+    require(proposal.binding.first.slots[0].exits == proposal.binding.reused.slots[0].exits)?;
+    let exits = &proposal.binding.first.slots[0].exits;
     require(
         exits.len() == 26
             && exits[0] == exit(normal, s.binding, vacant)
@@ -1163,15 +1261,412 @@ pub(in crate::execution::native) fn propose(
     let mut common_limits = suffixes(s.call, s.call_reach, &call.template);
     common_limits.extend(suffixes(s.argument, s.arg_reach, &arg.template));
     let proposal = NextOperations {
-        first,
-        reused,
+        binding: BindingTemplates {
+            first,
+            reused,
+            first_limits,
+            reused_limits,
+        },
         common: [(s.call, call), (s.argument, arg)],
-        first_limits,
-        reused_limits,
         common_limits,
     };
     validate(plan, &s, colors, &proposal)?;
     Ok(proposal)
+}
+
+fn build_visits(
+    plan: &NativePlanV1<'_>,
+    templates: &BindingTemplates,
+) -> Result<Vec<BindingVisit>, ExecutionError> {
+    let recurrence =
+        super::super::compute_plan::nominal_control_path(plan).map_err(|_| rejected())?;
+    let mut visits = Vec::new();
+    visits
+        .try_reserve_exact(recurrence.len())
+        .map_err(|_| rejected())?;
+    for step in recurrence {
+        let case = if step.prior_next_generation.is_some() {
+            Fa8OccurrenceCase::Reused
+        } else {
+            Fa8OccurrenceCase::First
+        };
+        let (_, limits) = templates.select(case);
+        let [fuel, lookup, publish] = limits else {
+            return Err(rejected());
+        };
+        let before = step
+            .prior_next_generation
+            .map_or(PriorLocal::Absent, PriorLocal::Available);
+        let suspended = step
+            .prior_next_generation
+            .map_or(PriorLocal::Absent, PriorLocal::Vacant);
+        let generation = step.proposed_next_generation;
+        let prefix = |cut: &LimitSuffix, prior_local, call_result| FailedPrefix {
+            cut_index: cut.cut_template_index,
+            prior_local,
+            new_local: None,
+            call_result,
+        };
+        visits.push(BindingVisit {
+            occurrence: generation,
+            case,
+            prior_local: step.prior_next_generation,
+            new_local: generation,
+            call_result: generation,
+            child_activation: generation.checked_add(2).ok_or_else(rejected)?,
+            failures: [
+                prefix(fuel, before, None),
+                prefix(lookup, before, None),
+                prefix(publish, suspended, Some(generation)),
+            ],
+        });
+    }
+    Ok(visits)
+}
+
+fn check_initializer_boundary(
+    plan: &NativePlanV1<'_>,
+    s: &Source,
+    hold: super::super::validate::HoldStaticAssociation,
+) -> Result<u16, ExecutionError> {
+    use super::super::validate;
+    validate::validate_hold_static_association(plan, hold)?;
+    require(
+        hold.caller == plan.root
+            && hold.call as usize == s.call
+            && hold.entry as usize == s.callee
+            && hold.continuation == hold.call
+            && hold.arguments == 1,
+    )?;
+    let initializer = plan.operation_facts_at(s.call, 1).ok_or_else(rejected)?;
+    let entry = plan.operation_facts_at(s.callee, 1).ok_or_else(rejected)?;
+    let returned = plan
+        .operation_facts_at(hold.return_operation as usize, 1)
+        .ok_or_else(rejected)?;
+    let [call_result] = initializer.slots.as_slice() else {
+        return Err(rejected());
+    };
+    let color = call_result.color;
+    require(
+        call_result.operation == s.call
+            && call_result.owner_function == hold.caller
+            && call_result.subject == hold.call
+            && call_result.role == SlotRole::CallResult
+            && call_result.activation == ActivationSource::Current
+            && call_result.generation == GenerationRule::NextForSemanticIdentity
+            && call_result.nominal_type == WORD
+            && call_result.value_kind == SlotValueKind::Range,
+    )?;
+    let [_, _, _, storage, enter, param, ..] = entry.template.as_slice() else {
+        return Err(rejected());
+    };
+    // The admitted Entry associates an exclusive hold. It does not reserve
+    // the caller's generation. Only the Return-owned publication converts it.
+    require(
+        storage.cut == Some(LogicalStorage)
+            && enter.kind == EventKind::ActivationEnter
+            && enter.condition == OnSuccess
+            && enter.activation == Operand::ParentActivationId
+            && enter.subject == Operand::ActivationId
+            && lane32(&enter.payload0, constant(hold.callee.0), constant(s.call))
+            && lane3(&enter.payload1, constant(s.call), hold.arguments, color)
+            && param.destination_slot != Some(color),
+    )?;
+    let [_, _, _, publication, reserve, copy, retire, _, leave, completion] =
+        returned.template.as_slice()
+    else {
+        return Err(rejected());
+    };
+    let source_color = copy.source_slot.ok_or_else(rejected)?;
+    let [operand] = plan.operations[hold.return_operation as usize]
+        .children
+        .as_slice()
+    else {
+        return Err(rejected());
+    };
+    let source = plan.operation_facts_at(*operand, 1).ok_or_else(rejected)?;
+    let [source] = source.slots.as_slice() else {
+        return Err(rejected());
+    };
+    require(
+        publication.cut == Some(LogicalStorage)
+            && publication.condition == OnSuccess
+            && reserve.kind == SlotWrite
+            && reserve.activation == Operand::ParentActivationId
+            && registration(reserve, color, 6, hold.call)
+            && copy.kind == SlotTransfer
+            && copy.destination_slot == Some(color)
+            && copy.transfer == Some(Transfer::Copy)
+            && source_color != color
+            && source.operation == *operand
+            && source.owner_function == hold.callee
+            && source.role == SlotRole::Expression
+            && source.color == source_color
+            && source.activation == ActivationSource::Current
+            && source.generation == GenerationRule::FirstForSemanticIdentity
+            && source.nominal_type == WORD
+            && source.value_kind == SlotValueKind::Range
+            && lane32(
+                &copy.payload0,
+                Operand::SlotGeneration(source_color),
+                Operand::SlotGeneration(color),
+            )
+            && lane32(
+                &copy.payload1,
+                Operand::ParentActivationId,
+                Operand::Constant(1),
+            )
+            && vacancy(retire, source_color)
+            && leave.kind == ActivationLeave
+            && leave.activation == Operand::ParentActivationId
+            && completion.kind == OpComplete
+            && initializer.template.last().and_then(|row| row.completion)
+                == Some(Completion {
+                    disposition: CompletionDisposition::Value,
+                    result_slot: Some(color),
+                    target: CompletionTarget::ResumeParent {
+                        parent_operation: s.binding as u32,
+                    },
+                }),
+    )?;
+    Ok(color)
+}
+
+fn check_qualification(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    s: &Source,
+    qualified: &QualifiedNextLet,
+) -> Result<(), ExecutionError> {
+    use super::super::{compute_plan, validate};
+    use Fa8OccurrenceCase::{First, Reused};
+    let shape = compute_plan::structure(plan).map_err(|_| rejected())?;
+    let census = compute_plan::occurrence_proposal(plan).map_err(|_| rejected())?;
+    let recurrence = compute_plan::nominal_control_path(plan).map_err(|_| rejected())?;
+    validate::compute_nominal_recurrence_from_original(plan, retained, plan.root, &recurrence)?;
+    let source_count = census.by_operation[s.binding];
+    let initialized_activations = census.by_operation[shape.root_entry]
+        .checked_add(census.by_operation[shape.seed_entry])
+        .ok_or_else(rejected)?;
+    require(
+        qualified.operation == s.binding
+            && qualified.local == NEXT_SUBJECT
+            && qualified.parent_activation == 1
+            && initialized_activations == 2
+            && source_count as usize == qualified.visits.len()
+            && source_count as usize == recurrence.len()
+            && [s.call, s.callee, qualified.hold.return_operation as usize]
+                .into_iter()
+                .all(|operation| census.by_operation.get(operation) == Some(&source_count)),
+    )?;
+    let result_color = check_initializer_boundary(plan, s, qualified.hold)?;
+    let mut previous_local = None;
+    for (index, visit) in qualified.visits.iter().enumerate() {
+        let occurrence = u32::try_from(index)
+            .map_err(|_| rejected())?
+            .checked_add(1)
+            .ok_or_else(rejected)?;
+        let case = if previous_local.is_none() {
+            First
+        } else {
+            Reused
+        };
+        // Parent-local and parent-call-result generation spaces are distinct.
+        // Each materializes once per complete iteration. The callee's own
+        // returned value still has its first generation in a fresh activation.
+        require(
+            visit.occurrence == occurrence
+                && visit.case == case
+                && visit.prior_local == previous_local
+                && visit.new_local == recurrence[index].proposed_next_generation
+                && visit.call_result == occurrence
+                && initialized_activations.checked_add(occurrence) == Some(visit.child_activation),
+        )?;
+        let (facts, suffixes) = qualified.templates.select(case);
+        let [slot] = facts.slots.as_slice() else {
+            return Err(rejected());
+        };
+        let (vacancy_index, suspend_at, generation_rule) = match case {
+            First => (None, 3, GenerationRule::FirstForSemanticIdentity),
+            Reused => (Some(3), 4, GenerationRule::NextForSemanticIdentity),
+        };
+        let [.., publish, reserve, transfer, retire, completed] = facts.template.as_slice() else {
+            return Err(rejected());
+        };
+        let local_color = slot.color;
+        let publication_index = suspend_at + 1;
+        require(
+            facts.template.len() == suspend_at + 6
+                && local_color != result_color
+                && slot.role == SlotRole::Local
+                && slot.owner_function == plan.root
+                && slot.subject == qualified.local
+                && slot.activation == ActivationSource::Current
+                && slot.generation == generation_rule
+                && slot.operation == s.binding
+                && facts.template[2].cut == Some(LogicalStorage)
+                && vacancy_index.map_or(true, |at| vacancy(&facts.template[at], local_color))
+                && suspension(
+                    &facts.template[suspend_at],
+                    s.binding,
+                    s.call,
+                    SuspensionReason::Child,
+                )
+                && publish.cut == Some(LogicalStorage)
+                && registration(reserve, local_color, 2, qualified.local)
+                && transfer.kind == SlotTransfer
+                && transfer.transfer == Some(Transfer::Copy)
+                && transfer.source_slot == Some(result_color)
+                && transfer.destination_slot == Some(local_color)
+                && lane32(
+                    &transfer.payload0,
+                    Operand::SlotGeneration(result_color),
+                    Operand::SlotGeneration(local_color),
+                )
+                && vacancy(retire, result_color)
+                && completed.kind == OpComplete,
+        )?;
+        // Reconstruct each exact denied-cut prefix after ordered admission of
+        // the earlier events. The denied cut itself creates no generation.
+        let before = previous_local.map_or(PriorLocal::Absent, PriorLocal::Available);
+        let after_vacancy = previous_local.map_or(PriorLocal::Absent, PriorLocal::Vacant);
+        let expected = [
+            (0, Fuel, None, before, None),
+            (2, LogicalStorage, Some(0), before, None),
+            (
+                publication_index,
+                LogicalStorage,
+                Some(1),
+                after_vacancy,
+                Some(occurrence),
+            ),
+        ];
+        require(suffixes.len() == expected.len())?;
+        for ((failed, suffix), (at, kind, ordinal, old, result)) in
+            visit.failures.iter().zip(suffixes).zip(expected)
+        {
+            require(
+                *failed
+                    == FailedPrefix {
+                        cut_index: at,
+                        prior_local: old,
+                        new_local: None,
+                        call_result: result,
+                    }
+                    && (
+                        suffix.cut_template_index,
+                        suffix.cut,
+                        suffix.storage_ordinal,
+                    ) == (at, kind, ordinal)
+                    && facts.template[at].cut == Some(kind)
+                    && std::ptr::eq(
+                        qualified.suffix_at(occurrence, at).ok_or_else(rejected)?,
+                        suffix,
+                    ),
+            )?;
+        }
+        check_suffixes(
+            suffixes,
+            &expected.map(|(at, kind, ordinal, _, _)| {
+                (
+                    s.binding,
+                    s.binding_reach.parent_operation as usize,
+                    at,
+                    kind,
+                    ordinal,
+                )
+            }),
+        )?;
+        previous_local = Some(visit.new_local);
+    }
+    require(previous_local == Some(source_count))
+}
+
+pub(in crate::execution::native) fn install(
+    plan: &mut NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    templates: BindingTemplates,
+) -> Result<(), ExecutionError> {
+    let s = source(plan, retained)?;
+    require(
+        plan.qualified_next_let.is_none()
+            && plan.operations[s.binding].facts.is_none()
+            && !plan
+                .limit_suffixes
+                .iter()
+                .any(|suffix| suffix.operation == s.binding),
+    )?;
+    let visits = build_visits(plan, &templates)?;
+    let qualified = QualifiedNextLet {
+        operation: s.binding,
+        parent_activation: 1,
+        local: NEXT_SUBJECT,
+        hold: super::super::validate::derive_hold_static_association(plan, s.call)?,
+        templates,
+        visits,
+    };
+    check_qualification(plan, retained, &s, &qualified)?;
+    plan.qualified_next_let = Some(qualified);
+    Ok(())
+}
+
+/// Encode every installed source visit and conditional custody state for
+/// candidate association. Variant templates and their suffix bodies are
+/// encoded separately by the caller. This supplies no replay authority.
+pub(in crate::execution::native) fn write_occurrence_binding(
+    plan: &NativePlanV1<'_>,
+    writer: &mut super::super::canonical::Writer,
+) -> Result<(), ExecutionError> {
+    fn optional_generation(
+        writer: &mut super::super::canonical::Writer,
+        generation: Option<u32>,
+    ) -> Result<(), ExecutionError> {
+        match generation {
+            Some(value) => {
+                writer.byte(1)?;
+                writer.u32(value)
+            }
+            None => writer.byte(0),
+        }
+    }
+
+    let qualified = plan.qualified_next_let.as_ref().ok_or_else(rejected)?;
+    let hold = qualified.hold;
+    writer.index(qualified.operation)?;
+    writer.u32(qualified.parent_activation)?;
+    writer.u32(qualified.local)?;
+    writer.index(hold.caller.0)?;
+    writer.index(hold.callee.0)?;
+    writer.u32(hold.call)?;
+    writer.u32(hold.entry)?;
+    writer.u32(hold.return_operation)?;
+    writer.u32(hold.continuation)?;
+    writer.u16(hold.arguments)?;
+    writer.index(qualified.visits.len())?;
+    for visit in &qualified.visits {
+        writer.u32(visit.occurrence)?;
+        writer.byte(match visit.case {
+            Fa8OccurrenceCase::First => 1,
+            Fa8OccurrenceCase::Reused => 2,
+        })?;
+        optional_generation(writer, visit.prior_local)?;
+        writer.u32(visit.new_local)?;
+        writer.u32(visit.call_result)?;
+        writer.u32(visit.child_activation)?;
+        for failed in visit.failures {
+            writer.index(failed.cut_index)?;
+            let (state, generation) = match failed.prior_local {
+                PriorLocal::Absent => (0, 0),
+                PriorLocal::Available(generation) => (1, generation),
+                PriorLocal::Vacant(generation) => (2, generation),
+            };
+            writer.byte(state)?;
+            writer.u32(generation)?;
+            optional_generation(writer, failed.new_local)?;
+            optional_generation(writer, failed.call_result)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1189,15 +1684,20 @@ fn recurrent_next_rejects_stale_generation_wrong_custody_and_inexact_rows() {
     };
 
     let controls: [fn(&mut NextOperations); 7] = [
-        |p| p.reused.template.swap(2, 3),
-        |p| p.reused.template[6].payload0 = pack3(Operand::SlotGeneration(3), 2, 1),
-        |p| p.first.template[6].source_slot = Some(2),
+        |p| p.binding.reused.template.swap(2, 3),
+        |p| p.binding.reused.template[6].payload0 = pack3(Operand::SlotGeneration(3), 2, 1),
+        |p| p.binding.first.template[6].source_slot = Some(2),
         |p| p.common[1].1.template[5].payload0 = Operand::ValueBits { slot: 0, half: 1 },
-        |p| p.first.template.push(p.first.template[8].clone()),
+        |p| {
+            p.binding
+                .first
+                .template
+                .push(p.binding.first.template[8].clone())
+        },
         |p| {
             p.common[0].1.template.pop();
         },
-        |p| p.reused_limits[2].steps[1].payload0 = pack32(constant(8), constant(4)),
+        |p| p.binding.reused_limits[2].steps[1].payload0 = pack32(constant(8), constant(4)),
     ];
     for corrupt in controls {
         let mut proposal = propose(&plan, &retained, [0, 3, 1, 2]).unwrap();
@@ -1205,4 +1705,66 @@ fn recurrent_next_rejects_stale_generation_wrong_custody_and_inexact_rows() {
         assert!(validate(&plan, &s, colors, &proposal).is_err());
     }
     assert!(propose(&plan, &retained, [0, 3, 2, 2]).is_err());
+}
+
+#[test]
+fn compute_next_occurrences_require_exact_selector_generations_and_failed_prefixes() {
+    use super::super::{admit, compute_loop_colors, fixture::Fixture};
+    let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+    let retained = admit::admit(&fixture, FunctionId(2)).unwrap();
+    let mut plan = super::lower(&fixture, &retained).unwrap();
+    let colors = compute_loop_colors::colors(&plan, &retained).unwrap();
+    let steps = super::compute_step_operations::propose(&plan, &retained, &colors).unwrap();
+    let NextOperations {
+        binding, common, ..
+    } = propose(
+        &plan,
+        &retained,
+        [1, 8, 9, 10].map(|site| colors[site].unwrap()),
+    )
+    .unwrap();
+    for (operation, facts) in common.into_iter().chain(steps.facts) {
+        plan.operations[operation].facts = Some(facts);
+    }
+    install(&mut plan, &retained, binding).unwrap();
+    let source = source(&plan, &retained).unwrap();
+    assert_eq!(
+        plan.next_let_qualification(),
+        Some((source.binding, 64, [9, 10], 6))
+    );
+    assert!(plan.has_operation_facts(source.binding));
+    assert!(plan.operation_facts_at(source.binding, 0).is_none());
+    assert!(plan.operation_facts_at(source.binding, 65).is_none());
+    for occurrence in 1..=64 {
+        let expected_cut = if occurrence == 1 { 4 } else { 5 };
+        assert!(plan
+            .operation_limit_suffix_at(source.binding, occurrence, 0)
+            .is_some());
+        assert!(plan
+            .operation_limit_suffix_at(source.binding, occurrence, 2)
+            .is_some());
+        assert!(plan
+            .operation_limit_suffix_at(source.binding, occurrence, expected_cut)
+            .is_some());
+        assert!(plan
+            .operation_limit_suffix_at(source.binding, occurrence, 9 - expected_cut)
+            .is_none());
+    }
+    let valid = plan.qualified_next_let.as_ref().unwrap();
+    let controls: [fn(&mut QualifiedNextLet); 9] = [
+        |p| p.visits[1].case = Fa8OccurrenceCase::First,
+        |p| p.visits[63].prior_local = Some(62),
+        |p| p.visits[63].call_result = 63,
+        |p| p.visits[63].child_activation = 65,
+        |p| p.templates.reused.template.swap(2, 3),
+        |p| p.templates.reused.template.swap(3, 4),
+        |p| p.visits[63].failures[2].cut_index = 4,
+        |p| p.visits[63].failures[2].prior_local = PriorLocal::Available(63),
+        |p| p.visits[63].failures[2].new_local = Some(64),
+    ];
+    for corrupt in controls {
+        let mut proposal = valid.clone();
+        corrupt(&mut proposal);
+        assert!(check_qualification(&plan, &retained, &source, &proposal).is_err());
+    }
 }

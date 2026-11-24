@@ -3,13 +3,12 @@ use super::super::ExecutionError;
 use super::{
     fixture::{run_accounted_slice, Fixture, Request},
     fixture_test::FixtureApproval,
-    plan::{self, Backend, PlanRole},
+    plan::{self, Backend},
     validate,
 };
 
 const FROZEN_ROOTS: [&str; 4] = ["compute", "trap", "short", "wide_trap"];
-const COMPUTE_NEXT_PLAN_GAP: &str =
-    "N1 first EV2 plan gap: compute operation 8 (first/reused next Let)";
+const MISSING_FACTS: &str = "N1 missing EV2 operation facts in retained original closure";
 const CARRIER_LEDGER_GAP: &str =
     "N1 complete independently validated carrier-event ledger unavailable";
 const VIEW_GAP: &str = "N1 complete engine-specific validated views unavailable";
@@ -88,21 +87,15 @@ fn checked_compute_seed<'a>(
     Ok(plan)
 }
 
-pub(super) struct CheckedComputeLoop<'a> {
-    pub(super) plan: plan::NativePlanV1<'a>,
-    pub(super) first_next: plan::OperationFacts,
-    pub(super) reused_next: plan::OperationFacts,
-}
-
-fn add_loop_facts(
+fn add_compute_facts(
     plan: &mut plan::NativePlanV1<'_>,
     facts: impl IntoIterator<Item = (usize, plan::OperationFacts)>,
     suffixes: Vec<plan::LimitSuffix>,
 ) -> Result<(), ExecutionError> {
-    let invalid = || ExecutionError::integrity("N1 compute loop operation installation");
+    let invalid = || ExecutionError::integrity("N1 compute operation installation");
     for (operation, facts) in facts {
         let row = plan.operations.get_mut(operation).ok_or_else(invalid)?;
-        if row.facts.is_some() || matches!(operation, 8 | 15 | 16) {
+        if row.facts.is_some() || operation == 8 {
             return Err(invalid());
         }
         row.facts = Some(facts);
@@ -133,10 +126,10 @@ fn add_loop_facts(
     Ok(())
 }
 
-pub(super) fn checked_compute_loop<'a>(
+pub(super) fn checked_compute_plan<'a>(
     mut candidate: plan::NativePlanV1<'a>,
     original: &super::super::contract::Contract<'_>,
-) -> Result<CheckedComputeLoop<'a>, ExecutionError> {
+) -> Result<plan::NativePlanV1<'a>, ExecutionError> {
     plan::populate_compute_root_entry(&mut candidate)?;
     validate::compute_root_entry_shape(&candidate)?;
     candidate = checked_compute_seed(candidate, original)?;
@@ -145,44 +138,39 @@ pub(super) fn checked_compute_loop<'a>(
     let branches = plan::compute_loop_branches::propose(&candidate, original, &colors)?;
     let assignments = plan::compute_loop_assignments::propose(&candidate, original, &colors)?;
     let callee = plan::compute_step_operations::propose(&candidate, original, &colors)?;
+    let exit = plan::compute_exit_operations::propose(&candidate, original, &colors)?;
     let [Some(state), Some(local), Some(result), Some(argument)] =
         [colors[1], colors[8], colors[9], colors[10]]
     else {
         return Err(ExecutionError::integrity("N1 compute loop next colors"));
     };
-    let next =
-        plan::compute_loop_next::propose(&candidate, original, [state, local, result, argument])?;
-    // The current plan has a single template and suffix per cut index.
-    // Keep the independently checked first-use and recurring Let variants
-    // available to the cut comparison without installing either globally.
-    if next.first_limits.is_empty() || next.reused_limits.is_empty() || next.first == next.reused {
-        return Err(ExecutionError::integrity(
-            "N1 missing next Let occurrence variants",
-        ));
-    }
-    add_loop_facts(&mut candidate, branches.facts, branches.suffixes)?;
-    add_loop_facts(&mut candidate, assignments.facts, assignments.suffixes)?;
-    add_loop_facts(&mut candidate, callee.facts, callee.suffixes)?;
-    add_loop_facts(&mut candidate, next.common, next.common_limits)?;
+    let plan::compute_loop_next::NextOperations {
+        binding,
+        common,
+        common_limits,
+    } = plan::compute_loop_next::propose(&candidate, original, [state, local, result, argument])?;
+    add_compute_facts(&mut candidate, branches.facts, branches.suffixes)?;
+    add_compute_facts(&mut candidate, assignments.facts, assignments.suffixes)?;
+    add_compute_facts(&mut candidate, callee.facts, callee.suffixes)?;
+    add_compute_facts(&mut candidate, exit.facts, exit.suffixes)?;
+    add_compute_facts(&mut candidate, common, common_limits)?;
+    plan::compute_loop_next::install(&mut candidate, original, binding)?;
 
-    let geometry = super::compute_plan::nominal_loop_geometry(&candidate)
-        .map_err(|_| ExecutionError::integrity("N1 compute loop geometry"))?;
+    let geometry = super::compute_plan::nominal_complete_geometry(&candidate)
+        .map_err(|_| ExecutionError::integrity("N1 complete compute geometry"))?;
     if !geometry.rows().starts_with(&candidate.geometry) {
         return Err(ExecutionError::integrity(
             "N1 compute loop changed seed geometry",
         ));
     }
     candidate.geometry = geometry.rows().to_vec();
+    super::compute_limit_frontier::install_root_suffixes(&mut candidate)?;
     candidate
         .limit_suffixes
         .sort_unstable_by_key(|suffix| (suffix.operation, suffix.cut_template_index));
     super::compute_inventory::check(&candidate, original)?;
     super::compute_return_evidence::check(&candidate, original)?;
-    Ok(CheckedComputeLoop {
-        plan: candidate,
-        first_next: next.first,
-        reused_next: next.reused,
-    })
+    Ok(candidate)
 }
 
 /// Check the retained source before reporting missing operation coverage.
@@ -199,7 +187,7 @@ fn require_ev2_plan_coverage() -> Result<(), ExecutionError> {
         validate::edges(&candidate)?;
         match name {
             "compute" => {
-                candidate = checked_compute_loop(candidate, &original)?.plan;
+                candidate = checked_compute_plan(candidate, &original)?;
             }
             "trap" => {
                 plan::populate_trap_nominal_fragments(&mut candidate)?;
@@ -223,34 +211,23 @@ fn require_ev2_plan_coverage() -> Result<(), ExecutionError> {
             }
             _ => return Err(ExecutionError::integrity("N1 unexpected frozen root")),
         }
-        if let Some((index, operation)) = candidate
-            .operations
-            .iter()
-            .enumerate()
-            .find(|(_, op)| op.facts.is_none())
+        if let Some(index) =
+            (0..candidate.operations.len()).find(|&index| !candidate.has_operation_facts(index))
         {
-            let error = if name == "compute"
-                && index == 8
-                && operation.function == root
-                && operation.role == PlanRole::Statement
-                && operation.statement == 0
-                && matches!(
-                    fixture
-                        .executable()
-                        .function(root)?
-                        .block(operation.block)
-                        .statements()
-                        .get(operation.statement),
-                    Some(crate::mir::Statement::Let {
-                        local: crate::hir::LocalId(1),
-                        ..
-                    })
-                ) {
-                COMPUTE_NEXT_PLAN_GAP
-            } else {
-                "N1 missing EV2 operation facts in retained original closure"
-            };
-            first_gap.get_or_insert(error);
+            if first_gap.is_none() {
+                let operation = &candidate.operations[index];
+                #[cfg(test)]
+                eprintln!(
+                    "first absent local facts: root {name}, op {index}, function {}, bb{}:{}, {:?}, [{},{})",
+                    operation.function.0,
+                    operation.block.0,
+                    operation.statement,
+                    operation.role,
+                    operation.origin.start,
+                    operation.origin.end,
+                );
+                first_gap = Some(MISSING_FACTS);
+            }
         }
     }
     if let Some(gap) = first_gap {
@@ -312,43 +289,32 @@ fn seed_custody_installs_only_original_local_facts() {
 }
 
 #[test]
-fn compute_loop_installs_checked_local_facts_and_preserves_exit_boundary() {
+fn compute_loop_installs_all_local_facts_with_occurrence_qualified_binding() {
     let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
     let root = fixture.executable().entry("compute").unwrap();
     let original = super::admit::admit(&fixture, root).unwrap();
     let source = plan::lower(&fixture, &original).unwrap();
-    let checked = checked_compute_loop(source, &original).unwrap();
-    let missing: Vec<_> = checked
-        .plan
-        .operations
-        .iter()
-        .enumerate()
-        .filter_map(|(operation, op)| op.facts.is_none().then_some(operation))
-        .collect();
-    assert_eq!(checked.plan.operations.len(), 40);
-    assert_eq!(missing, [8, 15, 16]);
-    assert_eq!(checked.plan.geometry.len(), 1_422);
-    assert_eq!(checked.plan.limit_suffixes.len(), 101);
-    assert_eq!(
-        (
-            checked.first_next.template.len(),
-            checked.reused_next.template.len()
-        ),
-        (9, 10)
+    let checked = checked_compute_plan(source, &original).unwrap();
+    assert_eq!(checked.operations.len(), 40);
+    assert!((0..40).all(|operation| checked.has_operation_facts(operation)));
+    assert_eq!(checked.geometry.len(), 1_425);
+    assert_eq!(checked.next_let_qualification(), Some((8, 64, [9, 10], 6)));
+    eprintln!(
+        "compute local installation: 40 facts, 1,425 storage cuts, {} fixed suffix descriptors, 6 variant descriptors",
+        checked.limit_suffixes.len(),
     );
-    eprintln!("compute loop installation: 37 local facts, missing {missing:?}; 1,422 geometry cuts, 101 installed operation-local limit suffixes");
 }
 
 #[test]
 fn n1_evidence_integration_emission_gate_reports_first_unmet_plan_obligation() {
     let error = emit().unwrap_err();
-    assert_eq!(error, ExecutionError::integrity(COMPUTE_NEXT_PLAN_GAP));
+    assert_eq!(error, ExecutionError::integrity(MISSING_FACTS));
     eprintln!("private emission gate: {error:?}");
 }
 
 #[test]
 fn n1_evidence_integration_matrix_gate_requires_same_plan_before_engine_views() {
     let error = matrix().unwrap_err();
-    assert_eq!(error, ExecutionError::integrity(COMPUTE_NEXT_PLAN_GAP));
+    assert_eq!(error, ExecutionError::integrity(MISSING_FACTS));
     eprintln!("private matrix gate: {error:?}");
 }

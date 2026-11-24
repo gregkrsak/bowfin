@@ -2189,12 +2189,165 @@ pub(super) fn check_compute_loop_stops(
     let result = (|| {
         let cases = FixtureApproval::case_rows("compute").ok_or_else(mismatch)?;
         admitted.attempt().work(cases.len())?;
-        let nominal = cases.into_iter().find(|case| {
-            case.boundary == Boundary::Semantic && case.dimension == "fuel"
-                && case.controls.fuel == u64::from(REACHES)
-        }).ok_or_else(mismatch)?;
+        let nominal = cases
+            .into_iter()
+            .find(|case| {
+                case.boundary == Boundary::Semantic
+                    && case.dimension == "fuel"
+                    && case.controls.fuel == u64::from(REACHES)
+            })
+            .ok_or_else(mismatch)?;
         let original = Original::new(admitted)?;
         compute_loop_observations::check(&original, expected, nominal)
+    })();
+    result.map_err(|error| admitted.attempt().fail(error))
+}
+
+/// Compare every non-fuel limit window at both legal endpoints and selected
+/// distinct fuel boundaries with the original ordinary interpreter. All fuel
+/// singleton configurations also execute normally and must return the expected
+/// resource kind; only the selected fuel probes carry exact diagnostic rows.
+pub(super) fn check_compute_frontier_stops(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &[ComputeCut],
+) -> Result<(), ExecutionError> {
+    use super::compute_limit_frontier;
+    const FUEL_PROBES: [u64; 9] = [1, 26, 31, 1_647, 1_648, 1_654, 1_667, 1_673, 1_674];
+    let result = (|| {
+        let frontier = compute_limit_frontier::derive(expected)?;
+        let cases = FixtureApproval::case_rows("compute").ok_or_else(mismatch)?;
+        admitted.attempt().work(cases.len())?;
+        let nominal = cases
+            .into_iter()
+            .find(|case| {
+                case.boundary == Boundary::Semantic
+                    && case.dimension == "fuel"
+                    && case.controls.fuel == u64::from(REACHES)
+            })
+            .ok_or_else(mismatch)?;
+        let original = Original::new(admitted)?;
+        let fit = interpreter_capture_fit::advice(admitted, nominal)?;
+        let issuer = NonceIssuer::new(30 + FUEL_PROBES.len()).map_err(|_| mismatch())?;
+        let retained = admitted.contract();
+        let compare = fit.comparison();
+        let ledger = Ledger::Compute(expected);
+        let mut probes = 0;
+        let mut fuel_runs = 0;
+        for window in frontier.windows() {
+            original.work(1)?;
+            if window.kind == NextGate::Fuel {
+                let limits = window.limits(window.first)?;
+                let result = crate::execution::execute(retained.executable, ROOT, limits);
+                if window.first != window.last
+                    || !matches!(
+                        result,
+                        Err(ExecutionError {
+                            kind: ErrorKind::ConfiguredLimit("steps"),
+                            ..
+                        })
+                    )
+                {
+                    return Err(mismatch());
+                }
+                fuel_runs += 1;
+                if !FUEL_PROBES.contains(&window.first) {
+                    continue;
+                }
+            }
+            let tag = match window.kind {
+                NextGate::Fuel => 4,
+                NextGate::CallDepth => 5,
+                NextGate::ExpressionDepth => 6,
+                NextGate::Storage => 7,
+            };
+            let semantic = *expected.get(window.cut).ok_or_else(mismatch)?;
+            let endpoints = [
+                Some(window.first),
+                (window.first != window.last).then_some(window.last),
+            ];
+            for cap in endpoints.into_iter().flatten() {
+                let limits = window.limits(cap)?;
+                let issued = issuer.issue_synthetic().map_err(|_| mismatch())?;
+                let nonce = issued.value();
+                let guard = SyntheticCaptureGuard::arm_synthetic(issued, compare.work)
+                    .map_err(|_| mismatch())?;
+                let mut session = Session::new(retained, limits, fit.observation())?;
+                let _ = session.advance();
+                let bound = guard
+                    .validate(&session, retained, nonce, compare)
+                    .map_err(|_| mismatch())?;
+                let mut budget = ProjectionBudget {
+                    work: compare.work,
+                    storage: compare.storage,
+                };
+                budget.charge(bound.resources())?;
+                let cuts = bound
+                    .project_cuts(fit.maximum_cuts(), budget.work, budget.storage)
+                    .map_err(|_| mismatch())?;
+                budget.charge(cuts.resources())?;
+                let tasks = bound
+                    .project_tasks(fit.maximum_tasks(), budget.work, budget.storage)
+                    .map_err(|_| mismatch())?;
+                budget.charge(tasks.resources())?;
+                let publications = bound
+                    .project_publications(PUBLICATIONS, budget.work, budget.storage)
+                    .map_err(|_| mismatch())?;
+                budget.charge(publications.resources())?;
+                let mut owners = budget.buffer(tasks.rows().len())?;
+                let prefix = reconcile(
+                    &original,
+                    ledger,
+                    Projection {
+                        cuts: cuts.rows(),
+                        tasks: tasks.rows(),
+                        publications: publications.rows(),
+                    },
+                    limits,
+                    &mut owners,
+                )?;
+                let enqueues = bound
+                    .project_enqueues(fit.maximum_tasks(), budget.work, budget.storage)
+                    .map_err(|_| mismatch())?;
+                budget.charge(enqueues.resources())?;
+                budget.charge((0, queue_custody::SCRATCH_BYTES))?;
+                let (failed_at, primary) = prefix.failure.ok_or_else(mismatch)?;
+                queue_custody::validate(
+                    &original,
+                    cuts.rows(),
+                    tasks.rows(),
+                    &owners,
+                    enqueues.rows(),
+                    Some(failed_at),
+                )?;
+                let terminal = bound
+                    .project_terminal(fit.maximum_cuts(), budget.work, budget.storage)
+                    .map_err(|_| mismatch())?;
+                budget.charge((terminal.work, terminal.storage))?;
+                let failed = terminal.failed_cut.ok_or_else(mismatch)?;
+                if prefix.semantic_cuts != window.cut + 1
+                    || prefix.trap_transition.is_some()
+                    || primary != tag
+                    || terminal.primary_tag != tag
+                    || failed.record_index != failed_at
+                    || !terminal.final_cut.terminal
+                    || (semantic.operation == 0
+                        && semantic.site == CutSite::Frame
+                        && terminal.final_cut.frame_count != 0)
+                    || (semantic.operation == 0
+                        && semantic.site == CutSite::Queue
+                        && terminal.final_cut.frame_count != 1)
+                {
+                    return Err(mismatch());
+                }
+                probes += 1;
+                eprintln!("compute frontier {:?} {}: failed cut {} at operation {} {:?}, fuel {}, storage {}, frames {}", window.kind, cap, window.cut, semantic.operation, semantic.site, terminal.final_cut.fuel_observed, terminal.final_cut.actual_storage, terminal.final_cut.frame_count);
+            }
+        }
+        if fuel_runs != 1_674 || probes != 39 {
+            return Err(mismatch());
+        }
+        eprintln!("compute frontier ordinary executions: {fuel_runs} fuel-cap primary outcomes; {probes} exact diagnostic stops with checked cuts and queue custody");
+        Ok(())
     })();
     result.map_err(|error| admitted.attempt().fail(error))
 }

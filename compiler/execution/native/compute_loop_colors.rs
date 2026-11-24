@@ -5,8 +5,16 @@
 //! projected edges and lowest-free rows against this derivation. This is
 //! pre-emission evidence and does not validate a generated carrier's history.
 
-use super::{compute_plan, liveness, plan::NativePlanV1, validate};
-use crate::execution::{contract::Contract, ExecutionError};
+use super::{
+    carrier::SLOT_CAPACITY,
+    compute_plan, liveness,
+    plan::{NativePlanV1, Transfer},
+    validate::{self, HoldStaticAssociation},
+};
+use crate::{
+    execution::{contract::Contract, ExecutionError},
+    hir::{ExprKind, FunctionId},
+};
 
 pub(super) const OPERATIONS: usize = 40;
 const SITES: usize = 27;
@@ -293,6 +301,578 @@ pub(super) fn validate_observed(
         return Err(invalid());
     }
     Ok(())
+}
+
+// Pre-emission replay of source-owned lifetime effects at the canonical
+// indices. This projection models identity, state, and row eligibility. The
+// actual payload and event chronology are separate validation inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Generation {
+    operation: usize,
+    activation: u32,
+    number: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LifetimePhase {
+    Hold,
+    Begin,
+    Convert,
+    End,
+}
+
+pub(super) struct LifetimeEffect {
+    pub(super) phase: LifetimePhase,
+    pub(super) operation: usize,
+    pub(super) activation: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Unused,
+    Reserved,
+    Partial(u16),
+    Available,
+    Vacant,
+    Transferred,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Row {
+    generation: Option<Generation>,
+    state: State,
+    events: u8,
+    outbound: u8,
+}
+
+impl Row {
+    const EMPTY: Self = Self {
+        generation: None,
+        state: State::Unused,
+        events: 0,
+        outbound: 0,
+    };
+
+    fn eligible_for_hold(self) -> bool {
+        self == Self::EMPTY
+            || (self
+                .generation
+                .is_some_and(|generation| generation.number != 0)
+                && matches!(self.events, 3..=5)
+                && match self.state {
+                    State::Vacant => self.outbound <= 2,
+                    State::Transferred => matches!(self.outbound, 1..=2),
+                    _ => false,
+                })
+    }
+
+    fn event(&mut self) -> Result<(), ExecutionError> {
+        if self.events == 5 {
+            return Err(invalid());
+        }
+        self.events += 1;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hold {
+    callee: u32,
+    binding: HoldStaticAssociation,
+    row: Row,
+}
+
+struct History<'a> {
+    colors: &'a [Option<u16>; OPERATIONS],
+    project: &'a mut dyn FnMut(LifetimeEffect) -> Result<(), ExecutionError>,
+    rows: [Row; SLOT_CAPACITY],
+    available: [Option<Generation>; OPERATIONS],
+    generations: [u32; OPERATIONS],
+    root_counts: [u32; OPERATIONS],
+    prior_callee: [u32; OPERATIONS],
+    owners: [FunctionId; OPERATIONS],
+    root: FunctionId,
+    active: Option<(u32, FunctionId)>,
+    hold: Option<Hold>,
+    entered: u32,
+    converted: u32,
+    mutations: usize,
+}
+
+impl<'a> History<'a> {
+    fn new(
+        plan: &NativePlanV1<'_>,
+        colors: &'a [Option<u16>; OPERATIONS],
+        project: &'a mut dyn FnMut(LifetimeEffect) -> Result<(), ExecutionError>,
+    ) -> Self {
+        Self {
+            colors,
+            project,
+            owners: std::array::from_fn(|site| plan.operations[site].function),
+            root: plan.root,
+            rows: [Row::EMPTY; SLOT_CAPACITY],
+            available: [None; OPERATIONS],
+            generations: [0; OPERATIONS],
+            root_counts: [0; OPERATIONS],
+            prior_callee: [0; OPERATIONS],
+            active: None,
+            hold: None,
+            entered: 1,
+            converted: 0,
+            mutations: 0,
+        }
+    }
+
+    fn index(&self, site: usize) -> Result<usize, ExecutionError> {
+        self.colors[site]
+            .map(usize::from)
+            .filter(|&index| index < SLOT_CAPACITY)
+            .ok_or_else(invalid)
+    }
+
+    fn live(&self, site: usize, state: State) -> Result<usize, ExecutionError> {
+        let index = self.index(site)?;
+        let expected = self.available[site].ok_or_else(invalid)?;
+        if self.rows[index].generation != Some(expected) || self.rows[index].state != state {
+            return Err(invalid());
+        }
+        Ok(index)
+    }
+
+    fn materialize(&mut self, site: usize) -> Result<Generation, ExecutionError> {
+        let index = self.index(site)?;
+        if !self.rows[index].eligible_for_hold()
+            || self.available[site].is_some()
+            || self
+                .hold
+                .is_some_and(|h| self.colors[h.binding.call as usize] == self.colors[site])
+        {
+            return Err(invalid());
+        }
+        let (activation, number) = if self.owners[site] == self.root {
+            self.root_counts[site] += 1;
+            (1, self.root_counts[site])
+        } else {
+            let (activation, _) = self
+                .active
+                .filter(|(_, function)| *function == self.owners[site])
+                .ok_or_else(invalid)?;
+            if self.prior_callee[site] >= activation {
+                return Err(invalid());
+            }
+            self.prior_callee[site] = activation;
+            (activation, 1)
+        };
+        if self.rows[index].generation.is_some_and(|prior| {
+            (prior.operation, prior.activation) == (site, activation) && prior.number + 1 != number
+        }) {
+            return Err(invalid());
+        }
+        self.generations[site] += 1;
+        let generation = Generation {
+            operation: site,
+            activation,
+            number,
+        };
+        self.available[site] = Some(generation);
+        self.rows[index] = Row {
+            generation: Some(generation),
+            state: State::Reserved,
+            events: 1,
+            outbound: 0,
+        };
+        Ok(generation)
+    }
+
+    fn emit(&mut self, phase: LifetimePhase, generation: Generation) -> Result<(), ExecutionError> {
+        (self.project)(LifetimeEffect {
+            phase,
+            operation: generation.operation,
+            activation: generation.activation,
+        })
+    }
+
+    fn reserve(&mut self, site: usize) -> Result<(), ExecutionError> {
+        let generation = self.materialize(site)?;
+        self.emit(LifetimePhase::Begin, generation)
+    }
+
+    fn end(&mut self, site: usize) -> Result<(), ExecutionError> {
+        let generation = self.available[site].take().ok_or_else(invalid)?;
+        self.emit(LifetimePhase::End, generation)
+    }
+
+    fn write(&mut self, site: usize, previous: State, next: State) -> Result<(), ExecutionError> {
+        if !matches!(
+            (previous, next),
+            (State::Reserved, State::Available | State::Partial(2))
+                | (State::Partial(2), State::Partial(3))
+                | (State::Partial(3), State::Available)
+                | (State::Available, State::Vacant)
+        ) {
+            return Err(invalid());
+        }
+        let index = self.live(site, previous)?;
+        self.rows[index].event()?;
+        self.rows[index].state = next;
+        if next == State::Vacant {
+            self.end(site)?;
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, site: usize) -> Result<(), ExecutionError> {
+        self.reserve(site)?;
+        self.write(site, State::Reserved, State::Available)
+    }
+
+    fn vacate(&mut self, site: usize) -> Result<(), ExecutionError> {
+        self.write(site, State::Available, State::Vacant)
+    }
+
+    fn transfer(
+        &mut self,
+        mode: Transfer,
+        source: usize,
+        target: usize,
+    ) -> Result<(), ExecutionError> {
+        let source_row = self.live(source, State::Available)?;
+        let target_row = self.live(target, State::Reserved)?;
+        if source_row == target_row || self.rows[source_row].outbound == 2 {
+            return Err(invalid());
+        }
+        self.rows[source_row].event()?;
+        self.rows[source_row].outbound += 1;
+        self.rows[target_row].event()?;
+        self.rows[target_row].state = State::Available;
+        if mode == Transfer::Move {
+            self.rows[source_row].state = State::Transferred;
+            self.end(source)?;
+        }
+        Ok(())
+    }
+
+    fn bind(&mut self, mode: Transfer, source: usize, target: usize) -> Result<(), ExecutionError> {
+        self.reserve(target)?;
+        self.transfer(mode, source, target)
+    }
+
+    fn enter(&mut self, binding: HoldStaticAssociation) -> Result<(), ExecutionError> {
+        let index = self.index(binding.call as usize)?;
+        let row = self.rows[index];
+        if binding.caller != self.root
+            || self.active.is_some()
+            || self.hold.is_some()
+            || !row.eligible_for_hold()
+        {
+            return Err(invalid());
+        }
+        self.entered += 1;
+        self.active = Some((self.entered, binding.callee));
+        self.hold = Some(Hold {
+            row,
+            callee: self.entered,
+            binding,
+        });
+        (self.project)(LifetimeEffect {
+            phase: LifetimePhase::Hold,
+            operation: binding.call as usize,
+            activation: 1,
+        })
+    }
+
+    fn checked_hold(
+        &self,
+        binding: HoldStaticAssociation,
+        callee: u32,
+    ) -> Result<Hold, ExecutionError> {
+        let hold = self.hold.ok_or_else(invalid)?;
+        if hold.binding != binding
+            || hold.callee != callee
+            || self.active != Some((callee, binding.callee))
+            || self.rows[self.index(binding.call as usize)?] != hold.row
+        {
+            return Err(invalid());
+        }
+        Ok(hold)
+    }
+
+    fn convert(
+        &mut self,
+        binding: HoldStaticAssociation,
+        callee: u32,
+    ) -> Result<(), ExecutionError> {
+        self.checked_hold(binding, callee)?;
+        self.hold = None;
+        let generation = self.materialize(binding.call as usize)?;
+        self.converted += 1;
+        self.emit(LifetimePhase::Convert, generation)
+    }
+
+    #[cfg(test)]
+    fn abandon(
+        &mut self,
+        binding: HoldStaticAssociation,
+        callee: u32,
+    ) -> Result<(), ExecutionError> {
+        self.checked_hold(binding, callee)?;
+        // Configured-limit termination abandons purely noncarrier state.
+        // There is no row vacancy or call-result materialization.
+        self.hold = None;
+        Ok(())
+    }
+
+    fn leave(&mut self, callee: u32, function: FunctionId) -> Result<(), ExecutionError> {
+        if self.active != Some((callee, function))
+            || self.hold.is_some()
+            || self
+                .available
+                .iter()
+                .flatten()
+                .any(|generation| generation.activation == callee)
+        {
+            return Err(invalid());
+        }
+        self.active = None;
+        Ok(())
+    }
+
+    fn binary(
+        &mut self,
+        plan: &NativePlanV1<'_>,
+        operation: usize,
+        left_source: Option<usize>,
+    ) -> Result<(), ExecutionError> {
+        let [left, right] = children(plan, operation)?;
+        if let Some(source) = left_source {
+            self.bind(Transfer::Copy, source, left)?;
+        } else {
+            self.value(left)?;
+        }
+        self.value(right)?;
+        self.vacate(right)?;
+        self.vacate(left)?;
+        self.value(operation)
+    }
+
+    fn mutate(&mut self, owner: usize, rhs: usize) -> Result<(), ExecutionError> {
+        // EV2 treats in-place writes separately from the owner's lifetime.
+        self.live(owner, State::Available)?;
+        self.vacate(rhs)?;
+        self.mutations += 1;
+        Ok(())
+    }
+}
+
+/// Bind the original source chronology to a bounded canonical-row forecast.
+/// Each physical sample here is a model of an index, not a carrier readback.
+pub(super) fn check_source_row_history(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+) -> Result<(), ExecutionError> {
+    project_source_lifetimes(plan, retained, |_| Ok(()))
+}
+
+pub(super) fn project_source_lifetimes(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    mut project: impl FnMut(LifetimeEffect) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    let proof = derive(plan, retained)?;
+    let shape = compute_plan::structure(plan).map_err(|_| invalid())?;
+    let iterations = compute_plan::nominal_control_path(plan).map_err(|_| invalid())?;
+    let [header, inner] = compute_plan::branch_operation_proposals(plan).map_err(|_| invalid())?;
+    let then_assign = inner.true_successor.operation as usize;
+    let else_assign = inner.false_successor.operation as usize;
+    let decrement = shape
+        .field_assignments
+        .into_iter()
+        .find(|&op| op != then_assign && op != else_assign)
+        .ok_or_else(invalid)?;
+    let [then_rhs] = children(plan, then_assign)?;
+    let [else_rhs] = children(plan, else_assign)?;
+    let [remaining] = children(plan, decrement)?;
+    let [argument] = children(plan, shape.step_call)?;
+    let [exit_operand] = children(plan, shape.root_return)?;
+    let seed = validate::derive_hold_static_association(plan, shape.seed_call)?;
+    let step = validate::derive_hold_static_association(plan, shape.step_call)?;
+    if children(plan, seed.return_operation as usize)? != [shape.record_build]
+        || children(plan, step.return_operation as usize)? != [shape.step_subtract]
+    {
+        return Err(invalid());
+    }
+    let build = plan.operations[shape.record_build]
+        .expression
+        .as_ref()
+        .ok_or_else(invalid)?;
+    let ExprKind::RecordConstruct { fields, .. } = &build.kind else {
+        return Err(invalid());
+    };
+    let [first_field, second_field] = fields.as_slice() else {
+        return Err(invalid());
+    };
+    let [first, second] = children(plan, shape.record_build)?;
+    let first_mask = 1u16
+        .checked_shl(u32::try_from(first_field.field.0).map_err(|_| invalid())?)
+        .ok_or_else(invalid)?;
+    let second_mask = 1u16
+        .checked_shl(u32::try_from(second_field.field.0).map_err(|_| invalid())?)
+        .ok_or_else(invalid)?;
+    if first_mask != 2 || second_mask != 1 {
+        return Err(invalid());
+    }
+
+    let mut history = History::new(plan, &proof.colors, &mut project);
+    history.enter(seed)?;
+    history.value(first)?;
+    history.value(second)?;
+    history.reserve(shape.record_build)?;
+    history.write(
+        shape.record_build,
+        State::Reserved,
+        State::Partial(first_mask),
+    )?;
+    history.vacate(first)?;
+    history.write(
+        shape.record_build,
+        State::Partial(first_mask),
+        State::Partial(first_mask | second_mask),
+    )?;
+    history.vacate(second)?;
+    history.write(
+        shape.record_build,
+        State::Partial(first_mask | second_mask),
+        State::Available,
+    )?;
+    history.convert(seed, 2)?;
+    history.transfer(Transfer::Move, shape.record_build, shape.seed_call)?;
+    history.leave(2, seed.callee)?;
+    history.bind(Transfer::Move, shape.seed_call, shape.initial_let)?;
+
+    for (index, iteration) in iterations.iter().enumerate() {
+        history.live(shape.initial_let, State::Available)?;
+        history.binary(plan, header.condition, None)?;
+        history.vacate(header.condition)?;
+        if index != 0 {
+            history.vacate(shape.next_let)?;
+        }
+        history.value(argument)?;
+        history.enter(step)?;
+        let callee = u32::try_from(index).map_err(|_| invalid())? + 3;
+        history.bind(Transfer::Copy, argument, shape.step_entry)?;
+        history.vacate(argument)?;
+        history.binary(plan, shape.step_subtract, Some(shape.step_entry))?;
+        history.convert(step, callee)?;
+        history.transfer(Transfer::Copy, shape.step_subtract, shape.step_call)?;
+        history.vacate(shape.step_subtract)?;
+        history.vacate(shape.step_entry)?;
+        history.leave(callee, step.callee)?;
+        history.bind(Transfer::Copy, shape.step_call, shape.next_let)?;
+        history.vacate(shape.step_call)?;
+        if history.available[shape.next_let]
+            != Some(Generation {
+                operation: shape.next_let,
+                activation: 1,
+                number: iteration.proposed_next_generation,
+            })
+        {
+            return Err(invalid());
+        }
+        history.binary(plan, inner.condition, Some(shape.next_let))?;
+        history.vacate(inner.condition)?;
+        let rhs = if iteration.inner_true {
+            history.bind(Transfer::Copy, shape.next_let, then_rhs)?;
+            then_rhs
+        } else {
+            history.binary(plan, else_rhs, Some(shape.next_let))?;
+            else_rhs
+        };
+        history.mutate(shape.initial_let, rhs)?;
+        history.binary(plan, remaining, None)?;
+        history.mutate(shape.initial_let, remaining)?;
+    }
+    history.live(shape.initial_let, State::Available)?;
+    history.binary(plan, header.condition, None)?;
+    history.vacate(header.condition)?;
+    history.bind(Transfer::Move, shape.initial_let, exit_operand)?;
+    history.bind(Transfer::Move, exit_operand, shape.root_return)?;
+    history.vacate(shape.next_let)?;
+
+    let occurrences = compute_plan::occurrence_proposal(plan).map_err(|_| invalid())?;
+    if history.available.iter().flatten().count() != 1
+        || history.live(shape.root_return, State::Available).is_err()
+        || history.active.is_some()
+        || history.hold.is_some()
+        || (history.entered, history.converted, history.mutations) != (66, 65, 128)
+        || history.generations.iter().sum::<u32>() != 1_222
+        || history
+            .generations
+            .iter()
+            .enumerate()
+            .any(|(site, &count)| {
+                count != proof.colors[site].map_or(0, |_| occurrences.by_operation[site])
+            })
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[test]
+fn compute_source_row_history_rejects_hold_and_generation_changes() {
+    use super::{admit, fixture::Fixture, plan};
+    let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+    let root = fixture.executable().entry("compute").unwrap();
+    let original = admit::admit(&fixture, root).unwrap();
+    let candidate = plan::lower(&fixture, &original).unwrap();
+    check_source_row_history(&candidate, &original).unwrap();
+
+    let colors = colors(&candidate, &original).unwrap();
+    let shape = compute_plan::structure(&candidate).unwrap();
+    let seed = validate::derive_hold_static_association(&candidate, shape.seed_call).unwrap();
+    let step = validate::derive_hold_static_association(&candidate, shape.step_call).unwrap();
+    let mut shared_color = colors;
+    shared_color[shape.record_build] = colors[shape.seed_call];
+    let mut ignore = |_| Ok(());
+    let mut malformed = History::new(&candidate, &shared_color, &mut ignore);
+    malformed.enter(seed).unwrap();
+    assert_eq!(malformed.reserve(shape.record_build), Err(invalid()));
+
+    let mut history = History::new(&candidate, &colors, &mut ignore);
+    let row = history.index(shape.seed_call).unwrap();
+    assert_eq!(history.rows[row], Row::EMPTY);
+    history.enter(seed).unwrap();
+    assert_eq!(history.reserve(shape.seed_call), Err(invalid()));
+    assert_eq!(history.convert(seed, 3), Err(invalid()));
+    assert_eq!(history.abandon(step, 2), Err(invalid()));
+    history.rows[row].events = 1;
+    assert_eq!(history.convert(seed, 2), Err(invalid()));
+    history.rows[row] = Row::EMPTY;
+    history.abandon(seed, 2).unwrap();
+    assert_eq!(history.rows[row], Row::EMPTY);
+    assert_eq!(history.generations[shape.seed_call], 0);
+
+    let mut history = History::new(&candidate, &colors, &mut ignore);
+    history.enter(seed).unwrap();
+    history.value(shape.record_build).unwrap();
+    history.convert(seed, 2).unwrap();
+    history
+        .transfer(Transfer::Move, shape.record_build, shape.seed_call)
+        .unwrap();
+    assert_eq!(history.vacate(shape.record_build), Err(invalid()));
+    assert_eq!(history.reserve(shape.record_build), Err(invalid()));
+    history.leave(2, seed.callee).unwrap();
+    history
+        .bind(Transfer::Move, shape.seed_call, shape.initial_let)
+        .unwrap();
+    assert_eq!(history.rows[row].state, State::Transferred);
+    assert_eq!(history.index(shape.step_call), Ok(row));
+    let transferred = history.rows[row];
+    history.enter(step).unwrap();
+    history.abandon(step, 3).unwrap();
+    assert_eq!(history.rows[row], transferred);
+    assert_eq!(history.generations[shape.step_call], 0);
+    eprintln!("compute canonical-row forecast: 1,222 generations, 65 hold conversions in 66 activations, 128 separate in-place mutations; eligibility, stale hold and post-Move controls reject");
 }
 
 #[test]

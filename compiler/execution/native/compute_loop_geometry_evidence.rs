@@ -5,7 +5,7 @@ use super::{
     accounted_compute_cut_ledger::{ComputeCut, CutSite},
     accounted_machine_next::NextGate,
     compute_plan,
-    plan::{CutKind, EventCondition, NativePlanV1, OperationFacts, Publication},
+    plan::{CutKind, EventCondition, NativePlanV1, Publication},
 };
 use crate::execution::{contract::Contract, ExecutionError};
 
@@ -176,13 +176,12 @@ struct TemplateCursor {
     kinds: [Option<CutKind>; 8],
 }
 
-/// Compare each original loop occurrence's local candidate cuts to the
-/// independently checked diagnostic sequence. The two Let variants remain
-/// detached until the plan can select their full template and limit suffix.
+/// Compare each original loop occurrence's installed local cuts to the
+/// independently checked diagnostic sequence. Where the exit is installed,
+/// include the final Return and its Move operand in the same comparison.
 pub(super) fn check_template_cuts(
     plan: &NativePlanV1<'_>,
     cuts: &[ComputeCut],
-    variants: [&OperationFacts; 2],
 ) -> Result<(), ExecutionError> {
     let source = compute_plan::structure(plan).map_err(|_| mismatch())?;
     let entry = plan.executable.function(plan.root)?;
@@ -202,15 +201,25 @@ pub(super) fn check_template_cuts(
         .iter()
         .position(|cut| is_charge(cut, header))
         .ok_or_else(mismatch)?;
-    let end = cuts
+    let exit_start = cuts
         .iter()
         .position(|cut| is_charge(cut, source.root_return))
         .ok_or_else(mismatch)?;
+    let [exit_operand] = plan.operations[source.root_return].children.as_slice() else {
+        return Err(mismatch());
+    };
+    let end = if plan.has_operation_facts(source.root_return)
+        && plan.has_operation_facts(*exit_operand)
+    {
+        cuts.len()
+    } else {
+        exit_start
+    };
     let interval = cuts.get(start..end).ok_or_else(mismatch)?;
     let base = usize::try_from(cuts[start].occurrence).map_err(|_| mismatch())?;
     let mut visits = [TemplateCursor::default(); 1_675];
     let mut reached = 0usize;
-    let mut binding_count = 0u32;
+    let mut operation_visits = [0u32; 40];
     for cut in interval {
         let operation = usize::try_from(cut.operation).map_err(|_| mismatch())?;
         let visit = usize::try_from(cut.occurrence)
@@ -227,16 +236,11 @@ pub(super) fn check_template_cuts(
             if visit != reached {
                 return Err(mismatch());
             }
-            let facts = if operation == source.next_let {
-                let facts = variants[usize::from(binding_count != 0)];
-                binding_count += 1;
-                facts
-            } else {
-                plan.operations
-                    .get(operation)
-                    .and_then(|op| op.facts.as_ref())
-                    .ok_or_else(mismatch)?
-            };
+            let occurrence = operation_visits.get_mut(operation).ok_or_else(mismatch)?;
+            *occurrence = occurrence.checked_add(1).ok_or_else(mismatch)?;
+            let facts = plan
+                .operation_facts_at(operation, *occurrence)
+                .ok_or_else(mismatch)?;
             let mut cursor = TemplateCursor {
                 operation,
                 ..TemplateCursor::default()
@@ -264,7 +268,7 @@ pub(super) fn check_template_cuts(
         }
         cursor.next += 1;
     }
-    if binding_count != 64
+    if operation_visits[source.next_let] != 64
         || visits[..reached]
             .iter()
             .any(|cursor| cursor.kinds.get(cursor.next).is_some_and(Option::is_some))

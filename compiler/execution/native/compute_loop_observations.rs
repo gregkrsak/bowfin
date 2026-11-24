@@ -278,6 +278,15 @@ pub(super) fn check(
             )?
         },
         fuel(
+            "exit Return charge",
+            shape.root_return,
+            0,
+            frame(root_return.block, 0),
+            0,
+            0,
+            &exit,
+        )?,
+        fuel(
             "exit Return operand charge",
             *exit_operand,
             0,

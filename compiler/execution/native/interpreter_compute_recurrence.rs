@@ -8,7 +8,9 @@ use super::{
 use crate::{
     ast::BinaryOp,
     execution::ExecutionError,
-    hir::{ExprKind, ExprType, FieldId, FunctionId, LocalId, Place, RangeTypeId, RecordId, TypedExpr},
+    hir::{
+        ExprKind, ExprType, FieldId, FunctionId, LocalId, Place, RangeTypeId, RecordId, TypedExpr,
+    },
     lexer::Span,
     mir::{BasicBlock, BasicBlockId, Origin, Statement, Terminator},
 };
@@ -305,9 +307,7 @@ impl<'a> Shape<'a> {
         let step_function = executable.function_with_work(*step, || original.work(1))?;
         let step_block = step_function.entry();
         let step_body = original.body(*step, step_block)?;
-        let Terminator::Return { value } =
-            step_body.terminator()
-        else {
+        let Terminator::Return { value } = step_body.terminator() else {
             return Err(mismatch());
         };
         let (parameter, subtrahend) = binary(value, BinaryOp::Subtract)?;
@@ -383,11 +383,7 @@ fn single(
     Ok(found)
 }
 
-fn step_binary(
-    shape: &Shape<'_>,
-    task: &ObservedTask,
-    x: i64,
-) -> Result<(), ExecutionError> {
+fn step_binary(shape: &Shape<'_>, task: &ObservedTask, x: i64) -> Result<(), ExecutionError> {
     require(
         task.expression_span == Some(shape.step_binary)
             && task.kind
@@ -504,12 +500,24 @@ pub(super) fn check(
         })?;
         let activation = u64::try_from(count).map_err(|_| mismatch())? + 2;
         let callee = |task: &ObservedTask| {
-            (task.frame, task.function, task.block, task.statement, task.parent_frame)
-                == (activation, shape.step, shape.step_block, 0, Some(0))
+            (
+                task.frame,
+                task.function,
+                task.block,
+                task.statement,
+                task.parent_frame,
+            ) == (activation, shape.step, shape.step_block, 0, Some(0))
         };
-        let operand = |expression| single(between, |task| {
-            callee(task) && task.kind == Task::Eval { expression, depth: 2 }
-        });
+        let operand = |expression| {
+            single(between, |task| {
+                callee(task)
+                    && task.kind
+                        == Task::Eval {
+                            expression,
+                            depth: 2,
+                        }
+            })
+        };
         let parameter = operand(shape.step_operands[0])?;
         let literal = operand(shape.step_operands[1])?;
         let subtract = single(between, |task| {
@@ -524,9 +532,11 @@ pub(super) fn check(
                 && subtract.record_index < returned.record_index
                 && returned.top_operands[1] == Some(Value::Range(shape.word, next)),
         )?;
-        let commit = single(between, |task| matches!(task.kind, Task::Commit {
+        let commit = single(between, |task| {
+            matches!(task.kind, Task::Commit {
             frame: 0, place: Place::Local(local), field: None,
-        } if local == shape.next))?;
+        } if local == shape.next)
+        })?;
         next_commit(&shape, body, returned, commit, next)?;
         if controls && count == 63 {
             let wrong_type = ObservedTask {
@@ -538,10 +548,16 @@ pub(super) fn check(
             };
             assert_eq!(step_binary(&shape, &wrong_type, x), Err(mismatch()));
             let stale = ObservedTask {
-                top_operands: [None, Some(Value::Range(shape.word, prior_next.ok_or_else(mismatch)?))],
+                top_operands: [
+                    None,
+                    Some(Value::Range(shape.word, prior_next.ok_or_else(mismatch)?)),
+                ],
                 ..*commit
             };
-            assert_eq!(next_commit(&shape, body, returned, &stale, next), Err(mismatch()));
+            assert_eq!(
+                next_commit(&shape, body, returned, &stale, next),
+                Err(mismatch())
+            );
         }
         prior_next = Some(next);
         let inner = between
@@ -668,16 +684,20 @@ pub(super) fn check(
     let preceding = header.checked_sub(1).and_then(|i| tasks.get(i));
     let exit = tasks.get(header + 1).ok_or_else(mismatch)?;
     let operands = [Value::Raw(shape.minimum), Value::Range(shape.steps, left)];
-    shape.header.check(
-        preceding,
-        selection,
-        exit,
-        operands,
-        false,
-    )?;
+    shape
+        .header
+        .check(preceding, selection, exit, operands, false)?;
     if controls {
-        let wrong_exit = ObservedTask { enqueued_by_task_record: preceding.map(|task| task.record_index), ..*exit };
-        assert_eq!(shape.header.check(preceding, selection, &wrong_exit, operands, false), Err(mismatch()));
+        let wrong_exit = ObservedTask {
+            enqueued_by_task_record: preceding.map(|task| task.record_index),
+            ..*exit
+        };
+        assert_eq!(
+            shape
+                .header
+                .check(preceding, selection, &wrong_exit, operands, false),
+            Err(mismatch())
+        );
     }
     Ok(())
 }

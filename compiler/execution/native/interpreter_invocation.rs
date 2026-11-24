@@ -1,5 +1,9 @@
 //! Held-plus-live evidence for the checked compute and trap captures.
 
+use super::super::{
+    compute_loop_colors::{self, LifetimePhase},
+    plan,
+};
 use super::{
     interference_graph::{self, Change, Generation, Relation},
     interference_sites, invocation_locals, invocation_values,
@@ -10,6 +14,50 @@ use crate::execution::ExecutionError;
 
 fn invalid() -> ExecutionError {
     ExecutionError::integrity("N1 invocation lifetime chronology")
+}
+
+fn order_mismatch() -> ExecutionError {
+    ExecutionError::integrity("N1 original compute lifetime-order correspondence")
+}
+
+fn check_compute_order(
+    plan: &plan::NativePlanV1<'_>,
+    retained: &crate::execution::contract::Contract<'_>,
+    mut observed: impl Iterator<Item = Change>,
+) -> Result<(), ExecutionError> {
+    compute_loop_colors::project_source_lifetimes(plan, retained, |expected| {
+        let (phase, generation) = match observed.next().ok_or_else(order_mismatch)? {
+            Change::Begin(generation) => match generation.incarnation {
+                0 => (LifetimePhase::Hold, generation),
+                1 => (LifetimePhase::Begin, generation),
+                _ => return Err(order_mismatch()),
+            },
+            Change::End(generation) if generation.incarnation == 1 => {
+                (LifetimePhase::End, generation)
+            }
+            Change::Convert(held, materialized)
+                if held.incarnation == 0
+                    && materialized.incarnation == 1
+                    && held.site == materialized.site
+                    && held.frame == materialized.frame =>
+            {
+                (LifetimePhase::Convert, materialized)
+            }
+            _ => return Err(order_mismatch()),
+        };
+        if expected.phase != phase
+            || generation.site.subsite != 0
+            || expected.operation != generation.site.operation as usize
+            || generation.frame.checked_add(1) != Some(u64::from(expected.activation))
+        {
+            return Err(order_mismatch());
+        }
+        Ok(())
+    })?;
+    if observed.next().is_some() {
+        return Err(order_mismatch());
+    }
+    Ok(())
 }
 
 pub(super) const EDGE_ERROR: &str = "N1 invocation missing interference edge";
@@ -130,6 +178,38 @@ pub(super) fn check(
         };
         if relation.summary() != expected {
             return Err(invalid());
+        }
+        if original.admitted.contract().entry() == ROOT {
+            let retained = original.admitted.contract();
+            let plan = plan::lower(original.admitted.attempt().fixture(), retained)?;
+            original.work(changes.len())?;
+            check_compute_order(&plan, retained, changes.iter().copied())?;
+            if controls {
+                // Both seed literals are live at the construction reserve.
+                // Swapping their starts preserves the undirected overlap
+                // graph and counts, but changes written initializer order.
+                let [Change::Begin(hold), Change::Begin(left), Change::Begin(right), ..] =
+                    changes.as_slice()
+                else {
+                    return Err(invalid());
+                };
+                if hold.incarnation != 0 || left.frame != 1 || right.frame != 1 {
+                    return Err(invalid());
+                }
+                original.work(changes.len())?;
+                let swapped = changes
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(index, row)| match index {
+                        1 => Change::Begin(*right),
+                        2 => Change::Begin(*left),
+                        _ => row,
+                    });
+                if check_compute_order(&plan, retained, swapped) != Err(order_mismatch()) {
+                    return Err(invalid());
+                }
+            }
         }
     }
     Ok(relation)

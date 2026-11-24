@@ -273,17 +273,24 @@ pub(super) fn check(
     {
         return Err(source_error());
     }
-    for (operation, expected) in plan.operations.iter().zip(prefixes) {
+    for ((index, operation), expected) in plan.operations.iter().enumerate().zip(prefixes) {
         if operation.role != expected.role {
             return Err(source_error());
         }
-        if let Some(facts) = &operation.facts {
+        if let Some(facts) = plan.operation_facts_at(index, 1) {
             let activation = match expected.role {
                 PlanRole::Entry if operation.function == plan.root => O::Constant(0),
                 PlanRole::Entry => O::ParentActivationId,
                 _ => O::ActivationId,
             };
             check_prefix(expected, facts, fuel, &activation)?;
+            if plan
+                .next_let_qualification()
+                .is_some_and(|(operation, ..)| operation == index)
+            {
+                let reused = plan.operation_facts_at(index, 2).ok_or_else(prefix_error)?;
+                check_prefix(expected, reused, fuel, &activation)?;
+            }
         }
     }
     Ok(())
