@@ -69,6 +69,18 @@ mod accounted_core_tests {
         include!("accounted_compute_completion_controls.rs");
     }
 
+    mod fixture_trap_controls {
+        include!("accounted_fixture_trap_controls.rs");
+    }
+
+    mod fixture_wide_controls {
+        include!("accounted_fixture_wide_controls.rs");
+    }
+
+    mod fixture_view {
+        include!("accounted_fixture_view_controls.rs");
+    }
+
     #[test]
     fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
         use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
@@ -7715,6 +7727,7 @@ enum CandidateFault<'c> {
     Follow(FaultRows<'c, super::accounted_machine_follow::FollowRow>),
     FollowCuts(FaultRows<'c, super::accounted_machine_follow_cuts::FollowCutClass>),
     ShortCutLedger(FaultRows<'c, super::accounted_short_cut_ledger::ShortCut>),
+    CheckedShortCuts(&'c [super::accounted_short_cut_ledger::ShortCut]),
     ComputeCutLedger(FaultRows<'c, super::accounted_compute_cut_ledger::ComputeCut>),
     CheckedComputeCuts(&'c [super::accounted_compute_cut_ledger::ComputeCut]),
     TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
@@ -7723,6 +7736,7 @@ enum CandidateFault<'c> {
     TrapInterference(&'c mut [(u16, u16)], &'c mut [u16]),
     CheckedTrapCuts(&'c super::accounted_trap_cut_ledger::TrapCutLedger),
     WideCutLedger(FaultRows<'c, super::accounted_wide_cut_ledger::WideCut>),
+    CheckedWideCuts(&'c super::accounted_wide_cut_ledger::WideCutLedger),
     Callee(FaultRows<'c, super::accounted_machine_callee::CalleeRow>),
     CalleeCuts(FaultRows<'c, super::accounted_machine_callee_cuts::CalleeCutClass>),
     CommitQueue(&'c mut [Option<super::accounted_machine_next::NextTask>; 6]),
@@ -8276,14 +8290,17 @@ fn lower_accounted_to(
                 ))
             })?;
             super::accounted_machine_follow_check::validate(admitted, follow, local_cleanup)?;
-            if candidate.root == FunctionId(4) {
+            let short_ledger = if candidate.root == FunctionId(4) {
                 use super::accounted_short_cut_ledger as cut_ledger;
                 let mut ledger = cut_ledger::build(admitted, machine, next, follow, local_cleanup)?;
                 fault(CandidateFault::ShortCutLedger(FaultRows::new(
                     &mut ledger.rows,
                 )));
                 cut_ledger::validate(admitted, &ledger)?;
-            }
+                Some(ledger)
+            } else {
+                None
+            };
             candidate.follow_cuts = Some(super::accounted_machine_follow_cuts::build(
                 admitted,
                 machine,
@@ -8301,6 +8318,10 @@ fn lower_accounted_to(
                 ))
             })?;
             super::accounted_machine_follow_cuts_check::validate(admitted, cuts, local_cleanup)?;
+            if let Some(ledger) = short_ledger {
+                fault(CandidateFault::CheckedShortCuts(&ledger.rows));
+                attempt.work(0)?;
+            }
             if matches!(candidate.root.0, 2 | 3 | 6) {
                 let commit = if matches!(candidate.root.0, 2 | 3) {
                     Some(super::accounted_machine_commit::propose(
@@ -8352,6 +8373,8 @@ fn lower_accounted_to(
                     )));
                     cut_ledger::validate(admitted, ordered, &ledger)?;
                     cut_ledger::validate_storage_neighbors(admitted, &ledger, callee, callee_cuts)?;
+                    fault(CandidateFault::CheckedWideCuts(&ledger));
+                    attempt.work(0)?;
                 }
                 if let Some((_, drive)) = commit {
                     attempt.work(1)?;

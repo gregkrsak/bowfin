@@ -3,8 +3,9 @@
 use super::super::{
     machine::conformance::{
         n1::{
-            ObservedCut, ObservedCutKind, ObservedOperand, ObservedPrimary, ObservedTask,
-            ObservedTaskKind, ObservedValue, SyntheticBoundCapture, SyntheticCaptureGuard,
+            ObservedCut, ObservedCutKind, ObservedEnqueue, ObservedOperand, ObservedPrimary,
+            ObservedTask, ObservedTaskKind, ObservedValue, SyntheticBoundCapture,
+            SyntheticCaptureGuard,
         },
         ComparisonLimits, Incomplete, Limits, Session,
     },
@@ -149,6 +150,39 @@ fn check_tasks(
         }
     }
     Ok(block)
+}
+
+fn check_nominal_enqueues(
+    enqueues: &[ObservedEnqueue],
+    tasks: &[ObservedTask],
+) -> Result<(), Incomplete> {
+    let [_, _, _, _, _] = tasks else {
+        return Err(Incomplete::InvalidState);
+    };
+    let [_, _, _, _, _] = enqueues else {
+        return Err(Incomplete::InvalidState);
+    };
+    // Entry pushes Drive, Return pushes its continuation and operand, and
+    // And pushes the short-circuit continuation and left Eval. The right
+    // expression survives only as metadata in the continuation.
+    for (queued, selected) in enqueues
+        .iter()
+        .zip([0, 4, 1, 3, 2].map(|index| tasks[index]))
+    {
+        let expected = ObservedEnqueue {
+            record_index: selected.enqueued_record,
+            enqueued_by_task_record: selected.enqueued_by_task_record,
+            frame: selected.frame,
+            kind: selected.kind,
+            origin_kind: selected.origin_kind,
+            origin_span: selected.origin_span,
+            expression_span: selected.expression_span,
+        };
+        if *queued != expected {
+            return Err(Incomplete::InvalidState);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -323,10 +357,10 @@ fn check_bound(
     admitted: &AdmittedAttempt<'_, '_>,
     bound: &SyntheticBoundCapture<'_, '_, '_>,
     requested: ExecutionLimits,
-) -> Result<u32, ExecutionError> {
+    expected: &[ShortCut; 14],
+) -> Result<CheckedShort, ExecutionError> {
     check_binding(admitted, bound).map_err(|_| incomplete())?;
     let attempt = admitted.attempt();
-    let expected = expected(admitted).map_err(|error| attempt.fail(error))?;
     let compare = bound.comparison_limits();
     let mut budget = LocalBudget {
         work: compare.work,
@@ -352,7 +386,7 @@ fn check_bound(
             .project_tasks(compare.records.min(5), budget.work, budget.storage)
             .map_err(take)?;
         budget.charge(tasks.resources()).map_err(take)?;
-        let block = check_tasks(admitted, tasks.rows(), &expected)?;
+        let block = check_tasks(admitted, tasks.rows(), expected)?;
         let publications = bound
             .project_publications(compare.records.min(3), budget.work, budget.storage)
             .map_err(take)?;
@@ -360,7 +394,7 @@ fn check_bound(
         budget
             .charge((21 + 5 + 3, std::mem::size_of::<CutInventory>()))
             .map_err(take)?;
-        let checked = check_cuts(&expected, cuts.rows(), tasks.rows(), requested).map_err(take)?;
+        let checked = check_cuts(expected, cuts.rows(), tasks.rows(), requested).map_err(take)?;
         let mut actual = publications.rows().iter();
         for witness in checked
             .rows
@@ -408,15 +442,33 @@ fn check_bound(
             return Err(incomplete());
         }
         if failure.is_none() {
-            if terminal.final_frame.is_some()
-                || !matches!(
-                    bound.observed_primary().map_err(take)?,
-                    ObservedPrimary::Returned(RuntimeValue::Bool(false))
-                )
-            {
+            let enqueues = bound
+                .project_enqueues(compare.records.min(5), budget.work, budget.storage)
+                .map_err(take)?;
+            budget.charge(enqueues.resources()).map_err(take)?;
+            budget.charge((5, 0)).map_err(take)?;
+            check_nominal_enqueues(enqueues.rows(), tasks.rows()).map_err(take)?;
+            let ObservedPrimary::Returned(RuntimeValue::Bool(value)) =
+                bound.observed_primary().map_err(take)?
+            else {
+                return Err(incomplete());
+            };
+            if terminal.final_frame.is_some() || *value {
                 return Err(incomplete());
             }
-        } else if !terminal.final_frame.is_some_and(|frame| {
+            return Ok(CheckedShort::Returned(NominalShort {
+                value: *value,
+                selected_tasks: tasks.rows().len(),
+                enqueued_tasks: enqueues.rows().len(),
+                cuts: checked.count,
+                fuel: terminal.final_cut.fuel_observed,
+                final_storage: terminal.final_cut.actual_storage,
+                peak_storage: terminal.attempted_storage_high,
+                call_depth: terminal.successful_call_depth_max,
+                expression_depth: terminal.successful_expression_depth_max,
+            }));
+        }
+        if !terminal.final_frame.is_some_and(|frame| {
             frame.raw_frame == 0
                 && frame.function == admitted.contract().entry()
                 && frame.block == block
@@ -426,7 +478,7 @@ fn check_bound(
             // Each selected frozen stop occurs inside the root frame.
             return Err(incomplete());
         }
-        Ok(primary)
+        Ok(CheckedShort::Stopped(primary))
     })();
     result.map_err(|error| attempt.fail(error))
 }
@@ -477,6 +529,65 @@ fn nominal() -> ExecutionLimits {
     }
 }
 
+/// Same-attempt observations for the nominal covered short path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NominalShort {
+    pub(super) value: bool,
+    pub(super) selected_tasks: usize,
+    pub(super) enqueued_tasks: usize,
+    pub(super) cuts: usize,
+    pub(super) fuel: u64,
+    pub(super) final_storage: usize,
+    pub(super) peak_storage: usize,
+    pub(super) call_depth: u32,
+    pub(super) expression_depth: u32,
+}
+
+enum CheckedShort {
+    Returned(NominalShort),
+    Stopped(u32),
+}
+
+fn run_case(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &[ShortCut; 14],
+    limits: ExecutionLimits,
+    issuer: &NonceIssuer,
+) -> Result<CheckedShort, ExecutionError> {
+    let compare = comparison_limits();
+    let issued = issuer.issue_synthetic().map_err(|_| incomplete())?;
+    let nonce = issued.value();
+    let guard =
+        SyntheticCaptureGuard::arm_synthetic(issued, compare.work).map_err(|_| incomplete())?;
+    let mut session = Session::new(admitted.contract(), limits, observation_limits())?;
+    let _ = session.advance();
+    let bound = guard
+        .validate(&session, admitted.contract(), nonce, compare)
+        .map_err(|_| incomplete())?;
+    check_bound(admitted, &bound, limits, expected)
+}
+
+/// Reconcile the diagnostic cuts and an ordinary capture on one admission.
+pub(super) fn check_nominal(
+    admitted: &AdmittedAttempt<'_, '_>,
+    diagnostic: &[ShortCut],
+) -> Result<NominalShort, ExecutionError> {
+    let attempt = admitted.attempt();
+    let result = (|| {
+        let expected = expected(admitted)?;
+        attempt.work(expected.len())?;
+        if diagnostic != &expected[..] {
+            return Err(incomplete());
+        }
+        let issuer = NonceIssuer::new(1).map_err(|_| incomplete())?;
+        match run_case(admitted, &expected, nominal(), &issuer)? {
+            CheckedShort::Returned(observed) => Ok(observed),
+            CheckedShort::Stopped(_) => Err(incomplete()),
+        }
+    })();
+    result.map_err(|error| attempt.fail(error))
+}
+
 /// Exercise the ordinary interpreter and existing local capture validator at
 /// the five specified short-circuit limits. Each Session borrows the exact
 /// retained Contract for its separately issued attempt.
@@ -521,17 +632,12 @@ pub(super) fn check() -> Result<(), ExecutionError> {
         let attempt = request.begin_attempt(CONSTRUCTION_WORK, extraction_storage())?;
         let result = (|| {
             let admitted = admit_accounted(&attempt)?;
-            let compare = comparison_limits();
-            let issued = issuer.issue_synthetic().map_err(|_| incomplete())?;
-            let nonce = issued.value();
-            let guard = SyntheticCaptureGuard::arm_synthetic(issued, compare.work)
-                .map_err(|_| incomplete())?;
-            let mut session = Session::new(admitted.contract(), limits, observation_limits())?;
-            let _ = session.advance();
-            let bound = guard
-                .validate(&session, admitted.contract(), nonce, compare)
-                .map_err(|_| incomplete())?;
-            if check_bound(&admitted, &bound, limits)? != primary {
+            let expected = expected(&admitted)?;
+            let tag = match run_case(&admitted, &expected, limits, &issuer)? {
+                CheckedShort::Returned(_) => 2,
+                CheckedShort::Stopped(tag) => tag,
+            };
+            if tag != primary {
                 return Err(incomplete());
             }
             Ok(())
@@ -546,6 +652,109 @@ pub(super) fn check() -> Result<(), ExecutionError> {
 mod tests {
     use super::*;
     use crate::hir::FunctionId;
+
+    #[test]
+    fn fixture_roots_short_checks_original_delivery_and_first_stops() {
+        check().unwrap();
+
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("short").unwrap();
+        let request = Request::new(fixture, root).unwrap();
+        let attempt = request
+            .begin_attempt(CONSTRUCTION_WORK, extraction_storage())
+            .unwrap();
+        let admitted = admit_accounted(&attempt).unwrap();
+        let original = expected(&admitted).unwrap();
+        let observed = check_nominal(&admitted, &original).unwrap();
+        assert_eq!(
+            observed,
+            NominalShort {
+                value: false,
+                selected_tasks: 5,
+                enqueued_tasks: 5,
+                cuts: 14,
+                fuel: 4,
+                final_storage: 544,
+                peak_storage: 544,
+                call_depth: 1,
+                expression_depth: 2,
+            }
+        );
+        drop(admitted);
+        attempt.finish_closed().unwrap();
+        eprintln!("short ordinary capture: {observed:?}, no right-hand expression enqueued");
+    }
+
+    #[test]
+    fn fixture_roots_short_rejects_right_eval_in_enqueue_projection() {
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("short").unwrap();
+        let request = Request::new(fixture, root).unwrap();
+        let attempt = request
+            .begin_attempt(CONSTRUCTION_WORK, extraction_storage())
+            .unwrap();
+        let admitted = admit_accounted(&attempt).unwrap();
+        let limits = nominal();
+        {
+            let contract = admitted.contract();
+            let definition = contract.executable.function(root).unwrap();
+            let Terminator::Return { value } = definition.block(definition.entry()).terminator()
+            else {
+                panic!("missing original short Return");
+            };
+            let ExprKind::Binary {
+                op: BinaryOp::And,
+                right,
+                ..
+            } = &value.kind
+            else {
+                panic!("missing original short And");
+            };
+            let right_expression = contract
+                .expressions()
+                .iter()
+                .find_map(|&(expr, ordinal)| std::ptr::eq(expr, right.as_ref()).then_some(ordinal))
+                .unwrap();
+
+            let compare = comparison_limits();
+            let issuer = NonceIssuer::new(1).unwrap();
+            let issued = issuer.issue_synthetic().unwrap();
+            let nonce = issued.value();
+            let guard = SyntheticCaptureGuard::arm_synthetic(issued, compare.work).unwrap();
+            let mut session = Session::new(contract, limits, observation_limits()).unwrap();
+            assert!(session.advance().is_ok());
+            let bound = guard.validate(&session, contract, nonce, compare).unwrap();
+            let original = expected(&admitted).unwrap();
+            assert!(matches!(
+                check_bound(&admitted, &bound, limits, &original),
+                Ok(CheckedShort::Returned(NominalShort { value: false, .. }))
+            ));
+            let tasks = bound
+                .project_tasks(5, compare.work, compare.storage)
+                .unwrap();
+            let pushes = bound
+                .project_enqueues(5, compare.work, compare.storage)
+                .unwrap();
+            let mut altered = pushes.rows().to_vec();
+            let ObservedTaskKind::Eval { depth, .. } = altered[4].kind else {
+                panic!("the fifth push enqueues the left child");
+            };
+            altered[4].kind = ObservedTaskKind::Eval {
+                expression: right_expression,
+                depth,
+            };
+            altered[4].expression_span = Some(right.span);
+            // Keep all task selections and the false result intact. Even
+            // with correct canonical RHS coordinates and identical enqueue
+            // count and ancestry, this is forbidden work.
+            assert!(matches!(
+                check_nominal_enqueues(&altered, tasks.rows()),
+                Err(Incomplete::InvalidState)
+            ));
+        }
+        drop(admitted);
+        attempt.finish_closed().unwrap();
+    }
 
     #[test]
     fn short_interpreter_resolves_nominal_and_first_stops_from_actual_sessions() {
@@ -572,7 +781,7 @@ mod tests {
         let actual = guard
             .validate(&session, admitted.contract(), nonce, compare)
             .unwrap();
-        check_bound(&admitted, &actual, limits).unwrap();
+        check_bound(&admitted, &actual, limits, &expectation).unwrap();
         let cuts = actual
             .project_cuts(21, compare.work, compare.storage)
             .unwrap();

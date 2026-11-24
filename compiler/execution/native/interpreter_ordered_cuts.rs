@@ -1196,7 +1196,7 @@ fn retained_state(
     bound: &SyntheticBoundCapture<'_, '_, '_>,
     budget: &mut ProjectionBudget,
     expected: (i64, i64),
-) -> Result<(), ExecutionError> {
+) -> Result<(i64, i64), ExecutionError> {
     let place = retained_place(original)?;
     let slots = bound
         .project_final_slots(3, budget.work, budget.storage)
@@ -1210,12 +1210,13 @@ fn retained_state(
         }
     }
     let slot = row.ok_or_else(mismatch)?;
-    if slot.state != 1
-        || slot.value != FinalSlotValue::State(crate::hir::RecordId(0), expected.0, expected.1)
-    {
+    let FinalSlotValue::State(record, x, left) = slot.value else {
+        return Err(mismatch());
+    };
+    if slot.state != 1 || record.0 != 0 || (x, left) != expected {
         return Err(mismatch());
     }
-    Ok(())
+    Ok((x, left))
 }
 
 fn trapped_state(
@@ -1502,6 +1503,24 @@ fn check_case(
     issuer: &NonceIssuer,
     control: CustodyControl,
 ) -> Result<interference_graph::Relation, ExecutionError> {
+    check_case_observing(original, expected, case, issuer, control, |_, _, _, _| {
+        Ok(())
+    })
+}
+
+fn check_case_observing(
+    original: &Original<'_, '_, '_>,
+    expected: Ledger<'_>,
+    case: Case,
+    issuer: &NonceIssuer,
+    control: CustodyControl,
+    observe: impl FnOnce(
+        &SyntheticBoundCapture<'_, '_, '_>,
+        &ObservedTerminal<'_, '_, '_, '_>,
+        usize,
+        Option<(i64, i64)>,
+    ) -> Result<(), ExecutionError>,
+) -> Result<interference_graph::Relation, ExecutionError> {
     let controls = control == CustodyControl::Probe;
     let fit = interpreter_capture_fit::advice(original.admitted, case)?;
     let compare = fit.comparison();
@@ -1665,12 +1684,107 @@ fn check_case(
             transition,
         )?;
     }
-    if outcome == 2 {
+    let retained = if outcome == 2 {
         returned_state(&bound)?;
+        None
     } else if let Some(state) = case.required_retained_state {
-        retained_state(original, &bound, &mut budget, state)?;
-    }
+        Some(retained_state(original, &bound, &mut budget, state)?)
+    } else {
+        None
+    };
+    observe(&bound, &terminal, tasks.rows().len(), retained)?;
     Ok(relation)
+}
+
+pub(super) struct NominalFixtureObservation {
+    pub(super) outcome: Result<RuntimeValue, ExecutionError>,
+    pub(super) fuel: u64,
+    pub(super) storage: usize,
+    pub(super) peak_storage: usize,
+    pub(super) selected_tasks: usize,
+    pub(super) frames: usize,
+    pub(super) pending_tasks: usize,
+    pub(super) values: usize,
+    pub(super) retained_state: Option<(i64, i64)>,
+}
+
+fn fixture_nominal(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: Ledger<'_>,
+    name: &'static str,
+    fuel: u64,
+) -> Result<NominalFixtureObservation, ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        let cases = FixtureApproval::case_rows(name).ok_or_else(mismatch)?;
+        attempt.work(cases.len())?;
+        let case = cases
+            .into_iter()
+            .find(|case| {
+                case.boundary == Boundary::Semantic
+                    && case.dimension == "fuel"
+                    && case.controls.fuel == fuel
+            })
+            .ok_or_else(mismatch)?;
+        let issuer = NonceIssuer::new(1).map_err(|_| mismatch())?;
+        let original = Original::new(admitted)?;
+        let mut observed = None;
+        check_case_observing(
+            &original,
+            expected,
+            case,
+            &issuer,
+            CustodyControl::Ordinary,
+            |bound, terminal, selected_tasks, retained_state| {
+                let outcome = match bound.observed_primary().map_err(|_| mismatch())? {
+                    ObservedPrimary::Returned(value) => Ok(value.clone()),
+                    ObservedPrimary::RangeTrap(error) => Err(error.clone()),
+                    _ => return Err(mismatch()),
+                };
+                let final_cut = terminal.final_cut;
+                observed = Some(NominalFixtureObservation {
+                    outcome,
+                    fuel: final_cut.fuel_observed,
+                    storage: final_cut.actual_storage,
+                    peak_storage: terminal.attempted_storage_high,
+                    selected_tasks,
+                    frames: final_cut.frame_count,
+                    pending_tasks: final_cut.task_count,
+                    values: final_cut.value_count,
+                    retained_state,
+                });
+                Ok(())
+            },
+        )?;
+        observed.ok_or_else(mismatch)
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn check_fixture_nominal_compute(
+    admitted: &AdmittedAttempt<'_, '_>,
+    rows: &[ComputeCut],
+) -> Result<NominalFixtureObservation, ExecutionError> {
+    if admitted.contract().entry() != ROOT {
+        return Err(admitted.attempt().fail(mismatch()));
+    }
+    fixture_nominal(
+        admitted,
+        Ledger::Compute(rows),
+        "compute",
+        u64::from(REACHES),
+    )
+}
+
+pub(super) fn check_fixture_nominal_trap(
+    admitted: &AdmittedAttempt<'_, '_>,
+    ledger: &TrapCutLedger,
+) -> Result<NominalFixtureObservation, ExecutionError> {
+    if admitted.contract().entry() != TRAP {
+        return Err(admitted.attempt().fail(mismatch()));
+    }
+    ledger.require(admitted)?;
+    fixture_nominal(admitted, Ledger::Trap(ledger), "trap", 18)
 }
 
 /// Short and wide have their own proved cut ledgers. This pass consumes their
