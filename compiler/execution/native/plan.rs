@@ -10,6 +10,8 @@ pub(super) mod compute_initial_let;
 #[path = "compute_operation_facts.rs"]
 mod compute_operation_facts;
 pub(super) use self::compute_operation_facts::populate_compute_gotos;
+#[path = "compute_seed_operations.rs"]
+pub(super) mod compute_seed_operations;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PlanBlock {
@@ -7870,12 +7872,12 @@ fn check_interpreter_cuts(root: FunctionId, controls: bool) -> Result<(), Execut
         let mut checked = None;
         lower_accounted_with(&admitted, |view| {
             let result = match view {
-                CandidateFault::CheckedComputeCuts(rows) if controls => {
-                    interpreter_ordered_cuts::check_with_controls(&admitted, rows, true)
-                }
-                CandidateFault::CheckedComputeCuts(rows) => {
-                    interpreter_ordered_cuts::check(&admitted, rows)
-                }
+                CandidateFault::CheckedComputeCuts(rows) => (|| {
+                    let original = admitted.contract();
+                    let candidate = lower(request.fixture(), original)?;
+                    super::compute_state_lifetime::check_checked_cuts(&candidate, original, rows)?;
+                    interpreter_ordered_cuts::check_with_controls(&admitted, rows, controls)
+                })(),
                 CandidateFault::CheckedTrapCuts(ledger) => {
                     interpreter_ordered_cuts::check_trap(&admitted, ledger, controls)
                 }

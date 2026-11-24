@@ -118,6 +118,8 @@ mod compute_plan;
 #[cfg(test)]
 mod compute_return_evidence;
 #[cfg(test)]
+mod compute_state_lifetime;
+#[cfg(test)]
 mod compute_storage_frontiers;
 #[cfg(test)]
 pub(super) mod events;

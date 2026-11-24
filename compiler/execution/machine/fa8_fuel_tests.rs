@@ -5,6 +5,192 @@ use super::*;
 use crate::hir::LocalId;
 
 #[test]
+fn seed_custody_explicit_ordinary_return_and_binding() {
+    let source = include_str!("../../tests/bed_038_n1_data/computational.bow");
+    let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+    let root = executable.entry("compute").unwrap();
+    let compute = executable.function(root).unwrap();
+    let entry = compute.block(compute.entry());
+    let [Statement::Let {
+        local,
+        initializer,
+        span,
+    }] = entry.statements()
+    else {
+        panic!("original compute Let");
+    };
+    let ExprKind::Call {
+        function: seed,
+        arguments,
+    } = &initializer.kind
+    else {
+        panic!("original seed call");
+    };
+    assert!(arguments.is_empty());
+    assert_eq!(*seed, executable.entry("seed").unwrap());
+    let seed_body = executable.function(*seed).unwrap();
+    let seed_block = seed_body.block(seed_body.entry());
+    assert!(seed_block.statements().is_empty());
+    let Terminator::Return { value: constructor } = seed_block.terminator() else {
+        panic!("original seed Return");
+    };
+    let ExprKind::RecordConstruct { record, fields } = &constructor.kind else {
+        panic!("original seed constructor");
+    };
+    let [first, second] = fields.as_slice() else {
+        panic!("original seed field order");
+    };
+    let expected_fields = [first, second].map(|field| {
+        let ExprKind::FormedRangeLiteral(value) = field.value.kind else {
+            panic!("original formed range literal");
+        };
+        let ExprType::Range(ty) = field.value.ty else {
+            panic!("original nominal field type");
+        };
+        (field.field, RangeValue { ty, value })
+    });
+    assert_eq!(
+        expected_fields
+            .each_ref()
+            .map(|(field, v)| (field.0, v.ty.0, v.value)),
+        [(1, 1, 64), (0, 0, 10)]
+    );
+    let expected_record = Value::Public(RuntimeValue::Record {
+        record: *record,
+        fields: expected_fields.to_vec(),
+    });
+    let mut machine = Machine::new(
+        &executable,
+        ExecutionLimits {
+            call_depth: 2,
+            expression_depth: 2,
+            working_storage: 1328,
+            ..ExecutionLimits::default()
+        },
+    );
+    machine.start(root).unwrap();
+    let mut selected = 0;
+    let mut step = |machine: &mut Machine<'_>, matches: &dyn Fn(&Task<'_>) -> bool| {
+        let task = machine.tasks.pop().unwrap();
+        selected += 1;
+        assert!(matches(&task), "unexpected original selection {selected}");
+        machine.step(task).unwrap();
+    };
+    let destination = Location {
+        frame: 0,
+        place: Place::Local(*local),
+    };
+    let pending = |machine: &Machine<'_>| {
+        assert!(matches!(
+            machine.frames[0].slots.as_slice(),
+            [(place, Slot::Uninitialized)] if *place == destination.place
+        ));
+        assert!(matches!(machine.tasks[0].action, Action::Drive));
+        assert!(matches!(
+            machine.tasks[1].action,
+            Action::Commit(Destination::Slot(at)) if at == destination
+        ));
+    };
+    assert_eq!((machine.steps, machine.storage()), (1, Some(224)));
+    step(&mut machine, &|task| {
+        task.frame == 0 && matches!(task.action, Action::Drive)
+    });
+    pending(&machine);
+    assert_eq!(
+        (machine.steps, machine.tasks.len(), machine.storage()),
+        (2, 3, Some(560))
+    );
+    step(&mut machine, &|task| {
+        task.frame == 0
+            && task.origin.span == *span
+            && matches!(task.action, Action::Eval(expr, 1) if std::ptr::eq(expr, initializer))
+    });
+    step(&mut machine, &|task| {
+        task.frame == 0
+            && task.expression == Some(initializer.span)
+            && matches!(task.action, Action::Invoke(function, 0) if function == *seed)
+    });
+    pending(&machine);
+    assert!(machine.values.is_empty());
+    assert_eq!(
+        (machine.steps, machine.frames.len(), machine.storage()),
+        (4, 2, Some(648))
+    );
+    assert_eq!(
+        (machine.frames[1].function, machine.frames[1].call_site),
+        (*seed, initializer.span)
+    );
+    let seed_frame = machine.frames[1].id;
+    step(&mut machine, &|task| {
+        task.frame == seed_frame && matches!(task.action, Action::Drive)
+    });
+    step(&mut machine, &|task| {
+        task.frame == seed_frame
+            && matches!(task.action, Action::Eval(expr, 1) if std::ptr::eq(expr, constructor))
+    });
+    assert_eq!(
+        (machine.steps, machine.tasks.len(), machine.storage()),
+        (6, 6, Some(1056))
+    );
+    for (index, field) in [first, second].into_iter().enumerate() {
+        step(&mut machine, &|task| {
+            task.frame == seed_frame
+                && matches!(task.action, Action::Eval(expr, 2) if std::ptr::eq(expr, &field.value))
+        });
+        assert_eq!(machine.values.len(), index + 1);
+        assert_eq!(
+            machine.values[index],
+            Value::Public(RuntimeValue::Range(expected_fields[index].1.clone()))
+        );
+    }
+    assert_eq!((machine.steps, machine.storage()), (8, Some(1152)));
+    step(&mut machine, &|task| {
+        task.frame == seed_frame
+            && matches!(task.action, Action::Record(r, items)
+                if r == *record && std::ptr::eq(items, fields.as_slice()))
+    });
+    assert_eq!(
+        machine.values.as_slice(),
+        std::slice::from_ref(&expected_record)
+    );
+    assert_eq!((machine.frames.len(), machine.storage()), (2, Some(1200)));
+    step(&mut machine, &|task| {
+        task.frame == seed_frame && matches!(task.action, Action::Return)
+    });
+    pending(&machine);
+    assert_eq!(
+        machine.values.as_slice(),
+        std::slice::from_ref(&expected_record)
+    );
+    assert_eq!(
+        (machine.frames.len(), machine.tasks.len(), machine.storage()),
+        (1, 2, Some(1200))
+    );
+    step(&mut machine, &|task| {
+        task.frame == 0
+            && task.origin.span == *span
+            && matches!(task.action, Action::Commit(Destination::Slot(at)) if at == destination)
+    });
+    assert!(machine.values.is_empty());
+    assert_eq!(machine.slot(destination).unwrap(), &expected_record);
+    assert_eq!(
+        (machine.frames[0].block, machine.frames[0].statement),
+        (compute.entry(), 1)
+    );
+    assert_eq!(
+        (
+            selected,
+            machine.steps,
+            machine.tasks.len(),
+            machine.storage()
+        ),
+        (10, 8, 1, Some(1200))
+    );
+    assert!(matches!(machine.tasks[0].action, Action::Drive));
+    eprintln!("seed ordinary seam: 10 selected, fuel 8, storage 1200, root LOCAL owns left=64 and x=10, Goto Drive unselected");
+}
+
+#[test]
 fn compute_reused_next_predecessor_fuel_neighbors() {
     // Use the exact retained N1 fixture, through the normal execution
     // preparation path. The machine below is the predecessor interpreter.

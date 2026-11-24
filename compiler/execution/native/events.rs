@@ -10,6 +10,12 @@
 mod custody_tests;
 
 #[cfg(test)]
+#[path = "compute_seed_event_order.rs"]
+pub(in crate::execution::native) mod compute_seed_event_order;
+#[path = "events/compute_seed_hold.rs"]
+pub(super) mod compute_seed_hold;
+
+#[cfg(test)]
 #[path = "events/wide_order_controls.rs"]
 mod wide_order_controls;
 

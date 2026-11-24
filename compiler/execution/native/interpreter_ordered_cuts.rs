@@ -33,6 +33,9 @@ use crate::{
 #[path = "interpreter_queue_custody.rs"]
 mod queue_custody;
 
+#[path = "compute_seed_failures.rs"]
+mod compute_seed_failures;
+
 #[path = "interpreter_compute_recurrence.rs"]
 mod compute_recurrence;
 
@@ -2203,6 +2206,9 @@ pub(super) fn check_with_controls(
             let nominal = case.dimension == "fuel" && case.controls.fuel == u64::from(REACHES);
             if nominal && std::mem::replace(&mut controlled, true) {
                 return Err(mismatch());
+            }
+            if nominal {
+                compute_seed_failures::check(&original, expected, case, controls)?;
             }
             let relation = check_case(
                 &original,
