@@ -42,6 +42,12 @@ impl<'a> OrdinaryInterval<'a, '_> {
 
         let frames_before = machine.frames.len();
         let limits = machine.limits;
+        let [frame_bytes, task_bytes, value_bytes, _, _, field_bytes, ..] =
+            machine.executable.approval.schedule.machine;
+        let payload = 2 * field_bytes;
+        let retiring_root = matches!(expected, Action::Return) && frames_before == 1;
+        let after_move = retiring_root
+            || matches!(expected, Action::Eval(expr, _) if matches!(expr.ty, ExprType::Record(_)));
         assert_eq!(machine.steps, self.fuel);
         let task = machine.tasks.pop().unwrap();
         machine.step(task).unwrap();
@@ -62,13 +68,21 @@ impl<'a> OrdinaryInterval<'a, '_> {
             (
                 machine.frames.capacity(),
                 machine.tasks.capacity(),
-                machine.values.capacity(),
-                machine.frames[0].slots.capacity()
+                machine.values.capacity()
             ),
-            (2, 6, 2, 2)
+            (2, 6, 2)
         );
+        assert_eq!(
+            machine.frames.first().map(|f| f.slots.capacity()),
+            (!retiring_root).then_some(2)
+        );
+        let after_storage = if retiring_root {
+            2 * frame_bytes + 6 * task_bytes + 2 * value_bytes + payload
+        } else {
+            storage(frames_after)
+        };
         assert_eq!(machine.max_storage.get(), CALLEE_STORAGE);
-        assert_eq!(machine.storage(), Some(storage(frames_after)));
+        assert_eq!(machine.storage(), Some(after_storage));
 
         let capture = self.session.capture();
         assert_eq!(capture.incomplete, None);
@@ -98,9 +112,16 @@ impl<'a> OrdinaryInterval<'a, '_> {
                     false
                 ))
             );
+            let cut_storage = if cut == Cut::Transition {
+                after_storage
+            } else if after_move && cut == Cut::Storage(payload) {
+                storage(frames_before) - payload
+            } else {
+                storage(frames_before)
+            };
             assert_eq!(
                 accounting.next(),
-                Some(&Record::Accounting(limits, Some(storage(frames))))
+                Some(&Record::Accounting(limits, Some(cut_storage)))
             );
             if cut == Cut::Fuel {
                 self.fuel += self.session.contract.schema().fuel_unit();
@@ -181,6 +202,24 @@ impl<'a> OrdinaryInterval<'a, '_> {
         depth: usize,
         publishes: bool,
     ) {
+        let gates = [Cut::Fuel, Cut::ExpressionDepth(depth), Cut::Storage(0)];
+        self.eval_with_cuts(
+            frame,
+            origin,
+            expr,
+            depth,
+            &gates[..2 + usize::from(publishes)],
+        );
+    }
+
+    fn eval_with_cuts(
+        &mut self,
+        frame: u64,
+        origin: Origin,
+        expr: &'a TypedExpr,
+        depth: usize,
+        gates: &[Cut],
+    ) -> usize {
         let contract = self.session.contract;
         let ordinal = contract
             .expressions()
@@ -204,14 +243,13 @@ impl<'a> OrdinaryInterval<'a, '_> {
                 expr.span,
             )
         }));
-        let gates = [Cut::Fuel, Cut::ExpressionDepth(depth), Cut::Storage(0)];
         self.task(
             frame,
             origin,
             Some(expr.span),
             Action::Eval(expr, depth),
-            &gates[..2 + usize::from(publishes)],
-        );
+            gates,
+        )
     }
 
     fn binary(
@@ -330,13 +368,18 @@ fn slot_snapshots(rows: &[Record], place: Place, ty: hir::RangeTypeId) -> Vec<(C
     result
 }
 
-pub(super) fn finish<'a>(session: &mut Session<'a>) {
+pub(super) fn finish<'a>(session: &mut Session<'a>, complete: bool) {
     let contract = session.contract;
     let executable = contract.executable;
     let root = contract.entry();
     let caller = executable.function(root).unwrap();
     let entry = caller.block(caller.entry());
-    let [Statement::Let { local: state, .. }] = entry.statements() else {
+    let [Statement::Let {
+        local: state,
+        initializer: seed_call,
+        ..
+    }] = entry.statements()
+    else {
         panic!("missing original state Let");
     };
     let Terminator::Goto { target: header } = entry.terminator() else {
@@ -417,11 +460,18 @@ pub(super) fn finish<'a>(session: &mut Session<'a>) {
     let Terminator::Return { value: returned } = callee.block(callee_entry).terminator() else {
         panic!("missing original step Return");
     };
-    assert!(matches!(&returned.kind,
-        ExprKind::Binary { op: BinaryOp::Subtract, left, right }
-            if matches!(left.kind, ExprKind::Parameter(id) if id == *parameter)
-                && matches!(right.kind, ExprKind::IntegerLiteral(-3))
-    ));
+    let ExprKind::Binary {
+        op: BinaryOp::Subtract,
+        left: callee_parameter,
+        right: signed_constant,
+    } = &returned.kind
+    else {
+        panic!("expected original step subtraction");
+    };
+    assert!(matches!(callee_parameter.kind, ExprKind::Parameter(id) if id == *parameter));
+    let ExprKind::IntegerLiteral(signed_constant) = signed_constant.kind else {
+        panic!("missing original step subtrahend");
+    };
 
     let state_at = Location {
         frame: 0,
@@ -445,6 +495,52 @@ pub(super) fn finish<'a>(session: &mut Session<'a>) {
     assert!(
         matches!(argument.kind, ExprKind::CopyFieldRead { owner, record: r, field }
         if (owner, r, field) == (state_at.place, *record, *x))
+    );
+    let ExprKind::Binary {
+        op: BinaryOp::LessEqual,
+        left: loop_minimum,
+        right: loop_counter,
+    } = &header_condition.kind
+    else {
+        panic!("missing original loop test");
+    };
+    assert!(
+        matches!(loop_counter.kind, ExprKind::CopyFieldRead { owner, record: id, field }
+        if (owner, id, field) == (state_at.place, *record, *left))
+    );
+    let ExprKind::IntegerLiteral(loop_minimum) = loop_minimum.kind else {
+        panic!("missing original loop lower bound");
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::LessEqual,
+        left: branch_next,
+        right: threshold,
+    } = &inner_condition.kind
+    else {
+        panic!("missing original inner test");
+    };
+    assert!(matches!(branch_next.kind, ExprKind::Local(local) if local == *next));
+    let ExprKind::IntegerLiteral(threshold) = threshold.kind else {
+        panic!("missing original branch threshold");
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::Subtract,
+        left: prior_counter,
+        right: decrement_by,
+    } = &decrement.kind
+    else {
+        panic!("missing original joined subtraction");
+    };
+    assert!(
+        matches!(prior_counter.kind, ExprKind::CopyFieldRead { owner, record: id, field }
+        if (owner, id, field) == (state_at.place, *record, *left))
+    );
+    let ExprKind::IntegerLiteral(decrement_by) = decrement_by.kind else {
+        panic!("missing original decrement literal");
+    };
+    assert_eq!(
+        (loop_minimum, threshold, signed_constant, decrement_by),
+        (1, 16, -3, 1)
     );
 
     let mut proof = OrdinaryInterval {
@@ -486,20 +582,27 @@ pub(super) fn finish<'a>(session: &mut Session<'a>) {
     proof.expect_drive(*header, 0, backedge);
     assert_eq!(proof.fuel, 33);
 
+    let caller_fields = |proof: &OrdinaryInterval<'_, '_>, x_value, left_value| {
+        proof.caller_state(
+            state_at,
+            *record,
+            field_value(*x, word, x_value),
+            field_value(*left, steps, left_value),
+        );
+    };
     let mut prior_next = 13;
-    let mut prior_x = 13;
-    let mut prior_left = 63;
-    for (frame, next_value, arm, updated_x, updated_left, expected_fuel) in
-        [(3, 16, *yes, 16, 62, 57), (4, 19, *no, 18, 61, 83)]
-    {
-        let caller_fields = |proof: &OrdinaryInterval<'_, '_>, x_value, left_value| {
-            proof.caller_state(
-                state_at,
-                *record,
-                field_value(*x, word, x_value),
-                field_value(*left, steps, left_value),
-            );
-        };
+    let mut prior_x = 13_i64;
+    let mut prior_left = 63_i64;
+    let mut expected_fuel = 33;
+    let mut occurrence = 1;
+    while loop_minimum <= prior_left && (complete || occurrence < 3) {
+        occurrence += 1;
+        let frame = occurrence + 1;
+        let next_value = prior_x.checked_sub(signed_constant).unwrap();
+        let take_true_arm = next_value <= threshold;
+        let arm = if take_true_arm { *yes } else { *no };
+        let updated_left = prior_left.checked_sub(decrement_by).unwrap();
+        expected_fuel += if take_true_arm { 24 } else { 26 };
         caller_fields(&proof, prior_x, prior_left);
         proof.local(next_at, &range(word, prior_next));
 
@@ -508,8 +611,8 @@ pub(super) fn finish<'a>(session: &mut Session<'a>) {
             0,
             header_origin,
             header_condition,
-            [Value::Raw(1), range(steps, prior_left)],
-            bool_value(true),
+            [Value::Raw(loop_minimum), range(steps, prior_left)],
+            bool_value(loop_minimum <= prior_left),
         );
         proof.task(0, header_origin, None, Action::Select(*body, *exit), &[]);
         proof.expect_drive(*body, 0, header_origin);
@@ -574,7 +677,7 @@ pub(super) fn finish<'a>(session: &mut Session<'a>) {
             frame,
             return_origin,
             returned,
-            [range(word, prior_x), Value::Raw(-3)],
+            [range(word, prior_x), Value::Raw(signed_constant)],
             range(word, next_value),
         );
         proof.task(
@@ -609,8 +712,8 @@ pub(super) fn finish<'a>(session: &mut Session<'a>) {
             0,
             inner_origin,
             inner_condition,
-            [range(word, next_value), Value::Raw(16)],
-            bool_value(arm == *yes),
+            [range(word, next_value), Value::Raw(threshold)],
+            bool_value(take_true_arm),
         );
         proof.task(0, inner_origin, None, Action::Select(*yes, *no), &[]);
         proof.expect_drive(arm, 0, inner_origin);
@@ -626,23 +729,35 @@ pub(super) fn finish<'a>(session: &mut Session<'a>) {
         };
         assert_eq!((owner, arm_record, field), (state, record, x));
         let (arm_origin, _) = proof.drive(0, (root, arm, 0), inner_origin, &[Cut::Fuel]);
-        if arm == *yes {
+        let updated_x = if take_true_arm {
             assert!(matches!(value.kind, ExprKind::Local(local) if local == *next));
             proof.eval(0, arm_origin, value, 1, true);
             assert_eq!(proof.session.machine().values, [range(word, next_value)]);
+            next_value
         } else {
-            assert!(matches!(&value.kind,
-                ExprKind::Binary { op: BinaryOp::Subtract, left, right }
-                    if matches!(left.kind, ExprKind::Local(local) if local == *next)
-                        && matches!(right.kind, ExprKind::IntegerLiteral(1))));
+            let ExprKind::Binary {
+                op: BinaryOp::Subtract,
+                left: false_next,
+                right: subtrahend,
+            } = &value.kind
+            else {
+                panic!("missing original false-arm subtraction");
+            };
+            assert!(matches!(false_next.kind, ExprKind::Local(local) if local == *next));
+            let ExprKind::IntegerLiteral(subtrahend) = subtrahend.kind else {
+                panic!("missing original false-arm subtrahend");
+            };
+            assert_eq!(subtrahend, 1);
+            let adjusted = next_value.checked_sub(subtrahend).unwrap();
             proof.binary(
                 0,
                 arm_origin,
                 value,
-                [range(word, next_value), Value::Raw(1)],
-                range(word, updated_x),
+                [range(word, next_value), Value::Raw(subtrahend)],
+                range(word, adjusted),
             );
-        }
+            adjusted
+        };
         proof.task(
             0,
             arm_origin,
@@ -661,7 +776,7 @@ pub(super) fn finish<'a>(session: &mut Session<'a>) {
             0,
             join_origin,
             decrement,
-            [range(steps, prior_left), Value::Raw(1)],
+            [range(steps, prior_left), Value::Raw(decrement_by)],
             range(steps, updated_left),
         );
         proof.task(
@@ -682,19 +797,178 @@ pub(super) fn finish<'a>(session: &mut Session<'a>) {
             (proof.fuel, proof.session.machine().next_frame),
             (expected_fuel, frame + 1)
         );
-        eprintln!(
-            "ordinary backedge: fuel {}, next {}, state.x {}, state.left {}, storage {}",
-            proof.fuel,
-            next_value,
-            updated_x,
-            updated_left,
-            proof.session.machine().storage().unwrap()
-        );
+        if occurrence == 3 {
+            assert_eq!((proof.selections, proof.fuel), (72, 83));
+            assert_eq!(
+                (next_value, updated_x, updated_left, arm),
+                (19, 18, 61, *no)
+            );
+            assert_eq!(proof.session.primary(), None);
+        }
+        if !complete || occurrence >= 3 {
+            eprintln!(
+                "ordinary backedge: occurrence {occurrence}, fuel {}, next {}, state.x {}, state.left {}, storage {}",
+                proof.fuel,
+                next_value,
+                updated_x,
+                updated_left,
+                proof.session.machine().storage().unwrap()
+            );
+        }
 
         prior_x = updated_x;
         prior_left = updated_left;
         prior_next = next_value;
     }
-    assert_eq!((proof.selections, proof.fuel), (72, 83));
-    assert_eq!(proof.session.primary(), None);
+    if !complete {
+        assert_eq!((occurrence, proof.selections, proof.fuel), (3, 72, 83));
+        assert_eq!(proof.session.primary(), None);
+        return;
+    }
+    assert_eq!(
+        (occurrence, proof.fuel, prior_next, prior_x, prior_left),
+        (64, 1669, 141, 140, 0)
+    );
+    caller_fields(&proof, prior_x, prior_left);
+    proof.local(next_at, &range(word, prior_next));
+    let (header_origin, _) = proof.drive(0, (root, *header, 0), backedge, &[Cut::Fuel]);
+    proof.binary(
+        0,
+        header_origin,
+        header_condition,
+        [Value::Raw(loop_minimum), range(steps, prior_left)],
+        bool_value(false),
+    );
+    proof.task(0, header_origin, None, Action::Select(*body, *exit), &[]);
+    proof.expect_drive(*exit, 0, header_origin);
+    assert_eq!((exit.0, proof.fuel), (3, 1673));
+
+    let ExprKind::Call {
+        function: seed,
+        arguments,
+    } = &seed_call.kind
+    else {
+        panic!("missing original seed call");
+    };
+    assert!(arguments.is_empty());
+    let seed = executable.function(*seed).unwrap();
+    let Terminator::Return { value: seed_record } = seed.block(seed.entry()).terminator() else {
+        panic!("missing original seed Return");
+    };
+    let ExprKind::RecordConstruct {
+        record: seed_id,
+        fields: written,
+    } = &seed_record.kind
+    else {
+        panic!("missing original State constructor");
+    };
+    assert_eq!((*seed_id, written.len()), (*record, 2));
+    let fields: Vec<_> = written
+        .iter()
+        .map(|field| {
+            if field.field == *x {
+                field_value(*x, word, prior_x)
+            } else {
+                assert_eq!(field.field, *left);
+                field_value(*left, steps, prior_left)
+            }
+        })
+        .collect();
+    let value = RuntimeValue::Record {
+        record: *record,
+        fields,
+    };
+    proof.local(state_at, &Value::Public(value.clone()));
+
+    let Terminator::Return { value: operand } = caller.block(*exit).terminator() else {
+        panic!("missing original root Return");
+    };
+    assert!(matches!(operand.kind, ExprKind::Local(local) if local == *state));
+    assert_eq!(operand.ty, ExprType::Record(*record));
+    let (origin, _) = proof.drive(0, (root, *exit, 0), header_origin, &[Cut::Fuel]);
+    assert_eq!(proof.fuel, 1674);
+    let payload = contract.schedule().machine[5] * written.len();
+    let start = proof.eval_with_cuts(
+        0,
+        origin,
+        operand,
+        1,
+        &[
+            Cut::Fuel,
+            Cut::ExpressionDepth(1),
+            Cut::Storage(0),
+            Cut::Storage(payload),
+        ],
+    );
+    let machine = proof.session.machine();
+    assert!(matches!(
+        machine.frames[0]
+            .slots
+            .iter()
+            .find(|slot| slot.0 == state_at.place),
+        Some((_, Slot::Vacant))
+    ));
+    assert_eq!(machine.values, [Value::Public(value.clone())]);
+    proof.local(next_at, &range(word, prior_next));
+    {
+        let capture = proof.session.capture();
+        let state_slots = capture.records[start..].iter().filter_map(|row| match row {
+            Record::Slot(place, state) if *place == state_at.place => Some(*state),
+            _ => None,
+        });
+        assert!(state_slots.eq([1, 1, 1, 2, 2]));
+    }
+    proof.task(0, origin, None, Action::Return, &[Cut::Storage(payload)]);
+    assert_eq!((proof.selections, proof.fuel), (2338, 1675));
+    let start = proof.session.record_count();
+    let Engine::Ordinary { machine, outcome } = &mut proof.session.engine else {
+        panic!("compute uses the ordinary machine");
+    };
+    assert!(outcome.is_none() && machine.frames.is_empty() && machine.tasks.is_empty());
+    assert_eq!(machine.values, [Value::Public(value.clone())]);
+    assert_eq!(machine.next_frame, 66);
+    *outcome = Some(machine.resume());
+    assert_eq!(
+        outcome.as_ref().unwrap().as_ref().unwrap(),
+        &ExecutionResult::Value(value)
+    );
+    assert!(machine.frames.is_empty() && machine.tasks.is_empty() && machine.values.is_empty());
+    assert!(!machine.terminal && machine.staged_return.is_none());
+    assert_eq!((machine.steps, machine.storage()), (1675, Some(1088)));
+    machine.observe(Cut::Final);
+    machine
+        .observation
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .outcome(outcome.as_ref().unwrap().as_ref());
+    assert_eq!(proof.session.completeness(), Ok(()));
+    let capture = proof.session.capture();
+    assert_eq!(
+        capture.records[start..]
+            .iter()
+            .filter(|row| matches!(row, Record::Executing))
+            .count(),
+        0
+    );
+    assert_eq!(
+        capture.records[start..]
+            .iter()
+            .filter(|row| matches!(row, Record::Delivered))
+            .count(),
+        1
+    );
+    assert!(capture.records[start..].contains(&Record::Cut(
+        Cut::Final,
+        1675,
+        0,
+        origin.span,
+        None,
+        false
+    )));
+    eprintln!(
+        "ordinary completion: {occurrence} loop iterations, {} post-third task selections, fuel {}, next retired after Word({prior_next}), delivered State x=Word({prior_x}) left=Steps({prior_left}), storage 1088",
+        proof.selections - 72,
+        proof.fuel,
+    );
 }

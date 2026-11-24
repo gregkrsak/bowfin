@@ -529,7 +529,7 @@ impl<'a> Oracle<'_, 'a, '_> {
         let attempt = self.admitted.attempt();
         let executable = self.admitted.contract().executable;
         let body = executable.function_with_work(function, || attempt.work(1))?;
-        let mut boundary = if self.through_third && function == ROOT {
+        let mut boundary = if function == ROOT {
             Some(JoinedBackedge::from_original(self.admitted, body)?)
         } else {
             None
@@ -620,23 +620,37 @@ impl<'a> Oracle<'_, 'a, '_> {
                     let source = location.block;
                     location.block = *target;
                     self.push_tasks(owner, 1)?;
-                    if let Some(boundary) = &mut boundary {
-                        if source == boundary.join {
-                            require(location.block == boundary.header)?;
-                            boundary.remaining -= 1;
-                            if boundary.remaining == 0 {
+                    if let Some(pending) = &mut boundary {
+                        if source == pending.join {
+                            require(location.block == pending.header)?;
+                            pending.remaining -= 1;
+                            if pending.remaining == 0 {
                                 let fields =
                                     self.units.field.checked_mul(2).ok_or_else(mismatch)?;
                                 require(
                                     frame.parameter.is_none()
                                         && frame.local_count == 2
-                                        && frame.available(boundary.state)? == fields
-                                        && frame.available(boundary.next)? == 0,
+                                        && frame.available(pending.state)? == fields
+                                        && frame.available(pending.next)? == 0
+                                        && self.census == THIRD_BACKEDGE_CUTS
+                                        && self.next_activation == 5
+                                        && self.geometry.frames == 1
+                                        && self.geometry.frame_capacity == 2
+                                        && self.geometry.tasks == 1
+                                        && self.geometry.task_capacity == 6
+                                        && self.geometry.value_count == 0
+                                        && self.geometry.value_capacity == 2
+                                        && self.geometry.bytes == 1_264
+                                        && self.geometry.high_water == 1_328,
                                 )?;
                                 // The Goto has queued the original header Drive.
-                                // Return without selecting or charging that Drive.
+                                // The bounded check stops here. The full walk
+                                // continues from this same checked prefix.
                                 self.reached_boundary = true;
-                                return Ok(());
+                                if self.through_third {
+                                    return Ok(());
+                                }
+                                boundary = None;
                             }
                         }
                     }
@@ -755,29 +769,31 @@ fn validate_to(
             oracle.census == census
                 && oracle.cursor == rows.len()
                 && oracle.reach == census[0]
-                && oracle.geometry.high_water == 1_328,
+                && oracle.geometry.high_water == 1_328
+                && oracle.reached_boundary,
         )?;
-        if through_third {
-            require(
-                oracle.reached_boundary
-                    && oracle.next_activation == 5
-                    && oracle.geometry.frames == 1
-                    && oracle.geometry.frame_capacity == 2
-                    && oracle.geometry.tasks == 1
-                    && oracle.geometry.task_capacity == 6
-                    && oracle.geometry.value_count == 0
-                    && oracle.geometry.value_capacity == 2
-                    && oracle.geometry.bytes == 1_264,
-            )
-        } else {
+        if !through_third {
+            let payload = oracle.units.field.checked_mul(2).ok_or_else(mismatch)?;
             require(
                 oracle.next_activation == 66
                     && oracle.geometry.frames == 0
+                    && oracle.geometry.frame_capacity == 2
                     && oracle.geometry.tasks == 0
+                    && oracle.geometry.task_capacity == 6
                     && oracle.geometry.value_count == 1
-                    && oracle.geometry.values[0] == 48,
-            )
+                    && oracle.geometry.value_capacity == 2
+                    && oracle.geometry.bytes == 1_136
+                    && oracle.geometry.values[0] == payload,
+            )?;
+            // The outer interpreter releases the public result after the
+            // final Return. This consumes the record without another cut.
+            require(
+                oracle.geometry.take_value()? == payload
+                    && oracle.geometry.value_count == 0
+                    && oracle.geometry.bytes == 1_088,
+            )?;
         }
+        Ok(())
     };
     check().map_err(|error| attempt.fail(error))
 }

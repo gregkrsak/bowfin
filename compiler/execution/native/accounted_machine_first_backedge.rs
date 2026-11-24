@@ -944,7 +944,10 @@ pub(super) enum CheckedBoundary<'a> {
     RightPublished(&'a mut [BackedgeRow]),
     SubtractionPublished(&'a mut [BackedgeRow]),
     CommitPublished(&'a mut [BackedgeRow]),
-    JoinedGoto(&'a mut [BackedgeRow]),
+    JoinedGoto {
+        prefix: &'a mut [BackedgeRow],
+        start: usize,
+    },
 }
 
 pub(super) fn build(
@@ -1138,9 +1141,10 @@ fn build_inner(
     let joined_goto_start = producer.rows.len();
     let backedge = producer.goto(join)?;
     require(attempt, || backedge == header.id)?;
-    check(CheckedBoundary::JoinedGoto(
-        &mut producer.rows[joined_goto_start..],
-    ))?;
+    check(CheckedBoundary::JoinedGoto {
+        prefix: &mut producer.rows,
+        start: joined_goto_start,
+    })?;
     if !ends_at_header {
         let selected = producer.branch(header)?;
         if terminal {

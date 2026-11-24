@@ -1219,6 +1219,11 @@ mod tests {
         check_first_true_arm(FirstTrueArmStop::ThirdBackedge);
     }
 
+    #[test]
+    fn compute_completion_actual_ordinary_execution() {
+        check_first_true_arm(FirstTrueArmStop::ComputeCompletion);
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FirstTrueArmStop {
         AssignmentCommit,
@@ -1230,6 +1235,7 @@ mod tests {
         JoinedSubtractionPublication,
         JoinedCommit,
         ThirdBackedge,
+        ComputeCompletion,
     }
 
     fn check_first_true_arm(stop: FirstTrueArmStop) {
@@ -1484,10 +1490,20 @@ mod tests {
                 | FirstTrueArmStop::JoinedSubtractionPublication
                 | FirstTrueArmStop::JoinedCommit => 32,
                 FirstTrueArmStop::ThirdBackedge => 83,
+                FirstTrueArmStop::ComputeCompletion => 1675,
             },
             ..limits
         };
-        let mut session = Session::new(&contract, actual_limits, Limits::default()).unwrap();
+        let observation = if stop == FirstTrueArmStop::ComputeCompletion {
+            Limits {
+                records: 524_288,
+                storage: 134_217_728,
+                ..generous()
+            }
+        } else {
+            Limits::default()
+        };
+        let mut session = Session::new(&contract, actual_limits, observation).unwrap();
         let machine = session.machine_mut();
         machine.start(root).unwrap();
         loop {
@@ -2338,9 +2354,12 @@ mod tests {
             }
             assert!(!snapshot.contains(&Record::Operand));
         }
-        if stop == FirstTrueArmStop::ThirdBackedge {
+        if matches!(
+            stop,
+            FirstTrueArmStop::ThirdBackedge | FirstTrueArmStop::ComputeCompletion
+        ) {
             drop(capture);
-            third_backedge::finish(&mut session);
+            third_backedge::finish(&mut session, stop == FirstTrueArmStop::ComputeCompletion);
         }
     }
 

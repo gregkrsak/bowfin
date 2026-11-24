@@ -1516,6 +1516,20 @@ pub(super) fn validate_to_header(
     validate_with_endpoint(admitted, scalar, proposal, cleanup, occurrence, true)
 }
 
+/// Verify the reviewed seam while the builder still holds the unselected
+/// header Drive. The same original-source checker handles the bounded mode.
+pub(super) fn validate_third_backedge_prefix(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    scalar.require(admitted)?;
+    attempt.require_executable(admitted.contract().executable)?;
+    validate_inner(admitted, scalar, rows, THIRD_OCCURRENCE, true)
+        .map_err(|error| attempt.fail(error))
+}
+
 fn validate_with_endpoint(
     admitted: &AdmittedAttempt<'_, '_>,
     scalar: &ScalarCommit,
