@@ -1411,10 +1411,7 @@ pub(super) fn trap_root_return_prefix(
     operation: usize,
     prefix: &[super::plan::TemplateStep],
 ) -> Result<(), ExecutionError> {
-    use super::plan::{
-        CutKind as K, EventCondition as C, EventKind as E, EventOperand as O, ExitTarget as X,
-        Publication, ReachRelationship, SuspensionReason,
-    };
+    use super::plan::{Publication, ReachRelationship};
     use crate::hir::ExprType;
 
     let root = FunctionId(3);
@@ -1496,8 +1493,101 @@ pub(super) fn trap_root_return_prefix(
         }
     }
 
-    let [fuel, reached, growth, suspend] = prefix else {
+    return_suspension_prefix_rows(returned, child, prefix, trap_return_prefix_error)?;
+
+    // The independent ledger has no storage cut owned by this Return.
+    // The nominal projection skips OnGrowth and stops at suspension. FA5
+    // abandons this work on the descendant trap, so it has no completion.
+    let (book, terminal) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| trap_return_prefix_error())?;
+    trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal
+        || book.rows().iter().any(|cut| cut.operation == operation)
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| cut.publication == Publication::Task)
+            .count()
+            != 6
+    {
         return Err(trap_return_prefix_error());
+    }
+    Ok(())
+}
+
+/// Bind the selected loop exit and the sole Return operand to the original
+/// compute MIR and retained Contract before checking the template payloads.
+pub(super) fn compute_root_return_prefix(
+    plan: &NativePlanV1<'_>,
+    retained: &super::super::contract::Contract<'_>,
+    operation: usize,
+    operand: usize,
+    producer: usize,
+    prefix: &[super::plan::TemplateStep],
+) -> Result<(), ExecutionError> {
+    use crate::{
+        hir::{ExprType, LocalId, RecordId},
+        mir::OriginKind,
+    };
+
+    let error = || ExecutionError::integrity("N1 compute root Return suspension prefix");
+    let root = FunctionId(2);
+    structural_approval(plan, retained, root)?;
+    relationships(plan)?;
+    edges(plan)?;
+    let function = retained.executable.function(root)?;
+    let mut returns = function.blocks()
+        .filter(|(_, block)| matches!(block.terminator(), Terminator::Return { .. }));
+    let (exit, exit_block) = returns.next().ok_or_else(error)?;
+    let Terminator::Return { value } = exit_block.terminator() else {
+        return Err(error());
+    };
+    if returns.next().is_some()
+        || !exit_block.statements().is_empty()
+        || value.kind != ExprKind::Local(LocalId(0))
+        || value.ty != ExprType::Record(RecordId(0))
+    {
+        return Err(error());
+    }
+
+    let mut producers = function.blocks().filter(|(_, block)| {
+        matches!(block.terminator(), Terminator::Branch { else_target, .. } if *else_target == exit)
+    });
+    let (header, header_block) = producers.next().ok_or_else(error)?;
+    if producers.next().is_some()
+        || retained.executable.origin(root, header)?.kind != OriginKind::While
+    {
+        return Err(error());
+    }
+
+    let is_site = |index, block, statement, role| {
+        plan.operations.get(index).is_some_and(|op: &PlanOperation| {
+            (op.function, op.block, op.statement, op.role) == (root, block, statement, role)
+        })
+    };
+    if !is_site(operation, exit, 0, PlanRole::Terminator)
+        || !is_site(operand, exit, 0, PlanRole::Expression)
+        || !is_site(producer, header, header_block.statements().len(), PlanRole::Terminator)
+    {
+        return Err(error());
+    }
+    let returned = u32::try_from(operation).map_err(|_| error())?;
+    let child = u32::try_from(operand).map_err(|_| error())?;
+    return_suspension_prefix_rows(returned, child, prefix, error)
+}
+
+fn return_suspension_prefix_rows(
+    returned: u32,
+    child: u32,
+    prefix: &[super::plan::TemplateStep],
+    error: fn() -> ExecutionError,
+) -> Result<(), ExecutionError> {
+    use super::plan::{
+        CutKind as K, EventCondition as C, EventKind as E, EventOperand as O, ExitTarget as X,
+        SuspensionReason,
+    };
+    let [fuel, reached, growth, suspend] = prefix else {
+        return Err(error());
     };
     let expected = [
         (E::Cut, C::Always, Some(K::Fuel), None, X::Continue(1)),
@@ -1530,7 +1620,7 @@ pub(super) fn trap_root_return_prefix(
             || step.child != (index == 3).then_some(child as usize)
             || step.suspension_reason != (index == 3).then_some(SuspensionReason::Child)
         {
-            return Err(trap_return_prefix_error());
+            return Err(error());
         }
     }
 
@@ -1561,25 +1651,7 @@ pub(super) fn trap_root_return_prefix(
             O::Constant(1),
         )
     {
-        return Err(trap_return_prefix_error());
-    }
-
-    // The independent ledger has no storage cut owned by this Return.
-    // The nominal projection skips OnGrowth and stops at suspension. FA5
-    // abandons this work on the descendant trap, so it has no completion.
-    let (book, terminal) =
-        super::geometry::trap_neighbors(plan, 1264).map_err(|_| trap_return_prefix_error())?;
-    trap_neighbors(plan, 1264, &book, terminal)?;
-    if !terminal
-        || book.rows().iter().any(|cut| cut.operation == operation)
-        || book
-            .rows()
-            .iter()
-            .filter(|cut| cut.publication == Publication::Task)
-            .count()
-            != 6
-    {
-        return Err(trap_return_prefix_error());
+        return Err(error());
     }
     Ok(())
 }

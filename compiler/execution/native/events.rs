@@ -9,6 +9,10 @@
 #[path = "events/custody_tests.rs"]
 mod custody_tests;
 
+#[cfg(test)]
+#[path = "events/wide_order_controls.rs"]
+mod wide_order_controls;
+
 /// One component of a prospective logical-storage reservation. A combined
 /// frame/parameter reservation has more than one component; reserve(0) is
 /// represented by an empty slice or by a zero-capacity delta, never omitted by
@@ -6618,9 +6622,9 @@ fn wide_storage_neighbor_matches_inner(
 
 /// Independently check the *actual* wide 951/952 carrier's event-kind and
 /// source-operation order. This derives the eight source operations directly
-/// from the sealed original-MIR plan, not from the producer's proposed
-/// chronology. It deliberately does not check operands, counters, slots,
-/// activation ownership or terminal state and cannot create a view.
+/// from the sealed original-MIR plan and binds the static cut and slot lanes
+/// of each selected template item. Dynamic operands, counters, slot contents,
+/// activation ownership and terminal state still require separate replay.
 /// A trailing or inserted duplicate is rejected here at the named ordering
 /// guard, after physical carrier framing rather than by the lawful maximum.
 #[derive(Clone, Copy)]
@@ -6635,74 +6639,84 @@ fn wide_neighbor_event_order_matches(
     validated: &super::plan::ValidatedPlan<'_, '_>, claim: &ReplayClaim<'_>,
 ) -> Result<WideEventPath, super::super::machine::conformance::Incomplete> {
     use super::super::machine::conformance::Incomplete;
-    use super::plan::PlanRole;
-    use crate::{ast::BinaryOp, hir::ExprKind};
     if !claim.is_bound() || !std::ptr::eq(precheck.plan, validated.plan()) { return Err(Incomplete::Authority); }
     let work = precheck.events.len().checked_add(1024).ok_or(Incomplete::Work)?;
     claim.charge_work(work)?;
-    let result = (|| {
-        let plan = validated.plan();
-        let limit = precheck.input.storage_limit;
-        if plan.root.0 != 6 || precheck.input.fuel_limit != 8 || precheck.input.call_depth_limit != 2
-            || precheck.input.expression_depth_limit != 2 || !matches!(limit, 951 | 952)
-            || plan.operations.len() != 8 { return Err(Incomplete::Admission); }
-        let unique = |function: usize, role: PlanRole| -> Result<usize, Incomplete> {
-            let mut rows = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == function && op.role == role);
-            let index = rows.next().map(|(i, _)| i).ok_or(Incomplete::InvalidState)?;
-            if rows.next().is_some() { return Err(Incomplete::InvalidState); }
-            Ok(index)
-        };
-        let entry = unique(6, PlanRole::Entry)?; let ret = unique(6, PlanRole::Terminator)?;
-        let seed_entry = unique(5, PlanRole::Entry)?; let seed_ret = unique(5, PlanRole::Terminator)?;
-        let binary = *plan.operations[ret].children.first().ok_or(Incomplete::InvalidState)?;
-        let binary_op = plan.operations.get(binary).ok_or(Incomplete::InvalidState)?;
-        if binary_op.children.len() != 2 || !matches!(binary_op.expression.as_ref().map(|e| &e.kind),
-            Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(Incomplete::InvalidState); }
-        let call = binary_op.children[0]; let right = binary_op.children[1];
-        if !matches!(plan.operations.get(call).and_then(|op| op.expression.as_ref()).map(|e| &e.kind),
-            Some(ExprKind::Call { function, arguments }) if function.0 == 5 && arguments.is_empty())
-            || !matches!(plan.operations.get(right).and_then(|op| op.expression.as_ref()).map(|e| &e.kind),
-                Some(ExprKind::IntegerLiteral(1))) { return Err(Incomplete::InvalidState); }
-        let formed = *plan.operations[seed_ret].children.first().ok_or(Incomplete::InvalidState)?;
-        if !matches!(plan.operations.get(formed).and_then(|op| op.expression.as_ref()).map(|e| &e.kind),
-            Some(ExprKind::FormedRangeLiteral(value)) if *value == i64::MIN) { return Err(Incomplete::InvalidState); }
-        let prefix: &[(usize, &[u32], u16)] = &[
-            (entry, &[1,2,1,1,5,1],0), (ret, &[1,2,1,3],0),
-            (binary, &[1,2,1,1,1,3],0), (call, &[1,2,1,3],0),
-            (seed_entry, &[1,2,1,1,5],0), (seed_ret, &[1,2,1,3],0),
-            (formed, &[1,2,1,1,7,7,4],0), (seed_ret, &[1,7,8,7,6,4],4),
-            (seed_entry, &[4],5), (call, &[4],4), (binary, &[3],6),
-        ];
-        let tail_951: [(usize, &[u32], u16); 2] = [
-            (right, &[1,2,1,1],0), (right, &[13,6,14],u16::MAX),
-        ];
-        let tail_952: [(usize, &[u32], u16); 2] = [
-            (right, &[1,2,1,1,7,7,4],0), (binary, &[7,7,7,7,12,6,14],7),
-        ];
-        let tail: &[(usize, &[u32], u16)] = if limit == 951 { &tail_951 } else { &tail_952 };
-        let mut index = 0usize;
-        let mut path = WideEventPath { template: [u16::MAX; 59], count: 0 };
-        for (operation, kinds, start) in prefix.iter().chain(tail) {
-            let op = plan.operations.get(*operation).ok_or(Incomplete::InvalidState)?;
-            for (offset, &kind) in kinds.iter().enumerate() {
-                let event = precheck.events.get(index).ok_or(Incomplete::InvalidState)?;
-                if event.sequence != index as u64 || event.kind != kind || event.operation as usize != *operation
-                    || event.function as usize != op.function.0 || event.block as usize != op.block.0 {
-                    return Err(Incomplete::InvalidState);
-                }
-                let template = if *start == u16::MAX { u16::MAX } else {
-                    start.checked_add(u16::try_from(offset).map_err(|_| Incomplete::Work)?).ok_or(Incomplete::Work)?
-                };
-                *path.template.get_mut(index).ok_or(Incomplete::InvalidState)? = template;
-                index = index.checked_add(1).ok_or(Incomplete::Work)?;
-            }
-        }
-        if index != precheck.events.len() { return Err(Incomplete::InvalidState); }
-        path.count = index;
-        Ok(path)
-    })();
+    let result = wide_event_order_shape(validated.plan(), &precheck.input, precheck.events);
     if let Err(error) = &result { claim.fail(*error); }
     result
+}
+
+// This component checks only the ordered projection of event rows. The replay
+// caller must authenticate the input and charge the work before invoking it.
+fn wide_event_order_shape(
+    plan: &super::plan::NativePlanV1<'_>, input: &super::carrier::N1InputV1,
+    events: &[super::carrier::N1EventV1],
+) -> Result<WideEventPath, super::super::machine::conformance::Incomplete> {
+    use super::super::machine::conformance::Incomplete;
+    use super::plan::PlanRole;
+    use crate::{ast::BinaryOp, hir::ExprKind};
+    let limit = input.storage_limit;
+    if plan.root.0 != 6 || input.fuel_limit != 8 || input.call_depth_limit != 2
+        || input.expression_depth_limit != 2 || !matches!(limit, 951 | 952)
+        || plan.operations.len() != 8 { return Err(Incomplete::Admission); }
+    let unique = |function: usize, role: PlanRole| -> Result<usize, Incomplete> {
+        let mut rows = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == function && op.role == role);
+        let index = rows.next().map(|(i, _)| i).ok_or(Incomplete::InvalidState)?;
+        if rows.next().is_some() { return Err(Incomplete::InvalidState); }
+        Ok(index)
+    };
+    let entry = unique(6, PlanRole::Entry)?; let ret = unique(6, PlanRole::Terminator)?;
+    let seed_entry = unique(5, PlanRole::Entry)?; let seed_ret = unique(5, PlanRole::Terminator)?;
+    let binary = *plan.operations[ret].children.first().ok_or(Incomplete::InvalidState)?;
+    let binary_op = plan.operations.get(binary).ok_or(Incomplete::InvalidState)?;
+    if binary_op.children.len() != 2 || !matches!(binary_op.expression.as_ref().map(|e| &e.kind),
+        Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(Incomplete::InvalidState); }
+    let call = binary_op.children[0]; let right = binary_op.children[1];
+    if !matches!(plan.operations.get(call).and_then(|op| op.expression.as_ref()).map(|e| &e.kind),
+        Some(ExprKind::Call { function, arguments }) if function.0 == 5 && arguments.is_empty())
+        || !matches!(plan.operations.get(right).and_then(|op| op.expression.as_ref()).map(|e| &e.kind),
+            Some(ExprKind::IntegerLiteral(1))) { return Err(Incomplete::InvalidState); }
+    let formed = *plan.operations[seed_ret].children.first().ok_or(Incomplete::InvalidState)?;
+    if !matches!(plan.operations.get(formed).and_then(|op| op.expression.as_ref()).map(|e| &e.kind),
+        Some(ExprKind::FormedRangeLiteral(value)) if *value == i64::MIN) { return Err(Incomplete::InvalidState); }
+    let prefix: &[(usize, &[u32], u16)] = &[
+        (entry, &[1,2,1,1,5,1],0), (ret, &[1,2,1,3],0),
+        (binary, &[1,2,1,1,1,3],0), (call, &[1,2,1,3],0),
+        (seed_entry, &[1,2,1,1,5],0), (seed_ret, &[1,2,1,3],0),
+        (formed, &[1,2,1,1,7,7,4],0), (seed_ret, &[1,7,8,7,6,4],4),
+        (seed_entry, &[4],5), (call, &[4],4), (binary, &[3],6),
+    ];
+    let tail_951: [(usize, &[u32], u16); 2] = [
+        (right, &[1,2,1,1],0), (right, &[13,6,14],u16::MAX),
+    ];
+    let tail_952: [(usize, &[u32], u16); 2] = [
+        (right, &[1,2,1,1,7,7,4],0), (binary, &[7,7,7,7,12,6,14],7),
+    ];
+    let tail: &[(usize, &[u32], u16)] = if limit == 951 { &tail_951 } else { &tail_952 };
+    let mut index = 0usize;
+    let mut path = WideEventPath { template: [u16::MAX; 59], count: 0 };
+    for (operation, kinds, start) in prefix.iter().chain(tail) {
+        let op = plan.operations.get(*operation).ok_or(Incomplete::InvalidState)?;
+        for (offset, &kind) in kinds.iter().enumerate() {
+            let event = events.get(index).ok_or(Incomplete::InvalidState)?;
+            if event.sequence != index as u64 || event.kind != kind || event.operation as usize != *operation
+                || event.function as usize != op.function.0 || event.block as usize != op.block.0 {
+                return Err(Incomplete::InvalidState);
+            }
+            let template = if *start == u16::MAX { u16::MAX } else {
+                start.checked_add(u16::try_from(offset).map_err(|_| Incomplete::Work)?).ok_or(Incomplete::Work)?
+            };
+            if template != u16::MAX && !template_item_matches(plan, *operation, usize::from(template), event) {
+                return Err(Incomplete::InvalidState);
+            }
+            *path.template.get_mut(index).ok_or(Incomplete::InvalidState)? = template;
+            index = index.checked_add(1).ok_or(Incomplete::Work)?;
+        }
+    }
+    if index != events.len() { return Err(Incomplete::InvalidState); }
+    path.count = index;
+    Ok(path)
 }
 
 /// Ordered parent-owned normal-path skeletons for selected EV2 operations.

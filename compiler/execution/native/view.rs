@@ -1496,7 +1496,13 @@ impl<'a, 'e> ValidatedExecutionView<'a, 'e> {
     /// Check the original approval instance and entry; hashes do not substitute
     /// for the retained authority. This grants no view-construction access.
     pub(in crate::execution) fn matches_contract(&self, expected: &contract::Contract<'_>) -> bool {
-        self.contract.same_approval(expected) && self.contract.entry() == expected.entry()
+        self.root_matches_contract()
+            && self.contract.same_approval(expected)
+            && self.contract.entry() == expected.entry()
+    }
+
+    fn root_matches_contract(&self) -> bool {
+        u32::try_from(self.contract.entry().0).ok() == Some(self.root)
     }
 }
 
@@ -1734,15 +1740,35 @@ fn fact_schema(fact: &Fact<'_>) -> bool {
     }
     let [Exact(_), Exact(_), Exact(_), Activation(_), rest @ ..] = fact.atoms else { return false; };
     match fact.kind {
-        FactKind::Cut | FactKind::Branch | FactKind::ShortCircuit | FactKind::LimitStop | FactKind::Terminal =>
-            matches!(rest, [Exact(_), Exact(_), Exact(_)]),
-        FactKind::WorkReached => matches!(rest, [Work(_), Work(_), Exact(_), Exact(_), Exact(_), Exact(_)]),
-        FactKind::WorkSuspend => matches!(rest, [Work(_), Work(_), Exact(_), Exact(_), Exact(_)]),
-        FactKind::WorkComplete => matches!(rest, [Work(_), Exact(_), Slot(_) | Exact(0), Work(_), Exact(_)]),
+        FactKind::Cut | FactKind::LimitStop => matches!(rest, [Exact(1..=4), Exact(_), Exact(_)]),
+        FactKind::Branch | FactKind::ShortCircuit => {
+            matches!(rest, [Exact(_), Exact(0..=1), Exact(_)])
+        }
+        FactKind::Terminal => matches!(rest, [Exact(2..=7), Exact(_), Exact(_)]),
+        FactKind::WorkReached => matches!(
+            rest,
+            [Work(1..), Work(_), Exact(_), Exact(_), Exact(_), Exact(_)]
+        ),
+        FactKind::WorkSuspend => matches!(
+            rest,
+            [Work(1..), Work(1..), Exact(_), Exact(_), Exact(1..=3)]
+        ),
+        FactKind::WorkComplete => matches!(
+            rest,
+            [
+                Work(1..),
+                Exact(1..=4),
+                Slot(_) | Exact(0),
+                Work(_),
+                Exact(_)
+            ]
+        ),
         FactKind::ActivationEnter => matches!(rest, [Activation(_), Exact(_), Exact(_), Exact(_), Exact(_), Slot(_) | Exact(0)]),
         FactKind::ActivationLeave => matches!(rest, [Activation(_), Exact(_), Exact(_), Exact(_), Slot(_) | Exact(0)]),
-        FactKind::SlotWrite => matches!(rest, [Slot(_), Exact(_), Exact(_), Exact(_), Exact(_)]),
-        FactKind::SlotTransfer => matches!(rest, [Slot(_), Slot(_), Activation(_), Exact(_)]),
+        FactKind::SlotWrite => {
+            matches!(rest, [Slot(_), Exact(1..=4), Exact(_), Exact(_), Exact(_)])
+        }
+        FactKind::SlotTransfer => matches!(rest, [Slot(_), Slot(_), Activation(_), Exact(1..=2)]),
         FactKind::ReturnDelivery => matches!(rest, [Slot(_), Exact(_), Exact(_), Exact(_)]),
         FactKind::RangeTrap => matches!(rest, [Exact(0..=2), Exact(_), Exact(_)]),
         // These are normalized projection rows, not additional carrier events.
@@ -1789,7 +1815,7 @@ fn compare_inner(
     { return Err(Incomplete::Admission); }
     // FC6 canonical plans include backend identity. Each seal must establish
     // its own plan/product binding; LLVM and C plan digests need not match.
-    if !a.contract.same_approval(b.contract) || a.root != b.root
+    if !a.matches_contract(b.contract) || !b.root_matches_contract()
         || a.fixture_sha256 != b.fixture_sha256
         || a.contract_sha256 != b.contract_sha256 || a.schedule != b.schedule
         || a.nonce == 0 || b.nonce == 0 {
@@ -2084,6 +2110,132 @@ mod tests {
             contract_sha256: [3; 32], schedule: [0; 8],
             limits: ControlledLimits { fuel: 1, storage: 1, call_depth: 1, expression_depth: 1 },
             product_sha256, nonce, facts, _seal: Seal,
+        }
+    }
+
+    #[test]
+    fn evidence_integration_view_rejects_equal_foreign_root_tags_and_approvals() {
+        use super::super::fixture_test::FixtureApproval;
+        let fixture = FixtureApproval::prepare(FixtureApproval::frozen_bytes()).unwrap();
+        let other = FixtureApproval::prepare(FixtureApproval::frozen_bytes()).unwrap();
+        let contract = fixture.contract("short").unwrap();
+        let foreign = other.contract("short").unwrap();
+        let atoms = [
+            Atom::Exact(4),
+            Atom::Exact(0),
+            Atom::Exact(1),
+            Atom::Activation(1),
+            Atom::Exact(2),
+            Atom::Exact(4),
+            Atom::Exact(544),
+        ];
+        let facts = [Fact {
+            kind: FactKind::Terminal,
+            atoms: &atoms,
+        }];
+        // Synthetic seals isolate authority checks. No engine produced these
+        // rows and this test grants no execution or association authority.
+        let mut left = test_view(&contract, &facts, 1, [4; 32]);
+        let mut right = test_view(&contract, &facts, 2, [5; 32]);
+        let mut foreign_view = test_view(&foreign, &facts, 3, [6; 32]);
+        left.root = 4;
+        right.root = 4;
+        foreign_view.root = 4;
+        let limits = ComparisonLimits::default();
+        assert!(left.matches_contract(&contract));
+        assert_eq!(compare_views(&left, &right, limits), Comparison::Equal);
+        assert!(!foreign_view.matches_contract(&contract));
+        assert_eq!(
+            compare_views(&left, &foreign_view, limits),
+            Comparison::Inconclusive(Incomplete::Authority)
+        );
+        // Both fabricated views still agree on their metadata and facts, but
+        // root 5 does not match either retained Contract's short entry.
+        left.root = 5;
+        right.root = 5;
+        assert!(!left.matches_contract(&contract));
+        assert_eq!(
+            compare_views(&left, &right, limits),
+            Comparison::Inconclusive(Incomplete::Authority)
+        );
+    }
+
+    #[test]
+    fn evidence_integration_view_rejects_malformed_tags_before_correspondence() {
+        use crate::execution::{prepare_execution, AdmissionLimits};
+        use Atom::{Activation, Exact, Work};
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let cases: &[(FactKind, &[Atom], usize, Atom)] = &[
+            (
+                FactKind::Cut,
+                &[Exact(4), Exact(904), Exact(952)],
+                0,
+                Exact(5),
+            ),
+            (
+                FactKind::LimitStop,
+                &[Exact(4), Exact(904), Exact(952)],
+                0,
+                Exact(0),
+            ),
+            (
+                FactKind::Branch,
+                &[Exact(1), Exact(0), Exact(2)],
+                1,
+                Exact(2),
+            ),
+            (
+                FactKind::ShortCircuit,
+                &[Exact(3), Exact(0), Exact(1)],
+                1,
+                Exact(2),
+            ),
+            (
+                FactKind::Terminal,
+                &[Exact(7), Exact(8), Exact(952)],
+                0,
+                Exact(1),
+            ),
+            (
+                FactKind::WorkReached,
+                &[Work(1), Work(0), Exact(0), Exact(0), Exact(0), Exact(0)],
+                0,
+                Work(0),
+            ),
+            (
+                FactKind::WorkSuspend,
+                &[Work(1), Work(2), Exact(2), Exact(1), Exact(1)],
+                4,
+                Exact(4),
+            ),
+            (
+                FactKind::WorkComplete,
+                &[Work(2), Exact(2), Exact(0), Work(1), Exact(1)],
+                1,
+                Exact(0),
+            ),
+        ];
+        let limits = ComparisonLimits::default();
+        for &(kind, atoms, index, replacement) in cases {
+            let mut row = [Exact(0), Exact(0), Exact(0), Activation(1)].to_vec();
+            row.extend_from_slice(atoms);
+            assert!(fact_schema(&Fact { kind, atoms: &row }), "{kind:?}");
+            row[4 + index] = replacement;
+            let facts = [Fact { kind, atoms: &row }];
+            let left = test_view(&contract, &facts, 1, [4; 32]);
+            let right = test_view(&contract, &facts, 2, [5; 32]);
+            assert_eq!(
+                compare_views(&left, &right, limits),
+                Comparison::Inconclusive(Incomplete::InvalidState),
+                "{kind:?}"
+            );
         }
     }
 

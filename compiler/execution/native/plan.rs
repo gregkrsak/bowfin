@@ -81,6 +81,10 @@ mod accounted_core_tests {
         include!("accounted_fixture_view_controls.rs");
     }
 
+    pub(super) fn check_frozen_nominal_paths() -> Result<(), ExecutionError> {
+        fixture_view::check_frozen_nominal_paths()
+    }
+
     #[test]
     fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
         use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
@@ -7831,6 +7835,10 @@ pub(super) fn check_compute_interpreter(controls: bool) -> Result<(), ExecutionE
     check_interpreter_cuts(FunctionId(2), controls)
 }
 
+pub(super) fn check_frozen_nominal_paths() -> Result<(), ExecutionError> {
+    accounted_core_tests::check_frozen_nominal_paths()
+}
+
 pub(super) fn check_trap_interpreter(controls: bool) -> Result<(), ExecutionError> {
     check_interpreter_cuts(FunctionId(3), controls)
 }
@@ -12497,7 +12505,7 @@ pub(super) fn populate_trap_nominal_fragments(plan: &mut NativePlanV1<'_>) -> Re
 
 /// A Return stops here while it waits for its direct operand. The fourth row
 /// links to a suffix only on a lawful child return.
-fn propose_trap_return_prefix(
+fn propose_return_suspension_prefix(
     plan: &NativePlanV1<'_>,
     operation: usize,
 ) -> Result<[TemplateStep; 4], ExecutionError> {
@@ -12560,7 +12568,7 @@ fn propose_trap_root_return_prefix(
     plan: &NativePlanV1<'_>,
     operation: usize,
 ) -> Result<[TemplateStep; 4], ExecutionError> {
-    propose_trap_return_prefix(plan, operation)
+    propose_return_suspension_prefix(plan, operation)
 }
 
 /// Suspend the nominal callee Return for its direct subtraction operand.
@@ -12573,7 +12581,65 @@ fn propose_trap_step_return_prefix(
     if operation != shape.step_return {
         return Err(relation_error());
     }
-    propose_trap_return_prefix(plan, operation)
+    propose_return_suspension_prefix(plan, operation)
+}
+
+/// Independently checked static suspension only. The open child exit requires
+/// a separate suffix proof, including operand custody and Return delivery.
+pub(super) struct ComputeRootReturnPrefix {
+    operation: usize,
+    operand: usize,
+    producer: usize,
+    steps: [TemplateStep; 4],
+}
+
+impl ComputeRootReturnPrefix {
+    pub(super) fn operation(&self) -> usize {
+        self.operation
+    }
+
+    pub(super) fn operand(&self) -> usize {
+        self.operand
+    }
+
+    pub(super) fn producer(&self) -> usize {
+        self.producer
+    }
+
+    pub(super) fn steps(&self) -> &[TemplateStep; 4] {
+        &self.steps
+    }
+}
+
+pub(super) fn propose_compute_root_return_prefix(
+    plan: &NativePlanV1<'_>,
+    retained: &super::super::contract::Contract<'_>,
+) -> Result<ComputeRootReturnPrefix, ExecutionError> {
+    let operation = super::compute_plan::structure(plan)
+        .map_err(|_| relation_error())?
+        .root_return;
+    let child = operand_relationship(plan, operation, 0)?;
+    let mut incoming = plan.relationships.iter()
+        .filter(|row| row.operation as usize == operation);
+    let edge = incoming.next().ok_or_else(relation_error)?;
+    if incoming.next().is_some() {
+        return Err(relation_error());
+    }
+    let prefix = ComputeRootReturnPrefix {
+        operation,
+        operand: child.operation as usize,
+        producer: edge.producer_operation as usize,
+        steps: propose_return_suspension_prefix(plan, operation)?,
+    };
+    super::validate::compute_root_return_prefix(
+        plan,
+        retained,
+        prefix.operation(),
+        prefix.operand(),
+        prefix.producer(),
+        prefix.steps(),
+    )?;
+    Ok(prefix)
 }
 
 /// Detached description of the fixed `trap` Binary's terminal path.
@@ -13178,6 +13244,47 @@ mod descriptor_tests {
         assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
         plan.geometry[0] = original_cut;
         assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+    }
+
+    #[test]
+    fn evidence_integration_compute_return_rejects_wrong_producer_and_custody() {
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("compute").unwrap();
+        let retained = admit::admit(&fixture, root).unwrap();
+        let plan = lower(&fixture, &retained).unwrap();
+        let prefix = propose_compute_root_return_prefix(&plan, &retained).unwrap();
+        assert_eq!(
+            (prefix.producer(), prefix.operation(), prefix.operand()),
+            (4, 15, 16)
+        );
+        let check = |producer, steps: &[TemplateStep]| {
+            super::super::validate::compute_root_return_prefix(
+                &plan,
+                &retained,
+                prefix.operation(),
+                prefix.operand(),
+                producer,
+                steps,
+            )
+        };
+        check(prefix.producer(), prefix.steps()).unwrap();
+        let other_branch = super::super::compute_plan::structure(&plan)
+            .unwrap()
+            .branches
+            .into_iter()
+            .find(|&branch| branch != prefix.producer())
+            .unwrap();
+        let expected = ExecutionError::integrity("N1 compute root Return suspension prefix");
+        assert_eq!(check(other_branch, prefix.steps()).unwrap_err(), expected);
+
+        let mut wrong_work = prefix.steps().clone();
+        wrong_work[3].payload0 = pack32(
+            EventOperand::WorkId,
+            EventOperand::Constant(prefix.operand() as u64),
+        );
+        assert_eq!(check(prefix.producer(), &wrong_work).unwrap_err(), expected);
+        assert_eq!(prefix.steps()[3].success_target, ExitTarget::Continue(4));
+        assert!(plan.operations[prefix.operation()].facts.is_none());
     }
 
     #[test]

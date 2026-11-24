@@ -380,6 +380,24 @@ fn standalone_wide_seed() -> Result<RootView, ExecutionError> {
     )
 }
 
+/// Re-run the ordinary and diagnostic nominal routes with their original
+/// contracts. Only the four FC6 roots are prerequisites of the matrix.
+pub(super) fn check_frozen_nominal_paths() -> Result<(), ExecutionError> {
+    for (name, function, cut_count, fuel) in [
+        ("compute", 2, 4258, 1675),
+        ("trap", 3, 52, 18),
+        ("short", 4, 14, 4),
+        ("wide_trap", 6, 24, 8),
+    ] {
+        let checked = frozen_root(name)?;
+        require(
+            (checked.root.0, checked.cuts.len(), checked.endpoint.fuel)
+                == (function, cut_count, fuel),
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn fixture_roots_nominal_view_reconciles_all_original_paths() {
     let views = [
