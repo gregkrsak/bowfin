@@ -112,7 +112,13 @@ mod canonical;
 #[cfg(test)]
 pub(super) mod carrier;
 #[cfg(test)]
+mod compute_inventory;
+#[cfg(test)]
 mod compute_plan;
+#[cfg(test)]
+mod compute_return_evidence;
+#[cfg(test)]
+mod compute_storage_frontiers;
 #[cfg(test)]
 pub(super) mod events;
 #[cfg(test)]

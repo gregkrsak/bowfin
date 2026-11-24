@@ -33,6 +33,9 @@ use crate::{
 #[path = "interpreter_queue_custody.rs"]
 mod queue_custody;
 
+#[path = "interpreter_compute_recurrence.rs"]
+mod compute_recurrence;
+
 #[path = "interpreter_record_custody.rs"]
 mod record_custody;
 
@@ -1595,6 +1598,9 @@ fn check_case_observing(
         enqueues.rows(),
         prefix.failure.map(|(record, _)| record),
     )?;
+    if !expected.is_trap() && limits.steps == u64::from(REACHES) && case.dimension == "fuel" {
+        compute_recurrence::check(original, projection, controls)?;
+    }
 
     if controls {
         check_queue_controls(
@@ -2163,6 +2169,11 @@ pub(super) fn check(
     expected: &[ComputeCut],
 ) -> Result<(), ExecutionError> {
     check_with_controls(admitted, expected, false)
+}
+
+#[test]
+fn compute_evidence_slice_reconciles_ordinary_backedges_and_rejects_wrong_owners() {
+    super::plan::check_compute_interpreter(true).unwrap();
 }
 
 pub(super) fn check_with_controls(

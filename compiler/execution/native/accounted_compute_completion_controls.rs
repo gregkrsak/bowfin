@@ -944,6 +944,48 @@ fn compute_completion_checks_recurrence_and_ordered_cuts() {
     eprint!("{receipt}{cuts}");
 }
 
+#[test]
+fn compute_slice_return_matches_diagnostic_tail_and_ordinary_delivery() {
+    use crate::execution::native::{
+        admit::admit, compute_return_evidence, interpreter_ordered_cuts, plan,
+    };
+
+    let root = FunctionId(2);
+    let retained = request(root);
+    let original = admit(retained.fixture(), root).unwrap();
+    let candidate = plan::lower(retained.fixture(), &original).unwrap();
+    let source = compute_return_evidence::NominalReturn::derive(&candidate, &original).unwrap();
+    let attempt = retained.begin_attempt(5_000_000, STORAGE).unwrap();
+    let admitted = admit_accounted(&attempt).unwrap();
+    let mut witnessed = false;
+    lower_accounted_compute_completion(&admitted, |view| {
+        let CandidateFault::CheckedComputeCuts(cuts) = view else {
+            return;
+        };
+        assert!(!witnessed);
+        let ordinary = interpreter_ordered_cuts::check_fixture_nominal_compute(&admitted, cuts)
+            .expect("locally validated original compute capture");
+        compute_return_evidence::check_diagnostic_tail(&source, cuts, &ordinary)
+            .expect("source-owned final cuts and typed delivery");
+        assert_eq!(cuts.len(), 4258);
+        assert_eq!(ordinary.selected_tasks, 2382);
+        eprintln!(
+            "compute Return matched six checked diagnostic cuts and checked ordinary delivery: selected {}, cuts {}, fuel {}, storage {}, peak {}",
+            ordinary.selected_tasks,
+            cuts.len(),
+            ordinary.fuel,
+            ordinary.storage,
+            ordinary.peak_storage
+        );
+        witnessed = true;
+    })
+    .unwrap();
+    assert!(witnessed);
+    drop(admitted);
+    attempt.finish_closed().unwrap();
+    assert_eq!(retained.attempt_storage_snapshot().0, 0);
+}
+
 fn reject_completion_corruption(target: &'static str, inject: impl Fn(CandidateFault<'_>) -> bool) {
     let retained = request(FunctionId(2));
     let attempt = retained.begin_attempt(WORK, STORAGE).unwrap();

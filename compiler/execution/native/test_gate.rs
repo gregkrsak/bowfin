@@ -50,7 +50,10 @@ fn require_ev2_plan_coverage() -> Result<(), ExecutionError> {
             "compute" => {
                 plan::populate_compute_root_entry(&mut candidate)?;
                 validate::compute_root_entry_shape(&candidate)?;
-                plan::propose_compute_root_return_prefix(&candidate, &original)?;
+                plan::compute_initial_let::check(&candidate, &original)?;
+                plan::populate_compute_gotos(&mut candidate, &original)?;
+                super::compute_inventory::check(&candidate, &original)?;
+                super::compute_return_evidence::check(&candidate, &original)?;
             }
             "trap" => {
                 plan::populate_trap_nominal_fragments(&mut candidate)?;

@@ -5,6 +5,12 @@
 use super::super::*;
 use crate::{hir::TypedExpr, mir::{BasicBlockId, Origin, Statement, Terminator}};
 
+#[path = "compute_initial_let.rs"]
+pub(super) mod compute_initial_let;
+#[path = "compute_operation_facts.rs"]
+mod compute_operation_facts;
+pub(super) use self::compute_operation_facts::populate_compute_gotos;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PlanBlock {
     pub(super) id: BasicBlockId,
