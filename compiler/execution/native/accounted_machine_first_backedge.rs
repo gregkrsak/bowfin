@@ -732,9 +732,16 @@ impl<'a, 'r, 's> Producer<'a, 'r, 's> {
         } else {
             check_field_destination(self.admitted, &self.state, stage)?;
         }
+        let commit_start = self.rows.len();
         self.pop(commit)?;
         let value = self.take_value(BackedgePhase::TakeCommit, commit)?;
-        self.publish_field(commit, *record, *field, value)
+        self.publish_field(commit, *record, *field, value)?;
+        if matches!(stage, FieldCommitStage::LoopJoin) {
+            check(CheckedBoundary::CommitPublished(
+                &mut self.rows[commit_start..],
+            ))?;
+        }
+        Ok(())
     }
 
     fn publish_field(
@@ -928,6 +935,7 @@ pub(super) enum CheckedBoundary<'a> {
     LeftPublished(&'a mut [BackedgeRow]),
     RightPublished(&'a mut [BackedgeRow]),
     SubtractionPublished(&'a mut [BackedgeRow]),
+    CommitPublished(&'a mut [BackedgeRow]),
 }
 
 pub(super) fn build(

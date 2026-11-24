@@ -1205,6 +1205,11 @@ mod tests {
         check_first_true_arm(FirstTrueArmStop::JoinedSubtractionPublication);
     }
 
+    #[test]
+    fn first_joined_commit_actual_step_and_field_write() {
+        check_first_true_arm(FirstTrueArmStop::JoinedCommit);
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FirstTrueArmStop {
         AssignmentCommit,
@@ -1214,6 +1219,7 @@ mod tests {
         JoinedLeftPublication,
         JoinedRightPublication,
         JoinedSubtractionPublication,
+        JoinedCommit,
     }
 
     fn check_first_true_arm(stop: FirstTrueArmStop) {
@@ -1297,7 +1303,7 @@ mod tests {
             ..ExecutionLimits::default()
         };
         let exact_word = |value: &Value| matches!(value, Value::Public(RuntimeValue::Range(value)) if value.ty == word && value.value == 13);
-        let inspect_at = |machine: &Machine<'_>, steps, block, cursor, x| {
+        let inspect_fields_at = |machine: &Machine<'_>, steps, block, cursor, x, left| {
             let [frame] = machine.frames.as_slice() else {
                 panic!("expected the sole caller frame");
             };
@@ -1322,7 +1328,7 @@ mod tests {
                 panic!("expected the original caller-owned record");
             };
             assert_eq!((actual, fields.len()), (record, 2));
-            for (name, number) in [("x", x), ("left", 64)] {
+            for (name, number) in [("x", x), ("left", left)] {
                 assert!(fields.iter().any(|(field_id, value)| {
                     let declared = &executable.program.fields()[field_id.0];
                     declared.record == *record
@@ -1331,6 +1337,9 @@ mod tests {
                         && value.value == number
                 }));
             }
+        };
+        let inspect_at = |machine: &Machine<'_>, steps, block, cursor, x| {
+            inspect_fields_at(machine, steps, block, cursor, x, 64);
         };
         let inspect = |machine: &Machine<'_>, steps, cursor, x| {
             inspect_at(machine, steps, *yes, cursor, x);
@@ -1462,7 +1471,8 @@ mod tests {
                 FirstTrueArmStop::JoinedOperandsEnqueue => 30,
                 FirstTrueArmStop::JoinedLeftPublication => 31,
                 FirstTrueArmStop::JoinedRightPublication
-                | FirstTrueArmStop::JoinedSubtractionPublication => 32,
+                | FirstTrueArmStop::JoinedSubtractionPublication
+                | FirstTrueArmStop::JoinedCommit => 32,
             },
             ..limits
         };
@@ -1693,6 +1703,7 @@ mod tests {
             span: *joined_span,
             kind: OriginKind::Statement,
         };
+        assert_eq!((joined_span.start, joined_span.end), (598, 626));
         assert_eq!((owner, joined_record), (state, record));
         let definition = &executable.program.fields()[joined_field.0];
         let steps_type = definition.range_type().unwrap();
@@ -2230,6 +2241,91 @@ mod tests {
                 .windows(2)
                 .filter(|rows| rows[0] == Record::Operand);
             assert!(operands.eq(std::iter::repeat(result.as_slice()).take(value_count)));
+        }
+        if stop == FirstTrueArmStop::JoinedSubtractionPublication {
+            return;
+        }
+        let commit_begin = capture.records.len();
+        drop(capture);
+
+        // Select only the original field Commit. Its existing owner slot is
+        // reserved before the field is written, with no new fuel charge.
+        let machine = session.machine_mut();
+        let call_site = machine.frames[0].call_site;
+        let selected = machine.tasks.pop().unwrap();
+        joined_commit(&selected);
+        machine.step(selected).unwrap();
+        inspect_fields_at(machine, 32, *join, 1, 13, 63);
+        assert!(!machine.terminal && machine.values.is_empty());
+        assert_eq!((machine.staged_return, machine.site), (None, None));
+        assert_eq!((machine.origin, machine.expression), (joined_origin, None));
+        let [pending] = machine.tasks.as_slice() else {
+            panic!("expected only the unselected D25");
+        };
+        drive(pending, joined_origin);
+
+        let capture = session.capture();
+        assert_eq!(capture.incomplete, None);
+        let suffix = &capture.records[commit_begin..];
+        let mut executing = suffix.iter().filter(|row| **row == Record::Executing);
+        assert_eq!(executing.next(), Some(&Record::Executing));
+        assert!(executing.next().is_none());
+        assert!(matches!(
+            &suffix[..4],
+            [
+                Record::Executing,
+                Record::Continuation(0),
+                Record::Meta(Part::Task, words),
+                Record::Destination(0, place, Some((r, f)))
+            ] if words[0] == 11 && (*place, *r, *f) == (state_at.place, *record, *joined_field)
+        ));
+        let cuts = suffix
+            .iter()
+            .copied()
+            .filter(|row| matches!(row, Record::Cut(..)));
+        assert!(cuts.eq([Storage(0), Transition].map(|cut| Record::Cut(
+            cut,
+            32,
+            1,
+            joined_origin.span,
+            None,
+            false
+        ))));
+        let snapshots = suffix.split(|row| matches!(row, Record::Cut(..))).skip(1);
+        for (snapshot, left) in snapshots.zip([64, 63]) {
+            assert!(snapshot.contains(&Record::OriginKind(OriginKind::Statement)));
+            assert!(snapshot
+                .iter()
+                .any(|row| matches!(row, Record::Inventory(_, 2, 0, 1, 0))));
+            assert!(snapshot.contains(&Record::Accounting(actual_limits, Some(1264))));
+            assert!(snapshot.contains(&Record::Frame(0, root, *join, 1, None, call_site)));
+            assert!(snapshot.contains(&Record::FrameStorage(2)));
+            assert!(snapshot.iter().any(|row| matches!(
+                row,
+                Record::Meta(Part::Buffers, words) if words[..6] == retained
+            )));
+            assert!(snapshot.windows(2).any(|rows| matches!(
+                rows,
+                [Record::Continuation(0), Record::Meta(Part::Task, words)] if words[0] == 0
+            )));
+            assert!(snapshot.windows(2).any(|rows| matches!(
+                rows,
+                [Record::Slot(place, 1), Record::Range(ty, 13)]
+                    if (*place, *ty) == (next_at.place, word)
+            )));
+            assert!(snapshot.windows(2).any(|rows| matches!(
+                rows,
+                [Record::Slot(place, 1), Record::Meta(Part::Record, words)]
+                    if *place == state_at.place && words[..3] == [record.0 as u64, 2, 0]
+            )));
+            for (field, ty, value) in [(*field, word, 13), (*joined_field, steps_type, left)] {
+                assert!(snapshot.windows(2).any(|rows| matches!(
+                    rows,
+                    [Record::Meta(Part::Field, words), Record::Range(kind, number)]
+                        if words[0] == field.0 as u64 && (*kind, *number) == (ty, value)
+                )));
+            }
+            assert!(!snapshot.contains(&Record::Operand));
         }
     }
 

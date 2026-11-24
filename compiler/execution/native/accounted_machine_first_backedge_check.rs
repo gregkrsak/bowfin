@@ -613,7 +613,7 @@ impl Source<'_, '_> {
         }
     }
 
-    fn verify_pending_field(
+    fn pending_field_task(
         &self,
         state: &BackedgeState,
         stage: FieldCommitStage,
@@ -682,12 +682,17 @@ impl Source<'_, '_> {
         {
             equal(self.attempt, *actual, expected)?;
         }
-        let value = self.assignment_value(stage, assignment, state)?;
-        equal(
-            self.attempt,
-            (machine.values[0], machine.values[1]),
-            (Some(value), None),
-        )?;
+        Ok(commit)
+    }
+
+    fn verify_field_custody(
+        &self,
+        state: &BackedgeState,
+        value: CalleeValue,
+    ) -> Result<(), ExecutionError> {
+        let context = state.original_loop();
+        let machine = &context.machine;
+        equal(self.attempt, machine.values, [Some(value), None])?;
         equal(
             self.attempt,
             (machine.held, machine.left_operand),
@@ -695,12 +700,20 @@ impl Source<'_, '_> {
         )?;
         equal(
             self.attempt,
-            (
-                state.original_loop().predicate,
-                state.original_loop().pending_predicate,
-            ),
+            (context.predicate, context.pending_predicate),
             (None, None),
-        )?;
+        )
+    }
+
+    fn verify_pending_field(
+        &self,
+        state: &BackedgeState,
+        stage: FieldCommitStage,
+        assignment: &FieldAssignment<'_>,
+    ) -> Result<NextTask, ExecutionError> {
+        let commit = self.pending_field_task(state, stage, assignment)?;
+        let value = self.assignment_value(stage, assignment, state)?;
+        self.verify_field_custody(state, value)?;
         self.field_value(
             state,
             Place::Local(self.state_local),
@@ -1410,6 +1423,16 @@ impl Checker<'_, '_, '_> {
         let expected_commit = self
             .source
             .verify_pending_field(&self.state, stage, &assignment)?;
+        self.commit_field(&assignment, expected_commit, result)?;
+        Ok(drive)
+    }
+
+    fn commit_field(
+        &mut self,
+        assignment: &FieldAssignment<'_>,
+        expected_commit: NextTask,
+        result: CalleeValue,
+    ) -> Result<(), ExecutionError> {
         self.pop(expected_commit)?;
         let mut after = self.state;
         let machine = &mut after.original_loop_mut().machine;
@@ -1417,6 +1440,9 @@ impl Checker<'_, '_, '_> {
         equal(self.source.attempt, machine.held, Some(result))?;
         machine.values_len = 0;
         self.row(BackedgePhase::TakeCommit, expected_commit, after, None)?;
+        let CalleeValue::Range(ty, value) = result else {
+            return Err(mismatch());
+        };
         self.storage(BackedgePhase::ReserveCommit, expected_commit, after)?;
         let field_index = self
             .source
@@ -1427,17 +1453,15 @@ impl Checker<'_, '_, '_> {
                 assignment.field.0,
             )?
             .0;
+        equal(self.source.attempt, ty, assignment.field.1)?;
         let context = after.original_loop_mut();
-        let (CalleeValue::Record(id, mut fields), CalleeValue::Range(ty, value)) =
-            (context.slot_value, result)
-        else {
+        let CalleeValue::Record(id, mut fields) = context.slot_value else {
             return Err(mismatch());
         };
         fields[field_index] = (assignment.field.0, ty, value);
         context.slot_value = CalleeValue::Record(id, fields);
         context.machine.held = None;
-        self.row(BackedgePhase::PublishField, expected_commit, after, None)?;
-        Ok(drive)
+        self.row(BackedgePhase::PublishField, expected_commit, after, None)
     }
 
     fn follow_goto(
@@ -2023,11 +2047,16 @@ pub(super) fn validate_first_join_right(
     .map_err(|error| attempt.fail(error))
 }
 
+pub(super) struct CheckedFirstJoinSubtraction {
+    state: BackedgeState,
+    result: CalleeValue,
+}
+
 pub(super) fn validate_first_join_subtraction(
     admitted: &AdmittedAttempt<'_, '_>,
     checked: CheckedFirstJoinRight,
     rows: &[BackedgeRow],
-) -> Result<(), ExecutionError> {
+) -> Result<CheckedFirstJoinSubtraction, ExecutionError> {
     let attempt = admitted.attempt();
     (|| {
         let source = Source::new(admitted)?;
@@ -2072,7 +2101,35 @@ pub(super) fn validate_first_join_subtraction(
             origin: position.origin,
         };
         let (left, right) = check.take_eager(binary, left_value, right_value)?;
-        check.publish_subtraction(binary, ty, left, right)?;
+        let result = check.publish_subtraction(binary, ty, left, right)?;
+        equal(attempt, check.rows.len(), 0)?;
+        Ok(CheckedFirstJoinSubtraction {
+            state: check.state,
+            result,
+        })
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn validate_first_join_commit(
+    admitted: &AdmittedAttempt<'_, '_>,
+    checked: CheckedFirstJoinSubtraction,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        let source = Source::new(admitted)?;
+        let stage = FieldCommitStage::LoopJoin;
+        let assignment = source.assignment(stage)?;
+        let task = source.pending_field_task(&checked.state, stage, &assignment)?;
+        source.verify_field_custody(&checked.state, checked.result)?;
+        let mut check = Checker {
+            source,
+            rows: rows.iter(),
+            state: checked.state,
+            origin: assignment.position.origin,
+        };
+        check.commit_field(&assignment, task, checked.result)?;
         equal(attempt, check.rows.len(), 0)
     })()
     .map_err(|error| attempt.fail(error))

@@ -57,6 +57,10 @@ mod accounted_core_tests {
         include!("accounted_first_joined_subtraction_controls.rs");
     }
 
+    mod first_joined_commit_controls {
+        include!("accounted_first_joined_commit_controls.rs");
+    }
+
     #[test]
     fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
         use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
@@ -7741,6 +7745,8 @@ enum CandidateFault<'c> {
     FirstJoinedRightChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstJoinedSubtractionRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstJoinedSubtractionChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstJoinedCommitRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstJoinedCommitChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
@@ -8567,6 +8573,7 @@ fn lower_accounted_with(
                         let mut join_binary = None;
                         let mut join_left = None;
                         let mut join_right = None;
+                        let mut join_subtraction = None;
                         candidate.backedge = Some(super::accounted_machine_first_backedge::build(
                             admitted,
                             scalar,
@@ -8668,10 +8675,21 @@ fn lower_accounted_with(
                                             ))
                                         })?;
                                         fault(CandidateFault::FirstJoinedSubtractionRows(rows));
-                                        check::validate_first_join_subtraction(
-                                            admitted, checked, rows,
-                                        )?;
+                                        join_subtraction =
+                                            Some(check::validate_first_join_subtraction(
+                                                admitted, checked, rows,
+                                            )?);
                                         fault(CandidateFault::FirstJoinedSubtractionChecked(rows));
+                                    }
+                                    CheckedBoundary::CommitPublished(rows) => {
+                                        let checked = join_subtraction.take().ok_or_else(|| {
+                                            attempt.fail(ExecutionError::integrity(
+                                                "N1 missing checked first joined subtraction",
+                                            ))
+                                        })?;
+                                        fault(CandidateFault::FirstJoinedCommitRows(rows));
+                                        check::validate_first_join_commit(admitted, checked, rows)?;
+                                        fault(CandidateFault::FirstJoinedCommitChecked(rows));
                                     }
                                 }
                                 attempt.work(0)
