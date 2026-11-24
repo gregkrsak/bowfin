@@ -2,17 +2,20 @@
 //!
 //! A stop refers to the exact before-state of an independently checked row.
 //! The checked chronology still owns that state, including the vacancy when
-//! the following initializer fuel gate fails. The final occurrence instead
-//! ends at the checked root Return.
+//! the following initializer fuel gate fails. The bounded third occurrence
+//! ends with a header Drive queued. The complete recurrence ends at the
+//! checked root Return.
 
 use super::super::{CheckedExecutable, ExecutionError};
 use super::accounted_machine_callee::{CalleeGate, CalleeState};
 use super::accounted_machine_callee_cuts::CalleeCutMaxima;
 use super::accounted_machine_first_backedge::{
-    Backedge, BackedgePhase, BackedgeRow, BackedgeState, COMPUTE_OCCURRENCES,
+    Backedge, BackedgePhase, BackedgeRow, BackedgeState, RootReturnState, COMPUTE_OCCURRENCES,
+    THIRD_OCCURRENCE,
 };
+use super::accounted_machine_first_next::FirstNextSlot;
 use super::accounted_machine_follow_cuts::FollowCutDimension;
-use super::accounted_machine_next::NextGate;
+use super::accounted_machine_next::{NextGate, NextPayload, NextTaskKind};
 use super::accounted_machine_reused_next::{ReusePhase, ReuseRow, ReuseState, ReusedNext};
 use super::accounted_machine_scalar_commit::{LocalPublication, ScalarCommit, ScalarCommitRow};
 use super::accounted_machine_step_body::{StepBody, StepBodyRow};
@@ -72,6 +75,7 @@ pub(super) struct ReuseCut {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EndpointState {
     Reuse(ReuseState),
+    Header(BackedgeState),
     Return(BackedgeState),
 }
 
@@ -89,7 +93,7 @@ pub(super) struct ReuseChronology<'a> {
     pub(super) body: &'a StepBody,
     pub(super) commit: &'a ScalarCommit,
     pub(super) backedge: &'a Backedge,
-    /// The next Let exists on occurrences 1–63. Occurrence 64 ends in Return.
+    /// The next Let is retained only when this chronology reaches it.
     pub(super) reuse: Option<&'a ReusedNext>,
 }
 
@@ -269,7 +273,9 @@ fn chronology_joins(
     let occurrence = chronology.body.occurrence();
     let (endpoint, state) = if let Some(reuse) = chronology.reuse {
         require(attempt, || {
-            (1..COMPUTE_OCCURRENCES).contains(&occurrence) && reuse.predecessor() == occurrence
+            !chronology.backedge.ends_at_header()
+                && (1..COMPUTE_OCCURRENCES).contains(&occurrence)
+                && reuse.predecessor() == occurrence
         })?;
         let (first_reuse, last_reuse) = first_last(attempt, &reuse.rows)?;
         require(attempt, || {
@@ -289,17 +295,44 @@ fn chronology_joins(
             EndpointState::Reuse(last_reuse.after),
         )
     } else {
-        require(attempt, || occurrence == COMPUTE_OCCURRENCES)?;
-        require(attempt, || {
-            last_backedge.phase == BackedgePhase::DeliverRootReturn
-                && last_backedge.after.commit.publication == last_commit.after.publication
-        })?;
+        let after = last_backedge.after;
+        let state = if chronology.backedge.ends_at_header() {
+            let next = after.commit.machine.next;
+            let machine = next.machine.machine;
+            require(attempt, || {
+                occurrence == THIRD_OCCURRENCE
+                    && last_backedge.phase == BackedgePhase::QueueTask
+                    && last_backedge.gate.is_none()
+                    && after.root_return == RootReturnState::Live
+                    && after.commit.publication == last_commit.after.publication
+                    && after.commit.publication.is_some_and(|publication| {
+                        next.local == publication.local
+                            && next.local_state == FirstNextSlot::Available(publication.value)
+                    })
+                    && machine.frame_count == 1
+                    && machine.statement_cursor == 0
+                    && machine.queue_len == 1
+                    && matches!(machine.queue, [Some(task), None, None, None, None, None]
+                        if task.kind == NextTaskKind::Drive && task.frame == 0
+                            && task.origin == last_backedge.origin.span
+                            && task.expression.is_none() && task.depth == 0
+                            && task.payload == NextPayload::None)
+            })?;
+            EndpointState::Header(after)
+        } else {
+            require(attempt, || occurrence == COMPUTE_OCCURRENCES)?;
+            require(attempt, || {
+                last_backedge.phase == BackedgePhase::DeliverRootReturn
+                    && after.commit.publication == last_commit.after.publication
+            })?;
+            EndpointState::Return(after)
+        };
         (
             ReusePoint {
                 segment: ReuseSegment::Backedge,
                 row: chronology.backedge.rows.len() - 1,
             },
-            EndpointState::Return(last_backedge.after),
+            state,
         )
     };
     Ok((first_body.before, endpoint, state))
@@ -388,7 +421,7 @@ fn bind_reused<'a, 'c>(
     })?;
     let current_publication = match endpoint_state {
         EndpointState::Reuse(state) => state.vacancy,
-        EndpointState::Return(state) => state.commit.publication,
+        EndpointState::Header(state) | EndpointState::Return(state) => state.commit.publication,
     };
     require(attempt, || {
         current_publication.is_some_and(|next| next.occurrence == entry.occurrence() && next != old)

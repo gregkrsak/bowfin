@@ -572,15 +572,40 @@ impl<'a, 's> ComputeLedger<'a, 's> {
         &self,
         admitted: &AdmittedAttempt<'_, '_>,
     ) -> Result<(), ExecutionError> {
+        self.validate_to(admitted, false)
+    }
+
+    pub(super) fn validate_through_third(
+        &self,
+        admitted: &AdmittedAttempt<'_, '_>,
+    ) -> Result<(), ExecutionError> {
+        self.validate_to(admitted, true)
+    }
+
+    fn validate_to(
+        &self,
+        admitted: &AdmittedAttempt<'_, '_>,
+        through_third: bool,
+    ) -> Result<(), ExecutionError> {
+        use super::accounted_compute_cut_oracle as oracle;
+
         if !std::ptr::eq(self.attempt, admitted.attempt())
             || !std::ptr::eq(self.executable, admitted.contract().executable)
         {
             return Err(ExecutionError::integrity("N1 foreign compute cut ledger"));
         }
         let validate = || {
+            let (cuts, reached) = if through_third {
+                (
+                    oracle::THIRD_BACKEDGE_CUTS.iter().sum(),
+                    oracle::THIRD_BACKEDGE_CUTS[0],
+                )
+            } else {
+                (CUTS, self.ordered.rows.len())
+            };
             require(
                 self.attempt,
-                self.rows.len() == CUTS && self.reached == self.ordered.rows.len(),
+                self.rows.len() == cuts && self.reached == reached,
             )?;
             for row in &self.rows {
                 let source = self
@@ -594,7 +619,11 @@ impl<'a, 's> ComputeLedger<'a, 's> {
                         && self.event_origin(source)? == (row.origin, row.expression),
                 )?;
             }
-            super::accounted_compute_cut_oracle::validate(admitted, self.ordered, &self.rows)
+            if through_third {
+                oracle::validate_through_third(admitted, self.ordered, &self.rows)
+            } else {
+                oracle::validate(admitted, self.ordered, &self.rows)
+            }
         };
         validate().map_err(|error| self.attempt.fail(error))
     }

@@ -5,6 +5,7 @@ use super::super::ExecutionError;
 use super::accounted_machine_callee::{CalleeGate, CalleeValue};
 use super::accounted_machine_first_backedge::{
     Backedge, BackedgePhase, BackedgeRow, BackedgeState, RootReturnState, COMPUTE_OCCURRENCES,
+    THIRD_OCCURRENCE,
 };
 use super::accounted_machine_first_next::FirstNextSlot;
 use super::accounted_machine_next::{NextGate, NextPayload, NextTask, NextTaskKind};
@@ -1502,13 +1503,40 @@ pub(super) fn validate(
     cleanup: &mut CleanupScope<'_, '_>,
     occurrence: u8,
 ) -> Result<(), ExecutionError> {
+    validate_with_endpoint(admitted, scalar, proposal, cleanup, occurrence, false)
+}
+
+pub(super) fn validate_to_header(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    proposal: &Backedge,
+    cleanup: &mut CleanupScope<'_, '_>,
+    occurrence: u8,
+) -> Result<(), ExecutionError> {
+    validate_with_endpoint(admitted, scalar, proposal, cleanup, occurrence, true)
+}
+
+fn validate_with_endpoint(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    proposal: &Backedge,
+    cleanup: &mut CleanupScope<'_, '_>,
+    occurrence: u8,
+    ends_at_header: bool,
+) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
     scalar.require(admitted)?;
     proposal.require(admitted)?;
     cleanup.require_attempt(attempt)?;
     attempt.require_executable(admitted.contract().executable)?;
-    validate_inner(admitted, scalar, &proposal.rows, occurrence)
-        .map_err(|error| attempt.fail(error))
+    (|| {
+        equal(attempt, proposal.ends_at_header(), ends_at_header)?;
+        if ends_at_header {
+            equal(attempt, occurrence, THIRD_OCCURRENCE)?;
+        }
+        validate_inner(admitted, scalar, &proposal.rows, occurrence, ends_at_header)
+    })()
+    .map_err(|error| attempt.fail(error))
 }
 
 fn start<'a, 's, 'r>(
@@ -2111,11 +2139,15 @@ pub(super) fn validate_first_join_subtraction(
     .map_err(|error| attempt.fail(error))
 }
 
+pub(super) struct CheckedFirstJoinCommit {
+    state: BackedgeState,
+}
+
 pub(super) fn validate_first_join_commit(
     admitted: &AdmittedAttempt<'_, '_>,
     checked: CheckedFirstJoinSubtraction,
     rows: &[BackedgeRow],
-) -> Result<(), ExecutionError> {
+) -> Result<CheckedFirstJoinCommit, ExecutionError> {
     let attempt = admitted.attempt();
     (|| {
         let source = Source::new(admitted)?;
@@ -2130,6 +2162,46 @@ pub(super) fn validate_first_join_commit(
             origin: assignment.position.origin,
         };
         check.commit_field(&assignment, task, checked.result)?;
+        equal(attempt, check.rows.len(), 0)?;
+        Ok(CheckedFirstJoinCommit { state: check.state })
+    })()
+    .map_err(|error| attempt.fail(error))
+}
+
+pub(super) fn validate_first_join_goto(
+    admitted: &AdmittedAttempt<'_, '_>,
+    checked: CheckedFirstJoinCommit,
+    rows: &[BackedgeRow],
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    (|| {
+        let source = Source::new(admitted)?;
+        let assignment = source.assignment(FieldCommitStage::LoopJoin)?;
+        let incoming = source.task(
+            assignment.position,
+            NextTaskKind::Drive,
+            NextPayload::None,
+            None,
+        )?;
+        let mut check = Checker {
+            source,
+            rows: rows.iter(),
+            state: checked.state,
+            origin: assignment.position.origin,
+        };
+        let successor = check.follow_goto(assignment.position.block, incoming)?;
+        let end = check.state.original_loop();
+        equal(
+            attempt,
+            (end.block, end.machine.statement_cursor),
+            (check.source.header, 0),
+        )?;
+        equal(
+            attempt,
+            end.machine.queue,
+            [Some(successor), None, None, None, None, None],
+        )?;
+        equal(attempt, end.machine.queue_len, 1)?;
         equal(attempt, check.rows.len(), 0)
     })()
     .map_err(|error| attempt.fail(error))
@@ -2140,6 +2212,7 @@ fn validate_inner(
     scalar: &ScalarCommit,
     rows: &[BackedgeRow],
     occurrence: u8,
+    ends_at_header: bool,
 ) -> Result<(), ExecutionError> {
     let (mut check, previous, publication) = start(admitted, scalar, rows, occurrence)?;
     let attempt = check.source.attempt;
@@ -2155,19 +2228,24 @@ fn validate_inner(
     let inner_drive = check.branch(body, previous)?;
     let arm = check.state.original_loop().block;
     let (stage, fuel_steps) = if arm == then {
-        (FieldCommitStage::InnerThen, 16)
+        (FieldCommitStage::InnerThen, 12)
     } else {
         equal(attempt, arm, otherwise)?;
-        (FieldCommitStage::InnerElse, 18)
+        (FieldCommitStage::InnerElse, 14)
     };
     let after_x = check.assign(stage, inner_drive)?;
     let join_drive = check.follow_goto(arm, after_x)?;
     let after_left = check.assign(FieldCommitStage::LoopJoin, join_drive)?;
     let header_drive = check.follow_goto(join, after_left)?;
-    let selected_drive = check.branch(header, header_drive)?;
-    let final_loop = check.state.original_loop();
     let terminal = occurrence == COMPUTE_OCCURRENCES;
-    let selected = if terminal { check.source.exit } else { body };
+    let (selected, selected_drive, fuel_steps) = if ends_at_header {
+        (header, header_drive, fuel_steps)
+    } else {
+        let selected_drive = check.branch(header, header_drive)?;
+        let selected = if terminal { check.source.exit } else { body };
+        (selected, selected_drive, fuel_steps + 4)
+    };
+    let final_loop = check.state.original_loop();
     equal(
         attempt,
         (final_loop.block, final_loop.machine.statement_cursor),
@@ -2193,7 +2271,7 @@ fn validate_inner(
     )?;
     let retained = check.source.prior_publication(&check.state, occurrence)?;
     equal(attempt, retained, publication)?;
-    if terminal {
+    if terminal && !ends_at_header {
         check.return_root(selected_drive, publication)?;
         equal(
             attempt,

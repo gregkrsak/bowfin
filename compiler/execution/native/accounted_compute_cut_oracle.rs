@@ -15,10 +15,12 @@ use super::plan::PlanRole;
 use crate::ast::BinaryOp;
 use crate::hir::{ExprKind, ExprType, FunctionId, LocalId, ParameterId, Place, TypedExpr};
 use crate::lexer::Span;
-use crate::mir::{BasicBlockId, Statement, Terminator};
+use crate::mir::{BasicBlockId, MirFunction, Statement, Terminator};
 
 const ROOT: FunctionId = FunctionId(2);
 const CUTS: [usize; 4] = [1_675, 66, 1_092, 1_425];
+// Fuel, call depth, expression depth, storage through the third joined Goto.
+pub(super) const THIRD_BACKEDGE_CUTS: [usize; 4] = [83, 5, 51, 77];
 
 fn mismatch() -> ExecutionError {
     ExecutionError::integrity("N1 original compute EV2 cut ledger")
@@ -51,6 +53,77 @@ struct Frame {
     parameter: Option<ParameterId>,
     locals: [Option<Local>; 2],
     local_count: usize,
+}
+
+struct JoinedBackedge {
+    join: BasicBlockId,
+    header: BasicBlockId,
+    state: LocalId,
+    next: LocalId,
+    remaining: u8,
+}
+
+impl JoinedBackedge {
+    fn from_original(
+        admitted: &AdmittedAttempt<'_, '_>,
+        original: &MirFunction,
+    ) -> Result<Self, ExecutionError> {
+        let attempt = admitted.attempt();
+        let block = |id: BasicBlockId| {
+            attempt.work(1)?;
+            let (actual, block) = original.blocks().nth(id.0).ok_or_else(mismatch)?;
+            require(actual == id)?;
+            Ok::<_, ExecutionError>(block)
+        };
+        let entry = block(original.entry())?;
+        let [Statement::Let { local: state, .. }] = entry.statements() else {
+            return Err(mismatch());
+        };
+        let Terminator::Goto { target: header } = entry.terminator() else {
+            return Err(mismatch());
+        };
+        let Terminator::Branch {
+            then_target: loop_body,
+            else_target: exit,
+            ..
+        } = block(*header)?.terminator()
+        else {
+            return Err(mismatch());
+        };
+        require(loop_body != exit)?;
+        let loop_body = block(*loop_body)?;
+        let [Statement::Let { local: next, .. }] = loop_body.statements() else {
+            return Err(mismatch());
+        };
+        let Terminator::Branch {
+            then_target,
+            else_target,
+            ..
+        } = loop_body.terminator()
+        else {
+            return Err(mismatch());
+        };
+        require(then_target != else_target)?;
+        let Terminator::Goto { target: join } = block(*then_target)?.terminator() else {
+            return Err(mismatch());
+        };
+        require(
+            matches!(block(*else_target)?.terminator(), Terminator::Goto { target } if target == join),
+        )?;
+        let joined = block(*join)?;
+        require(
+            matches!(joined.statements(), [Statement::CopyFieldAssign { owner, .. }] if owner == state)
+                && matches!(joined.terminator(), Terminator::Goto { target } if target == header),
+        )?;
+        require(state != next && join != header)?;
+        Ok(Self {
+            join: *join,
+            header: *header,
+            state: *state,
+            next: *next,
+            remaining: 3,
+        })
+    }
 }
 
 impl Frame {
@@ -118,6 +191,8 @@ struct Oracle<'v, 'a, 's> {
     reach: usize,
     census: [usize; 4],
     next_activation: u32,
+    through_third: bool,
+    reached_boundary: bool,
 }
 
 impl<'a> Oracle<'_, 'a, '_> {
@@ -454,6 +529,11 @@ impl<'a> Oracle<'_, 'a, '_> {
         let attempt = self.admitted.attempt();
         let executable = self.admitted.contract().executable;
         let body = executable.function_with_work(function, || attempt.work(1))?;
+        let mut boundary = if self.through_third && function == ROOT {
+            Some(JoinedBackedge::from_original(self.admitted, body)?)
+        } else {
+            None
+        };
         let declaration = executable
             .program
             .functions()
@@ -519,6 +599,10 @@ impl<'a> Oracle<'_, 'a, '_> {
                 location.statement = statement;
                 self.statement(location, node, entry, &mut frame)?;
             }
+            let terminator = block.terminator();
+            if boundary.is_some() {
+                require(!matches!(terminator, Terminator::Return { .. }))?;
+            }
             location.statement = block.statements().len();
             self.geometry.pop_task()?;
             let origin =
@@ -530,11 +614,32 @@ impl<'a> Oracle<'_, 'a, '_> {
                 origin.span,
                 None,
             )?;
-            match block.terminator() {
+            match terminator {
                 Terminator::Goto { target } => {
                     require(owner.selected_successor == Some(*target))?;
+                    let source = location.block;
                     location.block = *target;
                     self.push_tasks(owner, 1)?;
+                    if let Some(boundary) = &mut boundary {
+                        if source == boundary.join {
+                            require(location.block == boundary.header)?;
+                            boundary.remaining -= 1;
+                            if boundary.remaining == 0 {
+                                let fields =
+                                    self.units.field.checked_mul(2).ok_or_else(mismatch)?;
+                                require(
+                                    frame.parameter.is_none()
+                                        && frame.local_count == 2
+                                        && frame.available(boundary.state)? == fields
+                                        && frame.available(boundary.next)? == 0,
+                                )?;
+                                // The Goto has queued the original header Drive.
+                                // Return without selecting or charging that Drive.
+                                self.reached_boundary = true;
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
                 Terminator::Branch {
                     condition,
@@ -586,6 +691,23 @@ pub(super) fn validate(
     ordered: &OrderedNominal,
     rows: &[ComputeCut],
 ) -> Result<(), ExecutionError> {
+    validate_to(admitted, ordered, rows, false)
+}
+
+pub(super) fn validate_through_third(
+    admitted: &AdmittedAttempt<'_, '_>,
+    ordered: &OrderedNominal,
+    rows: &[ComputeCut],
+) -> Result<(), ExecutionError> {
+    validate_to(admitted, ordered, rows, true)
+}
+
+fn validate_to(
+    admitted: &AdmittedAttempt<'_, '_>,
+    ordered: &OrderedNominal,
+    rows: &[ComputeCut],
+    through_third: bool,
+) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
     if attempt.root() != ROOT
         || ordered.root != ROOT
@@ -597,9 +719,14 @@ pub(super) fn validate(
     }
     let check = || {
         attempt.work(1)?;
+        let census = if through_third {
+            THIRD_BACKEDGE_CUTS
+        } else {
+            CUTS
+        };
         require(
             ordered.rows.len() == CUTS[0]
-                && rows.len() == CUTS.iter().sum()
+                && rows.len() == census.iter().sum()
                 && admitted.contract().schema().fuel_unit() == 1,
         )?;
         let units = admitted.contract().schedule().machine;
@@ -620,19 +747,37 @@ pub(super) fn validate(
             reach: 0,
             census: [0; 4],
             next_activation: 0,
+            through_third,
+            reached_boundary: false,
         };
         oracle.enter(ROOT, 0, None)?;
         require(
-            oracle.census == CUTS
+            oracle.census == census
                 && oracle.cursor == rows.len()
-                && oracle.reach == ordered.rows.len()
-                && oracle.next_activation == 66
-                && oracle.geometry.high_water == 1_328
-                && oracle.geometry.frames == 0
-                && oracle.geometry.tasks == 0
-                && oracle.geometry.value_count == 1
-                && oracle.geometry.values[0] == 48,
-        )
+                && oracle.reach == census[0]
+                && oracle.geometry.high_water == 1_328,
+        )?;
+        if through_third {
+            require(
+                oracle.reached_boundary
+                    && oracle.next_activation == 5
+                    && oracle.geometry.frames == 1
+                    && oracle.geometry.frame_capacity == 2
+                    && oracle.geometry.tasks == 1
+                    && oracle.geometry.task_capacity == 6
+                    && oracle.geometry.value_count == 0
+                    && oracle.geometry.value_capacity == 2
+                    && oracle.geometry.bytes == 1_264,
+            )
+        } else {
+            require(
+                oracle.next_activation == 66
+                    && oracle.geometry.frames == 0
+                    && oracle.geometry.tasks == 0
+                    && oracle.geometry.value_count == 1
+                    && oracle.geometry.values[0] == 48,
+            )
+        }
     };
     check().map_err(|error| attempt.fail(error))
 }

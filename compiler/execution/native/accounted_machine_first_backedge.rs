@@ -1,5 +1,5 @@
-//! The closed diagnostic compute path after scalar publication, through the
-//! following loop-header selection or the root Return on the last iteration.
+//! The diagnostic compute path after scalar publication, through the requested
+//! backedge, following header selection or root Return.
 
 use super::super::{CheckedExecutable, ExecutionError};
 use super::accounted_machine_callee::{CalleeGate, CalleeState, CalleeValue};
@@ -24,6 +24,9 @@ const THEN_ROWS: usize = 109;
 // The eager subtraction contributes 20 rows where a local read has five.
 const ELSE_ROWS: usize = THEN_ROWS + 15;
 pub(super) const COMPUTE_OCCURRENCES: u8 = 64;
+pub(super) const THIRD_OCCURRENCE: u8 = 3;
+// The loop-header Branch has one field-read leaf and one raw literal.
+const HEADER_BRANCH_ROWS: usize = 28;
 const ROOT_RETURN_ROWS: usize = 15;
 
 fn mismatch() -> ExecutionError {
@@ -114,10 +117,15 @@ pub(super) struct Backedge {
     attempt_id: u64,
     root: FunctionId,
     executable: *const CheckedExecutable,
+    ends_at_header: bool,
     pub(super) rows: Vec<BackedgeRow>,
 }
 
 impl Backedge {
+    pub(super) fn ends_at_header(&self) -> bool {
+        self.ends_at_header
+    }
+
     pub(super) fn require(&self, admitted: &AdmittedAttempt<'_, '_>) -> Result<(), ExecutionError> {
         let attempt = admitted.attempt();
         if self.request_id != attempt.request_identity()
@@ -936,6 +944,7 @@ pub(super) enum CheckedBoundary<'a> {
     RightPublished(&'a mut [BackedgeRow]),
     SubtractionPublished(&'a mut [BackedgeRow]),
     CommitPublished(&'a mut [BackedgeRow]),
+    JoinedGoto(&'a mut [BackedgeRow]),
 }
 
 pub(super) fn build(
@@ -947,10 +956,46 @@ pub(super) fn build(
     occurrence: u8,
     check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
 ) -> Result<Backedge, ExecutionError> {
+    build_with_endpoint(
+        admitted, scalar, functions, operations, cleanup, occurrence, false, check,
+    )
+}
+
+pub(super) fn build_to_header(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    functions: &[PlanFunction],
+    operations: &[PlanOperation],
+    cleanup: &mut CleanupScope<'_, '_>,
+    occurrence: u8,
+    check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
+) -> Result<Backedge, ExecutionError> {
+    build_with_endpoint(
+        admitted, scalar, functions, operations, cleanup, occurrence, true, check,
+    )
+}
+
+fn build_with_endpoint(
+    admitted: &AdmittedAttempt<'_, '_>,
+    scalar: &ScalarCommit,
+    functions: &[PlanFunction],
+    operations: &[PlanOperation],
+    cleanup: &mut CleanupScope<'_, '_>,
+    occurrence: u8,
+    ends_at_header: bool,
+    check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
+) -> Result<Backedge, ExecutionError> {
     scalar.require(admitted)?;
     cleanup.require_attempt(admitted.attempt())?;
     build_inner(
-        admitted, scalar, functions, operations, cleanup, occurrence, check,
+        admitted,
+        scalar,
+        functions,
+        operations,
+        cleanup,
+        occurrence,
+        ends_at_header,
+        check,
     )
     .map_err(|error| admitted.attempt().fail(error))
 }
@@ -962,6 +1007,7 @@ fn build_inner(
     operations: &[PlanOperation],
     cleanup: &mut CleanupScope<'_, '_>,
     occurrence: u8,
+    ends_at_header: bool,
     mut check: impl FnMut(CheckedBoundary<'_>) -> Result<(), ExecutionError>,
 ) -> Result<Backedge, ExecutionError> {
     let attempt = admitted.attempt();
@@ -1009,7 +1055,9 @@ fn build_inner(
     };
     let publication = state.commit.publication.ok_or_else(mismatch)?;
     require(attempt, || {
-        (1..=COMPUTE_OCCURRENCES).contains(&occurrence) && publication.occurrence == occurrence
+        (1..=COMPUTE_OCCURRENCES).contains(&occurrence)
+            && (!ends_at_header || occurrence == THIRD_OCCURRENCE)
+            && publication.occurrence == occurrence
     })?;
     attempt.work(1)?;
     let ExprKind::Binary {
@@ -1038,7 +1086,11 @@ fn build_inner(
         (*else_target, ELSE_ROWS)
     };
     let terminal = occurrence == COMPUTE_OCCURRENCES;
-    let row_count = if terminal {
+    let row_count = if ends_at_header {
+        row_count
+            .checked_sub(HEADER_BRANCH_ROWS)
+            .ok_or_else(mismatch)?
+    } else if terminal {
         row_count
             .checked_add(ROOT_RETURN_ROWS)
             .ok_or_else(mismatch)?
@@ -1083,14 +1135,20 @@ fn build_inner(
     let join = block(attempt, function, join_target)?;
     // A Drive dispatch ends with the original RHS queued but unselected.
     producer.field_assignment(join, FieldCommitStage::LoopJoin, &mut check)?;
+    let joined_goto_start = producer.rows.len();
     let backedge = producer.goto(join)?;
     require(attempt, || backedge == header.id)?;
-    let selected = producer.branch(header)?;
-    if terminal {
-        require(attempt, || selected == exit)?;
-        producer.return_root(block(attempt, function, selected)?)?;
-    } else {
-        require(attempt, || selected == body.id)?;
+    check(CheckedBoundary::JoinedGoto(
+        &mut producer.rows[joined_goto_start..],
+    ))?;
+    if !ends_at_header {
+        let selected = producer.branch(header)?;
+        if terminal {
+            require(attempt, || selected == exit)?;
+            producer.return_root(block(attempt, function, selected)?)?;
+        } else {
+            require(attempt, || selected == body.id)?;
+        }
     }
     require(attempt, || producer.rows.len() == row_count)?;
     Ok(Backedge {
@@ -1098,6 +1156,7 @@ fn build_inner(
         attempt_id: attempt.identity(),
         root,
         executable: admitted.contract().executable,
+        ends_at_header,
         rows: producer.rows,
     })
 }

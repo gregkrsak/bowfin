@@ -1210,6 +1210,15 @@ mod tests {
         check_first_true_arm(FirstTrueArmStop::JoinedCommit);
     }
 
+    mod third_backedge {
+        include!("conformance/third_backedge.rs");
+    }
+
+    #[test]
+    fn through_third_backedge_actual_ordinary_execution() {
+        check_first_true_arm(FirstTrueArmStop::ThirdBackedge);
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FirstTrueArmStop {
         AssignmentCommit,
@@ -1220,6 +1229,7 @@ mod tests {
         JoinedRightPublication,
         JoinedSubtractionPublication,
         JoinedCommit,
+        ThirdBackedge,
     }
 
     fn check_first_true_arm(stop: FirstTrueArmStop) {
@@ -1473,6 +1483,7 @@ mod tests {
                 FirstTrueArmStop::JoinedRightPublication
                 | FirstTrueArmStop::JoinedSubtractionPublication
                 | FirstTrueArmStop::JoinedCommit => 32,
+                FirstTrueArmStop::ThirdBackedge => 83,
             },
             ..limits
         };
@@ -2326,6 +2337,10 @@ mod tests {
                 )));
             }
             assert!(!snapshot.contains(&Record::Operand));
+        }
+        if stop == FirstTrueArmStop::ThirdBackedge {
+            drop(capture);
+            third_backedge::finish(&mut session);
         }
     }
 

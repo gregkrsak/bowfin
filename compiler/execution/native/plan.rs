@@ -61,6 +61,10 @@ mod accounted_core_tests {
         include!("accounted_first_joined_commit_controls.rs");
     }
 
+    mod through_third_iteration_controls {
+        include!("accounted_through_third_iteration_controls.rs");
+    }
+
     #[test]
     fn first_scalar_commit_semantic_corruptions_reject_at_the_commit_boundary() {
         use super::super::accounted_first_scalar_commit::{Boundary as B, FirstScalarCommit};
@@ -7747,6 +7751,11 @@ enum CandidateFault<'c> {
     FirstJoinedSubtractionChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstJoinedCommitRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
     FirstJoinedCommitChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstJoinedGotoRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
+    FirstJoinedGotoChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
+    ThirdIterationFalseArmRows(&'c mut [super::accounted_machine_first_backedge::BackedgeRow]),
+    ThirdIterationBackedgeChecked(&'c [super::accounted_machine_first_backedge::BackedgeRow]),
+    CheckedThirdIterationCuts(&'c [super::accounted_compute_cut_ledger::ComputeCut]),
     Backedge(FaultRows<'c, super::accounted_machine_first_backedge::BackedgeRow>),
     ReusedNext(FaultRows<'c, super::accounted_machine_reused_next::ReuseRow>),
     ReuseCuts(FaultRows<'c, super::accounted_machine_reuse_cuts::ReuseCut>),
@@ -7848,6 +7857,33 @@ fn check_interpreter_cuts(root: FunctionId, controls: bool) -> Result<(), Execut
 // grants a test driver plan, replay, or native authority.
 fn lower_accounted_with(
     admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    fault: impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    lower_accounted_to(admitted, ComputeEnd::RootReturn, fault)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComputeEnd {
+    RootReturn,
+    ThirdBackedge,
+}
+
+#[cfg(test)]
+fn lower_accounted_through_third(
+    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    fault: impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    if admitted.attempt().root() != FunctionId(2) {
+        return Err(admitted
+            .attempt()
+            .fail(ExecutionError::integrity("N1 foreign bounded compute root")));
+    }
+    lower_accounted_to(admitted, ComputeEnd::ThirdBackedge, fault)
+}
+
+fn lower_accounted_to(
+    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    compute_end: ComputeEnd,
     mut fault: impl FnMut(CandidateFault<'_>),
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
@@ -8574,6 +8610,7 @@ fn lower_accounted_with(
                         let mut join_left = None;
                         let mut join_right = None;
                         let mut join_subtraction = None;
+                        let mut join_commit = None;
                         candidate.backedge = Some(super::accounted_machine_first_backedge::build(
                             admitted,
                             scalar,
@@ -8688,8 +8725,24 @@ fn lower_accounted_with(
                                             ))
                                         })?;
                                         fault(CandidateFault::FirstJoinedCommitRows(rows));
-                                        check::validate_first_join_commit(admitted, checked, rows)?;
+                                        join_commit = Some(check::validate_first_join_commit(
+                                            admitted, checked, rows,
+                                        )?);
                                         fault(CandidateFault::FirstJoinedCommitChecked(rows));
+                                    }
+                                    CheckedBoundary::JoinedGoto(rows) => {
+                                        if compute_end == ComputeEnd::ThirdBackedge {
+                                            let checked = join_commit.take().ok_or_else(|| {
+                                                attempt.fail(ExecutionError::integrity(
+                                                    "N1 missing checked first joined Commit",
+                                                ))
+                                            })?;
+                                            fault(CandidateFault::FirstJoinedGotoRows(rows));
+                                            check::validate_first_join_goto(
+                                                admitted, checked, rows,
+                                            )?;
+                                            fault(CandidateFault::FirstJoinedGotoChecked(rows));
+                                        }
                                     }
                                 }
                                 attempt.work(0)
@@ -8767,13 +8820,23 @@ fn lower_accounted_with(
                             &candidate.operations,
                             (reuse, step, reuse_cuts),
                             &mut ledger,
+                            compute_end,
                             &mut fault,
                         )?;
-                        fault(CandidateFault::ComputeCutLedger(FaultRows::new(
-                            &mut ledger.rows,
-                        )));
-                        ledger.validate(admitted)?;
-                        fault(CandidateFault::CheckedComputeCuts(&ledger.rows));
+                        match compute_end {
+                            ComputeEnd::RootReturn => {
+                                fault(CandidateFault::ComputeCutLedger(FaultRows::new(
+                                    &mut ledger.rows,
+                                )));
+                                ledger.validate(admitted)?;
+                                fault(CandidateFault::CheckedComputeCuts(&ledger.rows));
+                            }
+                            ComputeEnd::ThirdBackedge => {
+                                ledger.validate_through_third(admitted)?;
+                                fault(CandidateFault::CheckedThirdIterationCuts(&ledger.rows));
+                                attempt.work(0)?;
+                            }
+                        }
                     }
                 }
             }
@@ -8801,6 +8864,7 @@ fn continue_accounted_compute(
         &super::accounted_machine_reuse_cuts::ReuseCuts,
     ),
     ledger: &mut super::accounted_compute_cut_ledger::ComputeLedger<'_, '_>,
+    compute_end: ComputeEnd,
     fault: &mut impl FnMut(CandidateFault<'_>),
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
@@ -8810,7 +8874,14 @@ fn continue_accounted_compute(
         unsafe {
             attempt.retain_temporary(|cleanup| {
                 advance_accounted_compute(
-                    admitted, functions, operations, prior, cleanup, ledger, fault,
+                    admitted,
+                    functions,
+                    operations,
+                    prior,
+                    cleanup,
+                    ledger,
+                    compute_end,
+                    fault,
                 )
             })
         }
@@ -8835,6 +8906,7 @@ fn advance_accounted_compute(
     ),
     cleanup: &mut super::fixture::CleanupScope<'_, '_>,
     ledger: &mut super::accounted_compute_cut_ledger::ComputeLedger<'_, '_>,
+    compute_end: ComputeEnd,
     fault: &mut impl FnMut(CandidateFault<'_>),
 ) -> Result<Option<ComputeContinuation>, ExecutionError> {
     use super::accounted_machine_reuse_cuts::ReuseChronology;
@@ -8850,11 +8922,15 @@ fn advance_accounted_compute(
 
     let attempt = admitted.attempt();
     let (reused, prior_entry, prior_cuts) = prior;
+    let last = match compute_end {
+        ComputeEnd::RootReturn => backedge::COMPUTE_OCCURRENCES,
+        ComputeEnd::ThirdBackedge => backedge::THIRD_OCCURRENCE,
+    };
     attempt.work(1)?;
     let occurrence = reused
         .predecessor()
         .checked_add(1)
-        .filter(|next| (2..=backedge::COMPUTE_OCCURRENCES).contains(next))
+        .filter(|next| (2..=last).contains(next))
         .ok_or_else(|| {
             attempt.fail(ExecutionError::integrity(
                 "N1 compute diagnostic occurrence",
@@ -8909,23 +8985,45 @@ fn advance_accounted_compute(
     ));
     scalar::validate_publication(admitted, reused, &body, &commit, cleanup)?;
 
-    let mut backedge = backedge::build(
-        admitted,
-        &commit,
-        functions,
-        operations,
-        cleanup,
-        occurrence,
-        |_| Ok(()),
-    )?;
+    let stop_at_header = compute_end == ComputeEnd::ThirdBackedge && occurrence == last;
+    let mut backedge = if stop_at_header {
+        backedge::build_to_header(
+            admitted,
+            &commit,
+            functions,
+            operations,
+            cleanup,
+            occurrence,
+            |boundary| {
+                if let backedge::CheckedBoundary::Assignment(rows) = boundary {
+                    fault(CandidateFault::ThirdIterationFalseArmRows(rows));
+                }
+                attempt.work(0)
+            },
+        )?
+    } else {
+        backedge::build(
+            admitted,
+            &commit,
+            functions,
+            operations,
+            cleanup,
+            occurrence,
+            |_| Ok(()),
+        )?
+    };
     fault(CandidateFault::ReusedBackedge(
         occurrence,
         FaultRows::new(&mut backedge.rows),
     ));
-    backedge_check::validate(admitted, &commit, &backedge, cleanup, occurrence)?;
+    if stop_at_header {
+        backedge_check::validate_to_header(admitted, &commit, &backedge, cleanup, occurrence)?;
+    } else {
+        backedge_check::validate(admitted, &commit, &backedge, cleanup, occurrence)?;
+    }
 
     attempt.work(1)?;
-    let following = if occurrence < backedge::COMPUTE_OCCURRENCES {
+    let following = if occurrence < last {
         let mut following = reused_next::build_after(
             admitted, &backedge, functions, operations, occurrence, cleanup,
         )?;
@@ -8961,6 +9059,12 @@ fn advance_accounted_compute(
         cleanup,
     )?;
     ledger.iteration(&entry, &chronology)?;
+    if stop_at_header {
+        fault(CandidateFault::ThirdIterationBackedgeChecked(
+            &backedge.rows,
+        ));
+        attempt.work(0)?;
+    }
     Ok(following.map(|following| (following, entry, partition)))
 }
 
