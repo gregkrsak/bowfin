@@ -39,6 +39,9 @@ mod compute_seed_failures;
 #[path = "interpreter_compute_recurrence.rs"]
 mod compute_recurrence;
 
+#[path = "compute_loop_observations.rs"]
+mod compute_loop_observations;
+
 #[path = "interpreter_record_custody.rs"]
 mod record_custody;
 
@@ -2177,6 +2180,23 @@ pub(super) fn check(
 #[test]
 fn compute_evidence_slice_reconciles_ordinary_backedges_and_rejects_wrong_owners() {
     super::plan::check_compute_interpreter(true).unwrap();
+}
+
+pub(super) fn check_compute_loop_stops(
+    admitted: &AdmittedAttempt<'_, '_>,
+    expected: &[ComputeCut],
+) -> Result<(), ExecutionError> {
+    let result = (|| {
+        let cases = FixtureApproval::case_rows("compute").ok_or_else(mismatch)?;
+        admitted.attempt().work(cases.len())?;
+        let nominal = cases.into_iter().find(|case| {
+            case.boundary == Boundary::Semantic && case.dimension == "fuel"
+                && case.controls.fuel == u64::from(REACHES)
+        }).ok_or_else(mismatch)?;
+        let original = Original::new(admitted)?;
+        compute_loop_observations::check(&original, expected, nominal)
+    })();
+    result.map_err(|error| admitted.attempt().fail(error))
 }
 
 pub(super) fn check_with_controls(

@@ -150,6 +150,9 @@ pub(super) fn check_abstract_assignment(
     let sites = interference_sites::sites(original, &mut budget)?;
     // This checks static assignment on the actual path union. Physical
     // qualification also needs the carrier's own indexed row history.
-    paths.assignment(original, &sites, controls)?;
+    let assignment = paths.assignment(original, &sites, controls)?;
+    if original.admitted.contract().entry() == ROOT {
+        paths.check_compute_source_assignment(original, &sites, &assignment)?;
+    }
     Ok(())
 }

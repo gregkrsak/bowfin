@@ -114,6 +114,10 @@ pub(super) mod carrier;
 #[cfg(test)]
 mod compute_inventory;
 #[cfg(test)]
+mod compute_loop_colors;
+#[cfg(test)]
+mod compute_loop_geometry_evidence;
+#[cfg(test)]
 mod compute_plan;
 #[cfg(test)]
 mod compute_return_evidence;

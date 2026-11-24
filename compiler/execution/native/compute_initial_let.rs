@@ -520,6 +520,26 @@ fn validate(
     retained: &Contract<'_>,
     candidate: &Proposal,
 ) -> Result<(), ExecutionError> {
+    validate_rows(
+        plan,
+        retained,
+        candidate,
+        &candidate.binding,
+        &candidate.initializer,
+    )
+}
+
+fn template_length() -> ExecutionError {
+    ExecutionError::integrity("N1 compute initial Let and seed Call template length")
+}
+
+fn validate_rows(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    candidate: &Proposal,
+    binding_rows: &[TemplateStep],
+    initializer_rows: &[TemplateStep],
+) -> Result<(), ExecutionError> {
     use super::super::validate as original;
     let root = FunctionId(2);
     original::structural_approval(plan, retained, root)?;
@@ -783,6 +803,9 @@ fn validate(
     let verify_steps =
         |steps: &[TemplateStep],
          expected: &[(EventKind, EventCondition, Option<CutKind>, Lanes)]| {
+            if steps.len() != expected.len() {
+                return Err(template_length());
+            }
             for (index, (step, (kind, condition, cut_kind, lanes))) in
                 steps.iter().zip(expected).enumerate()
             {
@@ -851,8 +874,8 @@ fn validate(
             }
             Ok(())
         };
-    verify_steps(&candidate.binding, &binding)?;
-    verify_steps(&candidate.initializer, &initializer)?;
+    verify_steps(binding_rows, &binding)?;
+    verify_steps(initializer_rows, &initializer)?;
     validate_failures(&candidate.failures, entry_id, statement_id, call_id)?;
     validate_call_result(&candidate.call_result, root, statement_id, call_id)
 }
@@ -1027,6 +1050,35 @@ fn compute_slice_initial_let_rejects_callee_generation_cut_and_completion_substi
         assert_eq!(validate(&plan, &original, &rows).unwrap_err(), rejected());
     }
     assert!(plan.operations[1].facts.is_none());
+}
+
+#[test]
+fn compute_loop_ls_m01_requires_exact_let_and_call_template_lengths() {
+    use super::super::{admit, fixture::Fixture, plan};
+
+    let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+    let root = fixture.executable().entry("compute").unwrap();
+    let retained = admit::admit(&fixture, root).unwrap();
+    let plan = plan::lower(&fixture, &retained).unwrap();
+    let original = propose(&plan).unwrap();
+    validate(&plan, &retained, &original).unwrap();
+    let [binding, initializer] = [&original.binding[..], &original.initializer[..]];
+    let check = |left, right| validate_rows(&plan, &retained, &original, left, right);
+    assert_eq!(check(&binding[..9], initializer), Err(template_length()));
+    assert_eq!(check(binding, &initializer[..4]), Err(template_length()));
+
+    let mut appended_binding = binding.to_vec();
+    appended_binding.push(binding.last().unwrap().clone());
+    assert_eq!(
+        check(&appended_binding, initializer),
+        Err(template_length())
+    );
+    let mut appended_initializer = initializer.to_vec();
+    appended_initializer.push(initializer.last().unwrap().clone());
+    assert_eq!(
+        check(binding, &appended_initializer),
+        Err(template_length())
+    );
 }
 
 #[test]

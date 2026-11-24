@@ -7,11 +7,19 @@ use crate::{hir::TypedExpr, mir::{BasicBlockId, Origin, Statement, Terminator}};
 
 #[path = "compute_initial_let.rs"]
 pub(super) mod compute_initial_let;
+#[path = "compute_loop_assignments.rs"]
+pub(super) mod compute_loop_assignments;
+#[path = "compute_loop_branches.rs"]
+pub(super) mod compute_loop_branches;
+#[path = "compute_loop_next.rs"]
+pub(super) mod compute_loop_next;
 #[path = "compute_operation_facts.rs"]
 mod compute_operation_facts;
 pub(super) use self::compute_operation_facts::populate_compute_gotos;
 #[path = "compute_seed_operations.rs"]
 pub(super) mod compute_seed_operations;
+#[path = "compute_step_operations.rs"]
+pub(super) mod compute_step_operations;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PlanBlock {
@@ -7843,6 +7851,35 @@ pub(super) fn check_compute_interpreter(controls: bool) -> Result<(), ExecutionE
     check_interpreter_cuts(FunctionId(2), controls)
 }
 
+#[test]
+fn compute_loop_ordinary_configured_stops_preserve_source_custody() {
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+        interpreter_ordered_cuts,
+    };
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
+    let attempt = request.begin_attempt(5_000_000, 20_000_000).unwrap();
+    {
+        let admitted = admit_accounted(&attempt).unwrap();
+        let mut checked = None;
+        lower_accounted_with(&admitted, |view| {
+            if let CandidateFault::CheckedComputeCuts(rows) = view {
+                checked = Some(interpreter_ordered_cuts::check_compute_loop_stops(
+                    &admitted, rows,
+                ));
+            }
+        })
+        .unwrap();
+        checked.expect("checked compute cut ledger").unwrap();
+    }
+    attempt.finish_closed().unwrap();
+}
+
 pub(super) fn check_frozen_nominal_paths() -> Result<(), ExecutionError> {
     accounted_core_tests::check_frozen_nominal_paths()
 }
@@ -7876,6 +7913,15 @@ fn check_interpreter_cuts(root: FunctionId, controls: bool) -> Result<(), Execut
                     let original = admitted.contract();
                     let candidate = lower(request.fixture(), original)?;
                     super::compute_state_lifetime::check_checked_cuts(&candidate, original, rows)?;
+                    super::compute_loop_geometry_evidence::check_checked_cuts(
+                        &candidate, original, rows, controls,
+                    )?;
+                    let scoped = super::test_gate::checked_compute_loop(candidate, original)?;
+                    super::compute_loop_geometry_evidence::check_template_cuts(
+                        &scoped.plan,
+                        rows,
+                        [&scoped.first_next, &scoped.reused_next],
+                    )?;
                     interpreter_ordered_cuts::check_with_controls(&admitted, rows, controls)
                 })(),
                 CandidateFault::CheckedTrapCuts(ledger) => {

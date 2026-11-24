@@ -653,6 +653,58 @@ impl Relation {
         )
     }
 
+    /// Project a fully checked compute relation and assignment by operation
+    /// identity for comparison with the independent source-lifetime model.
+    pub(super) fn check_compute_source_assignment(
+        &self,
+        original: &Original<'_, '_, '_>,
+        sites: &[Key],
+        assignment: &Assignment,
+    ) -> Result<(), ExecutionError> {
+        use super::super::compute_loop_colors::{validate_observed, OPERATIONS};
+        self.check_scope(original)?;
+        let mut colors = [None; OPERATIONS];
+        let mut edges = [0u64; OPERATIONS];
+        original.work(
+            sites
+                .len()
+                .checked_add(self.key_count)
+                .ok_or_else(invalid)?,
+        )?;
+        for (&key, &color) in sites.iter().zip(&assignment.rows) {
+            let operation = key.operation as usize;
+            if key.subsite != 0
+                || colors
+                    .get_mut(operation)
+                    .ok_or_else(invalid)?
+                    .replace(u16::from(color))
+                    .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        for (index, &key) in self.keys[..self.key_count].iter().enumerate() {
+            let operation = key.operation as usize;
+            let output = edges.get_mut(operation).ok_or_else(invalid)?;
+            if key.subsite != 0 {
+                return Err(invalid());
+            }
+            let mut prior = self.edges[index];
+            original.work(prior.count_ones() as usize)?;
+            while prior != 0 {
+                let previous = self.keys[prior.trailing_zeros() as usize];
+                if previous.subsite != 0 || previous.operation >= key.operation {
+                    return Err(invalid());
+                }
+                *output |= 1u64 << previous.operation;
+                prior &= prior - 1;
+            }
+        }
+        let retained = original.admitted.contract();
+        let plan = super::super::plan::lower(original.admitted.attempt().fixture(), retained)?;
+        validate_observed(&plan, retained, &edges, &colors)
+    }
+
     pub(super) fn assignment(
         &self,
         original: &Original<'_, '_, '_>,
