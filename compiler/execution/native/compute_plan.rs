@@ -8,7 +8,7 @@
 use crate::{ast::BinaryOp, hir::{ExprKind, FieldId, FunctionId, LocalId, Place, RecordId}, mir::{Statement, Terminator}};
 use super::plan::{NativePlanV1, PlanRole};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ComputeStructure {
     pub(super) root_entry: usize,
     pub(super) seed_entry: usize,

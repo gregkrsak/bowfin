@@ -7921,6 +7921,109 @@ pub(super) fn check_compute_interpreter(controls: bool) -> Result<(), ExecutionE
 }
 
 #[test]
+fn compute_joined_timeline_rejects_corruptions_without_resuming_attempt() {
+    use super::{
+        admit::admit_accounted,
+        compute_joined_evidence::{self, Control},
+        fixture::{Fixture, Request},
+    };
+    for (control, expected, remainder) in [
+        (
+            Control::ShiftAcrossBoundary,
+            ExecutionError::integrity("N1 compute joined slot phase"),
+            None,
+        ),
+        (
+            Control::NonzeroVacancy,
+            ExecutionError::integrity("N1 compute joined slot payload and generation"),
+            None,
+        ),
+        (
+            Control::None,
+            ExecutionError::new(ErrorKind::ConfiguredLimit("N1 attempt work"), START),
+            Some(20_000),
+        ),
+    ] {
+        let root = FunctionId(2);
+        let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap();
+        let attempt = request.begin_attempt(5_000_000, 20_000_000).unwrap();
+        {
+            let admitted = admit_accounted(&attempt).unwrap();
+            let original = admitted.contract();
+            let base = lower(request.fixture(), original).unwrap();
+            let proposal = super::test_gate::checked_compute_plan(base, original).unwrap();
+            let mut checked = None;
+            let result = lower_accounted_with(&admitted, |view| {
+                if let CandidateFault::CheckedComputeCuts(cuts) = view {
+                    if let Some(remainder) = remainder {
+                        let before = attempt.remaining().0;
+                        attempt.work(before.checked_sub(remainder).unwrap()).unwrap();
+                    }
+                    checked = Some(compute_joined_evidence::check(
+                        &admitted, &proposal, cuts, control, false,
+                    ));
+                    let remaining = attempt.remaining();
+                    assert_eq!(
+                        compute_joined_evidence::check(
+                            &admitted, &proposal, cuts, Control::None, false,
+                        ),
+                        Err(expected.clone()),
+                    );
+                    assert_eq!(attempt.remaining(), remaining);
+                }
+            });
+            assert_eq!(checked.expect("checked cut ledger"), Err(expected.clone()));
+            assert_eq!(result.and(attempt.work(0)), Err(expected.clone()));
+        }
+        assert_eq!(attempt.finish_closed(), Err(expected));
+        assert_eq!(request.attempt_storage_snapshot().0, 0);
+    }
+}
+
+#[test]
+fn compute_joined_timeline_reconciles_original_payloads_and_all_stops() {
+    use super::{
+        admit::admit_accounted,
+        compute_joined_evidence::{self, Control},
+        fixture::{Fixture, Request},
+    };
+    let root = FunctionId(2);
+    let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap();
+    // Reuse the construction limits of the focused compute frontier probe.
+    // The ordinary private-gate diagnostic limits remain separate.
+    let attempt = request.begin_attempt(9_000_000, 20_000_000).unwrap();
+    {
+        let admitted = admit_accounted(&attempt).unwrap();
+        let original = admitted.contract();
+        let base = lower(request.fixture(), original).unwrap();
+        let proposal = super::test_gate::checked_compute_plan(base, original).unwrap();
+        let mut checked = None;
+        lower_accounted_with(&admitted, |view| {
+            if let CandidateFault::CheckedComputeCuts(cuts) = view {
+                checked = Some((|| {
+                    super::compute_limit_frontier::check(&proposal, original, cuts, true)?;
+                    let before = attempt.remaining();
+                    let joined = compute_joined_evidence::check(
+                        &admitted, &proposal, cuts, Control::None, true,
+                    )?;
+                    let after = attempt.remaining();
+                    assert_eq!(before.1, after.1);
+                    eprintln!(
+                        "compute joined pre-emission timeline binding {joined:02x?}; {} charged construction work units",
+                        before.0 - after.0,
+                    );
+                    Ok::<(), ExecutionError>(())
+                })());
+            }
+        })
+        .unwrap();
+        checked.expect("checked cut ledger").unwrap();
+    }
+    attempt.finish_closed().unwrap();
+    assert_eq!(request.attempt_storage_snapshot().0, 0);
+}
+
+#[test]
 fn compute_loop_ordinary_configured_stops_preserve_source_custody() {
     use super::{
         admit::admit_accounted,

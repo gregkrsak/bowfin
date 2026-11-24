@@ -70,7 +70,8 @@ pub(super) enum ReadDigestError {
 }
 
 #[cfg(test)]
-struct Stream {
+#[derive(Clone, Copy)]
+pub(super) struct Stream {
     h: [u32; 8],
     block: [u8; 64],
     filled: usize,
@@ -78,9 +79,9 @@ struct Stream {
 
 #[cfg(test)]
 impl Stream {
-    fn new() -> Self { Self { h: INITIAL, block: [0; 64], filled: 0 } }
+    pub(super) fn new() -> Self { Self { h: INITIAL, block: [0; 64], filled: 0 } }
 
-    fn update(&mut self, mut bytes: &[u8]) {
+    pub(super) fn update(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             let take = (64 - self.filled).min(bytes.len());
             self.block[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
@@ -93,7 +94,7 @@ impl Stream {
         }
     }
 
-    fn finish(mut self, bits: u64) -> [u8; 32] {
+    pub(super) fn finish(mut self, bits: u64) -> [u8; 32] {
         self.block[self.filled] = 0x80;
         self.filled += 1;
         if self.filled > 56 {

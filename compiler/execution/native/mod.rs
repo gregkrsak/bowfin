@@ -118,6 +118,14 @@ mod compute_event_fit;
 #[cfg(test)]
 mod compute_inventory;
 #[cfg(test)]
+mod compute_join_budget;
+#[cfg(test)]
+mod compute_join_stops;
+#[cfg(test)]
+mod compute_join_transcript;
+#[cfg(test)]
+mod compute_joined_evidence;
+#[cfg(test)]
 mod compute_limit_frontier;
 #[cfg(test)]
 mod compute_loop_colors;
@@ -127,6 +135,10 @@ mod compute_loop_geometry_evidence;
 mod compute_plan;
 #[cfg(test)]
 mod compute_return_evidence;
+#[cfg(test)]
+mod compute_slot_payloads;
+#[cfg(test)]
+mod compute_slot_replay;
 #[cfg(test)]
 mod compute_state_lifetime;
 #[cfg(test)]

@@ -6,14 +6,34 @@ use super::super::ExecutionError;
 const MAX: usize = 65_536;
 fn invalid() -> ExecutionError { ExecutionError::integrity("N1 canonical plan encoding") }
 
-pub(super) struct Writer { bytes: Vec<u8> }
-impl Writer {
-    pub(super) fn new() -> Self { Self { bytes: Vec::new() } }
+type Sink<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), ExecutionError>;
+
+pub(super) struct Writer<'a> {
+    bytes: Vec<u8>,
+    sink: Option<Sink<'a>>,
+    length: usize,
+}
+impl<'a> Writer<'a> {
+    pub(super) fn new() -> Self {
+        Self { bytes: Vec::new(), sink: None, length: 0 }
+    }
+
+    /// Provide the same bounded encoding to a caller-owned sink without
+    /// growing or retaining a second copy of the encoded bytes.
+    pub(super) fn streaming(sink: Sink<'a>) -> Self {
+        Self { bytes: Vec::new(), sink: Some(sink), length: 0 }
+    }
+
     pub(super) fn bytes(&mut self, value: &[u8]) -> Result<(), ExecutionError> {
-        let size = self.bytes.len().checked_add(value.len()).ok_or_else(invalid)?;
+        let size = self.length.checked_add(value.len()).ok_or_else(invalid)?;
         if size > MAX { return Err(invalid()); }
-        self.bytes.try_reserve_exact(value.len()).map_err(|_| invalid())?;
-        self.bytes.extend_from_slice(value);
+        if let Some(sink) = &mut self.sink {
+            sink(value)?;
+        } else {
+            self.bytes.try_reserve_exact(value.len()).map_err(|_| invalid())?;
+            self.bytes.extend_from_slice(value);
+        }
+        self.length = size;
         Ok(())
     }
     pub(super) fn byte(&mut self, value: u8) -> Result<(), ExecutionError> { self.bytes(&[value]) }
@@ -37,6 +57,7 @@ impl Writer {
     /// The caller must only label the result as a validated-plan hash after a
     /// complete independently validated encoding has been established.
     pub(super) fn finish(self) -> Result<(Vec<u8>, [u8; 32]), ExecutionError> {
+        if self.sink.is_some() { return Err(invalid()); }
         let digest = super::sha256::digest(&self.bytes).ok_or_else(invalid)?;
         Ok((self.bytes, digest))
     }

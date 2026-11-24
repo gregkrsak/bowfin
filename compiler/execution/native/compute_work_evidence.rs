@@ -21,7 +21,7 @@ use crate::{
 const NONE: u32 = u32::MAX;
 const NO_OPERAND: u16 = u16::MAX;
 const OPERATIONS: usize = 40;
-const WORK_DEPTH: usize = 7;
+pub(super) const WORK_DEPTH: usize = 7;
 
 fn mismatch() -> ExecutionError {
     ExecutionError::integrity("N1 original compute EV2 work chronology")
@@ -34,12 +34,82 @@ struct Work {
     occurrence: u32,
     activation: u32,
     parent_activation: u32,
+    iteration: usize,
 }
 
 impl Work {
     fn index(self) -> usize {
         self.operation as usize
     }
+
+    fn point(self) -> WorkPoint {
+        WorkPoint {
+            work: self.id,
+            operation: self.operation,
+            occurrence: self.occurrence,
+            activation: self.activation,
+            parent_activation: self.parent_activation,
+            iteration: self.iteration,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WorkPoint {
+    pub(super) work: u32,
+    pub(super) operation: u32,
+    pub(super) occurrence: u32,
+    pub(super) activation: u32,
+    pub(super) parent_activation: u32,
+    /// Number of completed inner-branch selections at this source position.
+    pub(super) iteration: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OpenWorkPoint {
+    pub(super) point: WorkPoint,
+    pub(super) entered: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TimelineBoundary {
+    Cut(NextGate, CutSite),
+    Reached,
+    Suspend {
+        child: WorkPoint,
+        reason: SuspensionReason,
+    },
+    Complete,
+    Enter,
+    EntryBody,
+    Leave,
+    Branch,
+    ReturnDeliver,
+    Terminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TimelinePosition {
+    /// Zero-based position in the selected template-event chronology.
+    pub(super) ordinal: usize,
+    /// Number of diagnostic cuts already crossed by this point.
+    pub(super) diagnostic: usize,
+    pub(super) point: WorkPoint,
+    pub(super) template_index: usize,
+    pub(super) boundary: TimelineBoundary,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TimelineEvent<'p> {
+    Slot {
+        position: TimelinePosition,
+        row: &'p TemplateStep,
+    },
+    Boundary {
+        position: TimelinePosition,
+        row: Option<&'p TemplateStep>,
+        cut: Option<CutWork>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,13 +124,15 @@ pub(super) struct ActivationUnwind {
 #[derive(Clone, Copy)]
 pub(super) struct CutWork {
     pub(super) cut: ComputeCut,
+    pub(super) diagnostic: usize,
     pub(super) template_index: usize,
     pub(super) occurrence: u32,
     pub(super) work: u32,
     pub(super) open_count: usize,
+    pub(super) open_work: [Option<OpenWorkPoint>; WORK_DEPTH],
     pub(super) unwind: [Option<ActivationUnwind>; 2],
     selected: Work,
-    cut_activation: u32,
+    pub(super) cut_activation: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -112,66 +184,39 @@ fn projected(kind: EventKind) -> bool {
     )
 }
 
-impl<'a> Cursor<'a> {
-    fn skip(&mut self, growth: bool) -> Result<(), ExecutionError> {
-        while let Some(row) = self.steps.get(self.next) {
-            if projected(row.kind)
-                && ((row.condition == EventCondition::OnGrowth
-                    && (row.kind, row.cut) != (EventKind::Cut, Some(CutKind::LogicalStorage)))
-                    || (matches!(
-                        row.condition,
-                        EventCondition::OnBranchTrue | EventCondition::OnBranchFalse
-                    ) && row.kind != EventKind::OpComplete))
-            {
-                return Err(mismatch());
+/// Check finite operand syntax and pay its comparisons before the projected
+/// row is used. Nested packs cannot consume unbounded traversal or stack.
+fn charge_operands(
+    row: &TemplateStep,
+    meter: &impl Fn(usize) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    fn visit(
+        operand: &EventOperand,
+        depth: usize,
+        meter: &impl Fn(usize) -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        meter(1)?;
+        if depth > 3 {
+            return Err(mismatch());
+        }
+        match operand {
+            EventOperand::Pack32(low, high) | EventOperand::Pack16(low, high) => {
+                visit(low, depth + 1, meter)?;
+                visit(high, depth + 1, meter)?;
             }
-            let excluded = match row.condition {
-                EventCondition::OnGrowth => !growth,
-                EventCondition::OnBranchTrue => self.branch == Some(false),
-                EventCondition::OnBranchFalse => self.branch == Some(true),
-                _ => false,
-            };
-            if projected(row.kind) && !excluded {
-                break;
+            EventOperand::Pack32_16_16(low, middle, high) => {
+                visit(low, depth + 1, meter)?;
+                visit(middle, depth + 1, meter)?;
+                visit(high, depth + 1, meter)?;
             }
-            self.next += 1;
+            _ => (),
         }
         Ok(())
     }
-
-    fn take(
-        &mut self,
-        kind: EventKind,
-        growth: bool,
-    ) -> Result<(usize, &'a TemplateStep), ExecutionError> {
-        self.skip(growth)?;
-        let index = self.next;
-        let row = self.steps.get(index).ok_or_else(mismatch)?;
-        if row.kind != kind
-            || (row.condition == EventCondition::OnGrowth) != growth
-            || matches!(
-                row.condition,
-                EventCondition::OnFailure | EventCondition::OnTrap
-            )
-            || (self.branch.is_none()
-                && matches!(
-                    row.condition,
-                    EventCondition::OnBranchTrue | EventCondition::OnBranchFalse
-                ))
-        {
-            return Err(mismatch());
-        }
-        self.next += 1;
-        Ok((index, row))
+    for operand in [&row.activation, &row.subject, &row.payload0, &row.payload1] {
+        visit(operand, 0, meter)?;
     }
-
-    fn finish(mut self) -> Result<(), ExecutionError> {
-        self.skip(false)?;
-        if self.next != self.steps.len() {
-            return Err(mismatch());
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -209,20 +254,23 @@ struct OpenWork {
     entered: bool,
 }
 
-struct Walker<'p, 'c, 's, F, C> {
+struct Walker<'p, 'c, 's, 'm, 'callback> {
     plan: &'p NativePlanV1<'p>,
     retained: &'c Contract<'s>,
     cuts: &'p [ComputeCut],
-    select_facts: F,
-    visit_cut: C,
+    select_facts: &'callback dyn Fn(usize, u32) -> Option<&'p OperationFacts>,
+    visit: &'callback mut dyn FnMut(TimelineEvent<'p>) -> Result<(), ExecutionError>,
+    meter: &'callback dyn Fn(usize) -> Result<(), ExecutionError>,
     colors: [Option<u16>; OPERATIONS],
-    stack: Vec<OpenWork>,
+    stack: &'m mut [Option<OpenWork>; WORK_DEPTH],
+    stack_depth: usize,
     limit_counts: [u32; OPERATIONS],
     counts: Counts,
     cut_cursor: usize,
+    event_cursor: usize,
     next_work: u32,
     next_activation: u32,
-    iterations: Vec<compute_plan::ComputeIteration>,
+    iterations: &'m [compute_plan::ComputeIteration],
     iteration: usize,
     header: BasicBlockId,
     body: BasicBlockId,
@@ -309,11 +357,129 @@ impl Bind {
     }
 }
 
-impl<'p, F, C> Walker<'p, '_, '_, F, C>
-where
-    F: Fn(usize, u32) -> Option<&'p OperationFacts>,
-    C: FnMut(CutWork) -> Result<(), ExecutionError>,
-{
+impl<'p> Walker<'p, '_, '_, '_, '_> {
+    fn open_stack(&self) -> &[Option<OpenWork>] {
+        &self.stack[..self.stack_depth]
+    }
+
+    fn position(
+        &self,
+        work: Work,
+        template_index: usize,
+        boundary: TimelineBoundary,
+    ) -> TimelinePosition {
+        TimelinePosition {
+            ordinal: self.event_cursor,
+            diagnostic: self.cut_cursor,
+            point: work.point(),
+            template_index,
+            boundary,
+        }
+    }
+
+    fn boundary(
+        &mut self,
+        work: Work,
+        index: usize,
+        boundary: TimelineBoundary,
+        row: Option<&'p TemplateStep>,
+        cut: Option<CutWork>,
+    ) -> Result<(), ExecutionError> {
+        (self.meter)(1)?;
+        let position = self.position(work, index, boundary);
+        (self.visit)(TimelineEvent::Boundary { position, row, cut })?;
+        if row.is_some() {
+            self.event_cursor += 1;
+        }
+        Ok(())
+    }
+
+    /// Emit all candidate slot rows preceding the next source-owned phase.
+    /// The caller chooses that phase without reading these slot rows.
+    fn pending_slots(
+        &mut self,
+        cursor: &mut Cursor<'p>,
+        work: Work,
+        boundary: TimelineBoundary,
+    ) -> Result<(), ExecutionError> {
+        while let Some(row) = cursor.steps.get(cursor.next) {
+            (self.meter)(1)?;
+            if projected(row.kind) {
+                break;
+            }
+            if !matches!(row.kind, EventKind::SlotWrite | EventKind::SlotTransfer)
+                || !matches!(
+                    row.condition,
+                    EventCondition::Always
+                        | EventCondition::OnSuccess
+                        | EventCondition::OnCopy
+                        | EventCondition::OnMove
+                )
+            {
+                return Err(mismatch());
+            }
+            let position = self.position(work, cursor.next, boundary);
+            (self.visit)(TimelineEvent::Slot { position, row })?;
+            self.event_cursor += 1;
+            cursor.next += 1;
+        }
+        Ok(())
+    }
+
+    fn take(
+        &mut self,
+        cursor: &mut Cursor<'p>,
+        work: Work,
+        boundary: TimelineBoundary,
+        kind: EventKind,
+    ) -> Result<(usize, &'p TemplateStep), ExecutionError> {
+        let growth = matches!(boundary, TimelineBoundary::Cut(_, CutSite::Queue));
+        loop {
+            self.pending_slots(cursor, work, boundary)?;
+            let index = cursor.next;
+            (self.meter)(1)?;
+            let row = cursor.steps.get(index).ok_or_else(mismatch)?;
+            let excluded = match row.condition {
+                EventCondition::OnGrowth => {
+                    if (row.kind, row.cut) != (EventKind::Cut, Some(CutKind::LogicalStorage)) {
+                        return Err(mismatch());
+                    }
+                    !growth
+                }
+                EventCondition::OnBranchTrue | EventCondition::OnBranchFalse => {
+                    if row.kind != EventKind::OpComplete {
+                        return Err(mismatch());
+                    }
+                    let expected = cursor.branch.ok_or_else(mismatch)?;
+                    expected != (row.condition == EventCondition::OnBranchTrue)
+                }
+                EventCondition::OnFailure | EventCondition::OnTrap => return Err(mismatch()),
+                _ => false,
+            };
+            cursor.next += 1;
+            if excluded {
+                continue;
+            }
+            if row.kind != kind || (row.condition == EventCondition::OnGrowth) != growth {
+                return Err(mismatch());
+            }
+            charge_operands(row, &self.meter)?;
+            return Ok((index, row));
+        }
+    }
+
+    fn finish_cursor(&self, cursor: Cursor<'p>) -> Result<(), ExecutionError> {
+        for row in &cursor.steps[cursor.next..] {
+            (self.meter)(1)?;
+            match (row.kind, row.condition, cursor.branch) {
+                (EventKind::OpComplete, EventCondition::OnBranchTrue, Some(false))
+                | (EventKind::OpComplete, EventCondition::OnBranchFalse, Some(true)) => (),
+                _ => return Err(mismatch()),
+            }
+        }
+        Ok(())
+    }
+
     fn source_position(
         &self,
         function: FunctionId,
@@ -321,6 +487,7 @@ where
         statement: usize,
         role: PlanRole,
     ) -> Result<u32, ExecutionError> {
+        (self.meter)(self.plan.operations.len())?;
         let mut matched = self.plan.operations.iter().enumerate().filter(|(_, op)| {
             (op.function, op.block, op.statement, op.role) == (function, block, statement, role)
         });
@@ -332,6 +499,7 @@ where
     }
 
     fn expression_position(&self, expression: &TypedExpr) -> Result<u32, ExecutionError> {
+        (self.meter)(self.retained.expressions().len())?;
         let mut mentions = self
             .retained
             .expressions()
@@ -341,6 +509,7 @@ where
         if mentions.next().is_some() {
             return Err(mismatch());
         }
+        (self.meter)(self.plan.operations.len())?;
         let mut matched =
             self.plan.operations.iter().enumerate().filter(|(_, op)| {
                 op.contract_site == Some(*site) && op.role == PlanRole::Expression
@@ -353,6 +522,7 @@ where
     }
 
     fn first(&self, function: FunctionId, block: BasicBlockId) -> Result<u32, ExecutionError> {
+        (self.meter)(2)?;
         let definition = self.retained.executable.function(function)?;
         let role = if definition.block(block).statements().is_empty() {
             PlanRole::Terminator
@@ -363,29 +533,37 @@ where
     }
 
     fn start(&mut self, mut link: Link, entry: bool) -> Result<(Link, Cursor<'p>), ExecutionError> {
+        (self.meter)(4)?;
         let visit = self
             .limit_counts
             .get_mut(link.work.index())
             .ok_or_else(mismatch)?;
         *visit = visit.checked_add(1).ok_or_else(mismatch)?;
         if self.next_work != link.work.id
-            || self.stack.len() == WORK_DEPTH
-            || self.stack.last().map(|row| row.work) != link.parent
+            || link.work.occurrence != *visit
+            || self.stack_depth == WORK_DEPTH
+            || self
+                .open_stack()
+                .last()
+                .and_then(|row| row.map(|row| row.work))
+                != link.parent
         {
             return Err(mismatch());
         }
         self.next_work += 1;
-        link.work.occurrence = *visit;
-        let facts = (self.select_facts)(link.work.index(), *visit).ok_or_else(mismatch)?;
+        link.work.iteration = self.iteration;
+        let facts =
+            (self.select_facts)(link.work.index(), link.work.occurrence).ok_or_else(mismatch)?;
         let mut cursor = Cursor {
             steps: &facts.template,
             next: 0,
             branch: None,
         };
-        self.stack.push(OpenWork {
+        self.stack[self.stack_depth] = Some(OpenWork {
             work: link.work,
             entered: !entry,
         });
+        self.stack_depth += 1;
         let ambient = if entry {
             link.work.parent_activation
         } else {
@@ -398,9 +576,15 @@ where
             CutSite::Charge,
             ambient,
         )?;
-        let (_, row) = cursor.take(EventKind::OpReached, false)?;
+        let (index, row) = self.take(
+            &mut cursor,
+            link.work,
+            TimelineBoundary::Reached,
+            EventKind::OpReached,
+        )?;
         let context = Bind::new(link);
         let relation = link.relationship();
+        (self.meter)(self.plan.relationships.len())?;
         if !self.plan.relationships.contains(&relation)
             || !context.matches(
                 row,
@@ -417,6 +601,7 @@ where
         {
             return Err(mismatch());
         }
+        self.boundary(link.work, index, TimelineBoundary::Reached, Some(row), None)?;
         self.counts.reached += 1;
         Ok((link, cursor))
     }
@@ -434,9 +619,15 @@ where
             work: Work {
                 id: self.next_work,
                 operation,
-                occurrence: 0,
+                occurrence: self
+                    .limit_counts
+                    .get(operation as usize)
+                    .copied()
+                    .unwrap_or(0)
+                    + 1,
                 activation: activation.0,
                 parent_activation: activation.1,
+                iteration: self.iteration,
             },
             parent,
             producer,
@@ -465,9 +656,11 @@ where
     }
 
     fn unwind(&self) -> Result<[Option<ActivationUnwind>; 2], ExecutionError> {
+        (self.meter)(self.stack_depth)?;
         let mut rows = [None; 2];
         let mut used = 0;
-        for (distance, open) in self.stack.iter().rev().enumerate() {
+        for (distance, open) in self.open_stack().iter().rev().enumerate() {
+            let open = open.ok_or_else(mismatch)?;
             if !open.entered {
                 continue;
             }
@@ -499,17 +692,20 @@ where
         site: CutSite,
         activation: u32,
     ) -> Result<(), ExecutionError> {
-        let (index, row) = cursor.take(EventKind::Cut, site == CutSite::Queue)?;
+        let boundary = TimelineBoundary::Cut(kind, site);
+        let (index, row) = self.take(cursor, work, boundary, EventKind::Cut)?;
         let cut = *self.cuts.get(self.cut_cursor).ok_or_else(mismatch)?;
         let facts = self
             .plan
             .operations
             .get(work.index())
             .ok_or_else(mismatch)?;
+        (self.meter)(self.stack_depth)?;
         let source = self
-            .stack
+            .open_stack()
             .iter()
             .rev()
+            .flatten()
             .map(|open| &self.plan.operations[open.work.index()])
             .find(|operation| operation.role != PlanRole::Expression)
             .ok_or_else(mismatch)?;
@@ -585,16 +781,26 @@ where
             _ => return Err(mismatch()),
         }
         let unwind = self.unwind()?;
-        (self.visit_cut)(CutWork {
+        (self.meter)(self.stack_depth)?;
+        let open_work = self.stack.map(|open| {
+            open.map(|open| OpenWorkPoint {
+                point: open.work.point(),
+                entered: open.entered,
+            })
+        });
+        let visit = CutWork {
             cut,
+            diagnostic: self.cut_cursor,
             template_index: index,
             occurrence: work.occurrence,
             work: work.id,
-            open_count: self.stack.len(),
+            open_count: self.stack_depth,
+            open_work,
             unwind,
             selected: work,
             cut_activation: activation,
-        })?;
+        };
+        self.boundary(work, index, boundary, Some(row), Some(visit))?;
         self.cut_cursor += 1;
         Ok(())
     }
@@ -615,7 +821,11 @@ where
         child: Link,
         reason: SuspensionReason,
     ) -> Result<(), ExecutionError> {
-        let (_, row) = cursor.take(EventKind::OpSuspend, false)?;
+        let boundary = TimelineBoundary::Suspend {
+            child: child.work.point(),
+            reason,
+        };
+        let (index, row) = self.take(cursor, owner.work, boundary, EventKind::OpSuspend)?;
         let mut context = Bind::new(owner);
         context.child_work = Some(child.work.id);
         let tag = match reason {
@@ -637,6 +847,7 @@ where
         {
             return Err(mismatch());
         }
+        self.boundary(owner.work, index, boundary, Some(row), None)?;
         self.counts.suspended += 1;
         Ok(())
     }
@@ -649,7 +860,12 @@ where
         disposition: CompletionDisposition,
         slot: Option<u16>,
     ) -> Result<(), ExecutionError> {
-        let (_, row) = cursor.take(EventKind::OpComplete, false)?;
+        let (index, row) = self.take(
+            cursor,
+            link.work,
+            TimelineBoundary::Complete,
+            EventKind::OpComplete,
+        )?;
         let target = if let Some(successor) = successor {
             CompletionTarget::Fresh {
                 relationship: successor.relationship(),
@@ -690,15 +906,29 @@ where
                     pack(next_work, next_operation),
                 ],
             )
-            || self.stack.pop().map(|frame| frame.work) != Some(link.work)
+            || self
+                .open_stack()
+                .last()
+                .and_then(|frame| frame.map(|frame| frame.work))
+                != Some(link.work)
         {
             return Err(mismatch());
         }
+        self.boundary(
+            link.work,
+            index,
+            TimelineBoundary::Complete,
+            Some(row),
+            None,
+        )?;
+        self.stack_depth -= 1;
+        self.stack[self.stack_depth] = None;
         self.counts.completed += 1;
         Ok(())
     }
 
     fn color(&self, operation: u32) -> Result<u16, ExecutionError> {
+        (self.meter)(1)?;
         self.colors
             .get(operation as usize)
             .copied()
@@ -732,6 +962,7 @@ where
         value: &TypedExpr,
         depth: u64,
     ) -> Result<(), ExecutionError> {
+        (self.meter)(1)?;
         let (link, mut rows) = self.start(link, false)?;
         let measure = self.cuts.get(self.cut_cursor).ok_or_else(mismatch)?;
         if (measure.before, measure.prospective) != (depth - 1, depth) {
@@ -749,6 +980,7 @@ where
                 function,
                 arguments,
             } => {
+                (self.meter)(arguments.len())?;
                 if let [argument] = arguments.as_slice() {
                     self.expression_child(
                         &mut rows,
@@ -774,6 +1006,7 @@ where
                 self.function(child, *function, arguments.len() as u16)?;
             }
             ExprKind::Binary { left, right, .. } => {
+                (self.meter)(2)?;
                 for (expression, ordinal) in [(&**left, 0), (&**right, 1)] {
                     self.expression_child(
                         &mut rows,
@@ -787,6 +1020,7 @@ where
                 self.storage(&mut rows, link.work, CutSite::ValuePublication)?;
             }
             ExprKind::RecordConstruct { fields, .. } => {
+                (self.meter)(fields.len())?;
                 let [left, right] = fields.as_slice() else {
                     return Err(mismatch());
                 };
@@ -827,7 +1061,7 @@ where
             CompletionDisposition::Value,
             Some(slot),
         )?;
-        rows.finish()
+        self.finish_cursor(rows)
     }
 
     fn statement(
@@ -836,6 +1070,7 @@ where
         statement: &Statement,
         next: u32,
     ) -> Result<Link, ExecutionError> {
+        (self.meter)(1)?;
         let (link, mut rows) = self.start(link, false)?;
         match statement {
             Statement::Let { initializer, .. } => {
@@ -876,7 +1111,7 @@ where
             CompletionDisposition::NoValue,
             None,
         )?;
-        rows.finish()?;
+        self.finish_cursor(rows)?;
         Ok(successor)
     }
 
@@ -892,8 +1127,10 @@ where
     ) -> Result<(), ExecutionError> {
         let operand = self.expression_position(condition)?;
         self.expression_child(rows, link, condition, (0, 1), SuspensionReason::Control, 1)?;
+        (self.meter)(self.plan.edges.len())?;
         let edge = plan::selected_branch_edge(self.plan, function, source, selected)?;
-        let (_, row) = rows.take(EventKind::Branch, false)?;
+        let (index, row) =
+            self.take(rows, link.work, TimelineBoundary::Branch, EventKind::Branch)?;
         let mut context = Bind::new(link);
         context.branch = Some((edge.id, target));
         let predicate = u64::from(selected);
@@ -908,6 +1145,7 @@ where
         {
             return Err(mismatch());
         }
+        self.boundary(link.work, index, TimelineBoundary::Branch, Some(row), None)?;
         rows.branch = Some(selected);
         self.counts.branches += 1;
         Ok(())
@@ -929,7 +1167,12 @@ where
         }
         self.expression_child(&mut rows, link, value, (0, 1), SuspensionReason::Child, 1)?;
         self.storage(&mut rows, link.work, CutSite::ReturnPublication)?;
-        let (_, leave) = rows.take(EventKind::ActivationLeave, false)?;
+        let (index, leave) = self.take(
+            &mut rows,
+            link.work,
+            TimelineBoundary::Leave,
+            EventKind::ActivationLeave,
+        )?;
         let mut context = Bind::new(link);
         if !context.matches(
             leave,
@@ -942,11 +1185,17 @@ where
         ) {
             return Err(mismatch());
         }
+        self.boundary(link.work, index, TimelineBoundary::Leave, Some(leave), None)?;
         self.counts.left += 1;
         if entry.parent.is_none() {
             let last = self.iterations.last().ok_or_else(mismatch)?;
             let fields = [last.after_x, last.after_left];
-            let (_, delivered) = rows.take(EventKind::ReturnDeliver, false)?;
+            let (index, delivered) = self.take(
+                &mut rows,
+                link.work,
+                TimelineBoundary::ReturnDeliver,
+                EventKind::ReturnDeliver,
+            )?;
             context.delivery = Some((result, fields));
             if !context.matches(
                 delivered,
@@ -956,6 +1205,13 @@ where
             ) {
                 return Err(mismatch());
             }
+            self.boundary(
+                link.work,
+                index,
+                TimelineBoundary::ReturnDeliver,
+                Some(delivered),
+                None,
+            )?;
             self.counts.deliveries += 1;
         }
         self.finish_work(
@@ -974,6 +1230,7 @@ where
         function: FunctionId,
         arguments: u16,
     ) -> Result<(), ExecutionError> {
+        (self.meter)(1)?;
         let definition = self.retained.executable.function(function)?;
         let (entry, mut entry_rows) = self.start(entry, true)?;
         let ambient = entry.work.parent_activation;
@@ -996,7 +1253,12 @@ where
             .parent
             .map(|call| self.color(call.operation))
             .transpose()?;
-        let (_, enter) = entry_rows.take(EventKind::ActivationEnter, false)?;
+        let (index, enter) = self.take(
+            &mut entry_rows,
+            entry.work,
+            TimelineBoundary::Enter,
+            EventKind::ActivationEnter,
+        )?;
         let context = Bind::new(entry);
         let argument_slot = u32::from(arguments) | (u32::from(result.unwrap_or(NO_OPERAND)) << 16);
         if entry.work.activation != self.next_activation
@@ -1009,12 +1271,33 @@ where
         {
             return Err(mismatch());
         }
-        self.stack.last_mut().ok_or_else(mismatch)?.entered = true;
+        self.stack[self.stack_depth - 1]
+            .as_mut()
+            .ok_or_else(mismatch)?
+            .entered = true;
+        self.boundary(
+            entry.work,
+            index,
+            TimelineBoundary::Enter,
+            Some(enter),
+            None,
+        )?;
         self.next_activation += 1;
         self.counts.entered += 1;
         if entry.parent.is_none() {
             self.storage(&mut entry_rows, entry.work, CutSite::Queue)?;
         }
+        // The entry's parameter Reserve and transfer occur before the body,
+        // while OP_COMPLETE belongs after the Return. A cursor that drains
+        // only at completion moves the argument transfer across all body work.
+        self.pending_slots(&mut entry_rows, entry.work, TimelineBoundary::EntryBody)?;
+        self.boundary(
+            entry.work,
+            entry_rows.next,
+            TimelineBoundary::EntryBody,
+            None,
+            None,
+        )?;
         let mut block = definition.entry();
         let first = self.first(function, block)?;
         let mut next = self.ordinary_child(
@@ -1027,6 +1310,7 @@ where
         // There are a finite 64 loop iterations. The work bound catches a
         // malformed traversal even if it never arrives at the expected exit.
         for _ in 0..1675 {
+            (self.meter)(1)?;
             let body = definition.block(block);
             for (index, statement) in body.statements().iter().enumerate() {
                 let next_index = index + 1;
@@ -1046,16 +1330,14 @@ where
                     then_target,
                     else_target,
                 } if function == self.plan.root => {
+                    let inner = block == self.body;
                     let selected = if block == self.header {
                         self.iteration < self.iterations.len()
-                    } else if block == self.body {
-                        let selected = self
-                            .iterations
+                    } else if inner {
+                        self.iterations
                             .get(self.iteration)
                             .ok_or_else(mismatch)?
-                            .inner_true;
-                        self.iteration += 1;
-                        selected
+                            .inner_true
                     } else {
                         return Err(mismatch());
                     };
@@ -1063,6 +1345,9 @@ where
                     self.branch(
                         control, &mut rows, condition, selected, function, block, target,
                     )?;
+                    if inner {
+                        self.iteration += 1;
+                    }
                     target
                 }
                 Terminator::Return { value } => {
@@ -1079,9 +1364,15 @@ where
                             CompletionDisposition::Terminal,
                             None,
                         )?;
-                        let (_, term) = tail.take(EventKind::Terminal, false)?;
+                        let (index, term) = self.take(
+                            &mut tail,
+                            control.work,
+                            TimelineBoundary::Terminal,
+                            EventKind::Terminal,
+                        )?;
                         let mut result_bind = Bind::new(control);
                         result_bind.fuel = u64::from(self.next_work - 1);
+                        (self.meter)(self.cuts.len())?;
                         result_bind.high_water = self
                             .cuts
                             .iter()
@@ -1097,6 +1388,13 @@ where
                         ) {
                             return Err(mismatch());
                         }
+                        self.boundary(
+                            control.work,
+                            index,
+                            TimelineBoundary::Terminal,
+                            Some(term),
+                            None,
+                        )?;
                         self.counts.terminals += 1;
                     } else {
                         self.finish_work(
@@ -1107,8 +1405,8 @@ where
                             Some(result),
                         )?;
                     }
-                    tail.finish()?;
-                    return entry_rows.finish();
+                    self.finish_cursor(tail)?;
+                    return self.finish_cursor(entry_rows);
                 }
                 _ => return Err(mismatch()),
             };
@@ -1127,7 +1425,7 @@ where
                 CompletionDisposition::Control,
                 None,
             )?;
-            rows.finish()?;
+            self.finish_cursor(rows)?;
             block = target;
         }
         Err(mismatch())
@@ -1151,7 +1449,10 @@ pub(super) fn check_limit_suffix(
     check_limit_suffix_rows(visit, suffix)
 }
 
-fn check_limit_suffix_rows(visit: CutWork, suffix: &LimitSuffix) -> Result<(), ExecutionError> {
+pub(super) fn check_limit_suffix_rows(
+    visit: CutWork,
+    suffix: &LimitSuffix,
+) -> Result<(), ExecutionError> {
     let operation = visit.cut.operation;
     let [stop, leaves @ .., terminal] = suffix.steps.as_slice() else {
         return Err(mismatch());
@@ -1189,16 +1490,45 @@ fn check_limit_suffix_rows(visit: CutWork, suffix: &LimitSuffix) -> Result<(), E
     Ok(())
 }
 
-/// Establish the work projection for every reachable source occurrence and
-/// pass every source-owned conditional-cut position to an independent suffix
-/// checker. This projection does not authenticate any carrier or slot row.
-pub(super) fn check<'p>(
+/// Check the already selected descriptor without another candidate search.
+/// Retained suffix rows are compared and charged in the same attempt as
+/// the nominal joined expansion.
+pub(super) fn check_limit_suffix_rows_accounted(
+    budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+    visit: CutWork,
+    suffix: &LimitSuffix,
+) -> Result<(), ExecutionError> {
+    budget.work(1)?;
+    if suffix.steps.len() > 4 {
+        return Err(mismatch());
+    }
+    for row in &suffix.steps {
+        budget.work(1)?;
+        charge_operands(row, &|units| budget.work(units))?;
+    }
+    check_limit_suffix_rows(visit, suffix)
+}
+
+/// The existing static validator, source recurrence, and canonical coloring
+/// proof are prerequisites. This owned input binds their output to exactly
+/// one retained approval and candidate. Its preparation still uses the
+/// predecessor's construction path, outside the joined-walk budget.
+#[derive(Clone, Copy)]
+pub(super) struct PreparedWork<'p> {
+    plan: &'p NativePlanV1<'p>,
+    original: *const (),
+    root_entry: u32,
+    header: BasicBlockId,
+    body: BasicBlockId,
+    iterations: [compute_plan::ComputeIteration; 64],
+    occurrences: [u32; OPERATIONS],
+    colors: [Option<u16>; OPERATIONS],
+}
+
+pub(super) fn prepare_joined_source<'p>(
     plan: &'p NativePlanV1<'p>,
     original: &Contract<'_>,
-    cuts: &'p [ComputeCut],
-    facts_at: impl Fn(usize, u32) -> Option<&'p OperationFacts>,
-    visit_cut: impl FnMut(CutWork) -> Result<(), ExecutionError>,
-) -> Result<(), ExecutionError> {
+) -> Result<PreparedWork<'p>, ExecutionError> {
     super::validate::structural_approval(plan, original, original.entry())?;
     super::validate::edges(plan)?;
     super::validate::relationships(plan)?;
@@ -1213,54 +1543,135 @@ pub(super) fn check<'p>(
     else {
         return Err(mismatch());
     };
-    let mut stack = Vec::new();
-    stack
-        .try_reserve_exact(WORK_DEPTH)
-        .map_err(|_| mismatch())?;
-    let mut walker = Walker {
+    let iterations = compute_plan::nominal_control_path(plan).map_err(|_| mismatch())?;
+    let occurrences = compute_plan::occurrence_proposal(plan).map_err(|_| mismatch())?;
+    Ok(PreparedWork {
         plan,
+        original: std::ptr::from_ref(original).cast(),
+        root_entry: u32::try_from(shape.root_entry).map_err(|_| mismatch())?,
+        header: *header,
+        body: *body,
+        iterations: iterations.try_into().map_err(|_| mismatch())?,
+        occurrences: occurrences
+            .by_operation
+            .try_into()
+            .map_err(|_| mismatch())?,
+        colors: super::compute_loop_colors::colors(plan, original)?,
+    })
+}
+
+fn walk<'p>(
+    source: &PreparedWork<'p>,
+    original: &Contract<'_>,
+    cuts: &'p [ComputeCut],
+    facts_at: impl Fn(usize, u32) -> Option<&'p OperationFacts>,
+    stack: &mut [Option<OpenWork>; WORK_DEPTH],
+    meter: impl Fn(usize) -> Result<(), ExecutionError>,
+    mut visit: impl FnMut(TimelineEvent<'p>) -> Result<(), ExecutionError>,
+) -> Result<usize, ExecutionError> {
+    meter(3)?;
+    if source.original != std::ptr::from_ref(original).cast()
+        || !std::ptr::eq(source.plan.executable, original.executable)
+        || source.plan.root != original.entry()
+    {
+        return Err(mismatch());
+    }
+    let mut walker = Walker {
+        plan: source.plan,
         retained: original,
         cuts,
-        select_facts: facts_at,
-        visit_cut,
-        colors: super::compute_loop_colors::colors(plan, original)?,
+        select_facts: &facts_at,
+        visit: &mut visit,
+        meter: &meter,
+        colors: source.colors,
         stack,
+        stack_depth: 0,
         limit_counts: [0; OPERATIONS],
         counts: Counts::default(),
         cut_cursor: 0,
+        event_cursor: 0,
         next_work: 1,
         next_activation: 1,
-        iterations: compute_plan::nominal_control_path(plan).map_err(|_| mismatch())?,
+        iterations: &source.iterations,
         iteration: 0,
-        header: *header,
-        body: *body,
+        header: source.header,
+        body: source.body,
     };
-    let entry = walker.link(
-        shape.root_entry as u32,
-        None,
-        NONE,
-        (NO_OPERAND, 0),
-        (1, 0),
-        None,
-    );
-    if let Err(error) = walker.function(entry, plan.root, 0) {
+    let entry = walker.link(source.root_entry, None, NONE, (NO_OPERAND, 0), (1, 0), None);
+    if let Err(error) = walker.function(entry, source.plan.root, 0) {
         #[cfg(test)]
         eprintln!(
             "compute work projection rejected at diagnostic position {}, open operation {:?}",
             walker.cut_cursor,
-            walker.stack.last().map(|open| open.work.operation),
+            walker
+                .open_stack()
+                .last()
+                .and_then(|open| open.map(|open| open.work.operation)),
         );
         return Err(error);
     }
-    let occurrences = compute_plan::occurrence_proposal(plan).map_err(|_| mismatch())?;
-    if !walker.stack.is_empty()
+    (walker.meter)(OPERATIONS)?;
+    if walker.stack_depth != 0
         || walker.cut_cursor != cuts.len()
         || cuts.len() != super::accounted_compute_cut_ledger::CUTS
         || walker.iteration != walker.iterations.len()
-        || walker.iterations.len() != 64
         || !walker.counts.expected()
-        || occurrences.by_operation.as_slice() != walker.limit_counts
+        || source.occurrences != walker.limit_counts
     {
+        return Err(mismatch());
+    }
+    Ok(walker.event_cursor)
+}
+
+/// Establish the predecessor work projection for each reachable original
+/// occurrence. Carrier payloads and stopped inventories are independent.
+pub(super) fn check<'p>(
+    plan: &'p NativePlanV1<'p>,
+    original: &Contract<'_>,
+    cuts: &'p [ComputeCut],
+    facts_at: impl Fn(usize, u32) -> Option<&'p OperationFacts>,
+    mut visit_cut: impl FnMut(CutWork) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    let source = prepare_joined_source(plan, original)?;
+    walk(
+        &source,
+        original,
+        cuts,
+        facts_at,
+        &mut [None; WORK_DEPTH],
+        |_| Ok(()),
+        |event| {
+            if let TimelineEvent::Boundary { cut: Some(cut), .. } = event {
+                visit_cut(cut)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Offer exact selected candidate rows in the source-owned chronology for
+/// independent slot and stopped-inventory checking. Candidate rows never
+/// choose a source boundary, selected child, or diagnostic cut.
+pub(super) fn check_joined<'p>(
+    source: &PreparedWork<'p>,
+    original: &Contract<'_>,
+    cuts: &'p [ComputeCut],
+    facts_at: impl Fn(usize, u32) -> Option<&'p OperationFacts>,
+    budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+    visit: impl FnMut(TimelineEvent<'p>) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    let mut stack = budget.boxed([None; WORK_DEPTH])?;
+    let rows = walk(
+        source,
+        original,
+        cuts,
+        facts_at,
+        &mut stack,
+        |units| budget.work(units),
+        visit,
+    )?;
+    if rows != 12_819 {
         return Err(mismatch());
     }
     Ok(())
