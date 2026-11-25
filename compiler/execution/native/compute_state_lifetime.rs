@@ -16,6 +16,116 @@ fn mismatch() -> ExecutionError {
     ExecutionError::integrity("N1 seed state LOCAL lifetime")
 }
 
+pub(super) const EXIT_COUNT: usize = 33;
+
+/// Derive exit ownership from the independently checked, source-bound
+/// compute cut ledger. The caller accounts for the exact result allocation.
+/// No independently allocated geometry or source proposal is required.
+pub(super) fn exits_from_checked_cuts(
+    plan: &NativePlanV1<'_>,
+    source: &compute_plan::ComputeStructure,
+    cuts: &[ComputeCut],
+    result: &mut Vec<LifetimeExit>,
+    work: validate::SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    use NextGate::{CallDepth, ExpressionDepth, Fuel, Storage};
+
+    work(1)?;
+    if cuts.len() != super::accounted_compute_cut_ledger::CUTS
+        || !result.is_empty()
+        || result.capacity() < EXIT_COUNT
+    {
+        return Err(mismatch());
+    }
+    let [moved] = plan
+        .operations
+        .get(source.root_return)
+        .ok_or_else(mismatch)?
+        .children
+        .as_slice()
+    else {
+        return Err(mismatch());
+    };
+    let mut binding = None;
+    let mut moving = None;
+    let mut seen_call = 1;
+    let mut seen_expression = 1;
+    let mut seen_storage = 1;
+    work(super::compute_loop_colors::OPERATIONS)?;
+    let mut fuel_owners = [false; super::compute_loop_colors::OPERATIONS];
+    for (index, cut) in cuts.iter().enumerate() {
+        work(1)?;
+        let operation = usize::try_from(cut.operation).map_err(|_| mismatch())?;
+        if cut.site == CutSite::LocalPublication && operation == source.initial_let {
+            if moving.is_some() || binding.replace(index).is_some() {
+                return Err(mismatch());
+            }
+        } else if cut.site == CutSite::MoveLookup {
+            if operation != *moved || binding.is_none() || moving.replace(index).is_some() {
+                return Err(mismatch());
+            }
+        }
+        match cut.kind {
+            Fuel if moving.is_some() => return Err(mismatch()),
+            Fuel if binding.is_some() => {
+                *fuel_owners.get_mut(operation).ok_or_else(mismatch)? = true;
+            }
+            CallDepth if cut.prospective > seen_call => {
+                if binding.is_some() {
+                    return Err(mismatch());
+                }
+                seen_call = cut.prospective;
+            }
+            ExpressionDepth if cut.prospective > seen_expression => {
+                if binding.is_some() {
+                    return Err(mismatch());
+                }
+                seen_expression = cut.prospective;
+            }
+            Storage if cut.prospective > seen_storage => {
+                if moving.is_some()
+                    || binding.is_some_and(|publication| publication < index)
+                        && !fuel_owners.get(operation).copied().ok_or_else(mismatch)?
+                {
+                    return Err(mismatch());
+                }
+                seen_storage = cut.prospective;
+            }
+            _ => (),
+        }
+    }
+    if binding.is_none()
+        || moving.is_none()
+        || !fuel_owners.get(*moved).copied().ok_or_else(mismatch)?
+    {
+        return Err(mismatch());
+    }
+    work(1)?;
+    result.push(LifetimeExit {
+        path: LifetimePath::Normal,
+        operation: *moved,
+        kind: LifetimeExitKind::Transferred,
+    });
+    for (operation, reached) in fuel_owners.into_iter().enumerate() {
+        work(1)?;
+        if reached {
+            if result.len() == EXIT_COUNT {
+                return Err(mismatch());
+            }
+            work(1)?;
+            result.push(LifetimeExit {
+                path: LifetimePath::ConfiguredLimit,
+                operation,
+                kind: LifetimeExitKind::RetainedAtTerminal,
+            });
+        }
+    }
+    if result.len() != EXIT_COUNT {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
 pub(super) fn exits(
     plan: &NativePlanV1<'_>,
     retained: &Contract<'_>,

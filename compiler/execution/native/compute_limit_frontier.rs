@@ -13,7 +13,7 @@ use super::{
     compute_plan::{self, ComputeStructure},
     plan::{
         CutKind, EventCondition, EventKind, EventOperand, ExitTarget, LimitSuffix, NativePlanV1,
-        PlanRole, Publication, TemplateStep,
+        PlanRole, Publication, TemplateAssembly, TemplateStep,
     },
     validate::{self, SourceWork},
 };
@@ -236,39 +236,52 @@ fn root_failure_row(
 }
 
 pub(super) fn install_root_suffixes(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+    let shape = compute_plan::structure(plan).map_err(|_| rejected())?;
+    validate::compute_root_entry_shape(plan)?;
+    let suffixes =
+        construct_root_suffixes_accounted(plan, &shape, &mut TemplateAssembly::Retained)?;
+    plan.limit_suffixes
+        .try_reserve_exact(suffixes.len())
+        .map_err(|_| rejected())?;
+    plan.limit_suffixes.extend(suffixes);
+    Ok(())
+}
+
+/// Construct the four root Entry failure descriptors before any installation.
+/// The caller retains the admitted shape, independently checked Entry cuts
+/// and ownership of the assembly scope used for every returned allocation.
+pub(super) fn construct_root_suffixes_accounted(
+    plan: &NativePlanV1<'_>,
+    shape: &ComputeStructure,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<[LimitSuffix; 4], ExecutionError> {
     use EventKind::{ActivationLeave, LimitStop, Terminal};
-    use EventOperand::{ActivationId, Constant, CurrentFuel, Pack32, StorageHighWater};
-    let operation = compute_plan::structure(plan)
-        .map_err(|_| rejected())?
-        .root_entry;
+    use EventOperand::{ActivationId, Constant, CurrentFuel, StorageHighWater};
+    let operation = shape.root_entry;
+    assembly.work(1)?;
     let source = plan.operations.get(operation).ok_or_else(rejected)?;
-    if source.role != PlanRole::Entry
+    let facts = source.facts.as_ref().ok_or_else(rejected)?;
+    if operation != 0
+        || plan.root.0 != 2
+        || source.role != PlanRole::Entry
         || source.function != plan.root
-        || plan
-            .limit_suffixes
-            .iter()
-            .any(|suffix| suffix.operation == operation)
     {
         return Err(rejected());
     }
-    validate::compute_root_entry_shape(plan)?;
-    let root_sites = [
-        (0, CutKind::Fuel, None),
-        (2, CutKind::CallDepth, None),
-        (3, CutKind::LogicalStorage, Some(0)),
-        (5, CutKind::LogicalStorage, Some(1)),
-    ];
-    plan.limit_suffixes
-        .try_reserve_exact(root_sites.len())
-        .map_err(|_| rejected())?;
-    for (index, cut, storage_ordinal) in root_sites {
+    for suffix in &plan.limit_suffixes {
+        assembly.work(1)?;
+        if suffix.operation == operation {
+            return Err(rejected());
+        }
+    }
+    validate::root_entry_facts(plan.root, facts, |units| assembly.work(units))?;
+
+    let mut construct = |index, cut, storage_ordinal| {
         let (tag, primary, before, after) = meter_operands(cut);
         let entered = storage_ordinal == Some(1);
         let activation = if entered { ActivationId } else { Constant(0) };
-        let mut steps = Vec::new();
-        steps
-            .try_reserve_exact(if entered { 3 } else { 2 })
-            .map_err(|_| rejected())?;
+        let mut steps = assembly.rows(if entered { 3 } else { 2 })?;
+        assembly.work(1)?;
         let mut stop = root_failure_row(
             LimitStop,
             activation.clone(),
@@ -281,18 +294,17 @@ pub(super) fn install_root_suffixes(plan: &mut NativePlanV1<'_>) -> Result<(), E
         steps.push(stop);
         if entered {
             let none = u64::from(u32::MAX);
+            assembly.work(1)?;
             steps.push(root_failure_row(
                 ActivationLeave,
                 Constant(0),
                 ActivationId,
-                Pack32(
-                    Box::new(Constant(operation as u64)),
-                    Box::new(Constant(none)),
-                ),
-                Pack32(Box::new(Constant(none)), Box::new(Constant(3))),
+                assembly.pair(Constant(operation as u64), Constant(none))?,
+                assembly.pair(Constant(none), Constant(3))?,
                 ExitTarget::Continue(2),
             ));
         }
+        assembly.work(1)?;
         steps.push(root_failure_row(
             Terminal,
             activation,
@@ -301,16 +313,119 @@ pub(super) fn install_root_suffixes(plan: &mut NativePlanV1<'_>) -> Result<(), E
             StorageHighWater,
             ExitTarget::LimitUnwind,
         ));
-        plan.limit_suffixes.push(LimitSuffix {
+        assembly.work(1)?;
+        Ok::<_, ExecutionError>(LimitSuffix {
             operation,
             cut,
             cut_template_index: index,
             storage_ordinal,
             primary,
             steps,
-        });
+        })
+    };
+    let suffixes = [
+        construct(0, CutKind::Fuel, None)?,
+        construct(2, CutKind::CallDepth, None)?,
+        construct(3, CutKind::LogicalStorage, Some(0))?,
+        construct(5, CutKind::LogicalStorage, Some(1))?,
+    ];
+    check_root_suffixes(plan, operation, &facts.template, &suffixes, &|units| {
+        assembly.work(units)
+    })?;
+    Ok(suffixes)
+}
+
+fn check_root_suffixes(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+    template: &[TemplateStep],
+    suffixes: &[LimitSuffix; 4],
+    work: SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    let mut proposed = suffixes.iter();
+    let mut storage_ordinal = 0u16;
+    for (index, row) in template.iter().enumerate() {
+        work(1)?;
+        let Some(cut) = row.cut else { continue };
+        let ordinal = if cut == CutKind::LogicalStorage {
+            let ordinal = storage_ordinal;
+            storage_ordinal += 1;
+            Some(ordinal)
+        } else {
+            None
+        };
+        let suffix = proposed.next().ok_or_else(rejected)?;
+        if (
+            suffix.operation,
+            suffix.cut_template_index,
+            suffix.cut,
+            suffix.storage_ordinal,
+        ) != (operation, index, cut, ordinal)
+        {
+            return Err(rejected());
+        }
+        check_suffix(plan, operation, template, suffix, work)?;
+    }
+    if proposed.next().is_some() {
+        return Err(rejected());
     }
     Ok(())
+}
+
+#[test]
+fn compute_accounted_root_suffix_rejects_wrong_storage_ordinal_before_installation() {
+    use super::fixture::{Fixture, Request};
+    use crate::hir::FunctionId;
+
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
+    let attempt = request.begin_attempt(5_000_000, 20_000_000).unwrap();
+    {
+        let admitted = super::admit::admit_accounted(&attempt).unwrap();
+        let mut plan = super::plan::lower(request.fixture(), admitted.contract()).unwrap();
+        super::plan::populate_compute_root_entry(&mut plan).unwrap();
+        let shape = compute_plan::structure(&plan).unwrap();
+        // This is a suffix-only control. Its input is already built; only
+        // the four tentative suffixes belong to the following cleanup scope.
+        let before = request.attempt_storage_snapshot();
+        // SAFETY: the tentative suffixes and all nested owners die inside
+        // the callback, including when its controlled mutation is rejected.
+        let error = unsafe {
+            attempt.with_temporary_scope(|cleanup| {
+                let mut assembly = TemplateAssembly::Accounted {
+                    attempt: &attempt,
+                    cleanup,
+                };
+                let mut suffixes = construct_root_suffixes_accounted(&plan, &shape, &mut assembly)?;
+                assembly.work(1)?;
+                suffixes[3].storage_ordinal = Some(0);
+                check_root_suffixes(
+                    &plan,
+                    shape.root_entry,
+                    &plan.operations[shape.root_entry]
+                        .facts
+                        .as_ref()
+                        .unwrap()
+                        .template,
+                    &suffixes,
+                    &|units| assembly.work(units),
+                )
+            })
+        }
+        .unwrap_err();
+        assert_eq!(error, rejected());
+        assert!(plan.limit_suffixes.is_empty());
+        let after = request.attempt_storage_snapshot();
+        assert_eq!(after.0, before.0);
+        assert_eq!(after.2, before.2);
+        assert_eq!(after.3 - before.3, 8);
+        assert_eq!(attempt.work(0), Err(error));
+    }
+    assert_eq!(request.attempt_storage_snapshot().0, 0);
+    assert_eq!(attempt.finish_closed(), Err(rejected()));
 }
 
 #[derive(Clone, Copy, Default)]
@@ -344,7 +459,7 @@ fn next_cut(
     Ok(None)
 }
 
-fn geometry_site(publication: Publication, role: PlanRole, ordinal: u16) -> CutSite {
+pub(super) fn geometry_site(publication: Publication, role: PlanRole, ordinal: u16) -> CutSite {
     match publication {
         Publication::Frame => CutSite::Frame,
         Publication::Task => CutSite::Queue,

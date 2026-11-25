@@ -9,8 +9,9 @@ use crate::{ast::BinaryOp, hir::{ExprKind, FieldId, FunctionId, LocalId, Place, 
 use crate::execution::ExecutionError;
 use super::{
     compute_join_budget::Budget,
-    geometry::GeometryRun,
-    plan::{NativePlanV1, PlanRole},
+    fixture::{Attempt, CleanupScope},
+    geometry::{GeometryCursor, GeometryRun},
+    plan::{GeometryCut, NativePlanV1, PlanRole},
     validate::{self, SourceWork},
 };
 
@@ -1368,7 +1369,8 @@ pub(super) fn check_accounted_geometry(
     if path.len() != 64 || plan.geometry.len() != 1_425 {
         return Err(geometry_mismatch());
     }
-    let book = GeometryRun::checked(&plan.geometry, budget)?;
+    let mut cursor = budget.boxed(GeometryCursor::prepare(|units| budget.work(units))?)?;
+    let book = GeometryRun::checked(&plan.geometry, budget, &mut cursor);
     let checked = nominal_loop_from_source(plan, shape, path, book)
         .and_then(|book| nominal_exit_into(plan, shape, book));
     // Preserve the first configured error after the shared walker unwinds.
@@ -1465,6 +1467,109 @@ pub(super) fn storage_limit_prefix(plan: &NativePlanV1<'_>, limit: u64)
 /// no loop or configured-limit occurrence is asserted or authorized.
 pub(super) fn seed_initialization_geometry(plan: &NativePlanV1<'_>) -> Result<super::geometry::GeometryBook, ()> {
     seed_initialization_with_limit(plan, 1_328)
+}
+
+const SEED_GEOMETRY_ROWS: usize = 15;
+const COMPLETE_GEOMETRY_ROWS: usize = 1_425;
+
+/// Construct the seed geometry directly into the caller's attempt-owned rows.
+/// The caller's cleanup scope must outlive the returned allocation owners.
+pub(super) fn construct_seed_geometry_accounted(
+    plan: &NativePlanV1<'_>,
+    shape: &ComputeStructure,
+    attempt: &Attempt<'_>,
+    cleanup: &mut CleanupScope<'_, '_>,
+) -> Result<Vec<GeometryCut>, ExecutionError> {
+    construct_geometry_accounted(plan, shape, attempt, cleanup, false)
+}
+
+/// Construct all compute geometry into one reserved history. The first
+/// fifteen rows include the seed initialization and require no copy.
+pub(super) fn construct_complete_geometry_accounted(
+    plan: &NativePlanV1<'_>,
+    shape: &ComputeStructure,
+    attempt: &Attempt<'_>,
+    cleanup: &mut CleanupScope<'_, '_>,
+) -> Result<Vec<GeometryCut>, ExecutionError> {
+    construct_geometry_accounted(plan, shape, attempt, cleanup, true)
+}
+
+fn construct_geometry_accounted(
+    plan: &NativePlanV1<'_>,
+    shape: &ComputeStructure,
+    attempt: &Attempt<'_>,
+    cleanup: &mut CleanupScope<'_, '_>,
+    complete: bool,
+) -> Result<Vec<GeometryCut>, ExecutionError> {
+    attempt.work(1)?;
+    cleanup.require_attempt(attempt)?;
+    attempt.require_executable(plan.executable)?;
+    if plan.root != attempt.root() || plan.root != FunctionId(2) {
+        return Err(geometry_mismatch());
+    }
+    let work = |units| attempt.work(units);
+    let capacity = if complete { COMPLETE_GEOMETRY_ROWS } else { SEED_GEOMETRY_ROWS };
+    let mut geometry = Vec::new();
+    cleanup.reserve_allocation(1)?;
+    attempt.reserve_vec(&mut geometry, capacity, cleanup)?;
+    // SAFETY: the cursor and optional recurrence are destroyed within this
+    // scratch scope. The output rows and components belong to caller cleanup.
+    unsafe {
+        attempt.with_temporary_scope(|scratch| {
+            let cursor = GeometryCursor::prepare(&work)?;
+            scratch.reserve_allocation(1)?;
+            let mut cursor = attempt.try_box(cursor, scratch)?;
+            let path = if complete {
+                const ITERATIONS: usize = 64;
+                attempt.work(ITERATIONS)?;
+                scratch.reserve_allocation(1)?;
+                let mut path = attempt.try_box([ComputeIteration::default(); ITERATIONS], scratch)?;
+                let mut count = 0;
+                nominal_control_from_source(plan, shape, &work, |row| {
+                    attempt.work(1)?;
+                    *path.get_mut(count).ok_or_else(geometry_mismatch)? = row;
+                    count += 1;
+                    Ok(())
+                })?;
+                if count != path.len() {
+                    return Err(geometry_mismatch());
+                }
+                Some(path)
+            } else {
+                None
+            };
+            let mut components = |capacity| reserve_geometry_components(attempt, cleanup, capacity);
+            let mut book = GeometryRun::constructing(
+                &mut geometry, &mut components, attempt, &mut cursor,
+            );
+            let result = match path.as_deref() {
+                Some(path) => nominal_loop_from_source(plan, shape, path, book)
+                    .and_then(|book| nominal_exit_into(plan, shape, book))
+                    .map(drop),
+                None => seed_prefix_into(plan, shape, &mut book, 1_328)
+                    .and_then(|()| seed_initialization_into(plan, shape, &mut book, 1_328)),
+            };
+            attempt.work(0)?;
+            result.map_err(|()| geometry_mismatch())
+        })
+    }?;
+    if geometry.len() != capacity {
+        return Err(geometry_mismatch());
+    }
+    Ok(geometry)
+}
+
+fn reserve_geometry_components(
+    attempt: &Attempt<'_>,
+    cleanup: &mut CleanupScope<'_, '_>,
+    capacity: usize,
+) -> Result<Vec<super::plan::ReserveComponent>, ExecutionError> {
+    let mut items = Vec::new();
+    if capacity != 0 {
+        cleanup.reserve_allocation(1)?;
+        attempt.reserve_vec(&mut items, capacity, cleanup)?;
+    }
+    Ok(items)
 }
 fn seed_initialization_with_limit(plan: &NativePlanV1<'_>, limit: u64) -> Result<super::geometry::GeometryBook, ()> {
     let shape = structure(plan)?;
@@ -2294,6 +2399,67 @@ mod branch_proposal_tests {
         assert_eq!(attempt.finish_closed(), Err(failure));
         assert_eq!(request.attempt_storage_snapshot(), (0, exact_storage, exact_storage, 1));
         eprintln!("compute geometry: {exact_work} construction work units, {exact_storage} peak scratch bytes");
+    }
+
+    #[test]
+    fn compute_geometry_construction_pays_nested_vector_before_installation() {
+        use super::super::{fixture::Request, plan::ReserveComponent};
+        use crate::execution::ErrorKind;
+        use std::mem::size_of;
+
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("compute").unwrap();
+        let request = Request::new(fixture, root).unwrap();
+        let contract = admit::admit(request.fixture(), root).unwrap();
+        let candidate = plan::lower(request.fixture(), &contract).unwrap();
+        let shape = structure(&candidate).unwrap();
+        let expected = nominal_complete_geometry(&candidate).unwrap();
+        let work = 1_000_000;
+
+        for complete in [false, true] {
+            let attempt = request.begin_attempt(work, 1_000_000).unwrap();
+            // SAFETY: every output and temporary allocated through this
+            // scope is destroyed before the closure returns.
+            unsafe {
+                attempt.with_temporary_scope(|cleanup| {
+                    let rows = if complete {
+                        construct_complete_geometry_accounted(&candidate, &shape, &attempt, cleanup)?
+                    } else {
+                        construct_seed_geometry_accounted(&candidate, &shape, &attempt, cleanup)?
+                    };
+                    let count = if complete { COMPLETE_GEOMETRY_ROWS } else { SEED_GEOMETRY_ROWS };
+                    assert_eq!(rows.len(), count);
+                    assert_eq!(rows, expected.rows()[..count]);
+                    assert!(rows.iter().all(|row| row.components.capacity() == row.components.len()));
+                    Ok(())
+                })
+            }
+            .unwrap();
+            assert_eq!(request.attempt_storage_snapshot().0, 0);
+            attempt.finish_closed().unwrap();
+        }
+
+        // The first row has one frame-reservation component. Fund the
+        // outer rows and cursor, leaving the first nested vector one byte short.
+        let funded = size_of::<GeometryCut>() * SEED_GEOMETRY_ROWS + size_of::<GeometryCursor>();
+        let storage = funded + size_of::<ReserveComponent>() - 1;
+        let attempt = request.begin_attempt(work, storage).unwrap();
+        let run = || {
+            // SAFETY: a constructed geometry is discarded within this scope.
+            unsafe {
+                attempt.with_temporary_scope(|cleanup| {
+                    construct_seed_geometry_accounted(&candidate, &shape, &attempt, cleanup).map(drop)
+                })
+            }
+        };
+        let error = run().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+        assert_eq!(request.attempt_storage_snapshot(), (0, funded, storage, 2));
+        let remaining = attempt.remaining();
+        assert_eq!(run(), Err(error.clone()));
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.finish_closed(), Err(error));
+        eprintln!("compute seed geometry: first nested vector denied after paying {funded} bytes; released both owners");
     }
 
     #[test]

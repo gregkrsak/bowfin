@@ -4,7 +4,8 @@
 //! scheduling, or semantic correspondence. In particular callers do not gain
 //! emission authority from these arithmetic operations.
 use super::{
-    compute_join_budget::{Budget, Scratch},
+    compute_join_budget::Budget,
+    fixture::Attempt,
     plan::{GeometryCut, GeometryVector, Publication, ReserveComponent, VectorState},
 };
 use crate::execution::ExecutionError;
@@ -34,20 +35,34 @@ pub(super) struct GeometryBook {
     rows: Vec<GeometryCut>,
 }
 
-/// Run the compute source walk either as a predecessor proposal or against
-/// the exact retained rows. The checked mode never allocates a second row
-/// history or a nested component vector.
+/// Run the compute source walk as a predecessor proposal, as an accounted
+/// construction, or against exact retained rows. Verification uses only the
+/// cursor and does not allocate a second history.
 pub(super) enum GeometryRun<'a> {
     Proposal(GeometryBook, GeometryOrdinals),
-    Checked {
-        expected: &'a [GeometryCut],
+    Metered {
+        destination: GeometryDestination<'a>,
         budget: &'a dyn GeometryDebit,
-        cursor: Scratch<'a, GeometryCursor>,
+        cursor: &'a mut GeometryCursor,
+    },
+}
+
+pub(super) enum GeometryDestination<'a> {
+    Expected(&'a [GeometryCut]),
+    Constructed {
+        rows: &'a mut Vec<GeometryCut>,
+        allocate_components: &'a mut dyn FnMut(usize) -> Result<Vec<ReserveComponent>, ExecutionError>,
     },
 }
 
 pub(super) trait GeometryDebit {
     fn debit(&self, units: usize) -> Result<(), ()>;
+}
+
+impl GeometryDebit for Attempt<'_> {
+    fn debit(&self, units: usize) -> Result<(), ()> {
+        self.work(units).map_err(|_| ())
+    }
 }
 
 impl GeometryDebit for Budget<'_, '_, '_> {
@@ -63,6 +78,20 @@ pub(super) struct GeometryCursor {
     maximum: u64,
     rows: usize,
     ordinals: GeometryOrdinals,
+}
+
+impl GeometryCursor {
+    pub(super) fn prepare(work: impl FnOnce(usize) -> Result<(), ExecutionError>)
+        -> Result<Self, ExecutionError> {
+        work(7 + 2 * GeometryOrdinals::EMPTY.next.len())?;
+        Ok(Self {
+            vectors: [None; 6],
+            current: 0,
+            maximum: 0,
+            rows: 0,
+            ordinals: GeometryOrdinals::EMPTY,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -86,16 +115,22 @@ impl<'a> GeometryRun<'a> {
     pub(super) fn checked(
         expected: &'a [GeometryCut],
         budget: &'a Budget<'_, '_, '_>,
-    ) -> Result<Self, ExecutionError> {
-        budget.work(7 + 2 * GeometryOrdinals::EMPTY.next.len())?;
-        let cursor = budget.boxed(GeometryCursor {
-            vectors: [None; 6],
-            current: 0,
-            maximum: 0,
-            rows: 0,
-            ordinals: GeometryOrdinals::EMPTY,
-        })?;
-        Ok(Self::Checked { expected, budget, cursor })
+        cursor: &'a mut GeometryCursor,
+    ) -> Self {
+        Self::Metered { destination: GeometryDestination::Expected(expected), budget, cursor }
+    }
+
+    pub(super) fn constructing(
+        rows: &'a mut Vec<GeometryCut>,
+        allocate_components: &'a mut dyn FnMut(usize) -> Result<Vec<ReserveComponent>, ExecutionError>,
+        budget: &'a Attempt<'_>,
+        cursor: &'a mut GeometryCursor,
+    ) -> Self {
+        Self::Metered {
+            destination: GeometryDestination::Constructed { rows, allocate_components },
+            budget,
+            cursor,
+        }
     }
 
     pub(super) fn into_proposal(self) -> Result<GeometryBook, ()> {
@@ -108,14 +143,14 @@ impl<'a> GeometryRun<'a> {
     pub(super) fn work(&self, units: usize) -> Result<(), ()> {
         match self {
             Self::Proposal(..) => Ok(()),
-            Self::Checked { budget, .. } => budget.debit(units),
+            Self::Metered { budget, .. } => budget.debit(units),
         }
     }
 
     fn ordinals(&mut self) -> &mut GeometryOrdinals {
         match self {
             Self::Proposal(_, ordinals) => ordinals,
-            Self::Checked { cursor, .. } => &mut cursor.ordinals,
+            Self::Metered { cursor, .. } => &mut cursor.ordinals,
         }
     }
 
@@ -147,28 +182,31 @@ impl<'a> GeometryRun<'a> {
     pub(super) fn rows(&self) -> &[GeometryCut] {
         match self {
             Self::Proposal(book, _) => book.rows(),
-            Self::Checked { expected, cursor, .. } => &expected[..cursor.rows],
+            Self::Metered { destination, cursor, .. } => match destination {
+                GeometryDestination::Expected(expected) => &expected[..cursor.rows],
+                GeometryDestination::Constructed { rows, .. } => rows,
+            },
         }
     }
 
     pub(super) fn current(&self) -> u64 {
         match self {
             Self::Proposal(book, _) => book.current(),
-            Self::Checked { cursor, .. } => cursor.current,
+            Self::Metered { cursor, .. } => cursor.current,
         }
     }
 
     pub(super) fn maximum_attempted(&self) -> u64 {
         match self {
             Self::Proposal(book, _) => book.maximum_attempted(),
-            Self::Checked { cursor, .. } => cursor.maximum,
+            Self::Metered { cursor, .. } => cursor.maximum,
         }
     }
 
     pub(super) fn state(&self, key: VectorKey) -> Result<VectorState, ()> {
         match self {
             Self::Proposal(book, _) => Ok(book.state(key)),
-            Self::Checked { budget, cursor, .. } => Ok(find_vector(&cursor.vectors, key, *budget)?
+            Self::Metered { budget, cursor, .. } => Ok(find_vector(&cursor.vectors, key, *budget)?
                 .and_then(|index| cursor.vectors[index])
                 .map(|(_, state)| state)
                 .unwrap_or(VectorState { length: 0, capacity: 0 })),
@@ -178,7 +216,7 @@ impl<'a> GeometryRun<'a> {
     pub(super) fn change_length(&mut self, key: VectorKey, length: u32) -> Result<(), ()> {
         match self {
             Self::Proposal(book, _) => book.change_length(key, length),
-            Self::Checked { budget, cursor, .. } => {
+            Self::Metered { budget, cursor, .. } => {
                 let index = find_vector(&cursor.vectors, key, *budget)?.ok_or(())?;
                 budget.debit(1)?;
                 let (_, state) = cursor.vectors[index].as_mut().ok_or(())?;
@@ -192,7 +230,7 @@ impl<'a> GeometryRun<'a> {
     pub(super) fn drop_vector(&mut self, key: VectorKey) -> Result<(), ()> {
         match self {
             Self::Proposal(book, _) => book.drop_vector(key),
-            Self::Checked { budget, cursor, .. } => {
+            Self::Metered { budget, cursor, .. } => {
                 let index = find_vector(&cursor.vectors, key, *budget)?.ok_or(())?;
                 budget.debit(1)?;
                 let (_, state) = cursor.vectors[index].take().ok_or(())?;
@@ -216,46 +254,68 @@ impl<'a> GeometryRun<'a> {
     fn reserve_inner(&mut self, operation: usize, occurrence: u32, ordinal: u16,
         requests: &[ReserveRequest], publication: Publication, limit: u64,
         retain: bool) -> Result<bool, ()> {
-        let (expected, budget, cursor) = match self {
-            Self::Checked { expected, budget, cursor } => (*expected, *budget, cursor),
+        let (destination, budget, cursor) = match self {
+            Self::Metered { destination, budget, cursor } => (destination, *budget, cursor),
             Self::Proposal(book, _) => return book.reserve_inner(
                 operation, occurrence, ordinal, requests, publication, limit, retain,
             ),
         };
         budget.debit(1)?;
-        let row = expected.get(cursor.rows).ok_or(())?;
-        if occurrence == 0 || requests.len() > 2 || row.components.len() != requests.len()
-            || (row.operation, row.occurrence, row.cut_ordinal, row.publication, row.limit,
-                row.current_bytes) != (operation, occurrence, ordinal, publication, limit, cursor.current) {
+        if occurrence == 0 || requests.len() > 2 {
             return Err(());
         }
+        let expected = match &*destination {
+            GeometryDestination::Expected(rows) => {
+                let row = rows.get(cursor.rows).ok_or(())?;
+                if row.components.len() != requests.len()
+                    || (row.operation, row.occurrence, row.cut_ordinal, row.publication, row.limit,
+                        row.current_bytes) != (operation, occurrence, ordinal, publication, limit, cursor.current) {
+                    return Err(());
+                }
+                Some(row)
+            }
+            GeometryDestination::Constructed { rows, .. } => {
+                if rows.len() != cursor.rows || rows.len() == rows.capacity() {
+                    return Err(());
+                }
+                None
+            }
+        };
         let mut prospective = cursor.current;
-        let mut states = [None; 2];
-        for (index, (request, observed)) in requests.iter().zip(&row.components).enumerate() {
+        budget.debit(2)?;
+        let mut components = [None, None];
+        for (index, request) in requests.iter().enumerate() {
             budget.debit(1)?;
             if index != 0 && requests[0].key == request.key { return Err(()); }
             let before = find_vector(&cursor.vectors, request.key, budget)?
                 .and_then(|index| cursor.vectors[index]).map(|(_, state)| state)
                 .unwrap_or(VectorState { length: 0, capacity: 0 });
             let (component, added) = reserve_component(*request, before)?;
-            if *observed != component { return Err(()); }
+            if expected.is_some_and(|row| row.components[index] != component) { return Err(()); }
             prospective = prospective.checked_add(added).ok_or(())?;
-            states[index] = Some(component.after);
+            components[index] = Some(component);
         }
-        for (vector, expected) in [(GeometryVector::Frames, row.live_frames_before),
-            (GeometryVector::Tasks, row.live_tasks_before),
-            (GeometryVector::Values, row.live_values_before)] {
+        budget.debit(3)?;
+        let mut live = [0; 3];
+        for (index, vector) in [GeometryVector::Frames, GeometryVector::Tasks, GeometryVector::Values]
+            .into_iter().enumerate() {
             budget.debit(1)?;
-            let seen = find_vector(&cursor.vectors, VectorKey { vector, instance: 0 }, budget)?
+            live[index] = find_vector(&cursor.vectors, VectorKey { vector, instance: 0 }, budget)?
                 .and_then(|index| cursor.vectors[index]).map_or(0, |(_, state)| state.length);
-            if seen != expected { return Err(()); }
         }
         budget.debit(1)?;
         let succeeded = prospective <= limit;
-        if (row.prospective_bytes, row.succeeded, row.retained)
-            != (prospective, succeeded, succeeded && retain) { return Err(()); }
-        if succeeded && retain {
-            for (request, state) in requests.iter().zip(states) {
+        let retained = succeeded && retain;
+        if let Some(row) = expected {
+            if (row.prospective_bytes, row.succeeded, row.retained)
+                != (prospective, succeeded, retained)
+                || [row.live_frames_before, row.live_tasks_before, row.live_values_before] != live {
+                return Err(());
+            }
+        }
+        let current_bytes = cursor.current;
+        if retained {
+            for (request, component) in requests.iter().zip(&components) {
                 budget.debit(1)?;
                 let existing = find_vector(&cursor.vectors, request.key, budget)?;
                 let index = if let Some(index) = existing {
@@ -268,9 +328,32 @@ impl<'a> GeometryRun<'a> {
                     }
                     next.ok_or(())?
                 };
-                cursor.vectors[index] = Some((request.key, state.ok_or(())?));
+                cursor.vectors[index] = Some((request.key, component.as_ref().ok_or(())?.after));
             }
             cursor.current = prospective;
+        }
+        if let GeometryDestination::Constructed { rows, allocate_components } = destination {
+            let mut owned = allocate_components(requests.len()).map_err(|_| ())?;
+            for component in components.into_iter().take(requests.len()) {
+                budget.debit(1)?;
+                owned.push(component.ok_or(())?);
+            }
+            budget.debit(1)?;
+            rows.push(GeometryCut {
+                operation,
+                occurrence,
+                cut_ordinal: ordinal,
+                components: owned,
+                current_bytes,
+                prospective_bytes: prospective,
+                live_frames_before: live[0],
+                live_tasks_before: live[1],
+                live_values_before: live[2],
+                limit,
+                succeeded,
+                retained,
+                publication,
+            });
         }
         cursor.maximum = cursor.maximum.max(prospective);
         cursor.rows += 1;

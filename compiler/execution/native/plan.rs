@@ -7819,6 +7819,8 @@ enum CandidateFault<'c> {
     CheckedShortCuts(&'c [super::accounted_short_cut_ledger::ShortCut]),
     ComputeCutLedger(FaultRows<'c, super::accounted_compute_cut_ledger::ComputeCut>),
     CheckedComputeCuts(&'c [super::accounted_compute_cut_ledger::ComputeCut]),
+    ComputeSeedAssembly(ComputeSeedAssembly),
+    ComputeSeedTransferDestination(&'c mut u16),
     TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
     TrapCutLedger(FaultRows<'c, super::accounted_trap_cut_ledger::TrapCut>),
     TrapLiveCuts(FaultRows<'c, super::accounted_trap_live_cuts::TrapLiveCut>),
@@ -8128,6 +8130,125 @@ fn compute_construction_control_facts_share_the_checked_shape_and_cut_budget() {
 }
 
 #[test]
+fn compute_construction_seed_stops_on_exact_debit_and_destroys_partial_owners() {
+    use super::{admit::admit_accounted, fixture::{Fixture, Request}};
+
+    const WORK: usize = 5_000_000;
+    const STORAGE: usize = 20_000_000;
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    ).unwrap();
+    let run = |attempt: &super::fixture::Attempt<'_>,
+               phase: &mut Option<ComputeSeedAssembly>,
+               before_let: &mut usize,
+               corrupt_transfer: bool,
+               transfer_count: &mut usize| {
+        let admitted = admit_accounted(attempt)?;
+        lower_accounted_with_compute_facts(
+            &admitted, ComputeEnd::RootReturn, Some(ComputeFactsEnd::Seed), |view| {
+                match view {
+                    CandidateFault::ComputeSeedAssembly(stage) => {
+                        *phase = Some(stage);
+                        if stage == ComputeSeedAssembly::InitialLet {
+                            *before_let = attempt.remaining().0;
+                        }
+                    }
+                    CandidateFault::ComputeSeedTransferDestination(slot) => {
+                        *transfer_count += 1;
+                        if corrupt_transfer {
+                            // The original destination is held row 1. Row 2
+                            // is a distinct physical row, not a self-move.
+                            *slot ^= 3;
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        )
+    };
+
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let mut phase = None;
+    let mut before_let = 0;
+    let mut transfers = 0;
+    run(&attempt, &mut phase, &mut before_let, false, &mut transfers).unwrap();
+    assert_eq!(phase, Some(ComputeSeedAssembly::Complete));
+    assert_eq!(transfers, 1);
+    let used = WORK - attempt.remaining().0;
+    let (live, peak, available, disposed) = request.attempt_storage_snapshot();
+    assert_eq!((live, available), (0, STORAGE));
+    let setup = WORK - before_let;
+    assert!(setup > 0 && setup < used);
+    attempt.finish_closed().unwrap();
+    eprintln!(
+        "accounted seed prefix: {used} work, {peak} peak bytes, {disposed} disposals; initial Let begins after {setup} work",
+    );
+
+    let attempt = request.begin_attempt(used, peak).unwrap();
+    phase = None;
+    before_let = 0;
+    transfers = 0;
+    run(&attempt, &mut phase, &mut before_let, false, &mut transfers).unwrap();
+    assert_eq!(phase, Some(ComputeSeedAssembly::Complete));
+    assert_eq!(used - before_let, setup);
+    assert_eq!(transfers, 1);
+    assert_eq!(attempt.remaining(), (0, peak, 1));
+    assert_eq!(request.attempt_storage_snapshot(), (0, peak, peak, disposed));
+    attempt.finish_closed().unwrap();
+
+    for (work, storage, limit, corrupt) in [
+        (setup - 1, peak, Some("N1 attempt work"), false),
+        (used - 1, peak, Some("N1 attempt work"), false),
+        (used, peak - 1, Some("N1 attempt storage"), false),
+        (used, peak, None, true),
+    ] {
+        let attempt = request.begin_attempt(work, storage).unwrap();
+        phase = None;
+        before_let = 0;
+        transfers = 0;
+        let error = run(&attempt, &mut phase, &mut before_let, corrupt, &mut transfers)
+            .unwrap_err();
+        let denial = attempt.construction_denial();
+        match limit {
+            Some(limit) => {
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit(limit));
+                let denial = denial.expect("configured stop has an exact denied debit");
+                assert!(denial.requested > denial.available);
+                let expected = if limit == "N1 attempt work" { "work" } else { "storage" };
+                assert_eq!(denial.resource, expected);
+                if work == used - 1 {
+                    assert_eq!(phase, Some(ComputeSeedAssembly::InstalledEvidence));
+                }
+            }
+            None => {
+                assert_eq!(transfers, 1);
+                assert_eq!(phase, Some(ComputeSeedAssembly::InstalledEvidence));
+                assert!(matches!(error.kind, ErrorKind::Integrity(_)));
+                assert!(denial.is_none());
+            }
+        }
+        let (live, partial_peak, available, released) = request.attempt_storage_snapshot();
+        assert_eq!((live, available), (0, storage));
+        assert!(partial_peak > 0 && released > 0);
+        eprintln!(
+            "accounted seed rejection: caps {work}/{storage}, stage {phase:?}, {error:?}, denied {denial:?}, peak {partial_peak}, disposals {released}"
+        );
+        let remaining = attempt.remaining();
+        phase = None;
+        transfers = 0;
+        assert_eq!(
+            run(&attempt, &mut phase, &mut before_let, false, &mut transfers),
+            Err(error.clone()),
+        );
+        assert_eq!((phase, transfers), (None, 0));
+        assert_eq!(attempt.construction_denial(), denial);
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.finish_closed(), Err(error));
+    }
+}
+
+#[test]
 fn compute_loop_ordinary_configured_stops_preserve_source_custody() {
     use super::{
         admit::admit_accounted,
@@ -8316,6 +8437,34 @@ fn lower_accounted_with_compute_control_facts(
     admitted: &super::admit::AdmittedAttempt<'_, '_>,
     compute_end: ComputeEnd,
     check_compute_control_facts: bool,
+    fault: impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    let endpoint = check_compute_control_facts.then_some(ComputeFactsEnd::Control);
+    lower_accounted_with_compute_facts(admitted, compute_end, endpoint, fault)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComputeFactsEnd {
+    Control,
+    Seed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComputeSeedAssembly {
+    Control,
+    Source,
+    Geometry,
+    InitialLet,
+    SeedFacts,
+    Suffixes,
+    InstalledEvidence,
+    Complete,
+}
+
+fn lower_accounted_with_compute_facts(
+    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    compute_end: ComputeEnd,
+    facts_end: Option<ComputeFactsEnd>,
     mut fault: impl FnMut(CandidateFault<'_>),
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
@@ -8324,7 +8473,7 @@ fn lower_accounted_with_compute_control_facts(
     if !std::ptr::eq(executable, contract.executable) || contract.entry() != attempt.root() {
         return Err(ExecutionError::integrity("N1 accounted plan association"));
     }
-    if check_compute_control_facts
+    if facts_end.is_some()
         && (attempt.root() != FunctionId(2) || compute_end != ComputeEnd::RootReturn)
     {
         return Err(attempt.fail(ExecutionError::integrity(
@@ -9279,7 +9428,7 @@ fn lower_accounted_with_compute_control_facts(
                                 )));
                                 ledger.validate(admitted)?;
                                 fault(CandidateFault::CheckedComputeCuts(&ledger.rows));
-                                if check_compute_control_facts {
+                                if let Some(facts_end) = facts_end {
                                     attempt.work(1)?;
                                     // Transfer the checked structure; each owner
                                     // and its eventual cleanup remain in this scope.
@@ -9299,6 +9448,11 @@ fn lower_accounted_with_compute_control_facts(
                                         maxima: None,
                                         association: None,
                                     };
+                                    if facts_end == ComputeFactsEnd::Seed {
+                                        fault(CandidateFault::ComputeSeedAssembly(
+                                            ComputeSeedAssembly::Control,
+                                        ));
+                                    }
                                     populate_compute_control_accounted(
                                         &mut shape,
                                         contract,
@@ -9306,6 +9460,15 @@ fn lower_accounted_with_compute_control_facts(
                                         local_cleanup,
                                         &ledger.rows,
                                     )?;
+                                    if facts_end == ComputeFactsEnd::Seed {
+                                        construct_compute_seed_accounted(
+                                            &mut shape,
+                                            admitted,
+                                            local_cleanup,
+                                            &ledger.rows,
+                                            &mut fault,
+                                        )?;
+                                    }
                                 }
                                 if compute_end == ComputeEnd::ReviewCompletion {
                                     attempt.work(0)?;
@@ -10309,7 +10472,7 @@ fn pack32(left: EventOperand, right: EventOperand) -> EventOperand {
 /// Allocation and row construction shared by the retained proposal and the
 /// scoped compute template builders. An accounted caller owns the returned
 /// vectors and nested boxes until the cleanup scope proves their destruction.
-enum TemplateAssembly<'scope, 'attempt, 'request> {
+pub(super) enum TemplateAssembly<'scope, 'attempt, 'request> {
     Retained,
     Accounted {
         attempt: &'attempt super::Attempt<'request>,
@@ -10318,7 +10481,8 @@ enum TemplateAssembly<'scope, 'attempt, 'request> {
 }
 
 impl TemplateAssembly<'_, '_, '_> {
-    fn work(&self, units: usize) -> Result<(), ExecutionError> {
+    #[track_caller]
+    pub(super) fn work(&self, units: usize) -> Result<(), ExecutionError> {
         match self {
             Self::Retained => Ok(()),
             Self::Accounted { attempt, .. } => attempt.work(units),
@@ -10336,7 +10500,7 @@ impl TemplateAssembly<'_, '_, '_> {
         }
     }
 
-    fn rows<T>(&mut self, capacity: usize) -> Result<Vec<T>, ExecutionError> {
+    pub(super) fn rows<T>(&mut self, capacity: usize) -> Result<Vec<T>, ExecutionError> {
         let mut rows = Vec::new();
         match self {
             Self::Retained => rows.try_reserve_exact(capacity).map_err(|_| relation_error())?,
@@ -10358,7 +10522,7 @@ impl TemplateAssembly<'_, '_, '_> {
         }
     }
 
-    fn pair(&mut self, a: EventOperand, b: EventOperand) -> Result<EventOperand, ExecutionError> {
+    pub(super) fn pair(&mut self, a: EventOperand, b: EventOperand) -> Result<EventOperand, ExecutionError> {
         self.work(1)?;
         Ok(EventOperand::Pack32(self.boxed(a)?, self.boxed(b)?))
     }
@@ -12273,6 +12437,136 @@ pub(super) fn populate_compute_control_accounted<'a, 's>(
     }
     plan.limit_suffixes = suffixes;
     Ok(())
+}
+
+/// Complete the initial Let and its seed closure while the independently
+/// checked original plan structure and cut ledger are still owned by the
+/// admission's attempt. This prefix has no plan-validation capability.
+fn construct_compute_seed_accounted<'a, 's>(
+    plan: &mut NativePlanV1<'_>,
+    admitted: &super::admit::AdmittedAttempt<'a, 's>,
+    cleanup: &mut super::CleanupScope<'s, 'a>,
+    cuts: &[super::accounted_compute_cut_ledger::ComputeCut],
+    fault: &mut impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    use super::{compute_join_budget::with_budget, compute_limit_frontier, compute_plan};
+    use super::events::compute_seed_hold;
+
+    let attempt = admitted.attempt();
+    let original = admitted.contract();
+    cleanup.require_attempt(attempt)?;
+    // SAFETY: the scratch allocated by this budget, including partial replay,
+    // dies inside this closure. The proposed rows are separately registered
+    // with the enclosing cleanup owner that also owns the checked plan.
+    unsafe {
+        with_budget(attempt, |budget| {
+            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::Source));
+            let work = |units| budget.work(units);
+            let shape = compute_plan::structure_from_source(plan, &work)?;
+            let seed_source = compute_seed_hold::prepare_accounted(plan, original, budget)?;
+
+            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::Geometry));
+            let geometry = compute_plan::construct_seed_geometry_accounted(
+                plan, &shape, attempt, cleanup,
+            )?;
+            let mut proposed_storage = geometry.iter();
+            for cut in cuts {
+                budget.work(1)?;
+                if cut.kind != super::accounted_machine_next::NextGate::Storage {
+                    continue;
+                }
+                let Some(row) = proposed_storage.next() else { break };
+                let operation = plan.operations.get(row.operation).ok_or_else(relation_error)?;
+                let site = compute_limit_frontier::geometry_site(
+                    row.publication, operation.role, row.cut_ordinal,
+                );
+                if cut.operation as usize != row.operation || cut.site != site
+                    || (cut.before, cut.prospective) != (row.current_bytes, row.prospective_bytes)
+                    || row.occurrence != 1 || !row.succeeded
+                    || row.retained != (row.publication != Publication::PublicField)
+                {
+                    return Err(ExecutionError::integrity("N1 accounted seed geometry cut"));
+                }
+            }
+            if proposed_storage.next().is_some() {
+                return Err(ExecutionError::integrity("N1 incomplete seed geometry cuts"));
+            }
+            let mut assembly = TemplateAssembly::Accounted { attempt, cleanup };
+            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::InitialLet));
+            let initial = compute_initial_let::construct_accounted(
+                plan, original, &shape, &geometry, cuts, &mut assembly,
+            )?;
+            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::SeedFacts));
+            budget.work(5)?;
+            let seed = compute_seed_operations::propose_accounted(
+                plan, original, &mut assembly, seed_source.colors(), &geometry,
+            )?;
+            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::Suffixes));
+            let root = compute_limit_frontier::construct_root_suffixes_accounted(
+                plan, &shape, &mut assembly,
+            )?;
+            let capacity = root.len() + plan.limit_suffixes.len()
+                + initial.suffixes.len() + seed.suffixes.len();
+            let mut suffixes = assembly.rows(capacity)?;
+            for suffix in std::mem::take(&mut plan.limit_suffixes)
+                .into_iter()
+                .chain(root)
+                .chain(initial.suffixes)
+                .chain(seed.suffixes)
+            {
+                assembly.work(1)?;
+                suffixes.push(suffix);
+            }
+            let key = |row: &LimitSuffix| (row.operation, row.cut_template_index);
+            budget.sort_by(&mut suffixes, |a, b| key(a).cmp(&key(b)))?;
+            for pair in suffixes.windows(2) {
+                assembly.work(1)?;
+                if key(&pair[0]) >= key(&pair[1]) {
+                    return Err(relation_error());
+                }
+            }
+            for (operation, facts) in initial.facts.into_iter().chain(seed.facts) {
+                assembly.work(1)?;
+                let row = plan.operations.get_mut(operation).ok_or_else(relation_error)?;
+                if row.facts.is_some() {
+                    return Err(relation_error());
+                }
+                row.facts = Some(facts);
+            }
+            for suffix in &suffixes {
+                assembly.work(1)?;
+                let cut = plan.operations.get(suffix.operation)
+                    .and_then(|op| op.facts.as_ref())
+                    .and_then(|facts| facts.template.get(suffix.cut_template_index))
+                    .and_then(|step| step.cut);
+                if cut != Some(suffix.cut) {
+                    return Err(relation_error());
+                }
+            }
+            assembly.work(2)?;
+            plan.limit_suffixes = suffixes;
+            plan.geometry = geometry;
+            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::InstalledEvidence));
+            let returned = super::validate::unique_source_operation(plan, &work, |operation| {
+                work(operation.children.len())?;
+                Ok(operation.function == plan.operations[shape.seed_entry].function
+                    && operation.role == PlanRole::Terminator
+                    && operation.children.as_slice() == [shape.record_build])
+            })?;
+            let return_rows = &mut plan.operations[returned].facts
+                .as_mut().ok_or_else(relation_error)?.template;
+            for row in return_rows {
+                budget.work(1)?;
+                if row.kind == EventKind::SlotTransfer {
+                    let slot = row.destination_slot.as_mut().ok_or_else(relation_error)?;
+                    fault(CandidateFault::ComputeSeedTransferDestination(slot));
+                }
+            }
+            compute_seed_hold::check_accounted(&seed_source, plan, &plan.geometry, budget, attempt)?;
+            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::Complete));
+            Ok(())
+        })
+    }
 }
 
 /// Propose only the root Entry occurrence for `trap`. This does not validate

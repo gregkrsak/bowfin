@@ -2300,26 +2300,43 @@ pub(super) fn wide_nominal_slot_intervals(plan: &super::plan::NativePlanV1<'_>) 
 /// pairs and must be sorted strictly with no duplicates. This routine cannot
 /// prove the completeness of those edges or mint a validated plan.
 pub(super) fn color(sites: &[ValueSite], edges: &[(u16, u16)]) -> Result<Vec<u16>, ()> {
-    if sites.len() > 256 || sites.windows(2).any(|pair| pair[0] >= pair[1]) ||
-        edges.windows(2).any(|pair| pair[0] >= pair[1]) { return Err(()); }
-    for &(left, right) in edges {
-        if left >= right || usize::from(right) >= sites.len() { return Err(()); }
-    }
+    if sites.len() > 256 { return Err(()); }
     let mut colors = Vec::new();
     colors.try_reserve_exact(sites.len()).map_err(|_| ())?;
-    for index in 0..sites.len() {
+    colors.resize(sites.len(), 0);
+    color_into(sites, edges, &mut colors, &|_| Ok(())).map_err(|_| ())?;
+    Ok(colors)
+}
+
+pub(super) fn color_into(
+    sites: &[ValueSite], edges: &[(u16, u16)], colors: &mut [u16],
+    work: super::validate::SourceWork<'_>,
+) -> Result<(), crate::execution::ExecutionError> {
+    let invalid = || crate::execution::ExecutionError::integrity("N1 canonical slot coloring");
+    if sites.len() > 256 || colors.len() != sites.len() { return Err(invalid()); }
+    work(sites.len().saturating_sub(1) + edges.len().saturating_sub(1))?;
+    if sites.windows(2).any(|pair| pair[0] >= pair[1]) ||
+        edges.windows(2).any(|pair| pair[0] >= pair[1]) { return Err(invalid()); }
+    for &(left, right) in edges {
+        work(1)?;
+        if left >= right || usize::from(right) >= sites.len() { return Err(invalid()); }
+    }
+    for index in 0..colors.len() {
+        work(17)?;
         let mut unavailable = [false; 16];
         for &(left, right) in edges {
+            work(1)?;
             if usize::from(right) == index {
                 let previous = usize::from(left);
-                let color = *colors.get(previous).ok_or(())?;
-                *unavailable.get_mut(usize::from(color)).ok_or(())? = true;
+                let color = *colors.get(previous).ok_or_else(invalid)?;
+                *unavailable.get_mut(usize::from(color)).ok_or_else(invalid)? = true;
             }
         }
-        let selected = unavailable.iter().position(|used| !used).ok_or(())?;
-        colors.push(u16::try_from(selected).map_err(|_| ())?);
+        work(unavailable.len())?;
+        let selected = unavailable.iter().position(|used| !used).ok_or_else(invalid)?;
+        colors[index] = u16::try_from(selected).map_err(|_| invalid())?;
     }
-    Ok(colors)
+    Ok(())
 }
 
 #[cfg(test)]

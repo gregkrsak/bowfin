@@ -3821,6 +3821,7 @@ struct SlotReplay<'c> {
     last_carrier_event: Option<usize>,
     carrier_failed: bool,
     shared: Option<&'c ReplayClaim<'c>>,
+    construction_work: Option<&'c dyn Fn(usize) -> bool>,
     attempt: Option<super::super::machine::conformance::n1::ReplayCorrelation>,
     slots: [SlotShadow; 16],
     // These are local replay provenance, never carrier fields or events.
@@ -3875,6 +3876,11 @@ impl<'c> SlotReplay<'c> {
     fn charge_hold_storage(&mut self, bytes: usize) -> bool {
         use super::super::machine::conformance::Incomplete;
         if self.incomplete().is_some() { return false; }
+        if self.construction_work.is_some() {
+            // The caller's construction account separately owns the hold
+            // monitor allocation. Pay initialization before writing it.
+            return self.spend(16);
+        }
         let Some(total) = self.reserved_bytes.checked_add(bytes) else {
             if let Some(shared) = self.shared { shared.required_charge_overflow(); }
             self.poison(Incomplete::Work); return false;
@@ -4139,12 +4145,17 @@ impl<'c> SlotReplay<'c> {
             .ok_or_else(overflow)?;
         if let Some(claim) = claim { claim.preflight_storage(actual)?; }
         if actual > storage_budget { return Err(Incomplete::UncoveredState); }
-        Ok(Self { carrier: None, last_carrier_event: None, carrier_failed: false, shared: None, attempt: None,
+        Ok(Self::from_generations(generations, actual, storage_budget, work_budget, None))
+    }
+
+    fn from_generations(generations: Vec<(u32, u32, u16, u32, u32)>,
+        reserved_bytes: usize, storage_limit: usize, initial_work: usize,
+        construction_work: Option<&'c dyn Fn(usize) -> bool>) -> Self {
+        Self { carrier: None, last_carrier_event: None, carrier_failed: false, shared: None, attempt: None, construction_work,
             slots: [SlotShadow::default(); 16], row_serial: [0; 16],
             terminal_rows: [None; 16], history_failed: false, execution_stopped: false, used: 0, generations,
-            reserved_bytes: actual, storage_limit: storage_budget,
-            initial_work: work_budget, remaining_work: work_budget,
-            incomplete: None })
+            reserved_bytes, storage_limit, initial_work, remaining_work: initial_work,
+            incomplete: None }
     }
 
     pub(super) fn with_shared(shared: &'c ReplayClaim<'c>)
@@ -4174,6 +4185,11 @@ impl<'c> SlotReplay<'c> {
     }
     fn spend(&mut self, amount: usize) -> bool {
         if self.incomplete().is_some() { return false; }
+        if let Some(charge) = self.construction_work {
+            if charge(amount) { return true; }
+            self.incomplete = Some(super::super::machine::conformance::Incomplete::Work);
+            return false;
+        }
         match self.remaining_work.checked_sub(amount) {
             Some(remaining) => {
                 if let Some(shared) = self.shared {
@@ -4410,7 +4426,9 @@ impl<'c> SlotReplay<'c> {
                 match prior {
                     Ok(i) => self.generations[i].4 = generation,
                     Err(i) => {
-                        if self.generations.len() == super::carrier::EVENT_CAPACITY { return false; }
+                        if self.generations.len() == self.generations.capacity().min(super::carrier::EVENT_CAPACITY) {
+                            return false;
+                        }
                         let shifted = self.generations.len() - i;
                         if !self.spend(shifted) { return false; }
                         self.generations.insert(i, (owner, subject, role, activation, generation));
@@ -5040,7 +5058,7 @@ impl<T> BoundedMap<T> {
         self.index(key).ok().map(move |i| &mut self.entries[i].1)
     }
     fn insert(&mut self, key: u32, value: T) -> bool {
-        if self.entries.len() >= super::carrier::EVENT_CAPACITY { return false; }
+        if self.entries.len() >= self.entries.capacity().min(super::carrier::EVENT_CAPACITY) { return false; }
         match self.index(&key) { Ok(_) => false, Err(i) => { self.entries.insert(i, (key,value)); true } }
     }
     fn remove(&mut self, key: &u32) -> bool {
@@ -5216,9 +5234,15 @@ struct ReplayBudget<'s> {
     reserved: usize,
     incomplete: std::cell::Cell<Option<super::super::machine::conformance::Incomplete>>,
     shared: Option<&'s ReplayClaim<'s>>,
+    construction_work: Option<&'s dyn Fn(usize) -> bool>,
     attempt: Option<super::super::machine::conformance::n1::ReplayCorrelation>,
 }
 impl<'s> ReplayBudget<'s> {
+    fn for_construction(work: &'s dyn Fn(usize) -> bool) -> Self {
+        Self { remaining: std::cell::Cell::new(0), initial: 0, reserved: 0,
+            incomplete: std::cell::Cell::new(None), shared: None, construction_work: Some(work), attempt: None }
+    }
+
     // A terminal chain may still spend budget on reconciliation. Only calls
     // that begin or advance semantic execution use this separate guard.
     fn allow_execution(&self) -> bool {
@@ -5267,10 +5291,15 @@ impl<'s> ReplayBudget<'s> {
     fn new(reserved: usize, work: usize) -> Result<Self,super::super::machine::conformance::Incomplete> {
         if work == 0 { return Err(super::super::machine::conformance::Incomplete::Work); }
         Ok(Self { remaining: std::cell::Cell::new(work), initial: work, reserved,
-            incomplete: std::cell::Cell::new(None), shared: None, attempt: None })
+            incomplete: std::cell::Cell::new(None), shared: None, construction_work: None, attempt: None })
     }
     fn spend(&self, amount: usize) -> bool {
         if self.incomplete.get().is_some() { return false; }
+        if let Some(charge) = self.construction_work {
+            if charge(amount) { return true; }
+            self.incomplete.set(Some(super::super::machine::conformance::Incomplete::Work));
+            return false;
+        }
         match self.remaining.get().checked_sub(amount) {
             Some(n) => {
                 if let Some(shared) = self.shared {
@@ -5299,9 +5328,13 @@ impl<'c> WorkReplay<'c> {
             .checked_mul(2).ok_or_else(|| claim.map_or(super::super::machine::conformance::Incomplete::Work, ReplayClaim::required_charge_overflow))?;
         let (work,reserved) = BoundedMap::new_inner(storage_budget,chain_bytes,claim)?;
         if work_budget == 0 { if let Some(claim) = claim { claim.charge_work(1)?; } }
-        Ok(Self { carrier: None, last_carrier_event: None, carrier_work_events: 0, carrier_failed: false,
+        Ok(Self::from_map(work, ReplayBudget::new(reserved,work_budget)?))
+    }
+
+    fn from_map(work: BoundedMap<WorkShadow>, budget: ReplayBudget<'c>) -> Self {
+        Self { carrier: None, last_carrier_event: None, carrier_work_events: 0, carrier_failed: false,
             work, last_work: 0, last_assigned: 0, successor: None,
-            open_count: 0, current_work: None, budget: ReplayBudget::new(reserved,work_budget)? })
+            open_count: 0, current_work: None, budget }
     }
     pub(super) fn with_shared(shared: &'c ReplayClaim<'c>)
         -> Result<Self, super::super::machine::conformance::Incomplete> {
@@ -6350,9 +6383,18 @@ impl<'c> WorkReplay<'c> {
         &self, stopped: u32, stopped_operation: u32, disposition: u32,
         leaves: &[super::carrier::N1EventV1],
     ) -> bool {
-        if !(2..=3).contains(&disposition) || !self.only_ancestor_chain_open(stopped) { return false; }
         let mut activations = [0u32; super::carrier::EVENT_CAPACITY];
         let mut ancestors = [u32::MAX; super::carrier::EVENT_CAPACITY];
+        self.reached_terminal_leaves_match_in(stopped, stopped_operation, disposition, leaves,
+            &mut activations, &mut ancestors)
+    }
+
+    fn reached_terminal_leaves_match_in(
+        &self, stopped: u32, stopped_operation: u32, disposition: u32,
+        leaves: &[super::carrier::N1EventV1], activations: &mut [u32], ancestors: &mut [u32],
+    ) -> bool {
+        if !(2..=3).contains(&disposition) || !self.only_ancestor_chain_open(stopped)
+            || activations.is_empty() || activations.len() != ancestors.len() { return false; }
         let Some(first) = self.work.get(&stopped) else { return false; };
         if first.reached_event.operation != stopped_operation || first.pending.is_some() { return false; }
         let first_activation = first.entered_activation.unwrap_or(first.reached_event.activation);

@@ -11,9 +11,10 @@ use crate::{
         contract::Contract,
         native::{
             carrier::N1EventV1,
+            compute_join_budget::Budget,
             compute_plan, liveness,
-            plan::{NativePlanV1, PlanRole},
-            validate,
+            plan::{GeometryCut, NativePlanV1, PlanRole},
+            validate, Attempt,
         },
         ExecutionError,
     },
@@ -36,7 +37,9 @@ struct Literal {
     bits: u64,
 }
 
-struct Source {
+#[derive(Clone, Copy)]
+pub(in crate::execution::native) struct SeedHoldSource {
+    executable: *const crate::execution::CheckedExecutable,
     initial_let: u32,
     local_subject: u32,
     builder: u32,
@@ -45,6 +48,8 @@ struct Source {
     /// LOCAL, CALL_RESULT, RECORD_BUILD, first child, second child.
     colors: [u16; 5],
 }
+
+type Source = SeedHoldSource;
 
 fn rejected(reason: &'static str) -> ExecutionError {
     ExecutionError::integrity(reason)
@@ -69,8 +74,18 @@ impl Source {
     fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Self, ExecutionError> {
         validate::structural_approval(plan, retained, ROOT)?;
         validate::edges(plan)?;
-        let shape = compute_plan::structure(plan).map_err(|_| rejected(SOURCE))?;
-        let association = validate::derive_hold_static_association(plan, shape.seed_call)?;
+        validate::relationships(plan)?;
+        Self::derive_source(plan, retained, &|_| Ok(()))
+    }
+
+    fn derive_source(
+        plan: &NativePlanV1<'_>,
+        retained: &Contract<'_>,
+        work: validate::SourceWork<'_>,
+    ) -> Result<Self, ExecutionError> {
+        let shape = compute_plan::structure_from_source(plan, work)?;
+        let association =
+            validate::hold_static_association_from_source(plan, shape.seed_call, work)?;
         require(
             association.caller == ROOT
                 && association.callee == SEED
@@ -78,10 +93,10 @@ impl Source {
                 && association.entry as usize == shape.seed_entry,
             SOURCE,
         )?;
-        let compute = retained.executable.function(ROOT)?;
+        let compute = validate::source_function(plan, ROOT, work)?;
         let [Statement::Let {
             local, initializer, ..
-        }] = compute.block(compute.entry()).statements()
+        }] = validate::source_block(compute, compute.entry(), work)?.statements()
         else {
             return Err(rejected(SOURCE));
         };
@@ -92,8 +107,10 @@ impl Source {
                     if *function == SEED && arguments.is_empty()),
             SOURCE,
         )?;
-        let seed = retained.executable.function(SEED)?;
-        let Terminator::Return { value } = seed.block(seed.entry()).terminator() else {
+        let seed = validate::source_function(plan, SEED, work)?;
+        let Terminator::Return { value } =
+            validate::source_block(seed, seed.entry(), work)?.terminator()
+        else {
             return Err(rejected(SOURCE));
         };
         let ExprKind::RecordConstruct { record, fields } = &value.kind else {
@@ -106,7 +123,14 @@ impl Source {
         };
         require(
             constructor.function == SEED
-                && constructor.expression.as_ref() == Some(value)
+                && validate::expression_matches(
+                    constructor
+                        .expression
+                        .as_ref()
+                        .ok_or_else(|| rejected(SOURCE))?,
+                    value,
+                    work,
+                )?
                 && plan.operations[association.return_operation as usize]
                     .children
                     .as_slice()
@@ -114,6 +138,7 @@ impl Source {
             SOURCE,
         )?;
         let field = |index: usize, child: usize| -> Result<Literal, ExecutionError> {
+            work(1)?;
             let field = &fields[index];
             let (ExprKind::FormedRangeLiteral(number), ExprType::Range(nominal)) =
                 (&field.value.kind, field.value.ty)
@@ -137,8 +162,15 @@ impl Source {
                 id == 1 - index
                     && declared.range_type() == Some(nominal)
                     && (range.min..=range.max).contains(number)
-                    && plan.operations[child].expression.as_ref() == Some(&field.value)
-                    && validate_operand(plan, shape.record_build, index, child),
+                    && validate::expression_matches(
+                        plan.operations[child]
+                            .expression
+                            .as_ref()
+                            .ok_or_else(|| rejected(SOURCE))?,
+                        &field.value,
+                        work,
+                    )?
+                    && validate_operand(plan, shape.record_build, index, child, work)?,
                 SOURCE,
             )?;
             Ok(Literal {
@@ -149,7 +181,7 @@ impl Source {
             })
         };
         let fields = [field(0, *left)?, field(1, *right)?];
-        let sites = compute_plan::successful_value_sites(plan).map_err(|_| rejected(SOURCE))?;
+        let sites = compute_plan::value_sites_from_source(plan, &shape, work)?;
         use liveness::SiteRole::{CallResult, Expression, Local, RecordBuild};
         let selected = [
             (shape.initial_let, Local),
@@ -158,11 +190,13 @@ impl Source {
             (*left, Expression),
             (*right, Expression),
         ];
+        work(selected.len())?;
         let mut keys = [liveness::ValueSite {
             operation: 0,
             within_operation: 0,
         }; 5];
         for ((operation, role), key) in selected.into_iter().zip(&mut keys) {
+            work(sites.len())?;
             let mut matching = sites
                 .iter()
                 .filter(|site| site.key.operation as usize == operation);
@@ -175,11 +209,11 @@ impl Source {
         // CallResult occupies its color from the hold onward, across
         // conversion. LOCAL starts only after the builder's outgoing Move.
         let edges = [(0, 1), (1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)];
-        let colors: [u16; 5] = liveness::color(&keys, &edges)
-            .map_err(|_| rejected(SOURCE))?
-            .try_into()
-            .map_err(|_| rejected(SOURCE))?;
+        work(5)?;
+        let mut colors = [0; 5];
+        liveness::color_into(&keys, &edges, &mut colors, work)?;
         Ok(Self {
+            executable: retained.executable,
             initial_let: shape.initial_let as u32,
             local_subject: local.0 as u32,
             builder: shape.record_build as u32,
@@ -200,6 +234,10 @@ impl Source {
             },
             colors,
         })
+    }
+
+    pub(in crate::execution::native) fn colors(&self) -> [u16; 5] {
+        self.colors
     }
 
     fn reserve(&self, slot: u16, operation: u32, activation: u32, role: u16) -> SlotIntent {
@@ -232,8 +270,16 @@ impl Source {
     }
 }
 
-fn validate_operand(plan: &NativePlanV1<'_>, parent: usize, ordinal: usize, child: usize) -> bool {
-    plan.operations
+fn validate_operand(
+    plan: &NativePlanV1<'_>,
+    parent: usize,
+    ordinal: usize,
+    child: usize,
+    work: validate::SourceWork<'_>,
+) -> Result<bool, ExecutionError> {
+    work(plan.relationships.len())?;
+    Ok(plan
+        .operations
         .get(child)
         .is_some_and(|operation| operation.role == PlanRole::Expression)
         && plan
@@ -248,7 +294,18 @@ fn validate_operand(plan: &NativePlanV1<'_>, parent: usize, ordinal: usize, chil
                     && edge.parent_operand_arity == 2
             })
             .count()
-            == 1
+            == 1)
+}
+
+pub(in crate::execution::native) fn prepare_accounted(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    budget: &Budget<'_, '_, '_>,
+) -> Result<SeedHoldSource, ExecutionError> {
+    validate::structural_approval_accounted(plan, retained, budget)?;
+    validate::edges_accounted(plan, retained, budget)?;
+    validate::relationships_accounted(plan, budget)?;
+    Source::derive_source(plan, retained, &|units| budget.work(units))
 }
 
 fn storage_passed(events: &[N1EventV1], operation: u32, limit: u64) -> bool {
@@ -277,6 +334,7 @@ fn observes_child(events: &[N1EventV1], field: Literal, color: u16) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
     FixedStorage(u64),
+    ConditionalPrefix,
     RecordPublicationDenied,
     SeedReturnDenied,
     ResumedLetDenied,
@@ -288,17 +346,27 @@ impl Case {
             Self::RecordPublicationDenied => Some((source.builder, SEED_ACTIVATION, 9, 13)),
             Self::SeedReturnDenied => Some((source.hold.return_operation, SEED_ACTIVATION, 10, 4)),
             Self::ResumedLetDenied => Some((source.initial_let, ROOT_ACTIVATION, 12, 6)),
-            Self::FixedStorage(_) => None,
+            Self::FixedStorage(_) | Self::ConditionalPrefix => None,
         }
     }
 }
 
 fn replay(source: &Source, case: Case, records: &[N1EventV1]) -> Result<(), ExecutionError> {
-    use SlotIntent::{Transfer, Vacate, Write};
-    let [local, held, builder, left, right] = source.colors;
     let mut slots = SlotReplay::new(1_048_576, 20_000_000).map_err(|_| rejected(HISTORY))?;
     let mut replay =
         CallHoldReplay::new(ROOT_ACTIVATION, &mut slots).ok_or_else(|| rejected(HISTORY))?;
+    replay_with(source, case, records, &mut replay, &|_| Ok(()))
+}
+
+fn replay_with(
+    source: &Source,
+    case: Case,
+    records: &[N1EventV1],
+    replay: &mut CallHoldReplay<'_, '_>,
+    work: validate::SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    use SlotIntent::{Transfer, Vacate, Write};
+    let [local, held, builder, left, right] = source.colors;
     let mut entry = false;
     let mut left_seed = false;
     let mut abandoned = false;
@@ -320,6 +388,7 @@ fn replay(source: &Source, case: Case, records: &[N1EventV1]) -> Result<(), Exec
     )?;
 
     for (index, event) in records.iter().enumerate() {
+        work(1)?;
         require(!terminal && event.sequence == index as u64, EXTENT)?;
         match event.kind {
             5 if event.activation != 0 => {
@@ -412,6 +481,7 @@ fn replay(source: &Source, case: Case, records: &[N1EventV1]) -> Result<(), Exec
                             ordinal: ordinal as u16,
                             value: read,
                         };
+                        work(preceding.len())?;
                         require(
                             observes_child(preceding, field, color)
                                 && fa6_record_pair_matches(
@@ -581,7 +651,7 @@ fn replay(source: &Source, case: Case, records: &[N1EventV1]) -> Result<(), Exec
             }
             14 => {
                 let stopped = match case {
-                    Case::FixedStorage(_) => {
+                    Case::FixedStorage(_) | Case::ConditionalPrefix => {
                         (!entry || left_seed) && (abandoned || transitions == 0)
                     }
                     Case::RecordPublicationDenied | Case::SeedReturnDenied => {
@@ -714,6 +784,77 @@ pub(in crate::execution::native) fn check_rows(
 
 const ORDER: &str = "N1 compute seed event order before hold replay";
 const NOMINAL: (u64, u32, u32, u64) = (8, 2, 2, 1200);
+
+pub(in crate::execution::native) fn check_accounted(
+    source: &SeedHoldSource,
+    plan: &NativePlanV1<'_>,
+    seed_geometry: &[GeometryCut],
+    budget: &Budget<'_, '_, '_>,
+    attempt: &Attempt<'_>,
+) -> Result<(), ExecutionError> {
+    budget.require_attempt(attempt)?;
+    budget.work(1)?;
+    if !std::ptr::eq(source.executable, plan.executable) || plan.root != ROOT {
+        return Err(rejected(SOURCE));
+    }
+    let shape = budget.boxed(compute_seed_event_order::Shape::from_checked_source(
+        plan, budget,
+    )?)?;
+    compute_seed_event_order::check_paths_accounted(
+        plan,
+        &shape,
+        seed_geometry,
+        source.colors,
+        budget,
+        attempt,
+        |rows, limit, failure| {
+            budget.work(1)?;
+            let mut case = Case::FixedStorage(limit);
+            if let Some((operation, template_index)) = failure {
+                case = Case::ConditionalPrefix;
+                for candidate in [
+                    Case::RecordPublicationDenied,
+                    Case::SeedReturnDenied,
+                    Case::ResumedLetDenied,
+                ] {
+                    budget.work(1)?;
+                    if candidate
+                        .conditional_cut(source)
+                        .is_some_and(|(op, _, _, index)| (op, index) == (operation, template_index))
+                    {
+                        case = candidate;
+                        break;
+                    }
+                }
+            }
+            // SAFETY: the generation ledger, slot replay and hold monitor
+            // are all dropped before the scope can release their bytes.
+            unsafe {
+                attempt.with_temporary_scope(|cleanup| {
+                    let work = |units| budget.work(units);
+                    let charge = |units| work(units).is_ok();
+                    let mut generations = Vec::new();
+                    cleanup.reserve_allocation(1)?;
+                    attempt.reserve_vec(&mut generations, source.colors.len(), cleanup)?;
+                    budget.work(3 * crate::execution::native::carrier::SLOT_CAPACITY)?;
+                    cleanup.reserve_allocation(1)?;
+                    let mut slots = attempt.try_box(
+                        SlotReplay::from_generations(generations, 0, 0, 0, Some(&charge)),
+                        cleanup,
+                    )?;
+                    cleanup.reserve_allocation(1)?;
+                    let monitor = CallHoldReplay::new(ROOT_ACTIVATION, &mut slots);
+                    budget.work(0)?;
+                    let mut monitor =
+                        attempt.try_box(monitor.ok_or_else(|| rejected(HISTORY))?, cleanup)?;
+                    let checked = replay_with(source, case, rows, &mut monitor, &work);
+                    budget.work(0)?;
+                    checked
+                })
+            }
+        },
+    )
+}
 
 /// Exercise both independent checks on the exact same pre-emission rows.
 /// These prefixes cover all reachable first failures under one changed

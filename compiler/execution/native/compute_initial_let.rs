@@ -1,13 +1,18 @@
 //! Source-bound normal and first-failure templates for compute's first Let and
 //! seed Call. These fragments do not certify invocation or carrier custody.
 
+use super::super::{
+    accounted_compute_cut_ledger::ComputeCut,
+    compute_plan::{self, ComputeStructure},
+    validate as original,
+};
 use super::{
-    contained_relationship, finish_template, operand_relationship, pack32, relationship_matches,
-    template_base, ActivationSource, Completion, CompletionDisposition, CompletionTarget, CutKind,
-    EventCondition, EventKind, EventOperand, ExitTarget, GenerationRule, GeometryCut,
-    GeometryVector, LifetimeExit, LifetimeExitKind, LifetimePath, LimitSuffix, NativePlanV1,
-    OperationFacts, PlanRole, Publication, ReachRelationship, Responsibility, SlotAction, SlotRole,
-    SlotSite, SlotValueKind, SuspensionReason, TemplateStep, Transfer, NO_OPERAND, NO_OPERATION,
+    finish_template, pack32, template_base, ActivationSource, Completion, CompletionDisposition,
+    CompletionTarget, CutKind, EventCondition, EventKind, EventOperand, ExitTarget, GenerationRule,
+    GeometryCut, GeometryVector, LifetimeExit, LifetimeExitKind, LifetimePath, LimitSuffix,
+    NativePlanV1, OperationFacts, PlanRole, Publication, ReachRelationship, Responsibility,
+    SlotAction, SlotRole, SlotSite, SlotValueKind, SuspensionReason, TemplateAssembly,
+    TemplateStep, Transfer, NO_OPERAND, NO_OPERATION,
 };
 use crate::{
     execution::{contract::Contract, ExecutionError},
@@ -70,6 +75,7 @@ fn cut(kind: CutKind, condition: EventCondition) -> TemplateStep {
     step
 }
 
+#[cfg(test)]
 fn pack_parent(parent: Operand, ordinal: u16, arity: u16) -> Operand {
     Operand::Pack32_16_16(
         Box::new(parent),
@@ -78,21 +84,29 @@ fn pack_parent(parent: Operand, ordinal: u16, arity: u16) -> Operand {
     )
 }
 
-fn reach(incoming: ReachRelationship) -> TemplateStep {
-    template_base(
+fn reach(
+    incoming: ReachRelationship,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
+    Ok(template_base(
         OpReached,
         Always,
         Operand::WorkId,
-        pack_parent(
+        assembly.triple(
             Operand::ParentWorkId,
-            incoming.operand_ordinal,
-            incoming.parent_operand_arity,
-        ),
-        pack32(Operand::ContinuationOperation, Operand::ProducerOperation),
-    )
+            Operand::Constant(u64::from(incoming.operand_ordinal)),
+            Operand::Constant(u64::from(incoming.parent_operand_arity)),
+        )?,
+        assembly.pair(Operand::ContinuationOperation, Operand::ProducerOperation)?,
+    ))
 }
 
-fn suspend(owner: usize, child: usize, reason: SuspensionReason) -> TemplateStep {
+fn suspend(
+    owner: usize,
+    child: usize,
+    reason: SuspensionReason,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
     let reason_code = match reason {
         SuspensionReason::Child => 1,
         SuspensionReason::Call => 2,
@@ -102,26 +116,27 @@ fn suspend(owner: usize, child: usize, reason: SuspensionReason) -> TemplateStep
         OpSuspend,
         OnSuccess,
         Operand::WorkId,
-        pack32(Operand::ChildWorkId, Operand::Constant(child as u64)),
-        pack32(
+        assembly.pair(Operand::ChildWorkId, Operand::Constant(child as u64))?,
+        assembly.pair(
             Operand::Constant(owner as u64),
             Operand::Constant(reason_code),
-        ),
+        )?,
     );
     step.child = Some(child);
     step.suspension_reason = Some(reason);
-    step
+    Ok(step)
 }
 
 fn first_failures(
     binding: (usize, ReachRelationship, &[TemplateStep]),
     initializer: (usize, ReachRelationship, &[TemplateStep]),
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
 ) -> Result<Vec<LimitSuffix>, ExecutionError> {
-    let mut suffixes = Vec::new();
-    suffixes.try_reserve_exact(7).map_err(|_| failed())?;
+    let mut suffixes = assembly.rows(7)?;
     for (operation, incoming, template) in [binding, initializer] {
         let mut ordinal = Some(0u16);
         for (index, step) in template.iter().enumerate() {
+            assembly.work(1)?;
             let Some(kind) = step.cut else {
                 continue;
             };
@@ -131,26 +146,26 @@ fn first_failures(
                 CutKind::LogicalStorage => 7,
                 CutKind::CallDepth => return Err(failed()),
             };
-            let mut stop = template_base(
-                LimitStop,
-                OnFailure,
-                step.subject.clone(),
-                step.payload0.clone(),
-                step.payload1.clone(),
-            );
+            let TemplateStep {
+                subject,
+                payload0,
+                payload1,
+                ..
+            } = cut(kind, step.condition);
+            let mut stop = template_base(LimitStop, OnFailure, subject, payload0, payload1);
             stop.cut = Some(kind);
             let mut leave = template_base(
                 ActivationLeave,
                 OnFailure,
                 Operand::ActivationId,
-                pack32(
+                assembly.pair(
                     Operand::Constant(operation as u64),
                     Operand::Constant(u64::from(incoming.parent_operation)),
-                ),
-                pack32(
+                )?,
+                assembly.pair(
                     Operand::Constant(u64::from(NO_OPERATION)),
                     Operand::Constant(3),
-                ),
+                )?,
             );
             leave.activation = Operand::Constant(0);
             let terminal = template_base(
@@ -171,15 +186,18 @@ fn first_failures(
             } else {
                 None
             };
-            let mut steps = vec![stop, leave, terminal];
-            for (i, row) in steps.iter_mut().enumerate() {
+            let mut steps = assembly.rows(3)?;
+            for (i, mut row) in [stop, leave, terminal].into_iter().enumerate() {
+                assembly.work(1)?;
                 row.success_target = if i == 2 {
                     ExitTarget::LimitUnwind
                 } else {
                     ExitTarget::Continue(i + 1)
                 };
                 row.failure_target = ExitTarget::LimitUnwind;
+                steps.push(row);
             }
+            assembly.work(1)?;
             suffixes.push(LimitSuffix {
                 operation,
                 cut: kind,
@@ -194,59 +212,145 @@ fn first_failures(
 }
 
 fn propose(plan: &NativePlanV1<'_>) -> Result<Proposal, ExecutionError> {
-    use super::super::{compute_plan, liveness};
     let shape = compute_plan::structure(plan).map_err(|_| rejected())?;
+    let book = compute_plan::seed_initialization_geometry(plan).map_err(|_| rejected())?;
+    build(plan, &shape, book.rows(), &mut TemplateAssembly::Retained)
+}
+
+fn relation(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+    parent: usize,
+    producer: usize,
+    operand: Option<u16>,
+    work: original::SourceWork<'_>,
+) -> Result<ReachRelationship, ExecutionError> {
+    let operation = u32::try_from(operation).map_err(|_| rejected())?;
+    let parent = u32::try_from(parent).map_err(|_| rejected())?;
+    let producer = u32::try_from(producer).map_err(|_| rejected())?;
+    let expected = ReachRelationship {
+        operation,
+        parent_operation: parent,
+        producer_operation: producer,
+        continuation_operation: parent,
+        operand_ordinal: operand.unwrap_or(NO_OPERAND),
+        parent_operand_arity: u16::from(operand.is_some()),
+        selected_target: None,
+    };
+    let mut count = 0;
+    for candidate in &plan.relationships {
+        work(1)?;
+        count += usize::from(*candidate == expected);
+    }
+    if count != 1 {
+        return Err(rejected());
+    }
+    Ok(expected)
+}
+
+fn binding_geometry(
+    geometry: &[GeometryCut],
+    statement: usize,
+    call: usize,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<Vec<GeometryCut>, ExecutionError> {
+    let mut rows = assembly.rows(4)?;
+    for row in geometry {
+        assembly.work(1)?;
+        if row.operation == call {
+            return Err(rejected());
+        }
+        if row.operation != statement {
+            continue;
+        }
+        if rows.len() == 4 || row.components.len() != 1 {
+            return Err(rejected());
+        }
+        let mut components = assembly.rows(1)?;
+        assembly.work(1)?;
+        components.push(row.components[0].clone());
+        assembly.work(1)?;
+        rows.push(GeometryCut {
+            operation: row.operation,
+            occurrence: row.occurrence,
+            cut_ordinal: row.cut_ordinal,
+            components,
+            current_bytes: row.current_bytes,
+            prospective_bytes: row.prospective_bytes,
+            live_frames_before: row.live_frames_before,
+            live_tasks_before: row.live_tasks_before,
+            live_values_before: row.live_values_before,
+            limit: row.limit,
+            succeeded: row.succeeded,
+            retained: row.retained,
+            publication: row.publication,
+        });
+    }
+    Ok(rows)
+}
+
+fn build(
+    plan: &NativePlanV1<'_>,
+    shape: &ComputeStructure,
+    geometry: &[GeometryCut],
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<Proposal, ExecutionError> {
+    use super::super::liveness::SiteRole;
     let statement = shape.initial_let;
     let call = shape.seed_call;
     let callee = shape.seed_entry;
-    let body = plan
-        .executable
-        .function(plan.root)?
-        .block(plan.operations[statement].block);
-    let [Statement::Let { local, .. }] = body.statements() else {
-        return Err(rejected());
+    let (local_subject, next, binding_parent, call_parent) = {
+        let work = &|units| assembly.work(units);
+        let function = original::source_function(plan, plan.root, work)?;
+        let block = plan.operations.get(statement).ok_or_else(rejected)?.block;
+        let body = original::source_block(function, block, work)?;
+        let [Statement::Let { local, .. }] = body.statements() else {
+            return Err(rejected());
+        };
+        let local_subject = u32::try_from(local.0).map_err(|_| rejected())?;
+        let following = original::unique_source_operation(plan, work, |op| {
+            Ok(op.function == plan.root && op.block == block && op.role == PlanRole::Terminator)
+        })?;
+        let next = relation(plan, following, shape.root_entry, statement, None, work)?;
+        let binding_parent = relation(
+            plan,
+            statement,
+            shape.root_entry,
+            shape.root_entry,
+            None,
+            work,
+        )?;
+        let call_parent = relation(plan, call, statement, statement, Some(0), work)?;
+        let sites = compute_plan::value_sites_from_source(plan, shape, work)?;
+        let [local, result, ..] = sites;
+        if (local.key.operation as usize, local.role) != (statement, SiteRole::Local)
+            || (result.key.operation as usize, result.role) != (call, SiteRole::CallResult)
+            || local.key >= result.key
+        {
+            return Err(rejected());
+        }
+        (local_subject, next, binding_parent, call_parent)
     };
-    let local_subject = u32::try_from(local.0).map_err(|_| rejected())?;
-    let mut following = plan.operations.iter().enumerate().filter(|(_, op)| {
-        op.function == plan.root
-            && op.block == plan.operations[statement].block
-            && op.role == PlanRole::Terminator
-    });
-    let (following_id, _) = following.next().ok_or_else(rejected)?;
-    if following.next().is_some() {
-        return Err(rejected());
-    }
-    let next = contained_relationship(plan, shape.root_entry, statement, following_id, None)?;
-    let binding_parent =
-        contained_relationship(plan, shape.root_entry, shape.root_entry, statement, None)?;
-    let call_parent = operand_relationship(plan, statement, 0)?;
+    // The first two sites interfere at the successful Move: the converted
+    // CallResult remains live while the fresh LOCAL is reserved. The
+    // canonical lowest-free rows must therefore be 0 then 1.
+    let (local_color, result_color) = (0u16, 1u16);
+    let storage = binding_geometry(geometry, statement, call, assembly)?;
 
-    let sites = compute_plan::successful_value_sites(plan).map_err(|_| rejected())?;
-    let [local, result, ..] = sites.as_slice() else {
-        return Err(rejected());
-    };
-    if (local.key.operation as usize, local.role) != (statement, liveness::SiteRole::Local)
-        || (result.key.operation as usize, result.role) != (call, liveness::SiteRole::CallResult)
-    {
-        return Err(rejected());
-    }
-    // At successful publication the converted CallResult must overlap the
-    // new LOCAL through Move. These are the first two static keys, so later
-    // sites cannot change their lowest-free colors. This proves no row history
-    // or fit for the rest of the graph.
-    let colors = liveness::color(&[local.key, result.key], &[(0, 1)]).map_err(|_| rejected())?;
-    let local_color = colors[0];
-    let result_color = colors[1];
-
+    assembly.work(15)?;
     let mut reserve = template_base(
         SlotWrite,
         OnSuccess,
         Operand::Constant(u64::from(local_color) | (1 << 16)),
-        pack_parent(Operand::NextSlotGeneration(local_color), 2, 1),
-        pack32(
+        assembly.triple(
+            Operand::NextSlotGeneration(local_color),
+            Operand::Constant(2),
+            Operand::Constant(1),
+        )?,
+        assembly.pair(
             Operand::Constant(u64::from(local_subject)),
             Operand::Constant(STATE),
-        ),
+        )?,
     );
     reserve.destination_slot = Some(local_color);
     reserve.slot_action = Some(SlotAction::Reserve);
@@ -255,11 +359,11 @@ fn propose(plan: &NativePlanV1<'_>) -> Result<Proposal, ExecutionError> {
         SlotTransfer,
         OnMove,
         Operand::Constant(u64::from(result_color) | (u64::from(local_color) << 16)),
-        pack32(
+        assembly.pair(
             Operand::SlotGeneration(result_color),
             Operand::SlotGeneration(local_color),
-        ),
-        pack32(Operand::ActivationId, Operand::Constant(2)),
+        )?,
+        assembly.pair(Operand::ActivationId, Operand::Constant(2))?,
     );
     transfer.source_slot = Some(result_color);
     transfer.destination_slot = Some(local_color);
@@ -269,14 +373,14 @@ fn propose(plan: &NativePlanV1<'_>) -> Result<Proposal, ExecutionError> {
         OpComplete,
         OnSuccess,
         Operand::WorkId,
-        pack32(
+        assembly.pair(
             Operand::Constant(3),
             Operand::Constant(u64::from(NO_OPERATION)),
-        ),
-        pack32(
+        )?,
+        assembly.pair(
             Operand::NextWorkId,
             Operand::Constant(u64::from(next.operation)),
-        ),
+        )?,
     );
     binding_done.completion = Some(Completion {
         disposition: CompletionDisposition::NoValue,
@@ -288,11 +392,11 @@ fn propose(plan: &NativePlanV1<'_>) -> Result<Proposal, ExecutionError> {
         OpComplete,
         OnSuccess,
         Operand::WorkId,
-        pack32(
+        assembly.pair(
             Operand::Constant(1),
             Operand::Constant(u64::from(result_color)),
-        ),
-        pack32(Operand::ParentWorkId, Operand::Constant(statement as u64)),
+        )?,
+        assembly.pair(Operand::ParentWorkId, Operand::Constant(statement as u64))?,
     );
     call_done.completion = Some(Completion {
         disposition: CompletionDisposition::Value,
@@ -304,11 +408,11 @@ fn propose(plan: &NativePlanV1<'_>) -> Result<Proposal, ExecutionError> {
 
     let mut binding = [
         cut(CutKind::Fuel, Always),
-        reach(binding_parent),
+        reach(binding_parent, assembly)?,
         cut(CutKind::LogicalStorage, Always),
         cut(CutKind::LogicalStorage, OnGrowth),
         cut(CutKind::LogicalStorage, OnGrowth),
-        suspend(statement, call, SuspensionReason::Child),
+        suspend(statement, call, SuspensionReason::Child, assembly)?,
         cut(CutKind::LogicalStorage, OnSuccess),
         reserve,
         transfer,
@@ -316,16 +420,18 @@ fn propose(plan: &NativePlanV1<'_>) -> Result<Proposal, ExecutionError> {
     ];
     let mut initializer = [
         cut(CutKind::Fuel, Always),
-        reach(call_parent),
+        reach(call_parent, assembly)?,
         cut(CutKind::ExpressionDepth, Always),
-        suspend(call, callee, SuspensionReason::Call),
+        suspend(call, callee, SuspensionReason::Call, assembly)?,
         call_done,
     ];
+    assembly.work(binding.len() + initializer.len() + 2)?;
     finish_template(&mut binding);
     finish_template(&mut initializer);
     let failures = first_failures(
         (statement, binding_parent, &binding),
         (call, call_parent, &initializer),
+        assembly,
     )?;
     let call_result = SlotSite {
         operation: call,
@@ -337,31 +443,24 @@ fn propose(plan: &NativePlanV1<'_>) -> Result<Proposal, ExecutionError> {
         activation: ActivationSource::Current,
         generation: GenerationRule::FirstForSemanticIdentity,
         color: result_color,
-        exits: vec![
-            LifetimeExit {
+        exits: {
+            let mut exits = assembly.rows(2)?;
+            assembly.work(2)?;
+            exits.push(LifetimeExit {
                 path: LifetimePath::Normal,
                 operation: statement,
                 kind: LifetimeExitKind::Transferred,
-            },
-            // FA10's conditional denied binding cut retains the available
-            // initializer source. It creates no LOCAL generation or vacancy.
-            LifetimeExit {
+            });
+            // A denied binding retains the available initializer. It creates
+            // no LOCAL generation and does not vacate the initializer.
+            exits.push(LifetimeExit {
                 path: LifetimePath::ConfiguredLimit,
                 operation: statement,
                 kind: LifetimeExitKind::RetainedAtTerminal,
-            },
-        ],
+            });
+            exits
+        },
     };
-    let book = compute_plan::seed_initialization_geometry(plan).map_err(|_| rejected())?;
-    let storage = book
-        .rows()
-        .iter()
-        .filter(|row| row.operation == statement)
-        .cloned()
-        .collect();
-    if book.rows().iter().any(|row| row.operation == call) {
-        return Err(rejected());
-    }
     Ok(Proposal {
         statement,
         call,
@@ -383,6 +482,7 @@ fn validate_failures(
     entry: usize,
     statement: usize,
     call: usize,
+    work: original::SourceWork<'_>,
 ) -> Result<(), ExecutionError> {
     use CutKind::{ExpressionDepth, Fuel, LogicalStorage};
     // Let is contained by root Entry. The initializer Call is contained by
@@ -398,6 +498,7 @@ fn validate_failures(
         (call, statement, 0, Fuel, None),
         (call, statement, 2, ExpressionDepth, None),
     ];
+    work(1)?;
     if suffixes.len() != expected.len() {
         return Err(failed());
     }
@@ -407,6 +508,7 @@ fn validate_failures(
     };
     for (suffix, (operation, parent, index, cut, storage_ordinal)) in suffixes.iter().zip(expected)
     {
+        work(1)?;
         let (cut_tag, primary, current, prospective) = match cut {
             Fuel => (1, 4, Operand::CurrentFuel, Operand::AttemptedFuel),
             ExpressionDepth => (
@@ -431,6 +533,7 @@ fn validate_failures(
         let [stop, leave, terminal] = suffix.steps.as_slice() else {
             return Err(failed());
         };
+        work(11)?; // Five fixed lane probes and two three-node packed comparisons.
         if stop.kind != LimitStop
             || stop.cut != Some(cut)
             || stop.subject != Operand::Constant(cut_tag)
@@ -457,6 +560,7 @@ fn validate_failures(
             ExitTarget::Continue(2),
             ExitTarget::LimitUnwind,
         ]) {
+            work(1)?;
             if row.condition != OnFailure
                 || row.success_target != successor
                 || row.failure_target != ExitTarget::LimitUnwind
@@ -484,7 +588,9 @@ fn validate_call_result(
     root: FunctionId,
     statement: usize,
     call: usize,
+    work: original::SourceWork<'_>,
 ) -> Result<(), ExecutionError> {
+    work(3)?;
     // The result site belongs to the caller's expression even though the
     // nonroot Return is the unique writer that materializes its generation.
     if site.operation != call
@@ -540,13 +646,35 @@ fn validate_rows(
     binding_rows: &[TemplateStep],
     initializer_rows: &[TemplateStep],
 ) -> Result<(), ExecutionError> {
-    use super::super::validate as original;
-    let root = FunctionId(2);
-    original::structural_approval(plan, retained, root)?;
+    original::structural_approval(plan, retained, FunctionId(2))?;
     original::relationships(plan)?;
     original::edges(plan)?;
-    let function = retained.executable.function(root)?;
-    let block = function.block(function.entry());
+    validate_from_source(
+        plan,
+        retained,
+        candidate,
+        binding_rows,
+        initializer_rows,
+        &mut TemplateAssembly::Retained,
+    )
+}
+
+fn validate_from_source(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    candidate: &Proposal,
+    binding_rows: &[TemplateStep],
+    initializer_rows: &[TemplateStep],
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    let root = FunctionId(2);
+    assembly.work(1)?;
+    if retained.entry() != root || !std::ptr::eq(retained.executable, plan.executable) {
+        return Err(rejected());
+    }
+    let function = assembly.source_function(retained.executable, root)?;
+    let block = original::source_block(function, function.entry(), &|units| assembly.work(units))?;
+    assembly.work(2)?;
     let [Statement::Let {
         local: LocalId(0),
         span,
@@ -572,6 +700,7 @@ fn validate_rows(
         return Err(rejected());
     }
     let original_site = |ordinal, role, span| {
+        assembly.work(1)?;
         retained
             .sites()
             .get(ordinal)
@@ -592,19 +721,20 @@ fn validate_rows(
     )?;
     let statement_id = statement.ordinal + 1; // Leading compute Entry.
     let call_id = call.ordinal + 1;
-    let callee_id = retained
-        .sites()
-        .iter()
-        .find(|site| site.function == *callee)
-        .ok_or_else(rejected)?
-        .ordinal
-        + 1;
+    let mut callee_id = None;
+    for site in retained.sites() {
+        assembly.work(1)?;
+        if site.function == *callee {
+            callee_id = Some(site.ordinal + 1);
+            break;
+        }
+    }
+    let callee_id = callee_id.ok_or_else(rejected)?;
     let next_id = call_id + 1; // One-statement block, no Call children.
-    let entry_id = retained
-        .functions()
-        .iter()
-        .position(|function| *function == root)
-        .ok_or_else(rejected)?;
+    let entry_id = 0; // The checked closure begins with the original root.
+    let next = relation(plan, next_id, entry_id, statement_id, None, &|n| {
+        assembly.work(n)
+    })?;
     if (
         candidate.statement,
         candidate.call,
@@ -612,10 +742,7 @@ fn validate_rows(
         candidate.local_subject,
     ) != (statement_id, call_id, callee_id, 0)
         || (candidate.local_color, candidate.result_color) != (0, 1)
-        || candidate.next.operation as usize != next_id
-        || candidate.next.parent_operation as usize != entry_id
-        || candidate.next.producer_operation as usize != statement_id
-        || !relationship_matches(plan, candidate.next)
+        || candidate.next != next
     {
         return Err(rejected());
     }
@@ -624,6 +751,7 @@ fn validate_rows(
     // it before lookup; the Commit and initializer enqueue each grow by 136.
     // Resumed Commit takes the two-field value under custody, then publishes
     // the same 48 record bytes into the existing frame slot (1152 -> 1200).
+    assembly.work(4)?;
     let storage = [
         (
             Publication::FrameSlot,
@@ -650,6 +778,7 @@ fn validate_rows(
         return Err(rejected());
     }
     for (index, (row, expected)) in candidate.storage.iter().zip(storage).enumerate() {
+        assembly.work(2)?;
         let [component] = row.components.as_slice() else {
             return Err(rejected());
         };
@@ -690,12 +819,16 @@ fn validate_rows(
         }
     }
 
-    let resume = |owner: usize, child: usize, reason| {
-        (
+    let resume = |assembly: &mut TemplateAssembly<'_, '_, '_>,
+                  owner: usize,
+                  child: usize,
+                  reason|
+     -> Result<Lanes, ExecutionError> {
+        Ok((
             Operand::WorkId,
-            pack32(Operand::ChildWorkId, Operand::Constant(child as u64)),
-            pack32(Operand::Constant(owner as u64), Operand::Constant(reason)),
-        )
+            assembly.pair(Operand::ChildWorkId, Operand::Constant(child as u64))?,
+            assembly.pair(Operand::Constant(owner as u64), Operand::Constant(reason))?,
+        ))
     };
     let fuel = (
         Operand::Constant(1),
@@ -707,17 +840,25 @@ fn validate_rows(
         Operand::CurrentStorage,
         Operand::AttemptedStorage,
     );
-    let reached = |ordinal, arity| {
-        (
+    let reached = |assembly: &mut TemplateAssembly<'_, '_, '_>,
+                   ordinal: u16,
+                   arity: u16|
+     -> Result<Lanes, ExecutionError> {
+        Ok((
             Operand::WorkId,
-            pack_parent(Operand::ParentWorkId, ordinal, arity),
-            pack32(Operand::ContinuationOperation, Operand::ProducerOperation),
-        )
+            assembly.triple(
+                Operand::ParentWorkId,
+                Operand::Constant(u64::from(ordinal)),
+                Operand::Constant(u64::from(arity)),
+            )?,
+            assembly.pair(Operand::ContinuationOperation, Operand::ProducerOperation)?,
+        ))
     };
     type Lanes = (Operand, Operand, Operand);
+    assembly.work(15 + 4 * 3)?;
     let binding = [
         (Cut, Always, Some(CutKind::Fuel), fuel.clone()),
-        (OpReached, Always, None, reached(NO_OPERAND, 0)),
+        (OpReached, Always, None, reached(assembly, NO_OPERAND, 0)?),
         (
             Cut,
             Always,
@@ -736,7 +877,12 @@ fn validate_rows(
             Some(CutKind::LogicalStorage),
             reserve_bytes.clone(),
         ),
-        (OpSuspend, OnSuccess, None, resume(statement_id, call_id, 1)),
+        (
+            OpSuspend,
+            OnSuccess,
+            None,
+            resume(assembly, statement_id, call_id, 1)?,
+        ),
         (Cut, OnSuccess, Some(CutKind::LogicalStorage), reserve_bytes),
         (
             SlotWrite,
@@ -744,8 +890,12 @@ fn validate_rows(
             None,
             (
                 Operand::Constant(1 << 16),
-                pack_parent(Operand::NextSlotGeneration(0), 2, 1),
-                pack32(Operand::Constant(0), Operand::Constant(STATE)),
+                assembly.triple(
+                    Operand::NextSlotGeneration(0),
+                    Operand::Constant(2),
+                    Operand::Constant(1),
+                )?,
+                assembly.pair(Operand::Constant(0), Operand::Constant(STATE))?,
             ),
         ),
         (
@@ -754,8 +904,8 @@ fn validate_rows(
             None,
             (
                 Operand::Constant(1),
-                pack32(Operand::SlotGeneration(1), Operand::SlotGeneration(0)),
-                pack32(Operand::ActivationId, Operand::Constant(2)),
+                assembly.pair(Operand::SlotGeneration(1), Operand::SlotGeneration(0))?,
+                assembly.pair(Operand::ActivationId, Operand::Constant(2))?,
             ),
         ),
         (
@@ -764,17 +914,17 @@ fn validate_rows(
             None,
             (
                 Operand::WorkId,
-                pack32(
+                assembly.pair(
                     Operand::Constant(3),
                     Operand::Constant(u64::from(NO_OPERATION)),
-                ),
-                pack32(Operand::NextWorkId, Operand::Constant(next_id as u64)),
+                )?,
+                assembly.pair(Operand::NextWorkId, Operand::Constant(next_id as u64))?,
             ),
         ),
     ];
     let initializer = [
         (Cut, Always, Some(CutKind::Fuel), fuel),
-        (OpReached, Always, None, reached(0, 1)),
+        (OpReached, Always, None, reached(assembly, 0, 1)?),
         (
             Cut,
             Always,
@@ -785,30 +935,37 @@ fn validate_rows(
                 Operand::ExpressionDepth,
             ),
         ),
-        (OpSuspend, OnSuccess, None, resume(call_id, callee_id, 2)),
+        (
+            OpSuspend,
+            OnSuccess,
+            None,
+            resume(assembly, call_id, callee_id, 2)?,
+        ),
         (
             OpComplete,
             OnSuccess,
             None,
             (
                 Operand::WorkId,
-                pack32(Operand::Constant(1), Operand::Constant(1)),
-                pack32(
+                assembly.pair(Operand::Constant(1), Operand::Constant(1))?,
+                assembly.pair(
                     Operand::ParentWorkId,
                     Operand::Constant(statement_id as u64),
-                ),
+                )?,
             ),
         ),
     ];
     let verify_steps =
         |steps: &[TemplateStep],
          expected: &[(EventKind, EventCondition, Option<CutKind>, Lanes)]| {
+            assembly.work(1)?;
             if steps.len() != expected.len() {
                 return Err(template_length());
             }
             for (index, (step, (kind, condition, cut_kind, lanes))) in
                 steps.iter().zip(expected).enumerate()
             {
+                assembly.work(1)?;
                 let next = if index + 1 == expected.len() {
                     ExitTarget::Return
                 } else {
@@ -822,7 +979,9 @@ fn validate_rows(
                 };
                 let (subject, p0, p1) = lanes;
                 if (&step.kind, &step.condition, &step.cut) != (kind, condition, cut_kind)
-                    || (&step.subject, &step.payload0, &step.payload1) != (subject, p0, p1)
+                    || !operand_eq(&step.subject, subject, &|n| assembly.work(n))?
+                    || !operand_eq(&step.payload0, p0, &|n| assembly.work(n))?
+                    || !operand_eq(&step.payload1, p1, &|n| assembly.work(n))?
                     || step.activation != Operand::ActivationId
                     || step.success_target != next
                     || step.failure_target != denied
@@ -876,8 +1035,27 @@ fn validate_rows(
         };
     verify_steps(binding_rows, &binding)?;
     verify_steps(initializer_rows, &initializer)?;
-    validate_failures(&candidate.failures, entry_id, statement_id, call_id)?;
-    validate_call_result(&candidate.call_result, root, statement_id, call_id)
+    let work = &|units| assembly.work(units);
+    validate_failures(&candidate.failures, entry_id, statement_id, call_id, work)?;
+    validate_call_result(&candidate.call_result, root, statement_id, call_id, work)
+}
+
+fn operand_eq(
+    actual: &Operand,
+    expected: &Operand,
+    work: original::SourceWork<'_>,
+) -> Result<bool, ExecutionError> {
+    work(1)?;
+    match (actual, expected) {
+        (Operand::Pack32(a, b), Operand::Pack32(x, y)) => {
+            Ok(operand_eq(a, x, work)? && operand_eq(b, y, work)?)
+        }
+        (Operand::Pack32_16_16(a, b, c), Operand::Pack32_16_16(x, y, z)) => {
+            Ok(operand_eq(a, x, work)? && operand_eq(b, y, work)? && operand_eq(c, z, work)?)
+        }
+        // Expected rows in this checker contain no Pack16 operands.
+        _ => Ok(actual == expected),
+    }
 }
 
 pub(in crate::execution::native) fn check(
@@ -893,37 +1071,57 @@ fn validate_local_exits(
     initial_call: usize,
     exits: &[LifetimeExit],
 ) -> Result<(), ExecutionError> {
+    validate_local_exits_from_source(plan, retained, initial_call, exits, &|_| Ok(()))
+}
+
+fn validate_local_exits_from_source(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    initial_call: usize,
+    exits: &[LifetimeExit],
+    work: original::SourceWork<'_>,
+) -> Result<(), ExecutionError> {
     use crate::execution::contract::Role;
     let root = retained.entry();
-    let function = retained.executable.function(root)?;
-    let mut returned = function.blocks().filter_map(|(block, body)| {
-        let Terminator::Return { value } = body.terminator() else {
-            return None;
-        };
-        Some((block, body.statements().len(), value))
-    });
-    let (block, statement, value) = returned.next().ok_or_else(local_lifetime)?;
-    if returned.next().is_some()
-        || value.ty != ExprType::Record(RecordId(0))
+    let function = original::source_function(plan, root, work)?;
+    let mut returned = None;
+    for (block, body) in function.blocks() {
+        work(1)?;
+        if let Terminator::Return { value } = body.terminator() {
+            if returned
+                .replace((block, body.statements().len(), value))
+                .is_some()
+            {
+                return Err(local_lifetime());
+            }
+        }
+    }
+    let (block, statement, value) = returned.ok_or_else(local_lifetime)?;
+    if value.ty != ExprType::Record(RecordId(0))
         || !matches!(value.kind, ExprKind::Local(LocalId(0)))
     {
         return Err(local_lifetime());
     }
-    let mut operands = retained.sites().iter().filter(|site| {
-        site.function == root
+    let mut moved = None;
+    for site in retained.sites() {
+        work(1)?;
+        if site.function == root
             && site.block == block
             && site.statement == statement
             && site.role == Role::Expression
             && site.origin == value.span
-    });
-    let moved = operands.next().ok_or_else(local_lifetime)?.ordinal + 1;
-    if operands.next().is_some()
-        || exits.first()
-            != Some(&LifetimeExit {
-                path: LifetimePath::Normal,
-                operation: moved,
-                kind: LifetimeExitKind::Transferred,
-            })
+            && moved.replace(site.ordinal + 1).is_some()
+        {
+            return Err(local_lifetime());
+        }
+    }
+    let moved = moved.ok_or_else(local_lifetime)?;
+    if exits.first()
+        != Some(&LifetimeExit {
+            path: LifetimePath::Normal,
+            operation: moved,
+            kind: LifetimeExitKind::Transferred,
+        })
     {
         return Err(local_lifetime());
     }
@@ -937,6 +1135,7 @@ fn validate_local_exits(
     // separately derive the reachable failure and Move custody proof.
     let mut configured = exits[1..].iter();
     for (operation, op) in plan.operations.iter().enumerate() {
+        work(1)?;
         if (op.function == root && operation > initial_call) || op.function == FunctionId(1) {
             if configured.next()
                 != Some(&LifetimeExit {
@@ -949,7 +1148,10 @@ fn validate_local_exits(
             }
         }
     }
-    if configured.next().is_some() || exits.len() != 33 {
+    work(1)?;
+    if configured.next().is_some()
+        || exits.len() != super::super::compute_state_lifetime::EXIT_COUNT
+    {
         return Err(local_lifetime());
     }
     Ok(())
@@ -981,6 +1183,73 @@ pub(in crate::execution::native) fn install(
     {
         return Err(rejected());
     }
+    let InitialLetOperations { facts, suffixes } = into_operations(
+        plan,
+        entry,
+        proposal,
+        local_exits,
+        &mut TemplateAssembly::Retained,
+    )?;
+    plan.limit_suffixes
+        .try_reserve_exact(suffixes.len())
+        .map_err(|_| failed())?;
+    for (operation, facts) in facts {
+        plan.operations[operation].facts = Some(facts);
+    }
+    plan.limit_suffixes.extend(suffixes);
+    plan.limit_suffixes
+        .sort_unstable_by_key(|suffix| (suffix.operation, suffix.cut_template_index));
+    Ok(())
+}
+
+pub(super) struct InitialLetOperations {
+    pub(super) facts: [(usize, OperationFacts); 2],
+    pub(super) suffixes: Vec<LimitSuffix>,
+}
+
+/// Build the initial Let and its Call without a detached admission or geometry
+/// proposal. Both the static shape and diagnostic cuts are supplied by the
+/// same independently checked owner. The caller owns the returned rows and
+/// must destroy them within its attempt's cleanup scope.
+pub(super) fn construct_accounted(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    shape: &ComputeStructure,
+    geometry: &[GeometryCut],
+    cuts: &[ComputeCut],
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<InitialLetOperations, ExecutionError> {
+    let proposal = build(plan, shape, geometry, assembly)?;
+    validate_from_source(
+        plan,
+        retained,
+        &proposal,
+        &proposal.binding,
+        &proposal.initializer,
+        assembly,
+    )?;
+    let mut local_exits = assembly.rows(super::super::compute_state_lifetime::EXIT_COUNT)?;
+    super::super::compute_state_lifetime::exits_from_checked_cuts(
+        plan,
+        shape,
+        cuts,
+        &mut local_exits,
+        &|units| assembly.work(units),
+    )?;
+    validate_local_exits_from_source(plan, retained, proposal.call, &local_exits, &|units| {
+        assembly.work(units)
+    })?;
+    into_operations(plan, shape.root_entry, proposal, local_exits, assembly)
+}
+
+fn into_operations(
+    plan: &NativePlanV1<'_>,
+    entry: usize,
+    proposal: Proposal,
+    local_exits: Vec<LifetimeExit>,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<InitialLetOperations, ExecutionError> {
+    assembly.work(2)?;
     let local = SlotSite {
         operation: proposal.statement,
         role: SlotRole::Local,
@@ -989,38 +1258,48 @@ pub(in crate::execution::native) fn install(
         value_kind: SlotValueKind::State,
         nominal_type: STATE as u32,
         activation: ActivationSource::Current,
-        // A row with a different terminal semantic identity can be reused:
-        // the builder's row history is independent of this LOCAL's first
-        // semantic generation.
+        // A row with a different terminal identity can be reused. The
+        // builder's row history does not change the LOCAL's first generation.
         generation: GenerationRule::FirstForSemanticIdentity,
         color: proposal.local_color,
         exits: local_exits,
     };
-    let binding = OperationFacts {
-        fuel_charge: 1,
-        structural_depth: 0,
-        continuation: Some(entry),
-        slots: vec![local],
-        template: Vec::from(proposal.binding),
-        responsibility: Responsibility::Generated,
-    };
-    let call = OperationFacts {
-        fuel_charge: 1,
-        structural_depth: 1,
-        continuation: Some(proposal.statement),
-        slots: vec![proposal.call_result],
-        template: Vec::from(proposal.initializer),
-        responsibility: Responsibility::Generated,
-    };
-    plan.limit_suffixes
-        .try_reserve_exact(proposal.failures.len())
-        .map_err(|_| failed())?;
-    plan.operations[proposal.statement].facts = Some(binding);
-    plan.operations[proposal.call].facts = Some(call);
-    plan.limit_suffixes.extend(proposal.failures);
-    plan.limit_suffixes
-        .sort_unstable_by_key(|suffix| (suffix.operation, suffix.cut_template_index));
-    Ok(())
+    let mut local_slots = assembly.rows(1)?;
+    let mut call_slots = assembly.rows(1)?;
+    let mut binding = assembly.rows(proposal.binding.len())?;
+    let mut initializer = assembly.rows(proposal.initializer.len())?;
+    assembly.work(2 + proposal.binding.len() + proposal.initializer.len())?;
+    local_slots.push(local);
+    call_slots.push(proposal.call_result);
+    binding.extend(proposal.binding);
+    initializer.extend(proposal.initializer);
+    Ok(InitialLetOperations {
+        facts: [
+            (
+                proposal.statement,
+                OperationFacts {
+                    fuel_charge: 1,
+                    structural_depth: 0,
+                    continuation: Some(entry),
+                    slots: local_slots,
+                    template: binding,
+                    responsibility: Responsibility::Generated,
+                },
+            ),
+            (
+                proposal.call,
+                OperationFacts {
+                    fuel_charge: 1,
+                    structural_depth: 1,
+                    continuation: Some(proposal.statement),
+                    slots: call_slots,
+                    template: initializer,
+                    responsibility: Responsibility::Generated,
+                },
+            ),
+        ],
+        suffixes: proposal.failures,
+    })
 }
 
 #[test]

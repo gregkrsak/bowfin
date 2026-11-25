@@ -100,8 +100,19 @@ struct Record {
     terminal_through: u64,
     #[cfg(test)]
     compute_step_body_started: u8,
+    #[cfg(test)]
+    construction_denial: Option<ConstructionDenial>,
     first_terminal: Option<TerminalSummary>,
     last_terminal: Option<TerminalSummary>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::execution::native) struct ConstructionDenial {
+    pub(in crate::execution::native) resource: &'static str,
+    pub(in crate::execution::native) requested: usize,
+    pub(in crate::execution::native) available: usize,
+    pub(in crate::execution::native) site: &'static std::panic::Location<'static>,
 }
 impl Record {
     fn new() -> Self {
@@ -121,6 +132,8 @@ impl Record {
             terminal_through: 0,
             #[cfg(test)]
             compute_step_body_started: 0,
+            #[cfg(test)]
+            construction_denial: None,
             first_terminal: None,
             last_terminal: None,
         }
@@ -353,6 +366,7 @@ impl Request {
         #[cfg(test)]
         {
             record.compute_step_body_started = 0;
+            record.construction_denial = None;
         }
         record.cleanup_reserved = 0;
         record.cleanup_left = cleanup_limit;
@@ -535,12 +549,24 @@ impl<'a> Attempt<'a> {
         }
         record.fail(error)
     }
+    #[cfg_attr(test, track_caller)]
     pub(in crate::execution) fn work(&self, units: usize) -> Result<(), ExecutionError> {
         self.ready()?;
         let mut record = self.record().borrow_mut();
         record.work_left = match record.work_left.checked_sub(units) {
             Some(left) => left,
-            None => return Err(record.fail(limit("N1 attempt work"))),
+            None => {
+                #[cfg(test)]
+                {
+                    record.construction_denial = Some(ConstructionDenial {
+                        resource: "work",
+                        requested: units,
+                        available: record.work_left,
+                        site: std::panic::Location::caller(),
+                    });
+                }
+                return Err(record.fail(limit("N1 attempt work")));
+            }
         };
         Ok(())
     }
@@ -557,10 +583,21 @@ impl<'a> Attempt<'a> {
         record.compute_step_body_started = occurrence;
         Ok(())
     }
+    #[cfg_attr(test, track_caller)]
     fn storage_preflight(&self, bytes: usize) -> Result<(), ExecutionError> {
         self.ready()?;
-        if bytes > self.record().borrow().storage_left {
-            return Err(self.fail(limit("N1 attempt storage")));
+        let mut record = self.record().borrow_mut();
+        if bytes > record.storage_left {
+            #[cfg(test)]
+            {
+                record.construction_denial = Some(ConstructionDenial {
+                    resource: "storage",
+                    requested: bytes,
+                    available: record.storage_left,
+                    site: std::panic::Location::caller(),
+                });
+            }
+            return Err(record.fail(limit("N1 attempt storage")));
         }
         Ok(())
     }
@@ -610,6 +647,7 @@ impl<'a> Attempt<'a> {
     /// Exact, fallible first allocation for the private N1 construction path.
     /// Subsequent growth is rejected: standard `try_reserve_exact` is allowed
     /// to overallocate, and cannot enforce a strict peak-storage bound.
+    #[cfg_attr(test, track_caller)]
     pub(in crate::execution) fn reserve_vec<T>(
         &self,
         vector: &mut Vec<T>,
@@ -659,6 +697,7 @@ impl<'a> Attempt<'a> {
     }
     /// Allocate one box through a fallible allocation. The value must itself
     /// have been built through accounted operations before entering here.
+    #[cfg_attr(test, track_caller)]
     pub(in crate::execution::native) fn try_box<T>(
         &self,
         value: T,
@@ -745,6 +784,11 @@ impl<'a> Attempt<'a> {
             record.storage_left,
             record.cleanup_reserved,
         )
+    }
+
+    #[cfg(test)]
+    pub(in crate::execution::native) fn construction_denial(&self) -> Option<ConstructionDenial> {
+        self.record().borrow().construction_denial
     }
 }
 impl Drop for Attempt<'_> {

@@ -6,17 +6,19 @@
 
 use super::{
     decode_work_intent, framing_is_bounded, reached_relationship_matches, template_item_matches,
-    WorkIntent, WorkReplay,
+    BoundedMap, ReplayBudget, WorkIntent, WorkReplay,
 };
 use crate::{
     execution::{
         contract::Contract,
         native::{
             carrier::{N1EventV1, EVENT_CAPACITY, SLOT_CAPACITY},
+            compute_join_budget::Budget,
             compute_plan,
-            plan::{EventKind, NativePlanV1, PlanRole},
-            validate,
+            plan::{EventKind, GeometryCut, NativePlanV1, PlanRole},
+            validate, Attempt,
         },
+        ExecutionError,
     },
     hir::{ExprKind, ExprType},
     mir::{Statement, Terminator},
@@ -86,7 +88,8 @@ struct Owner {
     block: u32,
 }
 
-struct Shape {
+#[derive(Clone, Copy)]
+pub(in crate::execution::native) struct Shape {
     owners: [Owner; 9],
     local: u32,
     fields: [(u32, u64); 2],
@@ -96,18 +99,27 @@ impl Shape {
     fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Option<Self> {
         validate::structural_approval(plan, retained, plan.root).ok()?;
         validate::edges(plan).ok()?;
-        let shape = compute_plan::structure(plan).ok()?;
-        let hold = validate::derive_hold_static_association(plan, shape.seed_call).ok()?;
-        let root = retained.executable.function(plan.root).ok()?;
-        let block = root.block(root.entry());
+        validate::relationships(plan).ok()?;
+        Self::derive_source(plan, &|_| Ok(()))
+    }
+
+    fn derive_source(plan: &NativePlanV1<'_>, work: validate::SourceWork<'_>) -> Option<Self> {
+        let shape = compute_plan::structure_from_source(plan, work).ok()?;
+        let hold =
+            validate::hold_static_association_from_source(plan, shape.seed_call, work).ok()?;
+        let root = validate::source_function(plan, plan.root, work).ok()?;
+        let block = validate::source_block(root, root.entry(), work).ok()?;
         let [Statement::Let { local, .. }] = block.statements() else {
             return None;
         };
         let Terminator::Goto { .. } = block.terminator() else {
             return None;
         };
-        let seed = retained.executable.function(hold.callee).ok()?;
-        let Terminator::Return { value } = seed.block(seed.entry()).terminator() else {
+        let seed = validate::source_function(plan, hold.callee, work).ok()?;
+        let Terminator::Return { value } = validate::source_block(seed, seed.entry(), work)
+            .ok()?
+            .terminator()
+        else {
             return None;
         };
         let ExprKind::RecordConstruct { fields, .. } = &value.kind else {
@@ -142,16 +154,13 @@ impl Shape {
         {
             return None;
         }
-        let mut next = plan.operations.iter().enumerate().filter(|(_, op)| {
-            op.function == plan.root
+        let successor = validate::unique_source_operation(plan, work, |op| {
+            Ok(op.function == plan.root
                 && op.block == root.entry()
                 && op.role == PlanRole::Terminator
-                && op.statement == 1
-        });
-        let successor = next.next()?.0;
-        if next.next().is_some() {
-            return None;
-        }
+                && op.statement == 1)
+        })
+        .ok()?;
         let source_operations = [
             shape.root_entry,
             shape.initial_let,
@@ -163,12 +172,14 @@ impl Shape {
             *x_id,
             successor,
         ];
+        work(source_operations.len()).ok()?;
         let mut owners = [Owner {
             operation: NONE,
             function: NONE,
             block: NONE,
         }; 9];
         for (owner, operation) in owners.iter_mut().zip(source_operations) {
+            work(1).ok()?;
             let row = plan.operations.get(operation)?;
             *owner = Owner {
                 operation: u32::try_from(operation).ok()?,
@@ -181,6 +192,15 @@ impl Shape {
             local: u32::try_from(local.0).ok()?,
             fields: [literal(&left.value)?, literal(&x.value)?],
         })
+    }
+
+    pub(in crate::execution::native) fn from_checked_source(
+        plan: &NativePlanV1<'_>,
+        budget: &Budget<'_, '_, '_>,
+    ) -> Result<Self, ExecutionError> {
+        let shape = Self::derive_source(plan, &|units| budget.work(units));
+        budget.work(0)?;
+        shape.ok_or_else(rejected)
     }
 
     fn owner(&self, site: Site) -> Owner {
@@ -201,6 +221,15 @@ struct Tape<'s, 'g> {
     geometry: std::slice::Iter<'g, crate::execution::native::plan::GeometryCut>,
     events: Vec<N1EventV1>,
     fuel: u64,
+    work: &'s dyn Fn(usize) -> bool,
+}
+
+fn no_charge(_: usize) -> bool {
+    true
+}
+
+fn rejected() -> ExecutionError {
+    ExecutionError::integrity("N1 seed custody event order")
 }
 
 impl Tape<'_, '_> {
@@ -212,7 +241,10 @@ impl Tape<'_, '_> {
         subject: u32,
         payload0: u64,
         payload1: u64,
-    ) {
+    ) -> Option<()> {
+        if !(self.work)(1) || self.events.len() == self.events.capacity() {
+            return None;
+        }
         let Owner {
             operation,
             function,
@@ -229,10 +261,11 @@ impl Tape<'_, '_> {
             payload0,
             payload1,
         });
+        Some(())
     }
 
-    fn reach(&mut self, site: Site) {
-        self.row(site, 1, site.activation(), 1, self.fuel, self.fuel + 1);
+    fn reach(&mut self, site: Site) -> Option<()> {
+        self.row(site, 1, site.activation(), 1, self.fuel, self.fuel + 1)?;
         self.fuel += 1;
         let (parent_work, parent_operation) = site.parent().map_or((0, NONE), |parent| {
             (parent.work(), self.shape.owner(parent).operation)
@@ -245,14 +278,19 @@ impl Tape<'_, '_> {
             site.work(),
             pack(parent_work, u32::from(ordinal) | (u32::from(arity) << 16)),
             pack(parent_operation, parent_operation),
-        );
+        )?;
+        Some(())
     }
 
-    fn depth(&mut self, site: Site, kind: u32, prior: u64) {
-        self.row(site, 1, site.activation(), kind, prior, prior + 1);
+    fn depth(&mut self, site: Site, kind: u32, prior: u64) -> Option<()> {
+        self.row(site, 1, site.activation(), kind, prior, prior + 1)?;
+        Some(())
     }
 
     fn storage(&mut self, site: Site, activation: u32) -> Option<()> {
+        if !(self.work)(1) {
+            return None;
+        }
         let cut = self.geometry.next()?;
         if cut.operation as u32 != self.shape.owner(site).operation || !cut.succeeded {
             return None;
@@ -264,11 +302,11 @@ impl Tape<'_, '_> {
             4,
             cut.current_bytes,
             cut.prospective_bytes,
-        );
+        )?;
         Some(())
     }
 
-    fn suspend(&mut self, site: Site, child: Site, reason: u32) {
+    fn suspend(&mut self, site: Site, child: Site, reason: u32) -> Option<()> {
         self.row(
             site,
             3,
@@ -276,10 +314,18 @@ impl Tape<'_, '_> {
             site.work(),
             pack(child.work(), self.shape.owner(child).operation),
             pack(self.shape.owner(site).operation, reason),
-        );
+        )?;
+        Some(())
     }
 
-    fn complete(&mut self, site: Site, activation: u32, next: Site, disposition: u32, color: u32) {
+    fn complete(
+        &mut self,
+        site: Site,
+        activation: u32,
+        next: Site,
+        disposition: u32,
+        color: u32,
+    ) -> Option<()> {
         self.row(
             site,
             4,
@@ -287,10 +333,18 @@ impl Tape<'_, '_> {
             site.work(),
             pack(disposition, color),
             pack(next.work(), self.shape.owner(next).operation),
-        );
+        )?;
+        Some(())
     }
 
-    fn write(&mut self, site: Site, activation: u32, color: u16, kind: u32, value: (u64, u64)) {
+    fn write(
+        &mut self,
+        site: Site,
+        activation: u32,
+        color: u16,
+        kind: u32,
+        value: (u64, u64),
+    ) -> Option<()> {
         self.row(
             site,
             7,
@@ -298,7 +352,8 @@ impl Tape<'_, '_> {
             u32::from(color) | (kind << 16),
             value.0,
             value.1,
-        );
+        )?;
+        Some(())
     }
 
     fn reserve(
@@ -309,7 +364,7 @@ impl Tape<'_, '_> {
         role: u16,
         subject: u32,
         nominal: u32,
-    ) {
+    ) -> Option<()> {
         // All five semantic identities are first-use at this boundary. Builder
         // and LOCAL may reuse the physical color without aliasing the generation.
         self.write(
@@ -318,10 +373,11 @@ impl Tape<'_, '_> {
             color,
             1,
             (pack(1, (1 << 16) | u32::from(role)), pack(subject, nominal)),
-        );
+        )?;
+        Some(())
     }
 
-    fn move_value(&mut self, site: Site, activation: u32, source: u16, target: u16) {
+    fn move_value(&mut self, site: Site, activation: u32, source: u16, target: u16) -> Option<()> {
         self.row(
             site,
             8,
@@ -329,12 +385,13 @@ impl Tape<'_, '_> {
             u32::from(source) | (u32::from(target) << 16),
             pack(1, 1),
             pack(1, 2),
-        );
+        )?;
+        Some(())
     }
 
     fn finish_normal(&mut self, [local, result, builder, left, x]: [u16; 5]) -> Option<()> {
-        self.reach(Root);
-        self.depth(Root, 2, 0);
+        self.reach(Root)?;
+        self.depth(Root, 2, 0)?;
         self.storage(Root, 0)?;
         self.row(
             Root,
@@ -343,20 +400,20 @@ impl Tape<'_, '_> {
             1,
             pack(self.shape.owner(Root).function, NONE),
             pack(NONE, 0xffff_0000),
-        );
+        )?;
         self.storage(Root, 1)?;
 
-        self.reach(Let);
+        self.reach(Let)?;
         for _ in 0..3 {
             self.storage(Let, 1)?;
         }
-        self.suspend(Let, Call, 1);
-        self.reach(Call);
-        self.depth(Call, 3, 0);
-        self.suspend(Call, Seed, 2);
+        self.suspend(Let, Call, 1)?;
+        self.reach(Call)?;
+        self.depth(Call, 3, 0)?;
+        self.suspend(Call, Seed, 2)?;
 
-        self.reach(Seed);
-        self.depth(Seed, 2, 1);
+        self.reach(Seed)?;
+        self.depth(Seed, 2, 1)?;
         self.storage(Seed, 1)?;
         let call = self.shape.owner(Call).operation;
         self.row(
@@ -366,24 +423,24 @@ impl Tape<'_, '_> {
             2,
             pack(self.shape.owner(Seed).function, call),
             pack(call, u32::from(result) << 16),
-        );
-        self.reach(Return);
+        )?;
+        self.reach(Return)?;
         self.storage(Return, 2)?;
-        self.suspend(Return, Build, 1);
-        self.reach(Build);
-        self.depth(Build, 3, 0);
+        self.suspend(Return, Build, 1)?;
+        self.reach(Build)?;
+        self.depth(Build, 3, 0)?;
         self.storage(Build, 2)?;
         self.storage(Build, 2)?;
         for ((site, color), (nominal, bits)) in
             [(Left, left), (X, x)].into_iter().zip(self.shape.fields)
         {
-            self.suspend(Build, site, 1);
-            self.reach(site);
-            self.depth(site, 3, 1);
+            self.suspend(Build, site, 1)?;
+            self.reach(site)?;
+            self.depth(site, 3, 1)?;
             self.storage(site, 2)?;
-            self.reserve(site, 2, color, 3, self.shape.owner(site).operation, nominal);
-            self.write(site, 2, color, 3, (bits, 0));
-            self.complete(site, 2, Build, 1, u32::from(color));
+            self.reserve(site, 2, color, 3, self.shape.owner(site).operation, nominal)?;
+            self.write(site, 2, color, 3, (bits, 0))?;
+            self.complete(site, 2, Build, 1, u32::from(color))?;
         }
 
         self.storage(Build, 2)?;
@@ -394,19 +451,19 @@ impl Tape<'_, '_> {
             4,
             self.shape.owner(Build).operation,
             STATE,
-        );
+        )?;
         let [(_, left_bits), (_, x_bits)] = self.shape.fields;
-        self.write(Build, 2, builder, 2, (0, left_bits));
-        self.write(Build, 2, left, 4, (0, 0));
-        self.write(Build, 2, builder, 2, (x_bits, left_bits));
-        self.write(Build, 2, x, 4, (0, 0));
+        self.write(Build, 2, builder, 2, (0, left_bits))?;
+        self.write(Build, 2, left, 4, (0, 0))?;
+        self.write(Build, 2, builder, 2, (x_bits, left_bits))?;
+        self.write(Build, 2, x, 4, (0, 0))?;
         self.storage(Build, 2)?;
-        self.write(Build, 2, builder, 3, (x_bits, left_bits));
-        self.complete(Build, 2, Return, 1, u32::from(builder));
+        self.write(Build, 2, builder, 3, (x_bits, left_bits))?;
+        self.complete(Build, 2, Return, 1, u32::from(builder))?;
 
         self.storage(Return, 2)?;
-        self.reserve(Return, 1, result, 6, call, STATE);
-        self.move_value(Return, 2, builder, result);
+        self.reserve(Return, 1, result, 6, call, STATE)?;
+        self.move_value(Return, 2, builder, result)?;
         self.row(
             Return,
             6,
@@ -414,15 +471,15 @@ impl Tape<'_, '_> {
             2,
             pack(self.shape.owner(Return).operation, call),
             pack(u32::from(result), 1),
-        );
-        self.complete(Return, 2, Seed, 1, u32::from(result));
-        self.complete(Seed, 2, Call, 1, u32::from(result));
-        self.complete(Call, 1, Let, 1, u32::from(result));
+        )?;
+        self.complete(Return, 2, Seed, 1, u32::from(result))?;
+        self.complete(Seed, 2, Call, 1, u32::from(result))?;
+        self.complete(Call, 1, Let, 1, u32::from(result))?;
 
         self.storage(Let, 1)?;
-        self.reserve(Let, 1, local, 2, self.shape.local, STATE);
-        self.move_value(Let, 1, result, local);
-        self.complete(Let, 1, Next, 3, NONE);
+        self.reserve(Let, 1, local, 2, self.shape.local, STATE)?;
+        self.move_value(Let, 1, result, local)?;
+        self.complete(Let, 1, Next, 3, NONE)?;
         (self.geometry.next().is_none() && self.events.len() == NOMINAL_EVENTS).then_some(())
     }
 
@@ -433,7 +490,7 @@ impl Tape<'_, '_> {
             u64::from(allowed.2),
             allowed.3,
         ];
-        if limits.contains(&0) {
+        if !(self.work)(limits.len() + self.events.len()) || limits.contains(&0) {
             return None;
         }
         let Some(cut_index) = self
@@ -453,12 +510,18 @@ impl Tape<'_, '_> {
         if cut.kind != 1 {
             return None;
         }
+        if !(self.work)(8 + self.events.len() - cut_index) {
+            return None;
+        }
         let site = [Root, Let, Call, Seed, Return, Build, Left, X]
             .into_iter()
             .find(|&site| self.shape.owner(site).operation == cut.operation)?;
         // A denied fuel charge still has its selected OP_REACHED.
         self.events
             .truncate(cut_index + if cut.subject == 1 { 2 } else { 1 });
+        if !(self.work)(2 * self.events.len()) {
+            return None;
+        }
         let high = self
             .events
             .iter()
@@ -479,7 +542,7 @@ impl Tape<'_, '_> {
             cut.subject,
             cut.payload0,
             cut.payload1,
-        );
+        )?;
         // The current activation is zero before root entry, one in the caller
         // or while admission of seed is still pending, and two inside seed.
         // After the earlier limit successes, the first parent work in each
@@ -488,6 +551,9 @@ impl Tape<'_, '_> {
             let mut parent = site.parent();
             let mut ancestor = NONE;
             while let Some(work) = parent {
+                if !(self.work)(1) {
+                    return None;
+                }
                 let work_activation = match work {
                     Root => 1,
                     Seed => 2,
@@ -506,9 +572,9 @@ impl Tape<'_, '_> {
                 activation,
                 pack(cut.operation, ancestor),
                 pack(NONE, LIMIT),
-            );
+            )?;
         }
-        self.row(site, 14, cut.activation, cut.subject + 3, fuel, high);
+        self.row(site, 14, cut.activation, cut.subject + 3, fuel, high)?;
         Some(())
     }
 }
@@ -533,6 +599,7 @@ pub(in crate::execution::native) fn propose(
         geometry: geometry.rows().iter(),
         events,
         fuel: 0,
+        work: &no_charge,
     };
     tape.finish_normal(colors)?;
     tape.truncate_at_limit(limits)?;
@@ -564,6 +631,7 @@ pub(in crate::execution::native) fn propose_conditional(
         geometry: [].iter(),
         events,
         fuel: 8,
+        work: &no_charge,
     };
     tape.truncate_at_cut(cut_index)?;
     check_expected(plan, &tape.events, &tape.events).then_some(tape.events)
@@ -592,6 +660,20 @@ fn check_expected(plan: &NativePlanV1<'_>, rows: &[N1EventV1], expected: &[N1Eve
     let Ok(mut replay) = WorkReplay::new(20_000_000, 20_000_000) else {
         return false;
     };
+    check_expected_with(plan, rows, expected, &mut replay, &no_charge, None)
+}
+
+fn check_expected_with(
+    plan: &NativePlanV1<'_>,
+    rows: &[N1EventV1],
+    expected: &[N1EventV1],
+    replay: &mut WorkReplay<'_>,
+    work: &dyn Fn(usize) -> bool,
+    terminal_scratch: Option<(&mut [u32], &mut [u32])>,
+) -> bool {
+    if !work(10) {
+        return false;
+    }
     // Site indices identify roles in the template, never actual work IDs.
     // The received monotone IDs may have gaps.
     let mut names = [0; 10];
@@ -608,19 +690,21 @@ fn check_expected(plan: &NativePlanV1<'_>, rows: &[N1EventV1], expected: &[N1Eve
         actual != 0 && *prior == actual
     };
     for (event, want) in rows.iter().zip(expected) {
-        if (
-            event.kind,
-            event.function,
-            event.block,
-            event.operation,
-            event.activation,
-        ) != (
-            want.kind,
-            want.function,
-            want.block,
-            want.operation,
-            want.activation,
-        ) {
+        if !work(1)
+            || (
+                event.kind,
+                event.function,
+                event.block,
+                event.operation,
+                event.activation,
+            ) != (
+                want.kind,
+                want.function,
+                want.block,
+                want.operation,
+                want.activation,
+            )
+        {
             return false;
         }
         match decode_work_intent(event) {
@@ -641,6 +725,9 @@ fn check_expected(plan: &NativePlanV1<'_>, rows: &[N1EventV1], expected: &[N1Eve
                         producer,
                         ..
                     } => {
+                        if !work(1 + replay.work.len() + plan.relationships.len()) {
+                            return false;
+                        }
                         let parent_operation = if parent == 0 {
                             Some(NONE)
                         } else {
@@ -674,6 +761,9 @@ fn check_expected(plan: &NativePlanV1<'_>, rows: &[N1EventV1], expected: &[N1Eve
             }
             None if event == want => {
                 if event.kind == 5 {
+                    if !work(replay.work.len() + 1) {
+                        return false;
+                    }
                     let Some(work) = replay.current_work else {
                         return false;
                     };
@@ -690,12 +780,25 @@ fn check_expected(plan: &NativePlanV1<'_>, rows: &[N1EventV1], expected: &[N1Eve
             None => return false,
         }
     }
+    if !work(rows.len()) {
+        return false;
+    }
     if let Some((index, stop)) = rows.iter().enumerate().find(|(_, row)| row.kind == 13) {
         let Some(work) = replay.current_work else {
             return false;
         };
         let leaves = &rows[index + 1..rows.len() - 1];
-        replay.reached_terminal_leaves_match(work, stop.operation, LIMIT, leaves)
+        match terminal_scratch {
+            Some((activations, ancestors)) => replay.reached_terminal_leaves_match_in(
+                work,
+                stop.operation,
+                LIMIT,
+                leaves,
+                activations,
+                ancestors,
+            ),
+            None => replay.reached_terminal_leaves_match(work, stop.operation, LIMIT, leaves),
+        }
     } else {
         // The original Goto is assigned by Let completion and unselected.
         // Root entry remains open until the whole compute invocation returns.
@@ -705,6 +808,51 @@ fn check_expected(plan: &NativePlanV1<'_>, rows: &[N1EventV1], expected: &[N1Eve
             && replay
                 .successor
                 .is_some_and(|successor| successor.work == names[Next.work() as usize])
+    }
+}
+
+fn check_expected_accounted(
+    plan: &NativePlanV1<'_>,
+    rows: &[N1EventV1],
+    expected: &[N1EventV1],
+    budget: &Budget<'_, '_, '_>,
+    attempt: &Attempt<'_>,
+) -> Result<(), ExecutionError> {
+    budget.work(rows.len() + 1)?;
+    if rows.len() != expected.len() || !framing_is_bounded(rows, EVENT_CAPACITY) {
+        return Err(rejected());
+    }
+    // SAFETY: the eight reached rows and replay owner are local to this
+    // callback. They are dropped before their cleanup releases any bytes.
+    unsafe {
+        attempt.with_temporary_scope(|cleanup| {
+            let charge = |units| budget.work(units).is_ok();
+            let mut entries = Vec::new();
+            cleanup.reserve_allocation(1)?;
+            attempt.reserve_vec(&mut entries, 8, cleanup)?;
+            cleanup.reserve_allocation(1)?;
+            let mut replay = attempt.try_box(
+                WorkReplay::from_map(
+                    BoundedMap { entries },
+                    ReplayBudget::for_construction(&charge),
+                ),
+                cleanup,
+            )?;
+            budget.work(4)?;
+            cleanup.reserve_allocation(1)?;
+            let mut scratch = attempt.try_box(([0u32; 2], [u32::MAX; 2]), cleanup)?;
+            let (activations, ancestors) = &mut *scratch;
+            let valid = check_expected_with(
+                plan,
+                rows,
+                expected,
+                &mut replay,
+                &charge,
+                Some((activations, ancestors)),
+            );
+            budget.work(0)?;
+            valid.then_some(()).ok_or_else(rejected)
+        })
     }
 }
 
@@ -730,6 +878,7 @@ pub(in crate::execution::native) fn check_all_paths(
             geometry: [].iter(),
             events: nominal.clone(),
             fuel: 8,
+            work: &no_charge,
         };
         if conditional.truncate_at_cut(index).is_none()
             || !check_expected(plan, &conditional.events, &conditional.events)
@@ -765,6 +914,143 @@ pub(in crate::execution::native) fn check_all_paths(
     count == (29, 21)
 }
 
+/// Reuse one bounded tape for each failure prefix. The slot verifier receives
+/// the nominal tape, each reachable fixed-limit failure, and every
+/// conditional failure identified by its operation and template index.
+pub(in crate::execution::native) fn check_paths_accounted(
+    plan: &NativePlanV1<'_>,
+    shape: &Shape,
+    seed_geometry: &[GeometryCut],
+    colors: [u16; 5],
+    budget: &Budget<'_, '_, '_>,
+    attempt: &Attempt<'_>,
+    mut check_slots: impl FnMut(&[N1EventV1], u64, Option<(u32, usize)>) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    budget.require_attempt(attempt)?;
+    budget.work(colors.len())?;
+    if colors.iter().any(|&row| usize::from(row) >= SLOT_CAPACITY) {
+        return Err(rejected());
+    }
+    // SAFETY: the two reusable failure tapes and the nominal tape are
+    // destroyed in the scope. Slot callbacks borrow rows only for a call.
+    unsafe {
+        attempt.with_temporary_scope(|cleanup| {
+            let new_events = |cleanup: &mut super::super::CleanupScope<'_, '_>| {
+                let mut events = Vec::new();
+                cleanup.reserve_allocation(1)?;
+                attempt.reserve_vec(&mut events, NOMINAL_EVENTS + 4, cleanup)?;
+                Ok::<_, ExecutionError>(events)
+            };
+            let charge = |units| budget.work(units).is_ok();
+            let mut nominal = Tape {
+                shape,
+                geometry: seed_geometry.iter(),
+                events: new_events(cleanup)?,
+                fuel: 0,
+                work: &charge,
+            };
+            let built = nominal.finish_normal(colors).is_some();
+            budget.work(0)?;
+            if !built {
+                return Err(rejected());
+            }
+            check_expected_accounted(plan, &nominal.events, &nominal.events, budget, attempt)?;
+            let installed = check_installed_with(plan, shape, &nominal.events, &charge);
+            budget.work(0)?;
+            if !installed {
+                return Err(rejected());
+            }
+            check_slots(&nominal.events, NOMINAL_LIMITS.3, None)?;
+
+            let mut conditional = Tape {
+                shape,
+                geometry: [].iter(),
+                events: new_events(cleanup)?,
+                fuel: 0,
+                work: &charge,
+            };
+            let mut fixed = Tape {
+                shape,
+                geometry: [].iter(),
+                events: new_events(cleanup)?,
+                fuel: 0,
+                work: &charge,
+            };
+            let mut count = (0, 0);
+            for (index, cut) in nominal.events.iter().enumerate() {
+                budget.work(1)?;
+                if cut.kind != 1 {
+                    continue;
+                }
+                let reset = |tape: &mut Tape<'_, '_>| {
+                    // Copy only into the already allocated capacity.
+                    budget.work(tape.events.len() + nominal.events.len())?;
+                    tape.events.clear();
+                    tape.events.extend_from_slice(&nominal.events);
+                    Ok::<_, ExecutionError>(())
+                };
+                reset(&mut conditional)?;
+                let built = conditional.truncate_at_cut(index).is_some();
+                budget.work(0)?;
+                if !built {
+                    return Err(rejected());
+                }
+                check_expected_accounted(
+                    plan,
+                    &conditional.events,
+                    &conditional.events,
+                    budget,
+                    attempt,
+                )?;
+                count.0 += 1;
+                let mut template_index = 0;
+                for row in &nominal.events[..index] {
+                    budget.work(1)?;
+                    template_index += usize::from(row.operation == cut.operation);
+                }
+                check_slots(
+                    &conditional.events,
+                    NOMINAL_LIMITS.3,
+                    Some((cut.operation, template_index)),
+                )?;
+                let lower = cut.payload1.checked_sub(1).ok_or_else(rejected)?;
+                if lower == 0 {
+                    continue;
+                }
+                let mut limits = NOMINAL_LIMITS;
+                match cut.subject {
+                    1 => limits.0 = lower,
+                    2 => limits.1 = u32::try_from(lower).map_err(|_| rejected())?,
+                    3 => limits.2 = u32::try_from(lower).map_err(|_| rejected())?,
+                    4 => limits.3 = lower,
+                    _ => return Err(rejected()),
+                }
+                let mut first = None;
+                for (at, row) in nominal.events.iter().enumerate() {
+                    budget.work(1)?;
+                    if row.kind == 1 && row.subject == cut.subject && row.payload1 > lower {
+                        first = Some(at);
+                        break;
+                    }
+                }
+                if first != Some(index) {
+                    continue;
+                }
+                count.1 += 1;
+                reset(&mut fixed)?;
+                let built = fixed.truncate_at_limit(limits).is_some();
+                budget.work(0)?;
+                budget.work(fixed.events.len())?;
+                if !built || fixed.events != conditional.events {
+                    return Err(rejected());
+                }
+                check_slots(&fixed.events, limits.3, None)?;
+            }
+            (count == (29, 21)).then_some(()).ok_or_else(rejected)
+        })
+    }
+}
+
 /// Bind the nominal interleaved candidate tape to the independently installed
 /// local templates in a disposable plan. The only deferred item is the root
 /// Entry completion, which belongs to a later ordinary work boundary.
@@ -782,8 +1068,23 @@ pub(in crate::execution::native) fn check_installed(
     if !check_expected(plan, &nominal, &nominal) {
         return false;
     }
+    check_installed_with(plan, &shape, &nominal, &no_charge)
+}
+
+fn check_installed_with(
+    plan: &NativePlanV1<'_>,
+    shape: &Shape,
+    nominal: &[N1EventV1],
+    work: &dyn Fn(usize) -> bool,
+) -> bool {
+    if !work(8) {
+        return false;
+    }
     let mut next_row = [0usize; 8];
-    for row in &nominal {
+    for row in nominal {
+        if !work(9) {
+            return false;
+        }
         let Some(site) = shape.owners[..8]
             .iter()
             .position(|owner| owner.operation == row.operation)
@@ -800,6 +1101,9 @@ pub(in crate::execution::native) fn check_installed(
         .zip(next_row)
         .enumerate()
         .all(|(site, (owner, used))| {
+            if !work(1) {
+                return false;
+            }
             let Some(facts) = plan.operations[owner.operation as usize].facts.as_ref() else {
                 return false;
             };

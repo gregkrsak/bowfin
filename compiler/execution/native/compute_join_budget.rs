@@ -49,6 +49,7 @@ impl Budget<'_, '_, '_> {
         self.work(0)
     }
 
+    #[track_caller]
     pub(super) fn work(&self, units: usize) -> Result<(), ExecutionError> {
         self.attempt.work(units)
     }
