@@ -6483,12 +6483,39 @@ pub(super) enum OperationClass {
 }
 
 pub(super) fn operation_class(plan: &super::plan::NativePlanV1<'_>, index: usize) -> Option<OperationClass> {
+    operation_class_accounted(plan, index, &|_| Ok(())).ok().flatten()
+}
+
+pub(super) fn operation_class_from_source(
+    plan: &super::plan::NativePlanV1<'_>, index: usize, work: super::validate::SourceWork<'_>,
+) -> Result<OperationClass, crate::execution::ExecutionError> {
+    operation_class_accounted(plan, index, work)?.ok_or_else(||
+        crate::execution::ExecutionError::integrity("N1 operation class"))
+}
+
+fn operation_class_accounted(
+    plan: &super::plan::NativePlanV1<'_>, index: usize, work: super::validate::SourceWork<'_>,
+) -> Result<Option<OperationClass>, crate::execution::ExecutionError> {
     use crate::{hir::{BinaryOp, ExprKind, ExprType}, mir::{Statement, Terminator}};
     use super::plan::PlanRole;
-    let op = plan.operations.get(index)?;
-    match &op.role {
+    work(1)?;
+    let Some(op) = plan.operations.get(index) else { return Ok(None); };
+    let block = || -> Result<_, crate::execution::ExecutionError> {
+        for function in &plan.functions {
+            work(1)?;
+            if function.id != op.function { continue; }
+            for block in &function.blocks {
+                work(1)?;
+                if block.id == op.block { return Ok(Some(block)); }
+            }
+            break;
+        }
+        Ok(None)
+    };
+    Ok(match &op.role {
         PlanRole::Entry => {
-            let function = plan.fixture.executable().program.functions().get(op.function.0)?.as_ordinary()?;
+            let Some(function) = plan.fixture.executable().program.functions().get(op.function.0)
+                .and_then(|function| function.as_ordinary()) else { return Ok(None); };
             match function.parameters.len() {
                 0 => Some(OperationClass::EntryZero),
                 1 => Some(OperationClass::EntryOne),
@@ -6496,9 +6523,9 @@ pub(super) fn operation_class(plan: &super::plan::NativePlanV1<'_>, index: usize
             }
         }
         PlanRole::Statement => {
-            let function = plan.functions.iter().find(|f| f.id == op.function)?;
-            let block = function.blocks.iter().find(|b| b.id == op.block)?;
-            match block.statements.get(op.statement)? {
+            let Some(block) = block()? else { return Ok(None); };
+            let Some(statement) = block.statements.get(op.statement) else { return Ok(None); };
+            match statement {
                 Statement::Let { initializer, .. } => match initializer.ty {
                     ExprType::Record(_) => Some(OperationClass::LetRecordMove),
                     ExprType::Range(_) | ExprType::IntegerLiteral | ExprType::Bool => Some(OperationClass::LetScalar),
@@ -6509,8 +6536,7 @@ pub(super) fn operation_class(plan: &super::plan::NativePlanV1<'_>, index: usize
             }
         }
         PlanRole::Terminator => {
-            let function = plan.functions.iter().find(|f| f.id == op.function)?;
-            let block = function.blocks.iter().find(|b| b.id == op.block)?;
+            let Some(block) = block()? else { return Ok(None); };
             match &block.terminator {
                 Terminator::Goto { .. } => Some(OperationClass::Goto),
                 Terminator::Branch { .. } => Some(OperationClass::Branch),
@@ -6519,11 +6545,13 @@ pub(super) fn operation_class(plan: &super::plan::NativePlanV1<'_>, index: usize
                 _ => None,
             }
         }
-        PlanRole::Expression => match &op.expression.as_ref()?.kind {
+        PlanRole::Expression => {
+            let Some(expression) = op.expression.as_ref() else { return Ok(None); };
+            match &expression.kind {
             ExprKind::BoolLiteral(_) | ExprKind::IntegerLiteral(_) | ExprKind::FormedRangeLiteral(_)
                 | ExprKind::CopyFieldRead { .. } => Some(OperationClass::LiteralOrFieldRead),
             ExprKind::Parameter(_) => Some(OperationClass::ScalarRead),
-            ExprKind::Local(_) => match op.expression.as_ref()?.ty {
+            ExprKind::Local(_) => match expression.ty {
                 ExprType::Record(_) => Some(OperationClass::RecordMoveRead),
                 ExprType::Range(_) | ExprType::IntegerLiteral | ExprType::Bool => Some(OperationClass::ScalarRead),
                 _ => None,
@@ -6535,8 +6563,9 @@ pub(super) fn operation_class(plan: &super::plan::NativePlanV1<'_>, index: usize
             ExprKind::Binary { op: BinaryOp::Subtract | BinaryOp::Equal | BinaryOp::LessEqual, .. } => Some(OperationClass::EagerBinary),
             ExprKind::RecordConstruct { fields, .. } if fields.len() == 2 => Some(OperationClass::RecordConstruct),
             _ => None,
-        },
-    }
+            }
+        }
+    })
 }
 
 /// EV2's conservative per-occurrence ceiling. Binary and return variants are

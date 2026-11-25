@@ -651,43 +651,54 @@ pub(super) fn validate_trap_nominal_coloring(plan: &super::plan::NativePlanV1<'_
 /// is a plan seal or permission to emit.
 pub(super) fn validate_compute_nominal_sites(plan: &super::plan::NativePlanV1<'_>,
     sites: &[Site]) -> Result<(), ()> {
-    use crate::{hir::ExprKind, mir::{Statement, Terminator}};
-    use super::plan::PlanRole;
     super::validate::structural(plan).map_err(|_| ())?;
-    if plan.root.0 != 2 || plan.operations.len() != 40 || sites.len() != 27 { return Err(()); }
+    validate_compute_sites_from_source(plan, sites, &|_| Ok(())).map_err(|_| ())
+}
+
+pub(super) fn validate_compute_sites_from_source(
+    plan: &super::plan::NativePlanV1<'_>, sites: &[Site], work: super::validate::SourceWork<'_>,
+) -> Result<(), crate::execution::ExecutionError> {
+    use crate::{execution::ExecutionError, hir::ExprKind, mir::{Statement, Terminator}};
+    use super::{plan::PlanRole, validate};
+    let invalid = || ExecutionError::integrity("N1 compute nominal sites");
+    work(1)?;
+    if plan.root.0 != 2 || plan.operations.len() != 40 || sites.len() != 27 { return Err(invalid()); }
     let mut cursor = 0usize;
     for (index, op) in plan.operations.iter().enumerate() {
-        let id = u32::try_from(index).map_err(|_| ())?;
+        work(1)?;
+        let id = u32::try_from(index).map_err(|_| invalid())?;
         let expected = match op.role {
             PlanRole::Entry if op.function.0 == 1 => {
-                let function = plan.executable.program.function(op.function).as_ordinary().ok_or(())?;
-                if function.parameters.len() != 1 { return Err(()); }
-                Some((SiteRole::Parameter, u32::try_from(function.parameters[0].0).map_err(|_| ())?))
+                let function = plan.executable.program.function(op.function).as_ordinary().ok_or_else(invalid)?;
+                if function.parameters.len() != 1 { return Err(invalid()); }
+                Some((SiteRole::Parameter, u32::try_from(function.parameters[0].0).map_err(|_| invalid())?))
             },
             PlanRole::Statement => {
-                let function = plan.executable.function(op.function).map_err(|_| ())?;
-                match function.block(op.block).statements().get(op.statement).ok_or(())? {
-                    Statement::Let { local, .. } => Some((SiteRole::Local, u32::try_from(local.0).map_err(|_| ())?)),
+                let function = validate::source_function(plan, op.function, work)?;
+                match validate::source_block(function, op.block, work)?.statements().get(op.statement).ok_or_else(invalid)? {
+                    Statement::Let { local, .. } => Some((SiteRole::Local, u32::try_from(local.0).map_err(|_| invalid())?)),
                     Statement::CopyFieldAssign { .. } => None,
-                    _ => return Err(()),
+                    _ => return Err(invalid()),
                 }
             },
             PlanRole::Terminator if op.function == plan.root => {
-                let function = plan.executable.function(op.function).map_err(|_| ())?;
-                match function.block(op.block).terminator() {
+                let function = validate::source_function(plan, op.function, work)?;
+                match validate::source_block(function, op.block, work)?.terminator() {
                     Terminator::Return { .. } => Some((SiteRole::ReturnDelivery, id)),
                     Terminator::Branch { .. } | Terminator::Goto { .. } => None,
-                    _ => return Err(()),
+                    _ => return Err(invalid()),
                 }
             },
             PlanRole::Expression => {
-                let expr = op.expression.as_ref().ok_or(())?;
-                let mut parents = plan.operations.iter().filter(|parent| parent.children.contains(&index));
-                let parent = parents.next().ok_or(())?;
-                if parents.next().is_some() { return Err(()); }
+                let expr = op.expression.as_ref().ok_or_else(invalid)?;
+                let parent = validate::unique_source_operation(plan, work, |parent| {
+                    work(parent.children.len())?;
+                    Ok(parent.children.contains(&index))
+                })?;
+                let parent = &plan.operations[parent];
                 let control = if parent.role == PlanRole::Terminator {
-                    let function = plan.executable.function(parent.function).map_err(|_| ())?;
-                    matches!(function.block(parent.block).terminator(), Terminator::Branch { .. })
+                    let function = validate::source_function(plan, parent.function, work)?;
+                    matches!(validate::source_block(function, parent.block, work)?.terminator(), Terminator::Branch { .. })
                 } else { false };
                 let role = if matches!(&expr.kind, ExprKind::RecordConstruct { .. }) { SiteRole::RecordBuild }
                     else if matches!(&expr.kind, ExprKind::Call { .. }) { SiteRole::CallResult }
@@ -701,11 +712,11 @@ pub(super) fn validate_compute_nominal_sites(plan: &super::plan::NativePlanV1<'_
         };
         if let Some((role, subject)) = expected {
             let expected = Site { key: ValueSite { operation: id, within_operation: 0 }, role, subject };
-            if sites.get(cursor) != Some(&expected) { return Err(()); }
-            cursor = cursor.checked_add(1).ok_or(())?;
+            if sites.get(cursor) != Some(&expected) { return Err(invalid()); }
+            cursor = cursor.checked_add(1).ok_or_else(invalid)?;
         }
     }
-    if cursor != sites.len() { return Err(()); }
+    if cursor != sites.len() { return Err(invalid()); }
     Ok(())
 }
 

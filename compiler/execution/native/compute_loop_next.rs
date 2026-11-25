@@ -101,15 +101,30 @@ impl QualifiedNextLet {
 
     pub(super) fn suffix_at(&self, occurrence: u32, index: usize) -> Option<&LimitSuffix> {
         let visit = self.visit(occurrence)?;
-        let descriptor = visit
-            .failures
-            .iter()
-            .position(|prefix| prefix.cut_index == index)?;
-        self.templates
-            .select(visit.case)
-            .1
-            .get(descriptor)
-            .filter(|suffix| suffix.cut_template_index == index)
+        self.suffix_from_visit(visit, index, || Ok(()))
+            .ok()
+            .flatten()
+    }
+
+    fn suffix_from_visit(
+        &self,
+        visit: &BindingVisit,
+        index: usize,
+        mut compare: impl FnMut() -> Result<(), ExecutionError>,
+    ) -> Result<Option<&LimitSuffix>, ExecutionError> {
+        for (descriptor, prefix) in visit.failures.iter().enumerate() {
+            compare()?;
+            if prefix.cut_index == index {
+                compare()?;
+                return Ok(self
+                    .templates
+                    .select(visit.case)
+                    .1
+                    .get(descriptor)
+                    .filter(|suffix| suffix.cut_template_index == index));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn summary(&self) -> (usize, usize, [usize; 2], usize) {
@@ -1630,6 +1645,7 @@ pub(in crate::execution::native) fn write_occurrence_binding(
         }
     }
 
+    writer.work(1)?;
     let qualified = plan.qualified_next_let.as_ref().ok_or_else(rejected)?;
     let hold = qualified.hold;
     writer.index(qualified.operation)?;
@@ -1644,6 +1660,7 @@ pub(in crate::execution::native) fn write_occurrence_binding(
     writer.u16(hold.arguments)?;
     writer.index(qualified.visits.len())?;
     for visit in &qualified.visits {
+        writer.work(1)?;
         writer.u32(visit.occurrence)?;
         writer.byte(match visit.case {
             Fa8OccurrenceCase::First => 1,
@@ -1654,6 +1671,7 @@ pub(in crate::execution::native) fn write_occurrence_binding(
         writer.u32(visit.call_result)?;
         writer.u32(visit.child_activation)?;
         for failed in visit.failures {
+            writer.work(1)?;
             writer.index(failed.cut_index)?;
             let (state, generation) = match failed.prior_local {
                 PriorLocal::Absent => (0, 0),
@@ -1664,6 +1682,36 @@ pub(in crate::execution::native) fn write_occurrence_binding(
             writer.u32(generation)?;
             optional_generation(writer, failed.new_local)?;
             optional_generation(writer, failed.call_result)?;
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::execution::native) fn write_occurrence_suffixes(
+    plan: &NativePlanV1<'_>,
+    writer: &mut super::super::canonical::Writer,
+) -> Result<(), ExecutionError> {
+    writer.work(1)?;
+    let qualified = plan.qualified_next_let.as_ref().ok_or_else(rejected)?;
+    for occurrence in [1, 2] {
+        writer.work(1)?;
+        let visit = qualified.visit(occurrence).ok_or_else(rejected)?;
+        let template = &qualified.templates.select(visit.case).0.template;
+        let mut cuts = 0;
+        for row in template {
+            writer.work(1)?;
+            cuts += usize::from(row.cut.is_some());
+        }
+        writer.u32(occurrence)?;
+        writer.index(cuts)?;
+        for (index, row) in template.iter().enumerate() {
+            writer.work(1)?;
+            if row.cut.is_some() {
+                let suffix = qualified
+                    .suffix_from_visit(visit, index, || writer.work(1))?
+                    .ok_or_else(rejected)?;
+                super::super::canonical::limit_suffix(writer, suffix)?;
+            }
         }
     }
     Ok(())

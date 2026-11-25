@@ -3,15 +3,23 @@
 use super::{
     accounted_compute_cut_ledger::ComputeCut,
     admit::AdmittedAttempt,
+    compute_candidate_binding,
     compute_join_budget::with_budget,
     compute_join_stops::StopVerifier,
     compute_join_transcript::Transcript,
+    compute_limit_frontier, compute_plan,
     compute_slot_payloads::Oracle,
     compute_slot_replay::Replay,
     compute_work_evidence::{self, TimelineBoundary, TimelineEvent},
     plan::{EventOperand, NativePlanV1, SlotAction},
 };
 use crate::execution::ExecutionError;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct JoinedBindings {
+    pub(super) timeline: [u8; 32],
+    pub(super) candidate: [u8; 32],
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Control {
@@ -29,20 +37,26 @@ pub(super) fn check(
     cuts: &[ComputeCut],
     control: Control,
     stopped_control: bool,
-) -> Result<[u8; 32], ExecutionError> {
+) -> Result<JoinedBindings, ExecutionError> {
     let original = admitted.contract();
     let attempt = admitted.attempt();
     attempt.require_executable(plan.executable)?;
-    // Static approval and source tables are inherited prerequisites. Their
-    // detached construction still needs a shared accounting migration.
-    let prepared = compute_work_evidence::prepare_joined_source(plan, original)?;
     let mut digest = None;
     let mut changed = false;
     // SAFETY: Scratch, the oracle's row buffers and every temporary owner
     // die inside the budget boundary, including on any rejected row.
     unsafe {
         with_budget(attempt, |budget| {
-            let prepared = budget.boxed(prepared)?;
+            let prepared = budget.boxed(compute_work_evidence::prepare_joined_source(
+                plan, original, budget,
+            )?)?;
+            compute_plan::check_accounted_geometry(
+                plan,
+                &prepared.shape,
+                &prepared.iterations,
+                budget,
+            )?;
+            compute_limit_frontier::check_accounted(plan, &prepared.shape, cuts, budget)?;
             let oracle = Oracle::build(plan, original, budget)?;
             let vacancy = if matches!(control, Control::NonzeroVacancy) {
                 let facts = plan.operation_facts_at(4, 1).ok_or_else(control_error)?;
@@ -67,9 +81,9 @@ pub(super) fn check(
             } else {
                 None
             };
-            let mut replay = budget.boxed(Replay::new(plan, original, &oracle)?)?;
-            let mut stops = budget.boxed(StopVerifier::default())?;
-            let mut transcript = budget.boxed(Transcript::new())?;
+            let mut replay = budget.boxed(Replay::new(plan, &prepared, &oracle, budget)?)?;
+            let mut stops = budget.boxed(StopVerifier::new(budget)?)?;
+            let mut transcript = budget.boxed(Transcript::new(budget)?)?;
             let mut deferred = budget.buffer(5)?;
             transcript.start(budget)?;
             let mut accept = |event| {
@@ -143,7 +157,10 @@ pub(super) fn check(
                 .work(super::compute_loop_colors::OPERATIONS + super::carrier::SLOT_CAPACITY + 1)?;
             replay.finish()?;
             stops.finish(budget, stopped_control)?;
-            digest = Some((*transcript).finish(budget)?);
+            digest = Some(JoinedBindings {
+                timeline: transcript.finish(budget)?,
+                candidate: compute_candidate_binding::digest_accounted(plan, admitted, budget)?,
+            });
             Ok(())
         })?;
     }

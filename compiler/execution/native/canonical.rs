@@ -7,24 +7,38 @@ const MAX: usize = 65_536;
 fn invalid() -> ExecutionError { ExecutionError::integrity("N1 canonical plan encoding") }
 
 type Sink<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), ExecutionError>;
+type Work<'a> = &'a dyn Fn(usize) -> Result<(), ExecutionError>;
 
 pub(super) struct Writer<'a> {
     bytes: Vec<u8>,
     sink: Option<Sink<'a>>,
+    work: Option<Work<'a>>,
     length: usize,
 }
 impl<'a> Writer<'a> {
     pub(super) fn new() -> Self {
-        Self { bytes: Vec::new(), sink: None, length: 0 }
+        Self { bytes: Vec::new(), sink: None, work: None, length: 0 }
     }
 
     /// Provide the same bounded encoding to a caller-owned sink without
     /// growing or retaining a second copy of the encoded bytes.
     pub(super) fn streaming(sink: Sink<'a>) -> Self {
-        Self { bytes: Vec::new(), sink: Some(sink), length: 0 }
+        Self { bytes: Vec::new(), sink: Some(sink), work: None, length: 0 }
+    }
+
+    pub(super) fn streaming_metered(sink: Sink<'a>, work: Work<'a>) -> Self {
+        Self { work: Some(work), ..Self::streaming(sink) }
+    }
+
+    pub(super) fn work(&self, units: usize) -> Result<(), ExecutionError> {
+        match self.work {
+            Some(pay) => pay(units),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn bytes(&mut self, value: &[u8]) -> Result<(), ExecutionError> {
+        self.work(1)?;
         let size = self.length.checked_add(value.len()).ok_or_else(invalid)?;
         if size > MAX { return Err(invalid()); }
         if let Some(sink) = &mut self.sink {
@@ -44,6 +58,7 @@ impl<'a> Writer<'a> {
     /// coalesce any event, occurrence, lifecycle, or storage-cut identity.
     pub(super) fn var_u64(&mut self, mut value: u64) -> Result<(), ExecutionError> {
         loop {
+            self.work(1)?;
             let mut byte = (value & 0x7f) as u8;
             value >>= 7;
             if value != 0 { byte |= 0x80; }
@@ -52,6 +67,7 @@ impl<'a> Writer<'a> {
         }
     }
     pub(super) fn index(&mut self, value: usize) -> Result<(), ExecutionError> {
+        self.work(1)?;
         self.u32(u32::try_from(value).map_err(|_| invalid())?)
     }
     /// The caller must only label the result as a validated-plan hash after a
@@ -68,12 +84,14 @@ impl<'a> Writer<'a> {
 /// to the approved machine schedule.
 pub(super) fn geometry_cut(writer: &mut Writer, cut: &super::plan::GeometryCut) -> Result<(), ExecutionError> {
     use super::plan::{GeometryVector, Publication};
+    writer.work(1)?;
     if cut.components.len() > 2 { return Err(invalid()); }
     writer.var_u64(u64::try_from(cut.operation).map_err(|_| invalid())?)?;
     writer.var_u64(u64::from(cut.occurrence))?;
     writer.var_u64(u64::from(cut.cut_ordinal))?;
     writer.byte(u8::try_from(cut.components.len()).map_err(|_| invalid())?)?;
     for part in &cut.components {
+        writer.work(1)?;
         writer.byte(match part.vector { GeometryVector::Frames => 1, GeometryVector::Tasks => 2,
             GeometryVector::Values => 3, GeometryVector::FrameSlots => 4,
             GeometryVector::RecordFields => 5, GeometryVector::PublicFields => 6 })?;
@@ -97,15 +115,25 @@ pub(super) fn geometry_cut(writer: &mut Writer, cut: &super::plan::GeometryCut) 
 /// independent correspondence or authorize native entry.
 pub(super) fn relationships(writer: &mut Writer, plan: &super::plan::NativePlanV1<'_>) -> Result<(), ExecutionError> {
     if plan.relationships.len() > 128 { return Err(invalid()); }
-    writer.index(plan.relationships.len())?;
     for row in &plan.relationships {
         if !super::plan::relationship_matches(plan, *row) { return Err(invalid()); }
+    }
+    write_relationships(writer, &plan.relationships)
+}
+
+/// Shared byte encoding. Callers validate correspondence before this walk.
+pub(super) fn write_relationships(writer: &mut Writer, rows: &[super::plan::ReachRelationship]) -> Result<(), ExecutionError> {
+    writer.work(1)?;
+    if rows.len() > 128 { return Err(invalid()); }
+    writer.index(rows.len())?;
+    for row in rows {
         relationship(writer, *row)?;
     }
     Ok(())
 }
 
 fn relationship(writer: &mut Writer, row: super::plan::ReachRelationship) -> Result<(), ExecutionError> {
+    writer.work(1)?;
     writer.u32(row.operation)?;
     writer.u32(row.parent_operation)?;
     writer.u16(row.operand_ordinal)?;
@@ -122,6 +150,7 @@ fn relationship(writer: &mut Writer, row: super::plan::ReachRelationship) -> Res
 /// exits for a slot site. The original-MIR validator must prove each field.
 pub(super) fn slot_site(writer: &mut Writer, slot: &super::plan::SlotSite) -> Result<(), ExecutionError> {
     use super::plan::{ActivationSource, GenerationRule, LifetimeExitKind, LifetimePath, SlotRole, SlotValueKind};
+    writer.work(1)?;
     if slot.color >= 16 || slot.exits.len() > 64 { return Err(invalid()); }
     writer.index(slot.operation)?;
     writer.byte(match slot.role { SlotRole::Parameter => 1, SlotRole::Local => 2,
@@ -138,6 +167,7 @@ pub(super) fn slot_site(writer: &mut Writer, slot: &super::plan::SlotSite) -> Re
         GenerationRule::NextForSemanticIdentity => 2 })?;
     writer.u16(slot.color)?; writer.index(slot.exits.len())?;
     for exit in &slot.exits {
+        writer.work(1)?;
         writer.byte(match exit.path { LifetimePath::Normal => 1, LifetimePath::RangeTrap => 2,
             LifetimePath::ConfiguredLimit => 3, LifetimePath::ForcedRhsControl => 4 })?;
         writer.index(exit.operation)?;
@@ -151,6 +181,7 @@ pub(super) fn slot_site(writer: &mut Writer, slot: &super::plan::SlotSite) -> Re
 /// lower it to direct fixed code; these bytes never form a runtime dispatcher.
 pub(super) fn event_operand(writer: &mut Writer, operand: &super::plan::EventOperand, depth: usize) -> Result<(), ExecutionError> {
     use super::plan::EventOperand::*;
+    writer.work(1)?;
     if depth > 4 { return Err(invalid()); }
     match operand {
         Constant(value) => { writer.byte(1)?; writer.u64(*value) },
@@ -198,6 +229,7 @@ fn exit_target(writer: &mut Writer, target: super::plan::ExitTarget) -> Result<(
 /// template's origin, order and semantic meaning remains mandatory.
 pub(super) fn template_step(writer: &mut Writer, step: &super::plan::TemplateStep) -> Result<(), ExecutionError> {
     use super::plan::{CompletionDisposition, CompletionTarget, CutKind, EventCondition, EventKind, SlotAction, SuspensionReason, Transfer};
+    writer.work(1)?;
     writer.byte(match step.kind {
         EventKind::Cut => 1, EventKind::OpReached => 2, EventKind::OpSuspend => 3,
         EventKind::OpComplete => 4, EventKind::ActivationEnter => 5, EventKind::ActivationLeave => 6,
@@ -249,6 +281,7 @@ pub(super) fn template_step(writer: &mut Writer, step: &super::plan::TemplateSte
 
 pub(super) fn limit_suffix(writer: &mut Writer, suffix: &super::plan::LimitSuffix) -> Result<(), ExecutionError> {
     use super::plan::CutKind;
+    writer.work(1)?;
     if suffix.steps.is_empty() || suffix.steps.len() > 4 { return Err(invalid()); }
     writer.index(suffix.operation)?;
     writer.index(suffix.cut_template_index)?;
@@ -271,6 +304,7 @@ pub(super) fn span(writer: &mut Writer, span: crate::lexer::Span) -> Result<(), 
 /// spans. This has no authority to admit the expression or validate any plan.
 pub(super) fn expression(writer: &mut Writer, expression: &crate::hir::TypedExpr, depth: usize) -> Result<(), ExecutionError> {
     use crate::{ast::BinaryOp, hir::{ExprKind, ExprType, Place}};
+    writer.work(1)?;
     if depth == 0 || depth > 4 { return Err(invalid()); }
     match expression.ty {
         ExprType::Bool => writer.byte(1)?,
@@ -298,6 +332,7 @@ pub(super) fn expression(writer: &mut Writer, expression: &crate::hir::TypedExpr
             if fields.len() > 2 { return Err(invalid()); }
             writer.byte(7)?; writer.index(record.0)?; writer.index(fields.len())?;
             for field in fields {
+                writer.work(1)?;
                 writer.index(field.field.0)?; span(writer, field.span)?;
                 self::expression(writer, &field.value, depth + 1)?;
             }
@@ -336,30 +371,36 @@ fn value_type(writer: &mut Writer, value: crate::hir::ValueType) -> Result<(), E
 /// correspondence and that no unencoded unsupported declarations are admitted.
 pub(super) fn source_tables(writer: &mut Writer, program: &crate::hir::Program) -> Result<(), ExecutionError> {
     use crate::hir::{DeclarationOrigin, ParameterType};
+    writer.work(1)?;
     if program.ranges.len() > 3 || program.records.len() > 1 || program.fields.len() > 2 ||
         program.locals.len() > 3 || program.parameters.len() > 1 { return Err(invalid()); }
     writer.index(program.ranges.len())?;
     for range in &program.ranges {
+        writer.work(1)?;
         writer.index(range.id.0)?; writer.bytes(&range.min.to_le_bytes())?; writer.bytes(&range.max.to_le_bytes())?;
         match range.origin { DeclarationOrigin::Source(location) => span(writer, location)?, _ => return Err(invalid()) }
     }
     writer.index(program.records.len())?;
     for record in &program.records {
+        writer.work(1)?;
         if record.fields.len() > 2 { return Err(invalid()); }
         writer.index(record.id.0)?; span(writer, record.span)?; writer.index(record.fields.len())?;
         for field in &record.fields { writer.index(field.0)?; }
     }
     writer.index(program.fields.len())?;
     for field in &program.fields {
+        writer.work(1)?;
         writer.index(field.id.0)?; writer.index(field.record.0)?; value_type(writer, field.ty)?; span(writer, field.span)?;
     }
     writer.index(program.locals.len())?;
     for local in &program.locals {
+        writer.work(1)?;
         writer.index(local.id.0)?; writer.index(local.function.0)?; writer.byte(u8::from(local.mutable))?;
         value_type(writer, local.ty)?; span(writer, local.span)?;
     }
     writer.index(program.parameters.len())?;
     for parameter in &program.parameters {
+        writer.work(1)?;
         writer.index(parameter.id.0)?; writer.index(parameter.function.0)?;
         match parameter.ty { ParameterType::Value(ty) => value_type(writer, ty)?, _ => return Err(invalid()) }
         span(writer, parameter.span)?;
@@ -371,10 +412,12 @@ pub(super) fn source_tables(writer: &mut Writer, program: &crate::hir::Program) 
 /// written source origins and the admitted statement and terminator operands.
 pub(super) fn function(writer: &mut Writer, function: &super::plan::PlanFunction) -> Result<(), ExecutionError> {
     use crate::{mir::{OriginKind, Statement, Terminator}};
+    writer.work(1)?;
     if function.blocks.len() > 9 { return Err(invalid()); }
     writer.index(function.id.0)?; writer.index(function.entry.0)?;
     writer.index(function.blocks.len())?;
     for block in &function.blocks {
+        writer.work(1)?;
         writer.index(block.id.0)?;
         writer.byte(match block.origin.kind { OriginKind::Statement => 1, OriginKind::If => 2,
             OriginKind::While => 3, _ => return Err(invalid()) })?;
@@ -382,6 +425,7 @@ pub(super) fn function(writer: &mut Writer, function: &super::plan::PlanFunction
         if block.statements.len() > 5 { return Err(invalid()); }
         writer.index(block.statements.len())?;
         for statement in &block.statements {
+            writer.work(1)?;
             match statement {
                 Statement::Let { local, initializer, span: location } => {
                     writer.byte(1)?; writer.index(local.0)?; span(writer, *location)?;
@@ -395,6 +439,7 @@ pub(super) fn function(writer: &mut Writer, function: &super::plan::PlanFunction
                 _ => return Err(invalid()),
             }
         }
+        writer.work(1)?;
         match &block.terminator {
             Terminator::Goto { target } => { writer.byte(1)?; writer.index(target.0)?; },
             Terminator::Branch { condition, then_target, else_target } => {
@@ -412,10 +457,18 @@ pub(super) fn function(writer: &mut Writer, function: &super::plan::PlanFunction
 /// Deterministic proposed order is not a substitute for the independent
 /// approved-MIR edge validator.
 pub(super) fn edges(writer: &mut Writer, plan: &super::plan::NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use super::plan::EdgeKind;
     if plan.edges.len() > 18 || super::plan::edge_table(plan)? != plan.edges { return Err(invalid()); }
-    writer.index(plan.edges.len())?;
-    for edge in &plan.edges {
+    write_edges(writer, &plan.edges)
+}
+
+/// Shared byte encoding. Callers validate correspondence before this walk.
+pub(super) fn write_edges(writer: &mut Writer, edges: &[super::plan::PlanEdge]) -> Result<(), ExecutionError> {
+    use super::plan::EdgeKind;
+    writer.work(1)?;
+    if edges.len() > 18 { return Err(invalid()); }
+    writer.index(edges.len())?;
+    for edge in edges {
+        writer.work(1)?;
         writer.u32(edge.id)?; writer.index(edge.function.0)?; writer.index(edge.source.0)?;
         writer.index(edge.target.0)?;
         writer.byte(match edge.kind { EdgeKind::Goto => 1, EdgeKind::BranchTrue => 2, EdgeKind::BranchFalse => 3 })?;
@@ -426,8 +479,16 @@ pub(super) fn edges(writer: &mut Writer, plan: &super::plan::NativePlanV1<'_>) -
 /// Encode one complete proposed operation identity and its attributes. The
 /// original MIR structure and every fact must still be independently checked.
 pub(super) fn operation(writer: &mut Writer, operation: &super::plan::PlanOperation) -> Result<(), ExecutionError> {
+    // Missing facts are incomplete, not a valid empty template.
+    operation_with_facts(writer, operation, operation.facts.as_ref().ok_or_else(invalid)?)
+}
+
+pub(super) fn operation_with_facts(
+    writer: &mut Writer, operation: &super::plan::PlanOperation, facts: &super::plan::OperationFacts,
+) -> Result<(), ExecutionError> {
     use super::plan::PlanRole;
     use crate::mir::OriginKind;
+    writer.work(1)?;
     writer.index(operation.function.0)?; writer.index(operation.block.0)?;
     if operation.statement == usize::MAX { writer.byte(0)?; }
     else { writer.byte(1)?; writer.index(operation.statement)?; }
@@ -445,8 +506,7 @@ pub(super) fn operation(writer: &mut Writer, operation: &super::plan::PlanOperat
     if operation.children.len() > 64 { return Err(invalid()); }
     writer.index(operation.children.len())?;
     for &child in &operation.children { writer.index(child)?; }
-    // Missing facts are incomplete, not a valid empty template.
-    operation_facts(writer, operation.facts.as_ref().ok_or_else(invalid)?)
+    operation_facts(writer, facts)
 }
 
 /// Canonical encoding of an operation's proposed attributes. This routine
@@ -454,6 +514,7 @@ pub(super) fn operation(writer: &mut Writer, operation: &super::plan::PlanOperat
 /// completeness and cannot make the resulting plan eligible for emission.
 pub(super) fn operation_facts(writer: &mut Writer, facts: &super::plan::OperationFacts) -> Result<(), ExecutionError> {
     use super::plan::Responsibility;
+    writer.work(1)?;
     if facts.slots.len() > 16_384 || facts.template.len() > 16_384 { return Err(invalid()); }
     writer.byte(facts.fuel_charge)?;
     writer.byte(facts.structural_depth)?;
@@ -468,7 +529,11 @@ pub(super) fn operation_facts(writer: &mut Writer, facts: &super::plan::Operatio
             // Names describe the selected primitive and are never runtime
             // operation selectors. Validation must still enforce the closed
             // primitive set and the generated-responsibility policy.
-            if name.is_empty() || name.len() > 64 || !name.is_ascii() { return Err(invalid()); }
+            if name.is_empty() || name.len() > 64 { return Err(invalid()); }
+            for byte in name.bytes() {
+                writer.work(1)?;
+                if !byte.is_ascii() { return Err(invalid()); }
+            }
             writer.byte(2)?; writer.index(name.len())?; writer.bytes(name.as_bytes())
         },
     }
@@ -503,43 +568,62 @@ pub(super) fn association(writer: &mut Writer, association: &super::plan::PlanAs
 /// identity and independently validated plan remain mandatory.
 pub(super) fn approved_contract_record(plan: &super::plan::NativePlanV1<'_>)
     -> Result<(Vec<u8>, [u8; 32]), ExecutionError> {
-    use super::super::contract::{Role, Schema};
     super::validate::structural(plan)?;
     let contract = super::admit::admit(plan.fixture, plan.root)?;
     contract.validate()?;
-    if contract.schema() != Schema::V1 || !std::ptr::eq(contract.executable, plan.executable) ||
-        contract.functions().len() != plan.functions.len() || contract.sites().len() > 64 {
-        return Err(invalid());
-    }
     let fixture = super::sha256::digest(super::fixture::Fixture::frozen_bytes()).ok_or_else(invalid)?;
     let mut writer = Writer::new();
+    write_approved_contract_record(&mut writer, plan, &contract, &fixture)?;
+    writer.finish()
+}
+
+/// Encode the same source record from a caller-retained, checked approval.
+pub(super) fn write_approved_contract_record(
+    writer: &mut Writer,
+    plan: &super::plan::NativePlanV1<'_>,
+    contract: &super::super::contract::Contract<'_>,
+    fixture: &[u8; 32],
+) -> Result<(), ExecutionError> {
+    use super::super::contract::{Role, Schema};
+    writer.work(1)?;
+    if contract.schema() != Schema::V1 || !std::ptr::eq(contract.executable, plan.executable) ||
+        contract.entry() != plan.root || contract.functions().len() != plan.functions.len() ||
+        contract.sites().len() > 64 {
+        return Err(invalid());
+    }
     writer.bytes(b"BWN1CONTRACT")?;
     writer.u32(1)?;
-    writer.bytes(&fixture)?;
+    writer.bytes(fixture)?;
     let compiler = env!("CARGO_PKG_VERSION").as_bytes();
     writer.index(compiler.len())?; writer.bytes(compiler)?;
     writer.index(contract.entry().0)?;
     let schedule = contract.schedule();
-    let count = schedule.quantities().count();
-    if count != 48 { return Err(invalid()); }
-    writer.index(count)?;
+    const QUANTITIES: usize = 48;
+    writer.index(QUANTITIES)?;
+    let mut count = 0;
     for quantity in schedule.quantities() {
+        writer.work(1)?;
+        if count == QUANTITIES { return Err(invalid()); }
         writer.u64(u64::try_from(quantity).map_err(|_| invalid())?)?;
+        count += 1;
     }
-    source_tables(&mut writer, &plan.executable.program)?;
+    if count != QUANTITIES { return Err(invalid()); }
+    source_tables(writer, &plan.executable.program)?;
     writer.index(plan.functions.len())?;
     for (planned, &approved_id) in plan.functions.iter().zip(contract.functions()) {
+        writer.work(1)?;
         if planned.id != approved_id { return Err(invalid()); }
-        function(&mut writer, planned)?;
+        function(writer, planned)?;
     }
     writer.index(contract.sites().len())?;
     for site in contract.sites() {
+        writer.work(1)?;
         writer.index(site.function.0)?; writer.index(site.block.0)?;
         writer.index(site.statement)?; writer.index(site.ordinal)?;
         writer.byte(match site.role { Role::Statement => 1, Role::Terminator => 2, Role::Expression => 3 })?;
-        span(&mut writer, site.origin)?;
+        span(writer, site.origin)?;
     }
-    writer.finish()
+    Ok(())
 }
 
 /// Encode every currently represented portion of a complete proposed plan.

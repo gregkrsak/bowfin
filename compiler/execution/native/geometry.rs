@@ -3,7 +3,11 @@
 //! This is not an expansion of MIR and cannot establish event, cut, liveness,
 //! scheduling, or semantic correspondence. In particular callers do not gain
 //! emission authority from these arithmetic operations.
-use super::plan::{GeometryCut, GeometryVector, Publication, ReserveComponent, VectorState};
+use super::{
+    compute_join_budget::{Budget, Scratch},
+    plan::{GeometryCut, GeometryVector, Publication, ReserveComponent, VectorState},
+};
+use crate::execution::ExecutionError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct VectorKey { pub(super) vector: GeometryVector, pub(super) instance: u32 }
@@ -28,6 +32,269 @@ pub(super) struct GeometryBook {
     current: u64,
     maximum: u64,
     rows: Vec<GeometryCut>,
+}
+
+/// Run the compute source walk either as a predecessor proposal or against
+/// the exact retained rows. The checked mode never allocates a second row
+/// history or a nested component vector.
+pub(super) enum GeometryRun<'a> {
+    Proposal(GeometryBook, GeometryOrdinals),
+    Checked {
+        expected: &'a [GeometryCut],
+        budget: &'a dyn GeometryDebit,
+        cursor: Scratch<'a, GeometryCursor>,
+    },
+}
+
+pub(super) trait GeometryDebit {
+    fn debit(&self, units: usize) -> Result<(), ()>;
+}
+
+impl GeometryDebit for Budget<'_, '_, '_> {
+    fn debit(&self, units: usize) -> Result<(), ()> {
+        self.work(units).map_err(|_| ())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GeometryCursor {
+    vectors: [Option<(VectorKey, VectorState)>; 6],
+    current: u64,
+    maximum: u64,
+    rows: usize,
+    ordinals: GeometryOrdinals,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GeometryOrdinals {
+    occurrence: [u32; 64],
+    next: [u16; 64],
+}
+
+impl GeometryOrdinals {
+    const EMPTY: Self = Self {
+        occurrence: [0; 64],
+        next: [0; 64],
+    };
+}
+
+impl<'a> GeometryRun<'a> {
+    pub(super) fn proposal() -> Self {
+        Self::Proposal(GeometryBook::new(), GeometryOrdinals::EMPTY)
+    }
+
+    pub(super) fn checked(
+        expected: &'a [GeometryCut],
+        budget: &'a Budget<'_, '_, '_>,
+    ) -> Result<Self, ExecutionError> {
+        budget.work(7 + 2 * GeometryOrdinals::EMPTY.next.len())?;
+        let cursor = budget.boxed(GeometryCursor {
+            vectors: [None; 6],
+            current: 0,
+            maximum: 0,
+            rows: 0,
+            ordinals: GeometryOrdinals::EMPTY,
+        })?;
+        Ok(Self::Checked { expected, budget, cursor })
+    }
+
+    pub(super) fn into_proposal(self) -> Result<GeometryBook, ()> {
+        match self {
+            Self::Proposal(book, _) => Ok(book),
+            _ => Err(()),
+        }
+    }
+
+    pub(super) fn work(&self, units: usize) -> Result<(), ()> {
+        match self {
+            Self::Proposal(..) => Ok(()),
+            Self::Checked { budget, .. } => budget.debit(units),
+        }
+    }
+
+    fn ordinals(&mut self) -> &mut GeometryOrdinals {
+        match self {
+            Self::Proposal(_, ordinals) => ordinals,
+            Self::Checked { cursor, .. } => &mut cursor.ordinals,
+        }
+    }
+
+    pub(super) fn begin(&mut self, operation: usize) -> Result<(), ()> {
+        self.work(1)?;
+        let ordinals = self.ordinals();
+        let occurrence = ordinals.occurrence.get_mut(operation).ok_or(())?;
+        *occurrence = occurrence.checked_add(1).ok_or(())?;
+        *ordinals.next.get_mut(operation).ok_or(())? = 0;
+        Ok(())
+    }
+
+    pub(super) fn next_cut(&mut self, operation: usize, first_occurrence: bool) -> Result<(u32, u16), ()> {
+        self.work(1)?;
+        let ordinals = self.ordinals();
+        let occurrence = ordinals.occurrence.get_mut(operation).ok_or(())?;
+        if first_occurrence && *occurrence == 0 {
+            *occurrence = 1;
+        }
+        if *occurrence == 0 || first_occurrence && *occurrence != 1 {
+            return Err(());
+        }
+        let next = ordinals.next.get_mut(operation).ok_or(())?;
+        let cut = *next;
+        *next = next.checked_add(1).ok_or(())?;
+        Ok((*occurrence, cut))
+    }
+
+    pub(super) fn rows(&self) -> &[GeometryCut] {
+        match self {
+            Self::Proposal(book, _) => book.rows(),
+            Self::Checked { expected, cursor, .. } => &expected[..cursor.rows],
+        }
+    }
+
+    pub(super) fn current(&self) -> u64 {
+        match self {
+            Self::Proposal(book, _) => book.current(),
+            Self::Checked { cursor, .. } => cursor.current,
+        }
+    }
+
+    pub(super) fn maximum_attempted(&self) -> u64 {
+        match self {
+            Self::Proposal(book, _) => book.maximum_attempted(),
+            Self::Checked { cursor, .. } => cursor.maximum,
+        }
+    }
+
+    pub(super) fn state(&self, key: VectorKey) -> Result<VectorState, ()> {
+        match self {
+            Self::Proposal(book, _) => Ok(book.state(key)),
+            Self::Checked { budget, cursor, .. } => Ok(find_vector(&cursor.vectors, key, *budget)?
+                .and_then(|index| cursor.vectors[index])
+                .map(|(_, state)| state)
+                .unwrap_or(VectorState { length: 0, capacity: 0 })),
+        }
+    }
+
+    pub(super) fn change_length(&mut self, key: VectorKey, length: u32) -> Result<(), ()> {
+        match self {
+            Self::Proposal(book, _) => book.change_length(key, length),
+            Self::Checked { budget, cursor, .. } => {
+                let index = find_vector(&cursor.vectors, key, *budget)?.ok_or(())?;
+                budget.debit(1)?;
+                let (_, state) = cursor.vectors[index].as_mut().ok_or(())?;
+                if length > state.capacity { return Err(()); }
+                state.length = length;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn drop_vector(&mut self, key: VectorKey) -> Result<(), ()> {
+        match self {
+            Self::Proposal(book, _) => book.drop_vector(key),
+            Self::Checked { budget, cursor, .. } => {
+                let index = find_vector(&cursor.vectors, key, *budget)?.ok_or(())?;
+                budget.debit(1)?;
+                let (_, state) = cursor.vectors[index].take().ok_or(())?;
+                cursor.current = cursor.current.checked_sub(u64::from(state.capacity)
+                    .checked_mul(unit(key.vector)).ok_or(())?).ok_or(())?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn reserve(&mut self, operation: usize, occurrence: u32, ordinal: u16,
+        requests: &[ReserveRequest], publication: Publication, limit: u64) -> Result<bool, ()> {
+        self.reserve_inner(operation, occurrence, ordinal, requests, publication, limit, true)
+    }
+
+    pub(super) fn reserve_staged(&mut self, operation: usize, occurrence: u32, ordinal: u16,
+        requests: &[ReserveRequest], publication: Publication, limit: u64) -> Result<bool, ()> {
+        self.reserve_inner(operation, occurrence, ordinal, requests, publication, limit, false)
+    }
+
+    fn reserve_inner(&mut self, operation: usize, occurrence: u32, ordinal: u16,
+        requests: &[ReserveRequest], publication: Publication, limit: u64,
+        retain: bool) -> Result<bool, ()> {
+        let (expected, budget, cursor) = match self {
+            Self::Checked { expected, budget, cursor } => (*expected, *budget, cursor),
+            Self::Proposal(book, _) => return book.reserve_inner(
+                operation, occurrence, ordinal, requests, publication, limit, retain,
+            ),
+        };
+        budget.debit(1)?;
+        let row = expected.get(cursor.rows).ok_or(())?;
+        if occurrence == 0 || requests.len() > 2 || row.components.len() != requests.len()
+            || (row.operation, row.occurrence, row.cut_ordinal, row.publication, row.limit,
+                row.current_bytes) != (operation, occurrence, ordinal, publication, limit, cursor.current) {
+            return Err(());
+        }
+        let mut prospective = cursor.current;
+        let mut states = [None; 2];
+        for (index, (request, observed)) in requests.iter().zip(&row.components).enumerate() {
+            budget.debit(1)?;
+            if index != 0 && requests[0].key == request.key { return Err(()); }
+            let before = find_vector(&cursor.vectors, request.key, budget)?
+                .and_then(|index| cursor.vectors[index]).map(|(_, state)| state)
+                .unwrap_or(VectorState { length: 0, capacity: 0 });
+            let (component, added) = reserve_component(*request, before)?;
+            if *observed != component { return Err(()); }
+            prospective = prospective.checked_add(added).ok_or(())?;
+            states[index] = Some(component.after);
+        }
+        for (vector, expected) in [(GeometryVector::Frames, row.live_frames_before),
+            (GeometryVector::Tasks, row.live_tasks_before),
+            (GeometryVector::Values, row.live_values_before)] {
+            budget.debit(1)?;
+            let seen = find_vector(&cursor.vectors, VectorKey { vector, instance: 0 }, budget)?
+                .and_then(|index| cursor.vectors[index]).map_or(0, |(_, state)| state.length);
+            if seen != expected { return Err(()); }
+        }
+        budget.debit(1)?;
+        let succeeded = prospective <= limit;
+        if (row.prospective_bytes, row.succeeded, row.retained)
+            != (prospective, succeeded, succeeded && retain) { return Err(()); }
+        if succeeded && retain {
+            for (request, state) in requests.iter().zip(states) {
+                budget.debit(1)?;
+                let existing = find_vector(&cursor.vectors, request.key, budget)?;
+                let index = if let Some(index) = existing {
+                    index
+                } else {
+                    let mut next = None;
+                    for (index, entry) in cursor.vectors.iter().enumerate() {
+                        budget.debit(1)?;
+                        if entry.is_none() { next = Some(index); break; }
+                    }
+                    next.ok_or(())?
+                };
+                cursor.vectors[index] = Some((request.key, state.ok_or(())?));
+            }
+            cursor.current = prospective;
+        }
+        cursor.maximum = cursor.maximum.max(prospective);
+        cursor.rows += 1;
+        Ok(succeeded)
+    }
+}
+
+fn find_vector(vectors: &[Option<(VectorKey, VectorState)>], key: VectorKey,
+    budget: &dyn GeometryDebit) -> Result<Option<usize>, ()> {
+    for (index, entry) in vectors.iter().enumerate() {
+        budget.debit(1)?;
+        if entry.is_some_and(|(existing, _)| existing == key) { return Ok(Some(index)); }
+    }
+    Ok(None)
+}
+
+fn reserve_component(request: ReserveRequest, before: VectorState) -> Result<(ReserveComponent, u64), ()> {
+    let needed = before.length.checked_add(request.additional).ok_or(())?;
+    let capacity = before.capacity.max(needed);
+    let growth = u64::from(capacity.checked_sub(before.capacity).ok_or(())?);
+    let unit_bytes = unit(request.key.vector);
+    let after = VectorState { length: before.length, capacity };
+    Ok((ReserveComponent { vector: request.key.vector, instance: request.key.instance,
+        before, after, unit_bytes, grows: growth != 0 }, growth.checked_mul(unit_bytes).ok_or(())?))
 }
 
 /// The shared `trap` seed-entry prefix, derived from its original MIR and
@@ -335,13 +602,9 @@ impl GeometryBook {
             if components.iter().any(|c: &ReserveComponent| c.vector == key.0 && c.instance == key.1) { return Err(()); }
             let before = self.vectors.iter().find(|(existing, _)| (existing.vector, existing.instance) == key)
                 .map(|(_, state)| *state).unwrap_or(VectorState { length: 0, capacity: 0 });
-            let needed = before.length.checked_add(req.additional).ok_or(())?;
-            let capacity = before.capacity.max(needed);
-            let growth = u64::from(capacity.checked_sub(before.capacity).ok_or(())?);
-            let unit_bytes = unit(key.0);
-            prospective = prospective.checked_add(growth.checked_mul(unit_bytes).ok_or(())?).ok_or(())?;
-            components.push(ReserveComponent { vector: key.0, instance: key.1, before,
-                after: VectorState { length: before.length, capacity }, unit_bytes, grows: growth != 0 });
+            let (component, added) = reserve_component(*req, before)?;
+            prospective = prospective.checked_add(added).ok_or(())?;
+            components.push(component);
         }
         let live_frames_before = self.state(VectorKey { vector: GeometryVector::Frames, instance: 0 }).length;
         let live_tasks_before = self.state(VectorKey { vector: GeometryVector::Tasks, instance: 0 }).length;

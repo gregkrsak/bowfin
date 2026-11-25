@@ -523,7 +523,10 @@ impl<'p> Walker<'p, '_, '_, '_, '_> {
 
     fn first(&self, function: FunctionId, block: BasicBlockId) -> Result<u32, ExecutionError> {
         (self.meter)(2)?;
-        let definition = self.retained.executable.function(function)?;
+        let definition = self
+            .retained
+            .executable
+            .function_with_work(function, || (self.meter)(1))?;
         let role = if definition.block(block).statements().is_empty() {
             PlanRole::Terminator
         } else {
@@ -993,7 +996,10 @@ impl<'p> Walker<'p, '_, '_, '_, '_> {
                 } else if !arguments.is_empty() {
                     return Err(mismatch());
                 }
-                let callee = self.retained.executable.function(*function)?;
+                let callee = self
+                    .retained
+                    .executable
+                    .function_with_work(*function, || (self.meter)(1))?;
                 let child = self.link(
                     self.source_position(*function, callee.entry(), usize::MAX, PlanRole::Entry)?,
                     Some(link.work),
@@ -1231,7 +1237,10 @@ impl<'p> Walker<'p, '_, '_, '_, '_> {
         arguments: u16,
     ) -> Result<(), ExecutionError> {
         (self.meter)(1)?;
-        let definition = self.retained.executable.function(function)?;
+        let definition = self
+            .retained
+            .executable
+            .function_with_work(function, || (self.meter)(1))?;
         let (entry, mut entry_rows) = self.start(entry, true)?;
         let ambient = entry.work.parent_activation;
         self.cut(
@@ -1313,6 +1322,7 @@ impl<'p> Walker<'p, '_, '_, '_, '_> {
             (self.meter)(1)?;
             let body = definition.block(block);
             for (index, statement) in body.statements().iter().enumerate() {
+                (self.meter)(1)?;
                 let next_index = index + 1;
                 let role = if next_index == body.statements().len() {
                     PlanRole::Terminator
@@ -1509,54 +1519,95 @@ pub(super) fn check_limit_suffix_rows_accounted(
     check_limit_suffix_rows(visit, suffix)
 }
 
-/// The existing static validator, source recurrence, and canonical coloring
-/// proof are prerequisites. This owned input binds their output to exactly
-/// one retained approval and candidate. Its preparation still uses the
-/// predecessor's construction path, outside the joined-walk budget.
+/// Static correspondence, the independently checked recurrence and sites,
+/// and canonical coloring, bound to one retained approval and candidate.
+/// The joined path derives these tables under its scoped construction budget;
+/// the predecessor work-only projection keeps its detached entry point.
 #[derive(Clone, Copy)]
 pub(super) struct PreparedWork<'p> {
-    plan: &'p NativePlanV1<'p>,
+    pub(super) plan: &'p NativePlanV1<'p>,
     original: *const (),
     root_entry: u32,
     header: BasicBlockId,
     body: BasicBlockId,
-    iterations: [compute_plan::ComputeIteration; 64],
-    occurrences: [u32; OPERATIONS],
-    colors: [Option<u16>; OPERATIONS],
+    pub(super) shape: compute_plan::ComputeStructure,
+    pub(super) iterations: [compute_plan::ComputeIteration; 64],
+    pub(super) occurrences: [u32; OPERATIONS],
+    pub(super) colors: [Option<u16>; OPERATIONS],
+    pub(super) sites: [super::liveness::Site; compute_plan::VALUE_SITES],
+    pub(super) seed: super::validate::HoldStaticAssociation,
+    pub(super) step: super::validate::HoldStaticAssociation,
 }
 
 pub(super) fn prepare_joined_source<'p>(
     plan: &'p NativePlanV1<'p>,
     original: &Contract<'_>,
+    budget: &super::compute_join_budget::Budget<'_, '_, '_>,
 ) -> Result<PreparedWork<'p>, ExecutionError> {
-    super::validate::structural_approval(plan, original, original.entry())?;
-    super::validate::edges(plan)?;
-    super::validate::relationships(plan)?;
-    let shape = compute_plan::structure(plan).map_err(|_| mismatch())?;
-    let root = original.executable.function(original.entry())?;
-    let Terminator::Goto { target: header } = root.block(root.entry()).terminator() else {
+    use super::validate;
+    validate::structural_approval_accounted(plan, original, budget)?;
+    validate::edges_accounted(plan, original, budget)?;
+    validate::relationships_accounted(plan, budget)?;
+    prepare_from_source(plan, original, &|units| budget.work(units))
+}
+
+fn prepare_from_source<'p>(
+    plan: &'p NativePlanV1<'p>,
+    original: &Contract<'_>,
+    work: super::validate::SourceWork<'_>,
+) -> Result<PreparedWork<'p>, ExecutionError> {
+    use super::validate;
+    let shape = compute_plan::structure_from_source(plan, work)?;
+    let root = validate::source_function(plan, original.entry(), work)?;
+    let Terminator::Goto { target: header } =
+        validate::source_block(root, root.entry(), work)?.terminator()
+    else {
         return Err(mismatch());
     };
     let Terminator::Branch {
         then_target: body, ..
-    } = root.block(*header).terminator()
+    } = validate::source_block(root, *header, work)?.terminator()
     else {
         return Err(mismatch());
     };
-    let iterations = compute_plan::nominal_control_path(plan).map_err(|_| mismatch())?;
-    let occurrences = compute_plan::occurrence_proposal(plan).map_err(|_| mismatch())?;
+    work(64)?;
+    let mut iterations = [compute_plan::ComputeIteration::default(); 64];
+    let mut count = 0;
+    compute_plan::nominal_control_from_source(plan, &shape, work, |row| {
+        work(1)?;
+        *iterations.get_mut(count).ok_or_else(mismatch)? = row;
+        count += 1;
+        Ok(())
+    })?;
+    if count != iterations.len() {
+        return Err(mismatch());
+    }
+    validate::validate_compute_recurrence_from_source(original, &iterations, work)?;
+    let occurrences = compute_plan::occurrences_from_source(plan, &shape, work)?.by_operation;
+    let sites = compute_plan::value_sites_from_source(plan, &shape, work)?;
+    let colors = super::compute_loop_colors::colors_from_source(
+        plan,
+        &shape,
+        &iterations,
+        &sites,
+        &occurrences,
+        work,
+    )?;
+    let seed = validate::hold_static_association_from_source(plan, shape.seed_call, work)?;
+    let step = validate::hold_static_association_from_source(plan, shape.step_call, work)?;
     Ok(PreparedWork {
         plan,
         original: std::ptr::from_ref(original).cast(),
         root_entry: u32::try_from(shape.root_entry).map_err(|_| mismatch())?,
         header: *header,
         body: *body,
-        iterations: iterations.try_into().map_err(|_| mismatch())?,
-        occurrences: occurrences
-            .by_operation
-            .try_into()
-            .map_err(|_| mismatch())?,
-        colors: super::compute_loop_colors::colors(plan, original)?,
+        shape,
+        iterations,
+        occurrences,
+        colors,
+        sites,
+        seed,
+        step,
     })
 }
 
@@ -1576,6 +1627,7 @@ fn walk<'p>(
     {
         return Err(mismatch());
     }
+    meter(2 * OPERATIONS)?;
     let mut walker = Walker {
         plan: source.plan,
         retained: original,
@@ -1632,7 +1684,10 @@ pub(super) fn check<'p>(
     facts_at: impl Fn(usize, u32) -> Option<&'p OperationFacts>,
     mut visit_cut: impl FnMut(CutWork) -> Result<(), ExecutionError>,
 ) -> Result<(), ExecutionError> {
-    let source = prepare_joined_source(plan, original)?;
+    super::validate::structural_approval(plan, original, original.entry())?;
+    super::validate::edges(plan)?;
+    super::validate::relationships(plan)?;
+    let source = prepare_from_source(plan, original, &|_| Ok(()))?;
     walk(
         &source,
         original,
@@ -1661,6 +1716,7 @@ pub(super) fn check_joined<'p>(
     budget: &super::compute_join_budget::Budget<'_, '_, '_>,
     visit: impl FnMut(TimelineEvent<'p>) -> Result<(), ExecutionError>,
 ) -> Result<(), ExecutionError> {
+    budget.work(WORK_DEPTH)?;
     let mut stack = budget.boxed([None; WORK_DEPTH])?;
     let rows = walk(
         source,

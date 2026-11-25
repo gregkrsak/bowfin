@@ -19,7 +19,10 @@ const INITIAL: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
 // Both callers supply exactly one complete SHA-256 block. This is a digest
 // primitive only: neither a digest nor an input-size check grants authority.
 fn compress(h: &mut [u32; 8], chunk: &[u8]) {
-    let mut w = [0u32; 64];
+    compress_with_scratch(h, chunk, &mut [0; 64]);
+}
+
+fn compress_with_scratch(h: &mut [u32; 8], chunk: &[u8], w: &mut [u32; 64]) {
     for (word, bytes) in w[..16].iter_mut().zip(chunk.chunks_exact(4)) {
         *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     }
@@ -79,33 +82,44 @@ pub(super) struct Stream {
 
 #[cfg(test)]
 impl Stream {
+    /// One visit per schedule word, compression round and hash word.
+    pub(super) const BLOCK_WORK: usize = 64 + 64 + 8;
+
     pub(super) fn new() -> Self { Self { h: INITIAL, block: [0; 64], filled: 0 } }
 
-    pub(super) fn update(&mut self, mut bytes: &[u8]) {
+    pub(super) fn update(&mut self, bytes: &[u8]) {
+        self.update_with_scratch(bytes, &mut [0; 64]);
+    }
+
+    pub(super) fn update_with_scratch(&mut self, mut bytes: &[u8], words: &mut [u32; 64]) {
         while !bytes.is_empty() {
             let take = (64 - self.filled).min(bytes.len());
             self.block[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
             self.filled += take;
             bytes = &bytes[take..];
             if self.filled == 64 {
-                compress(&mut self.h, &self.block);
+                compress_with_scratch(&mut self.h, &self.block, words);
                 self.filled = 0;
             }
         }
     }
 
     pub(super) fn finish(mut self, bits: u64) -> [u8; 32] {
+        self.finish_with_scratch(bits, &mut [0; 64])
+    }
+
+    pub(super) fn finish_with_scratch(&mut self, bits: u64, words: &mut [u32; 64]) -> [u8; 32] {
         self.block[self.filled] = 0x80;
         self.filled += 1;
         if self.filled > 56 {
             self.block[self.filled..].fill(0);
-            compress(&mut self.h, &self.block);
-            self.block = [0; 64];
+            compress_with_scratch(&mut self.h, &self.block, words);
+            self.block[..56].fill(0);
         } else {
             self.block[self.filled..56].fill(0);
         }
         self.block[56..].copy_from_slice(&bits.to_be_bytes());
-        compress(&mut self.h, &self.block);
+        compress_with_scratch(&mut self.h, &self.block, words);
         let mut output = [0u8; 32];
         for (part, word) in output.chunks_exact_mut(4).zip(self.h) {
             part.copy_from_slice(&word.to_be_bytes());

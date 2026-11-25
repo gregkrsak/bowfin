@@ -6,7 +6,17 @@
 //! use this inventory as authority. Those obligations require independent
 //! complete expansion and validation before native entry.
 use crate::{ast::BinaryOp, hir::{ExprKind, FieldId, FunctionId, LocalId, Place, RecordId}, mir::{Statement, Terminator}};
-use super::plan::{NativePlanV1, PlanRole};
+use crate::execution::ExecutionError;
+use super::{
+    compute_join_budget::Budget,
+    geometry::GeometryRun,
+    plan::{NativePlanV1, PlanRole},
+    validate::{self, SourceWork},
+};
+
+fn source_mismatch() -> ExecutionError {
+    ExecutionError::integrity("N1 original compute source structure")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ComputeStructure {
@@ -42,8 +52,8 @@ fn entry(plan: &NativePlanV1<'_>, function: FunctionId) -> Result<usize, ()> {
     if entries.next().is_some() { return Err(()); }
     Ok(found)
 }
-fn unique(slot: &mut Option<usize>, value: usize) -> Result<(), ()> {
-    if slot.replace(value).is_some() { return Err(()); }
+fn unique(slot: &mut Option<usize>, value: usize) -> Result<(), ExecutionError> {
+    if slot.replace(value).is_some() { return Err(source_mismatch()); }
     Ok(())
 }
 
@@ -51,30 +61,49 @@ fn unique(slot: &mut Option<usize>, value: usize) -> Result<(), ()> {
 /// bind every selected producer to the proposed plan operation. This only
 /// checks static shape; in particular no count below is a dynamic event count.
 pub(super) fn structure(plan: &NativePlanV1<'_>) -> Result<ComputeStructure, ()> {
-    super::validate::structural(plan).map_err(|_| ())?;
-    if plan.root != FunctionId(2) || plan.functions.len() != 3 ||
-        ![0, 1, 2].iter().all(|&id| plan.functions.iter().filter(|f| f.id == FunctionId(id)).count() == 1) {
-        return Err(());
+    validate::structural(plan).map_err(|_| ())?;
+    structure_from_source(plan, &|_| Ok(())).map_err(|_| ())
+}
+
+pub(super) fn structure_from_source(
+    plan: &NativePlanV1<'_>, work: SourceWork<'_>,
+) -> Result<ComputeStructure, ExecutionError> {
+    work(1)?;
+    if plan.root != FunctionId(2) || plan.functions.len() != 3 {
+        return Err(source_mismatch());
     }
-    let root = plan.executable.function(FunctionId(2)).map_err(|_| ())?;
-    let seed = plan.executable.function(FunctionId(0)).map_err(|_| ())?;
-    let step = plan.executable.function(FunctionId(1)).map_err(|_| ())?;
+    let root = validate::source_function(plan, FunctionId(2), work)?;
+    let seed = validate::source_function(plan, FunctionId(0), work)?;
+    let step = validate::source_function(plan, FunctionId(1), work)?;
+    let operation = |function, block, statement, role| validate::unique_source_operation(
+        plan, work, |op| Ok(op.function == function && op.block == block
+            && op.statement == statement && op.role == role));
+    let entry = |function| validate::unique_source_operation(
+        plan, work, |op| Ok(op.function == function && op.role == PlanRole::Entry));
     let mut initial = None; let mut next = None;
     let mut seed_call = None; let mut step_call = None;
-    let mut branches = Vec::new(); branches.try_reserve_exact(2).map_err(|_| ())?;
-    let mut assigns = Vec::new(); assigns.try_reserve_exact(3).map_err(|_| ())?;
+    let mut branches = [0; 2];
+    let mut branch_count = 0;
+    let mut assigns = [0; 3];
+    let mut assign_count = 0;
     let mut root_return = None;
     let mut loop_condition = 0; let mut inner_condition = 0;
     let mut direct_x = 0; let mut decremented_x = 0; let mut decremented_left = 0;
     for (block_id, block) in root.blocks() {
+        work(1)?;
         for (index, statement) in block.statements().iter().enumerate() {
-            let id = operation(plan, FunctionId(2), block_id, index, PlanRole::Statement)?;
+            work(1)?;
+            let id = operation(FunctionId(2), block_id, index, PlanRole::Statement)?;
             match statement {
                 Statement::Let { initializer, local, .. } => {
-                    let ExprKind::Call { function, arguments } = &initializer.kind else { return Err(()) };
-                    let call = *plan.operations.get(id).ok_or(())?.children.first().ok_or(())?;
-                    if plan.operations.get(id).ok_or(())?.children.len() != 1 ||
-                        plan.operations.get(call).and_then(|op| op.expression.as_ref()) != Some(initializer) { return Err(()); }
+                    let ExprKind::Call { function, arguments } = &initializer.kind else { return Err(source_mismatch()) };
+                    let call = *plan.operations.get(id).ok_or_else(source_mismatch)?.children.first().ok_or_else(source_mismatch)?;
+                    if plan.operations.get(id).ok_or_else(source_mismatch)?.children.len() != 1 {
+                        return Err(source_mismatch());
+                    }
+                    let proposed = plan.operations.get(call).and_then(|op| op.expression.as_ref())
+                        .ok_or_else(source_mismatch)?;
+                    if !validate::expression_matches(proposed, initializer, work)? { return Err(source_mismatch()); }
                     match (function.0, arguments.len()) {
                         (0, 0) if *local == LocalId(0) => {
                             unique(&mut initial, id)?; unique(&mut seed_call, call)?;
@@ -84,7 +113,7 @@ pub(super) fn structure(plan: &NativePlanV1<'_>) -> Result<ComputeStructure, ()>
                                 record: RecordId(0), field: FieldId(0) }) => {
                             unique(&mut next, id)?; unique(&mut step_call, call)?;
                         },
-                        _ => return Err(()),
+                        _ => return Err(source_mismatch()),
                     }
                 },
                 Statement::CopyFieldAssign { owner: LocalId(0), record: RecordId(0), field, value, .. } => {
@@ -97,62 +126,68 @@ pub(super) fn structure(plan: &NativePlanV1<'_>) -> Result<ComputeStructure, ()>
                             if matches!(&left.kind, ExprKind::CopyFieldRead { owner: Place::Local(LocalId(0)),
                                 record: RecordId(0), field: FieldId(1) })
                                 && matches!(&right.kind, ExprKind::IntegerLiteral(1)) => decremented_left += 1,
-                        _ => return Err(()),
+                        _ => return Err(source_mismatch()),
                     }
-                    if assigns.len() == 3 { return Err(()); }
-                    assigns.push(id);
+                    *assigns.get_mut(assign_count).ok_or_else(source_mismatch)? = id;
+                    assign_count += 1;
                 },
-                _ => return Err(()),
+                _ => return Err(source_mismatch()),
             }
         }
-        let id = operation(plan, FunctionId(2), block_id, block.statements().len(), PlanRole::Terminator)?;
+        let id = operation(FunctionId(2), block_id, block.statements().len(), PlanRole::Terminator)?;
         match block.terminator() {
             Terminator::Branch { condition, .. } => {
-                let ExprKind::Binary { op: BinaryOp::LessEqual, left, right } = &condition.kind else { return Err(()) };
+                let ExprKind::Binary { op: BinaryOp::LessEqual, left, right } = &condition.kind else { return Err(source_mismatch()) };
                 if matches!(&left.kind, ExprKind::IntegerLiteral(1))
                     && matches!(&right.kind, ExprKind::CopyFieldRead { owner: Place::Local(LocalId(0)),
                         record: RecordId(0), field: FieldId(1) }) { loop_condition += 1; }
                 else if matches!(&left.kind, ExprKind::Local(LocalId(1)))
                     && matches!(&right.kind, ExprKind::IntegerLiteral(16)) { inner_condition += 1; }
-                else { return Err(()); }
-                if branches.len() == 2 { return Err(()); }
-                branches.push(id);
+                else { return Err(source_mismatch()); }
+                *branches.get_mut(branch_count).ok_or_else(source_mismatch)? = id;
+                branch_count += 1;
             },
             Terminator::Return { value } => {
-                if !matches!(&value.kind, ExprKind::Local(LocalId(0))) { return Err(()); }
+                if !matches!(&value.kind, ExprKind::Local(LocalId(0))) { return Err(source_mismatch()); }
                 unique(&mut root_return, id)?;
             },
             Terminator::Goto { .. } => (),
-            _ => return Err(()),
+            _ => return Err(source_mismatch()),
         }
     }
-    if branches.len() != 2 || assigns.len() != 3 || loop_condition != 1 || inner_condition != 1
-        || direct_x != 1 || decremented_x != 1 || decremented_left != 1 { return Err(()); }
+    if branch_count != branches.len() || assign_count != assigns.len() || loop_condition != 1 || inner_condition != 1
+        || direct_x != 1 || decremented_x != 1 || decremented_left != 1 { return Err(source_mismatch()); }
+    work(1)?;
     let mut seed_blocks = seed.blocks();
-    let (seed_block, seed_body) = seed_blocks.next().ok_or(())?;
-    if seed_blocks.next().is_some() || !seed_body.statements().is_empty() { return Err(()); }
-    let Terminator::Return { value: seed_value } = seed_body.terminator() else { return Err(()) };
-    let ExprKind::RecordConstruct { record: RecordId(0), fields } = &seed_value.kind else { return Err(()) };
+    let (seed_block, seed_body) = seed_blocks.next().ok_or_else(source_mismatch)?;
+    if seed_blocks.next().is_some() || !seed_body.statements().is_empty() { return Err(source_mismatch()); }
+    let Terminator::Return { value: seed_value } = seed_body.terminator() else { return Err(source_mismatch()) };
+    let ExprKind::RecordConstruct { record: RecordId(0), fields } = &seed_value.kind else { return Err(source_mismatch()) };
     if fields.len() != 2 || fields[0].field != FieldId(1) || fields[1].field != FieldId(0)
         || !matches!(&fields[0].value.kind, ExprKind::FormedRangeLiteral(64)) ||
-        !matches!(&fields[1].value.kind, ExprKind::FormedRangeLiteral(10)) { return Err(()); }
-    let seed_return = operation(plan, FunctionId(0), seed_block, 0, PlanRole::Terminator)?;
-    let record_build = *plan.operations.get(seed_return).ok_or(())?.children.first().ok_or(())?;
-    if plan.operations.get(record_build).and_then(|op| op.expression.as_ref()) != Some(seed_value) { return Err(()); }
+        !matches!(&fields[1].value.kind, ExprKind::FormedRangeLiteral(10)) { return Err(source_mismatch()); }
+    let seed_return = operation(FunctionId(0), seed_block, 0, PlanRole::Terminator)?;
+    let record_build = *plan.operations.get(seed_return).ok_or_else(source_mismatch)?.children.first().ok_or_else(source_mismatch)?;
+    let record_expr = plan.operations.get(record_build).and_then(|op| op.expression.as_ref())
+        .ok_or_else(source_mismatch)?;
+    if !validate::expression_matches(record_expr, seed_value, work)? { return Err(source_mismatch()); }
+    work(1)?;
     let mut step_blocks = step.blocks();
-    let (step_block, step_body) = step_blocks.next().ok_or(())?;
-    if step_blocks.next().is_some() || !step_body.statements().is_empty() { return Err(()); }
-    let Terminator::Return { value: step_value } = step_body.terminator() else { return Err(()) };
-    let ExprKind::Binary { op: BinaryOp::Subtract, left, right } = &step_value.kind else { return Err(()) };
-    if !matches!(&left.kind, ExprKind::Parameter(_)) || !matches!(&right.kind, ExprKind::IntegerLiteral(-3)) { return Err(()); }
-    let step_return = operation(plan, FunctionId(1), step_block, 0, PlanRole::Terminator)?;
-    let step_subtract = *plan.operations.get(step_return).ok_or(())?.children.first().ok_or(())?;
-    if plan.operations.get(step_subtract).and_then(|op| op.expression.as_ref()) != Some(step_value) { return Err(()); }
-    Ok(ComputeStructure { root_entry: entry(plan, FunctionId(2))?, seed_entry: entry(plan, FunctionId(0))?,
-        step_entry: entry(plan, FunctionId(1))?, initial_let: initial.ok_or(())?, next_let: next.ok_or(())?,
-        seed_call: seed_call.ok_or(())?, step_call: step_call.ok_or(())?, record_build, step_subtract,
-        branches: [branches[0], branches[1]], field_assignments: [assigns[0], assigns[1], assigns[2]],
-        root_return: root_return.ok_or(())? })
+    let (step_block, step_body) = step_blocks.next().ok_or_else(source_mismatch)?;
+    if step_blocks.next().is_some() || !step_body.statements().is_empty() { return Err(source_mismatch()); }
+    let Terminator::Return { value: step_value } = step_body.terminator() else { return Err(source_mismatch()) };
+    let ExprKind::Binary { op: BinaryOp::Subtract, left, right } = &step_value.kind else { return Err(source_mismatch()) };
+    if !matches!(&left.kind, ExprKind::Parameter(_)) || !matches!(&right.kind, ExprKind::IntegerLiteral(-3)) { return Err(source_mismatch()); }
+    let step_return = operation(FunctionId(1), step_block, 0, PlanRole::Terminator)?;
+    let step_subtract = *plan.operations.get(step_return).ok_or_else(source_mismatch)?.children.first().ok_or_else(source_mismatch)?;
+    let step_expr = plan.operations.get(step_subtract).and_then(|op| op.expression.as_ref())
+        .ok_or_else(source_mismatch)?;
+    if !validate::expression_matches(step_expr, step_value, work)? { return Err(source_mismatch()); }
+    Ok(ComputeStructure { root_entry: entry(FunctionId(2))?, seed_entry: entry(FunctionId(0))?,
+        step_entry: entry(FunctionId(1))?, initial_let: initial.ok_or_else(source_mismatch)?, next_let: next.ok_or_else(source_mismatch)?,
+        seed_call: seed_call.ok_or_else(source_mismatch)?, step_call: step_call.ok_or_else(source_mismatch)?, record_build, step_subtract,
+        branches, field_assignments: assigns,
+        root_return: root_return.ok_or_else(source_mismatch)? })
 }
 
 /// The original-MIR branch and its two possible contained-work successors.
@@ -219,34 +254,53 @@ pub(super) fn branch_operation_proposals(plan: &NativePlanV1<'_>)
 /// A condition, argument, call result, or record constructor is one semantic
 /// generation, not both that specialized role and a second expression value.
 pub(super) fn successful_value_sites(plan: &NativePlanV1<'_>) -> Result<Vec<super::liveness::Site>, ()> {
-    use super::liveness::{Site, SiteRole, ValueSite};
     let shape = structure(plan)?;
-    let mut sites = Vec::new(); sites.try_reserve_exact(64).map_err(|_| ())?;
+    let fixed = value_sites_from_source(plan, &shape, &|_| Ok(())).map_err(|_| ())?;
+    let mut sites = Vec::new();
+    sites.try_reserve_exact(fixed.len()).map_err(|_| ())?;
+    sites.extend_from_slice(&fixed);
+    Ok(sites)
+}
+
+pub(super) const VALUE_SITES: usize = 27;
+
+pub(super) fn value_sites_from_source(
+    plan: &NativePlanV1<'_>, shape: &ComputeStructure, work: SourceWork<'_>,
+) -> Result<[super::liveness::Site; VALUE_SITES], ExecutionError> {
+    use super::liveness::{Site, SiteRole, ValueSite};
+    work(VALUE_SITES)?;
+    let mut sites = [Site { key: ValueSite { operation: 0, within_operation: 0 },
+        role: SiteRole::Expression, subject: 0 }; VALUE_SITES];
+    let mut count = 0;
     for (index, op) in plan.operations.iter().enumerate() {
-        let operation = u32::try_from(index).map_err(|_| ())?;
-        let mut add = |role, subject| -> Result<(), ()> {
-            if sites.len() == 64 { return Err(()); }
-            sites.push(Site { key: ValueSite { operation, within_operation: 0 }, role, subject });
+        work(1)?;
+        let operation = u32::try_from(index).map_err(|_| source_mismatch())?;
+        let mut add = |role, subject| -> Result<(), ExecutionError> {
+            *sites.get_mut(count).ok_or_else(source_mismatch)? =
+                Site { key: ValueSite { operation, within_operation: 0 }, role, subject };
+            count += 1;
             Ok(())
         };
         match op.role {
             PlanRole::Entry if index == shape.step_entry => {
-                let function = plan.executable.program.function(FunctionId(1)).as_ordinary().ok_or(())?;
-                if function.parameters.len() != 1 { return Err(()); }
-                add(SiteRole::Parameter, u32::try_from(function.parameters[0].0).map_err(|_| ())?)?;
+                let function = plan.executable.program.function(FunctionId(1)).as_ordinary().ok_or_else(source_mismatch)?;
+                if function.parameters.len() != 1 { return Err(source_mismatch()); }
+                add(SiteRole::Parameter, u32::try_from(function.parameters[0].0).map_err(|_| source_mismatch())?)?;
             },
             PlanRole::Statement if index == shape.initial_let || index == shape.next_let => {
-                let function = plan.executable.function(op.function).map_err(|_| ())?;
-                let block = function.block(op.block);
-                let Statement::Let { local, .. } = block.statements().get(op.statement).ok_or(())? else { return Err(()) };
-                add(SiteRole::Local, u32::try_from(local.0).map_err(|_| ())?)?;
+                let function = validate::source_function(plan, op.function, work)?;
+                let block = validate::source_block(function, op.block, work)?;
+                let Statement::Let { local, .. } = block.statements().get(op.statement).ok_or_else(source_mismatch)? else { return Err(source_mismatch()) };
+                add(SiteRole::Local, u32::try_from(local.0).map_err(|_| source_mismatch())?)?;
             },
             PlanRole::Terminator if index == shape.root_return => add(SiteRole::ReturnDelivery, operation)?,
             PlanRole::Expression => {
-                let expression = op.expression.as_ref().ok_or(())?;
-                let mut parents = plan.operations.iter().enumerate().filter(|(_, parent)| parent.children.contains(&index));
-                let (parent_id, parent) = parents.next().ok_or(())?;
-                if parents.next().is_some() { return Err(()); }
+                let expression = op.expression.as_ref().ok_or_else(source_mismatch)?;
+                let parent_id = validate::unique_source_operation(plan, work, |parent| {
+                    work(parent.children.len())?;
+                    Ok(parent.children.contains(&index))
+                })?;
+                let parent = &plan.operations[parent_id];
                 let is_argument = matches!(parent.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Call { .. }));
                 let is_control = shape.branches.contains(&parent_id);
                 let role = if matches!(&expression.kind, ExprKind::RecordConstruct { .. }) { SiteRole::RecordBuild }
@@ -259,16 +313,19 @@ pub(super) fn successful_value_sites(plan: &NativePlanV1<'_>) -> Result<Vec<supe
             _ => (),
         }
     }
-    if sites.windows(2).any(|pair| pair[0].key >= pair[1].key) { return Err(()); }
+    if count != sites.len() { return Err(source_mismatch()); }
+    work(count - 1)?;
+    if sites.windows(2).any(|pair| pair[0].key >= pair[1].key) { return Err(source_mismatch()); }
     for (role, expected) in [(SiteRole::Parameter, 1), (SiteRole::Local, 2),
         (SiteRole::RecordBuild, 1), (SiteRole::CallResult, 2),
         (SiteRole::CallArgument, 1), (SiteRole::ControlValue, 2),
         (SiteRole::ReturnDelivery, 1)] {
-        if sites.iter().filter(|site| site.role == role).count() != expected { return Err(()); }
+        work(count)?;
+        if sites.iter().filter(|site| site.role == role).count() != expected { return Err(source_mismatch()); }
     }
     // This checks the proposal against the original-MIR rewalk; it does not
     // establish interference, stop paths, event replay, or a plan seal.
-    super::liveness::validate_compute_nominal_sites(plan, &sites)?;
+    super::liveness::validate_compute_sites_from_source(plan, &sites, work)?;
     Ok(sites)
 }
 
@@ -762,63 +819,65 @@ pub(super) fn seed_prefix_geometry(plan: &NativePlanV1<'_>) -> Result<super::geo
     seed_prefix_with_limit(plan, 1_328)
 }
 fn seed_prefix_with_limit(plan: &NativePlanV1<'_>, limit: u64) -> Result<super::geometry::GeometryBook, ()> {
-    use super::geometry::{GeometryBook, ReserveRequest, VectorKey};
-    use super::plan::{GeometryVector, Publication};
     let shape = structure(plan)?;
+    let mut book = GeometryRun::proposal();
+    seed_prefix_into(plan, &shape, &mut book, limit)?;
+    book.into_proposal()
+}
+
+fn seed_prefix_into(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
+    book: &mut GeometryRun<'_>, limit: u64) -> Result<(), ()> {
+    use super::geometry::{ReserveRequest, VectorKey};
+    use super::plan::{GeometryVector, Publication};
     let frames = VectorKey { vector: GeometryVector::Frames, instance: 0 };
     let tasks = VectorKey { vector: GeometryVector::Tasks, instance: 0 };
     let root_slots = VectorKey { vector: GeometryVector::FrameSlots, instance: 1 };
-    let mut book = GeometryBook::new();
-    let mut ordinals = [0_u16; 64];
-    fn cut(book: &mut GeometryBook, ordinals: &mut [u16; 64], op: usize,
+    fn cut(book: &mut GeometryRun<'_>, op: usize,
            key: VectorKey, kind: Publication, limit: u64) -> Result<(), ()> {
-        let ordinal = ordinals.get_mut(op).ok_or(())?;
-        let current = *ordinal;
-        *ordinal = ordinal.checked_add(1).ok_or(())?;
-        if !book.reserve(op, 1, current, &[ReserveRequest { key, additional: 1 }], kind, limit)? {
+        let (occurrence, ordinal) = book.next_cut(op, true)?;
+        if !book.reserve(op, occurrence, ordinal, &[ReserveRequest { key, additional: 1 }], kind, limit)? {
             return Err(());
         }
         Ok(())
     }
-    fn push(book: &mut GeometryBook, ordinals: &mut [u16; 64], op: usize,
+    fn push(book: &mut GeometryRun<'_>, op: usize,
             tasks: VectorKey, limit: u64) -> Result<(), ()> {
-        let state = book.state(tasks);
-        if state.length == state.capacity { cut(book, ordinals, op, tasks, Publication::Task, limit)?; }
+        let state = book.state(tasks)?;
+        if state.length == state.capacity { cut(book, op, tasks, Publication::Task, limit)?; }
         book.change_length(tasks, state.length.checked_add(1).ok_or(())?)
     }
-    fn pop(book: &mut GeometryBook, tasks: VectorKey) -> Result<(), ()> {
-        book.change_length(tasks, book.state(tasks).length.checked_sub(1).ok_or(())?)
+    fn pop(book: &mut GeometryRun<'_>, tasks: VectorKey) -> Result<(), ()> {
+        book.change_length(tasks, book.state(tasks)?.length.checked_sub(1).ok_or(())?)
     }
-    cut(&mut book, &mut ordinals, shape.root_entry, frames, Publication::Frame, limit)?;
+    cut(book, shape.root_entry, frames, Publication::Frame, limit)?;
     book.change_length(frames, 1)?;
-    push(&mut book, &mut ordinals, shape.root_entry, tasks, limit)?;
-    pop(&mut book, tasks)?; // root Drive
-    push(&mut book, &mut ordinals, shape.initial_let, tasks, limit)?; // next Drive
-    cut(&mut book, &mut ordinals, shape.initial_let, root_slots, Publication::FrameSlot, limit)?;
+    push(book, shape.root_entry, tasks, limit)?;
+    pop(book, tasks)?; // root Drive
+    push(book, shape.initial_let, tasks, limit)?; // next Drive
+    cut(book, shape.initial_let, root_slots, Publication::FrameSlot, limit)?;
     book.change_length(root_slots, 1)?;
-    push(&mut book, &mut ordinals, shape.initial_let, tasks, limit)?; // commit
-    push(&mut book, &mut ordinals, shape.initial_let, tasks, limit)?; // call evaluation
-    pop(&mut book, tasks)?;
-    push(&mut book, &mut ordinals, shape.seed_call, tasks, limit)?; // invoke
-    pop(&mut book, tasks)?;
-    cut(&mut book, &mut ordinals, shape.seed_entry, frames, Publication::Frame, limit)?;
+    push(book, shape.initial_let, tasks, limit)?; // commit
+    push(book, shape.initial_let, tasks, limit)?; // call evaluation
+    pop(book, tasks)?;
+    push(book, shape.seed_call, tasks, limit)?; // invoke
+    pop(book, tasks)?;
+    cut(book, shape.seed_entry, frames, Publication::Frame, limit)?;
     book.change_length(frames, 2)?;
-    push(&mut book, &mut ordinals, shape.seed_entry, tasks, limit)?;
-    pop(&mut book, tasks)?; // seed Drive
-    let mut seed_returns = plan.operations.iter().enumerate().filter(|(_, op)|
-        op.function == FunctionId(0) && op.role == PlanRole::Terminator && op.children.as_slice() == [shape.record_build]);
-    let seed_return = seed_returns.next().ok_or(())?.0;
-    if seed_returns.next().is_some() { return Err(()); }
-    push(&mut book, &mut ordinals, seed_return, tasks, limit)?; // Return
-    push(&mut book, &mut ordinals, seed_return, tasks, limit)?; // record evaluation
-    pop(&mut book, tasks)?;
-    push(&mut book, &mut ordinals, shape.record_build, tasks, limit)?; // Record
-    push(&mut book, &mut ordinals, shape.record_build, tasks, limit)?; // second field
-    push(&mut book, &mut ordinals, shape.record_build, tasks, limit)?; // first field
+    push(book, shape.seed_entry, tasks, limit)?;
+    pop(book, tasks)?; // seed Drive
+    let seed_return = unique_geometry_operation(plan, book, |op|
+        op.function == FunctionId(0) && op.role == PlanRole::Terminator
+            && op.children.as_slice() == [shape.record_build])?;
+    push(book, seed_return, tasks, limit)?; // Return
+    push(book, seed_return, tasks, limit)?; // record evaluation
+    pop(book, tasks)?;
+    push(book, shape.record_build, tasks, limit)?; // Record
+    push(book, shape.record_build, tasks, limit)?; // second field
+    push(book, shape.record_build, tasks, limit)?; // first field
     if book.rows().len() != 9 || book.current() != 1_056 || book.maximum_attempted() != 1_056 {
         return Err(());
     }
-    Ok(book)
+    Ok(())
 }
 
 /// Static occurrence proposal derived from the approved CFG and fixed source
@@ -836,36 +895,64 @@ pub(super) struct Occurrences {
 }
 pub(super) fn occurrence_proposal(plan: &NativePlanV1<'_>) -> Result<Occurrences, ()> {
     let shape = structure(plan)?;
-    let root = plan.executable.function(FunctionId(2)).map_err(|_| ())?;
-    if root.blocks().len() != 7 { return Err(()); }
+    let fixed = occurrences_from_source(plan, &shape, &|_| Ok(())).map_err(|_| ())?;
+    let mut by_operation = Vec::new();
+    by_operation.try_reserve_exact(fixed.by_operation.len()).map_err(|_| ())?;
+    by_operation.extend_from_slice(&fixed.by_operation);
+    let mut root_blocks = Vec::new();
+    root_blocks.try_reserve_exact(fixed.root_blocks.len()).map_err(|_| ())?;
+    root_blocks.extend_from_slice(&fixed.root_blocks);
+    Ok(Occurrences {
+        by_operation, root_blocks, entries: fixed.entries, statements: fixed.statements,
+        terminators: fixed.terminators, expressions: fixed.expressions,
+    })
+}
+
+pub(super) struct FixedOccurrences {
+    pub(super) by_operation: [u32; super::compute_loop_colors::OPERATIONS],
+    root_blocks: [u32; 7],
+    entries: u32,
+    statements: u32,
+    terminators: u32,
+    expressions: u32,
+}
+
+pub(super) fn occurrences_from_source(
+    plan: &NativePlanV1<'_>, shape: &ComputeStructure, work: SourceWork<'_>,
+) -> Result<FixedOccurrences, ExecutionError> {
+    let root = validate::source_function(plan, FunctionId(2), work)?;
+    work(1)?;
+    if root.blocks().len() != 7 { return Err(source_mismatch()); }
     let mut loop_branch = None; let mut inner_branch = None;
     for id in shape.branches {
-        let op = plan.operations.get(id).ok_or(())?;
-        let Terminator::Branch { condition, then_target, else_target } = root.block(op.block).terminator() else { return Err(()) };
-        let ExprKind::Binary { left, .. } = &condition.kind else { return Err(()) };
+        work(1)?;
+        let op = plan.operations.get(id).ok_or_else(source_mismatch)?;
+        let Terminator::Branch { condition, then_target, else_target } = validate::source_block(root, op.block, work)?.terminator() else { return Err(source_mismatch()) };
+        let ExprKind::Binary { left, .. } = &condition.kind else { return Err(source_mismatch()) };
         let descriptor = (op.block, *then_target, *else_target);
         if matches!(&left.kind, ExprKind::IntegerLiteral(1)) {
-            if loop_branch.replace(descriptor).is_some() { return Err(()); }
+            if loop_branch.replace(descriptor).is_some() { return Err(source_mismatch()); }
         } else if matches!(&left.kind, ExprKind::Local(LocalId(1))) {
-            if inner_branch.replace(descriptor).is_some() { return Err(()); }
-        } else { return Err(()); }
+            if inner_branch.replace(descriptor).is_some() { return Err(source_mismatch()); }
+        } else { return Err(source_mismatch()); }
     }
-    let (loop_block, loop_yes, loop_no) = loop_branch.ok_or(())?;
-    let (inner_block, inner_yes, inner_no) = inner_branch.ok_or(())?;
+    let (loop_block, loop_yes, loop_no) = loop_branch.ok_or_else(source_mismatch)?;
+    let (inner_block, inner_yes, inner_no) = inner_branch.ok_or_else(source_mismatch)?;
     // Closed fixed-input recurrence from the already checked original MIR:
     // seed x=10,left=64; step subtracts -3; above 16 the else subtracts 1.
     // i128 avoids signed-i64 overflow; no candidate result is constructed.
     let mut x = 10_i128; let mut left = 64_i128;
     let mut yes = 0_u32; let mut no = 0_u32;
     for _ in 0..64 {
-        if !(1..=64).contains(&left) || !(0..=1000).contains(&x) { return Err(()); }
-        let next = x.checked_sub(-3).ok_or(())?;
-        if !(0..=1000).contains(&next) { return Err(()); }
-        if next <= 16 { yes = yes.checked_add(1).ok_or(())?; x = next; }
-        else { no = no.checked_add(1).ok_or(())?; x = next.checked_sub(1).ok_or(())?; }
-        left = left.checked_sub(1).ok_or(())?;
+        work(1)?;
+        if !(1..=64).contains(&left) || !(0..=1000).contains(&x) { return Err(source_mismatch()); }
+        let next = x.checked_sub(-3).ok_or_else(source_mismatch)?;
+        if !(0..=1000).contains(&next) { return Err(source_mismatch()); }
+        if next <= 16 { yes = yes.checked_add(1).ok_or_else(source_mismatch)?; x = next; }
+        else { no = no.checked_add(1).ok_or_else(source_mismatch)?; x = next.checked_sub(1).ok_or_else(source_mismatch)?; }
+        left = left.checked_sub(1).ok_or_else(source_mismatch)?;
     }
-    if left != 0 || (yes, no) != (2, 62) { return Err(()); }
+    if left != 0 || (yes, no) != (2, 62) { return Err(source_mismatch()); }
     let mut visits = [0_u32; 7];
     // Branch flows are analytical inputs. Propagate only through consecutive
     // unconditional CFG edges and stop at a branch or return. A chain longer
@@ -874,61 +961,62 @@ pub(super) fn occurrence_proposal(plan: &NativePlanV1<'_>) -> Result<Occurrences
                              (inner_yes, yes), (inner_no, no)] {
         let mut current = start; let mut finished = false;
         for _ in 0..7 {
-            let slot = visits.get_mut(current.0).ok_or(())?;
-            *slot = slot.checked_add(amount).ok_or(())?;
-            match root.block(current).terminator() {
+            work(1)?;
+            let slot = visits.get_mut(current.0).ok_or_else(source_mismatch)?;
+            *slot = slot.checked_add(amount).ok_or_else(source_mismatch)?;
+            match validate::source_block(root, current, work)?.terminator() {
                 Terminator::Goto { target } => current = *target,
                 Terminator::Branch { .. } | Terminator::Return { .. } => { finished = true; break; },
-                _ => return Err(()),
+                _ => return Err(source_mismatch()),
             }
         }
-        if !finished { return Err(()); }
+        if !finished { return Err(source_mismatch()); }
     }
-    if visits.get(loop_block.0) != Some(&65) || visits.get(inner_block.0) != Some(&64) { return Err(()); }
-    let mut by_operation = Vec::new(); by_operation.try_reserve_exact(plan.operations.len()).map_err(|_| ())?;
+    if visits.get(loop_block.0) != Some(&65) || visits.get(inner_block.0) != Some(&64) { return Err(source_mismatch()); }
+    work(super::compute_loop_colors::OPERATIONS)?;
+    let mut by_operation = [0; super::compute_loop_colors::OPERATIONS];
+    if plan.operations.len() != by_operation.len() { return Err(source_mismatch()); }
     let mut entries = 0_u32; let mut statements = 0_u32;
     let mut terminators = 0_u32; let mut expressions = 0_u32;
-    for op in &plan.operations {
+    for (op, count) in plan.operations.iter().zip(by_operation.iter_mut()) {
+        work(1)?;
         let multiplicity = match (op.function.0, op.role) {
             (2, PlanRole::Entry) => 1,
-            (2, _) => *visits.get(op.block.0).ok_or(())?,
+            (2, _) => *visits.get(op.block.0).ok_or_else(source_mismatch)?,
             (0, _) => 1,
             (1, _) => 64,
-            _ => return Err(()),
+            _ => return Err(source_mismatch()),
         };
         let total = match op.role {
             PlanRole::Entry => &mut entries, PlanRole::Statement => &mut statements,
             PlanRole::Terminator => &mut terminators, PlanRole::Expression => &mut expressions,
         };
-        *total = total.checked_add(multiplicity).ok_or(())?;
-        by_operation.push(multiplicity);
+        *total = total.checked_add(multiplicity).ok_or_else(source_mismatch)?;
+        *count = multiplicity;
     }
-    if (entries, statements, terminators, expressions) != (66, 193, 324, 1_092) { return Err(()); }
-    use super::events::{operation_class, OperationClass as K};
+    if (entries, statements, terminators, expressions) != (66, 193, 324, 1_092) { return Err(source_mismatch()); }
+    use super::events::{operation_class_from_source, OperationClass as K};
     let mut classes = [0_u32; 16];
     for (index, &count) in by_operation.iter().enumerate() {
-        let position = match operation_class(plan, index).ok_or(())? {
+        let position = match operation_class_from_source(plan, index, work)? {
             K::EntryZero => 0, K::EntryOne => 1, K::LetRecordMove => 2, K::LetScalar => 3,
             K::FieldAssign => 4, K::Goto => 5, K::Branch => 6, K::RootReturn => 7,
             K::CalleeReturn => 8, K::LiteralOrFieldRead => 9, K::ScalarRead => 10,
             K::RecordMoveRead => 11, K::CallZero => 12, K::CallOne => 13,
-            K::EagerBinary => 14, K::RecordConstruct => 15, K::ShortAnd => return Err(()),
+            K::EagerBinary => 14, K::RecordConstruct => 15, K::ShortAnd => return Err(source_mismatch()),
         };
-        classes[position] = classes[position].checked_add(count).ok_or(())?;
+        classes[position] = classes[position].checked_add(count).ok_or_else(source_mismatch)?;
     }
     if classes != [2, 64, 1, 64, 128, 129, 129, 1, 65, 514, 192, 1, 1, 64, 319, 1] {
-        return Err(());
+        return Err(source_mismatch());
     }
-    let mut root_blocks = Vec::new();
-    root_blocks.try_reserve_exact(visits.len()).map_err(|_| ())?;
-    root_blocks.extend_from_slice(&visits);
-    Ok(Occurrences { by_operation, root_blocks, entries, statements, terminators, expressions })
+    Ok(FixedOccurrences { by_operation, root_blocks: visits, entries, statements, terminators, expressions })
 }
 
 /// One source-derived nominal loop iteration. Values and generation numbers
 /// are ledger proposals, not observations from an engine or authority to
 /// publish a carrier slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ComputeIteration {
     pub(super) before_x: i64,
     pub(super) before_left: i64,
@@ -945,163 +1033,157 @@ pub(super) struct ComputeIteration {
 /// it neither records actual source witnesses nor proves logical cuts, stop
 /// prefixes, any carrier color, actual generation transitions, or a seal.
 pub(super) fn nominal_control_path(plan: &NativePlanV1<'_>) -> Result<Vec<ComputeIteration>, ()> {
-    use crate::hir::{ExprType, RangeTypeId};
     let shape = structure(plan)?;
     super::validate::edges(plan).map_err(|_| ())?;
     super::validate::relationships(plan).map_err(|_| ())?;
-    let root = plan.executable.function(plan.root).map_err(|_| ())?;
-    let entry = plan.operations.get(shape.initial_let).ok_or(())?;
-    if entry.block != root.entry() { return Err(()); }
-    let entry_block = root.block(entry.block);
-    if entry.statement != 0 || entry_block.statements().len() != 1 { return Err(()); }
-    let Terminator::Goto { target: header_id } = entry_block.terminator() else { return Err(()); };
-    let header = root.block(*header_id);
-    if !header.statements().is_empty() { return Err(()); }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(64).map_err(|_| ())?;
+    nominal_control_from_source(plan, &shape, &|_| Ok(()), |row| {
+        rows.push(row);
+        Ok(())
+    }).map_err(|_| ())?;
+    Ok(rows)
+}
+
+pub(super) fn nominal_control_from_source(
+    plan: &NativePlanV1<'_>, shape: &ComputeStructure, work: SourceWork<'_>,
+    mut emit: impl FnMut(ComputeIteration) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    use crate::hir::{ExprType, RangeTypeId};
+    work(1)?;
+    let root = validate::source_function(plan, plan.root, work)?;
+    let entry = plan.operations.get(shape.initial_let).ok_or_else(source_mismatch)?;
+    if entry.block != root.entry() { return Err(source_mismatch()); }
+    let entry_block = validate::source_block(root, entry.block, work)?;
+    if entry.statement != 0 || entry_block.statements().len() != 1 { return Err(source_mismatch()); }
+    let Terminator::Goto { target: header_id } = entry_block.terminator() else { return Err(source_mismatch()); };
+    let header = validate::source_block(root, *header_id, work)?;
+    if !header.statements().is_empty() { return Err(source_mismatch()); }
     let Terminator::Branch { condition: loop_condition, then_target: body_id,
-        else_target: return_id } = header.terminator() else { return Err(()); };
+        else_target: return_id } = header.terminator() else { return Err(source_mismatch()); };
     let ExprKind::Binary { op: BinaryOp::LessEqual, left: loop_left, right: loop_right }
-        = &loop_condition.kind else { return Err(()); };
-    let ExprKind::IntegerLiteral(loop_minimum) = &loop_left.kind else { return Err(()); };
+        = &loop_condition.kind else { return Err(source_mismatch()); };
+    let ExprKind::IntegerLiteral(loop_minimum) = &loop_left.kind else { return Err(source_mismatch()); };
     if !matches!(&loop_right.kind, ExprKind::CopyFieldRead { owner: Place::Local(LocalId(0)),
-        record: RecordId(0), field: FieldId(1) }) { return Err(()); }
-    let returning = root.block(*return_id);
+        record: RecordId(0), field: FieldId(1) }) { return Err(source_mismatch()); }
+    let returning = validate::source_block(root, *return_id, work)?;
     if !returning.statements().is_empty()
         || !matches!(returning.terminator(), Terminator::Return { value }
             if matches!(&value.kind, ExprKind::Local(LocalId(0))))
-        || plan.operations.get(shape.root_return).ok_or(())?.block != *return_id { return Err(()); }
+        || plan.operations.get(shape.root_return).ok_or_else(source_mismatch)?.block != *return_id { return Err(source_mismatch()); }
 
-    let body = root.block(*body_id);
-    if body.statements().len() != 1 || plan.operations.get(shape.next_let).ok_or(())?.block != *body_id {
-        return Err(());
+    let body = validate::source_block(root, *body_id, work)?;
+    if body.statements().len() != 1 || plan.operations.get(shape.next_let).ok_or_else(source_mismatch)?.block != *body_id {
+        return Err(source_mismatch());
     }
     let Terminator::Branch { condition: inner_condition, then_target: then_id,
-        else_target: else_id } = body.terminator() else { return Err(()); };
+        else_target: else_id } = body.terminator() else { return Err(source_mismatch()); };
     let ExprKind::Binary { op: BinaryOp::LessEqual, left: inner_left, right: inner_right }
-        = &inner_condition.kind else { return Err(()); };
-    if !matches!(&inner_left.kind, ExprKind::Local(LocalId(1))) { return Err(()); }
-    let ExprKind::IntegerLiteral(inner_maximum) = &inner_right.kind else { return Err(()); };
-    let then_block = root.block(*then_id);
-    let else_block = root.block(*else_id);
+        = &inner_condition.kind else { return Err(source_mismatch()); };
+    if !matches!(&inner_left.kind, ExprKind::Local(LocalId(1))) { return Err(source_mismatch()); }
+    let ExprKind::IntegerLiteral(inner_maximum) = &inner_right.kind else { return Err(source_mismatch()); };
+    let then_block = validate::source_block(root, *then_id, work)?;
+    let else_block = validate::source_block(root, *else_id, work)?;
     let [Statement::CopyFieldAssign { owner: LocalId(0), record: RecordId(0),
-        field: FieldId(0), value: then_value, .. }] = then_block.statements() else { return Err(()); };
-    if !matches!(&then_value.kind, ExprKind::Local(LocalId(1))) { return Err(()); }
+        field: FieldId(0), value: then_value, .. }] = then_block.statements() else { return Err(source_mismatch()); };
+    if !matches!(&then_value.kind, ExprKind::Local(LocalId(1))) { return Err(source_mismatch()); }
     let [Statement::CopyFieldAssign { owner: LocalId(0), record: RecordId(0),
-        field: FieldId(0), value: else_value, .. }] = else_block.statements() else { return Err(()); };
+        field: FieldId(0), value: else_value, .. }] = else_block.statements() else { return Err(source_mismatch()); };
     let ExprKind::Binary { op: BinaryOp::Subtract, left: else_left, right: else_right }
-        = &else_value.kind else { return Err(()); };
-    if !matches!(&else_left.kind, ExprKind::Local(LocalId(1))) { return Err(()); }
-    let ExprKind::IntegerLiteral(else_decrement) = &else_right.kind else { return Err(()); };
+        = &else_value.kind else { return Err(source_mismatch()); };
+    if !matches!(&else_left.kind, ExprKind::Local(LocalId(1))) { return Err(source_mismatch()); }
+    let ExprKind::IntegerLiteral(else_decrement) = &else_right.kind else { return Err(source_mismatch()); };
     let (Terminator::Goto { target: join_id }, Terminator::Goto { target: other_join })
-        = (then_block.terminator(), else_block.terminator()) else { return Err(()); };
-    if join_id != other_join { return Err(()); }
-    let join = root.block(*join_id);
+        = (then_block.terminator(), else_block.terminator()) else { return Err(source_mismatch()); };
+    if join_id != other_join { return Err(source_mismatch()); }
+    let join = validate::source_block(root, *join_id, work)?;
     let [Statement::CopyFieldAssign { owner: LocalId(0), record: RecordId(0),
-        field: FieldId(1), value: decrement, .. }] = join.statements() else { return Err(()); };
+        field: FieldId(1), value: decrement, .. }] = join.statements() else { return Err(source_mismatch()); };
     let ExprKind::Binary { op: BinaryOp::Subtract, left: dec_left, right: dec_right }
-        = &decrement.kind else { return Err(()); };
+        = &decrement.kind else { return Err(source_mismatch()); };
     if !matches!(&dec_left.kind, ExprKind::CopyFieldRead { owner: Place::Local(LocalId(0)),
-        record: RecordId(0), field: FieldId(1) }) { return Err(()); }
-    let ExprKind::IntegerLiteral(left_decrement) = &dec_right.kind else { return Err(()); };
-    if !matches!(join.terminator(), Terminator::Goto { target } if target == header_id) { return Err(()); }
+        record: RecordId(0), field: FieldId(1) }) { return Err(source_mismatch()); }
+    let ExprKind::IntegerLiteral(left_decrement) = &dec_right.kind else { return Err(source_mismatch()); };
+    if !matches!(join.terminator(), Terminator::Goto { target } if target == header_id) { return Err(source_mismatch()); }
 
-    let record = plan.operations.get(shape.record_build).and_then(|op| op.expression.as_ref()).ok_or(())?;
-    let ExprKind::RecordConstruct { fields, .. } = &record.kind else { return Err(()); };
-    let [left_field, x_field] = fields.as_slice() else { return Err(()); };
+    work(1)?;
+    let record = plan.operations.get(shape.record_build).and_then(|op| op.expression.as_ref()).ok_or_else(source_mismatch)?;
+    let ExprKind::RecordConstruct { fields, .. } = &record.kind else { return Err(source_mismatch()); };
+    let [left_field, x_field] = fields.as_slice() else { return Err(source_mismatch()); };
     let (ExprKind::FormedRangeLiteral(initial_left), ExprKind::FormedRangeLiteral(initial_x))
-        = (&left_field.value.kind, &x_field.value.kind) else { return Err(()); };
+        = (&left_field.value.kind, &x_field.value.kind) else { return Err(source_mismatch()); };
     if left_field.value.ty != ExprType::Range(RangeTypeId(1)) || x_field.value.ty != ExprType::Range(RangeTypeId(0)) {
-        return Err(());
+        return Err(source_mismatch());
     }
-    let step = plan.operations.get(shape.step_subtract).and_then(|op| op.expression.as_ref()).ok_or(())?;
-    let ExprKind::Binary { op: BinaryOp::Subtract, left: step_left, right: step_right } = &step.kind else { return Err(()); };
+    work(1)?;
+    let step = plan.operations.get(shape.step_subtract).and_then(|op| op.expression.as_ref()).ok_or_else(source_mismatch)?;
+    let ExprKind::Binary { op: BinaryOp::Subtract, left: step_left, right: step_right } = &step.kind else { return Err(source_mismatch()); };
     if !matches!(&step_left.kind, ExprKind::Parameter(_)) || step.ty != ExprType::Range(RangeTypeId(0)) {
-        return Err(());
+        return Err(source_mismatch());
     }
-    let ExprKind::IntegerLiteral(step_subtrahend) = &step_right.kind else { return Err(()); };
+    let ExprKind::IntegerLiteral(step_subtrahend) = &step_right.kind else { return Err(source_mismatch()); };
     if else_value.ty != ExprType::Range(RangeTypeId(0)) || decrement.ty != ExprType::Range(RangeTypeId(1)) {
-        return Err(());
+        return Err(source_mismatch());
     }
+    work(1)?;
     let ranges = plan.executable.program.ranges();
-    let word = ranges.get(0).filter(|r| r.id == RangeTypeId(0)).ok_or(())?;
-    let steps = ranges.get(1).filter(|r| r.id == RangeTypeId(1)).ok_or(())?;
-    let checked_range = |n: i128, min: i64, max: i64| -> Result<i64, ()> {
-        if n < i128::from(min) || n > i128::from(max) { return Err(()); }
-        i64::try_from(n).map_err(|_| ())
+    let word = ranges.get(0).filter(|r| r.id == RangeTypeId(0)).ok_or_else(source_mismatch)?;
+    let steps = ranges.get(1).filter(|r| r.id == RangeTypeId(1)).ok_or_else(source_mismatch)?;
+    let checked_range = |n: i128, min: i64, max: i64| -> Result<i64, ExecutionError> {
+        if n < i128::from(min) || n > i128::from(max) { return Err(source_mismatch()); }
+        i64::try_from(n).map_err(|_| source_mismatch())
     };
     let mut x = checked_range(i128::from(*initial_x), word.min, word.max)?;
     let mut left = checked_range(i128::from(*initial_left), steps.min, steps.max)?;
-    let mut rows = Vec::new(); rows.try_reserve_exact(64).map_err(|_| ())?;
-    while i128::from(*loop_minimum) <= i128::from(left) {
-        if rows.len() >= 64 { return Err(()); }
-        let next = checked_range(i128::from(x).checked_sub(i128::from(*step_subtrahend)).ok_or(())?, word.min, word.max)?;
+    let mut occurrence = 0_u32;
+    loop {
+        work(1)?;
+        if i128::from(*loop_minimum) > i128::from(left) { break; }
+        if occurrence >= 64 { return Err(source_mismatch()); }
+        let next = checked_range(i128::from(x).checked_sub(i128::from(*step_subtrahend)).ok_or_else(source_mismatch)?, word.min, word.max)?;
         let inner_true = i128::from(next) <= i128::from(*inner_maximum);
         let new_x = if inner_true { next } else {
-            checked_range(i128::from(next).checked_sub(i128::from(*else_decrement)).ok_or(())?, word.min, word.max)?
+            checked_range(i128::from(next).checked_sub(i128::from(*else_decrement)).ok_or_else(source_mismatch)?, word.min, word.max)?
         };
-        let new_left = checked_range(i128::from(left).checked_sub(i128::from(*left_decrement)).ok_or(())?, steps.min, steps.max)?;
-        let generation = u32::try_from(rows.len()).map_err(|_| ())?.checked_add(1).ok_or(())?;
-        rows.push(ComputeIteration { before_x: x, before_left: left, next, inner_true,
+        let new_left = checked_range(i128::from(left).checked_sub(i128::from(*left_decrement)).ok_or_else(source_mismatch)?, steps.min, steps.max)?;
+        occurrence += 1;
+        emit(ComputeIteration { before_x: x, before_left: left, next, inner_true,
             after_x: new_x, after_left: new_left,
-            prior_next_generation: generation.checked_sub(1).filter(|&g| g != 0),
-            proposed_next_generation: generation });
+            prior_next_generation: occurrence.checked_sub(1).filter(|&g| g != 0),
+            proposed_next_generation: occurrence })?;
         x = new_x; left = new_left;
     }
-    Ok(rows)
+    Ok(())
 }
 
 /// Detached per-occurrence counter used by the proposed compute geometry.
 /// The book retains each actual row; these counters do not validate events.
-struct ComputeGeometryWalk {
-    book: super::geometry::GeometryBook,
-    occurrence: [u32; 64],
-    ordinal: [u16; 64],
+struct ComputeGeometryWalk<'a> {
+    book: GeometryRun<'a>,
 }
-impl ComputeGeometryWalk {
-    fn new(book: super::geometry::GeometryBook) -> Result<Self, ()> {
-        let mut occurrence = [0u32; 64];
-        let mut ordinal = [0u16; 64];
-        for row in book.rows() {
-            let current = occurrence.get_mut(row.operation).ok_or(())?;
-            let next = ordinal.get_mut(row.operation).ok_or(())?;
-            if row.occurrence != *current {
-                if current.checked_add(1) != Some(row.occurrence) { return Err(()); }
-                *current = row.occurrence;
-                *next = 0;
-            }
-            if row.cut_ordinal != *next || !row.succeeded { return Err(()); }
-            *next = next.checked_add(1).ok_or(())?;
-        }
-        Ok(Self { book, occurrence, ordinal })
-    }
-    fn begin(&mut self, op: usize) -> Result<(), ()> {
-        let count = self.occurrence.get_mut(op).ok_or(())?;
-        *count = count.checked_add(1).ok_or(())?;
-        *self.ordinal.get_mut(op).ok_or(())? = 0;
-        Ok(())
-    }
+
+impl ComputeGeometryWalk<'_> {
     fn cut(&mut self, op: usize, requests: &[super::geometry::ReserveRequest],
         publication: super::plan::Publication) -> Result<(), ()> {
-        let occurrence = *self.occurrence.get(op).ok_or(())?;
-        if occurrence == 0 { return Err(()); }
-        let ordinal = self.ordinal.get_mut(op).ok_or(())?;
-        let current = *ordinal;
-        *ordinal = ordinal.checked_add(1).ok_or(())?;
-        if !self.book.reserve(op, occurrence, current, requests, publication, 1_328)? { return Err(()); }
+        let (occurrence, ordinal) = self.book.next_cut(op, false)?;
+        if !self.book.reserve(op, occurrence, ordinal, requests, publication, 1_328)? {
+            return Err(());
+        }
         Ok(())
     }
     fn pop(&mut self, key: super::geometry::VectorKey) -> Result<(), ()> {
-        self.book.change_length(key, self.book.state(key).length.checked_sub(1).ok_or(())?)
+        self.book.change_length(key, self.book.state(key)?.length.checked_sub(1).ok_or(())?)
     }
     fn push(&mut self, key: super::geometry::VectorKey) -> Result<(), ()> {
-        let state = self.book.state(key);
+        let state = self.book.state(key)?;
         if state.length >= state.capacity { return Err(()); }
         self.book.change_length(key, state.length.checked_add(1).ok_or(())?)
     }
     fn publish(&mut self, op: usize, values: super::geometry::VectorKey) -> Result<(), ()> {
         use super::geometry::ReserveRequest;
         use super::plan::Publication;
-        self.begin(op)?;
-        let before = self.book.state(values).length;
+        self.book.begin(op)?;
+        let before = self.book.state(values)?.length;
         self.cut(op, &[ReserveRequest { key: values, additional: 1 }], Publication::Value)?;
         self.book.change_length(values, before.checked_add(1).ok_or(())?)
     }
@@ -1112,39 +1194,72 @@ impl ComputeGeometryWalk {
 /// This does not validate itself independently, enumerate other semantic
 /// limits, model carrier events or generations, or authorize plan sealing.
 pub(super) fn nominal_loop_geometry(plan: &NativePlanV1<'_>) -> Result<super::geometry::GeometryBook, ()> {
-    use super::geometry::{ReserveRequest, VectorKey};
-    use super::plan::{GeometryVector, Publication};
     let shape = structure(plan)?;
     let path = nominal_control_path(plan)?;
-    let root = plan.executable.function(plan.root).map_err(|_| ())?;
+    nominal_loop_from_source(plan, &shape, &path, GeometryRun::proposal())?.into_proposal()
+}
+
+fn geometry_source_work(book: &GeometryRun<'_>, units: usize) -> Result<(), ExecutionError> {
+    book.work(units).map_err(|_| geometry_mismatch())
+}
+
+fn unique_geometry_operation(
+    plan: &NativePlanV1<'_>, book: &GeometryRun<'_>,
+    matches: impl Fn(&super::plan::PlanOperation) -> bool,
+) -> Result<usize, ()> {
+    validate::unique_source_operation(plan, &|n| geometry_source_work(book, n),
+        |op| Ok(matches(op))).map_err(|_| ())
+}
+
+fn geometry_operation(plan: &NativePlanV1<'_>, book: &GeometryRun<'_>,
+    block: crate::mir::BasicBlockId, statement: usize, role: PlanRole) -> Result<usize, ()> {
+    unique_geometry_operation(plan, book, |op| op.function == plan.root
+        && op.block == block && op.statement == statement && op.role == role)
+}
+
+fn nominal_loop_from_source<'b>(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
+    path: &[ComputeIteration], mut book: GeometryRun<'b>) -> Result<GeometryRun<'b>, ()> {
+    seed_prefix_into(plan, shape, &mut book, 1_328)?;
+    seed_initialization_into(plan, shape, &mut book, 1_328)?;
+    first_loop_condition_into(plan, shape, &mut book, 1_328)?;
+    nominal_loop_into(plan, shape, path, book)
+}
+
+fn nominal_loop_into<'b>(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
+    path: &[ComputeIteration], book: GeometryRun<'b>) -> Result<GeometryRun<'b>, ()> {
+    use super::geometry::{ReserveRequest, VectorKey};
+    use super::plan::{GeometryVector, Publication};
+    let work = |n| geometry_source_work(&book, n);
+    let root = validate::source_function(plan, plan.root, &work).map_err(|_| ())?;
+    book.work(1)?;
     let entry = plan.operations.get(shape.initial_let).ok_or(())?;
-    let Terminator::Goto { target: header_id } = root.block(entry.block).terminator() else { return Err(()); };
-    let header = root.block(*header_id);
+    let Terminator::Goto { target: header_id } = validate::source_block(root, entry.block, &work).map_err(|_| ())?.terminator() else { return Err(()); };
+    let header = validate::source_block(root, *header_id, &work).map_err(|_| ())?;
     let Terminator::Branch { then_target: body_id, .. } = header.terminator() else { return Err(()); };
-    let body = root.block(*body_id);
+    let body = validate::source_block(root, *body_id, &work).map_err(|_| ())?;
     let Terminator::Branch { then_target: then_id, else_target: else_id, .. } = body.terminator()
         else { return Err(()); };
-    let Terminator::Goto { target: join_id } = root.block(*then_id).terminator() else { return Err(()); };
-    let then_assign = operation(plan, plan.root, *then_id, 0, PlanRole::Statement)?;
-    let else_assign = operation(plan, plan.root, *else_id, 0, PlanRole::Statement)?;
-    let decrement = operation(plan, plan.root, *join_id, 0, PlanRole::Statement)?;
-    let inner_branch = operation(plan, plan.root, *body_id, body.statements().len(), PlanRole::Terminator)?;
-    let loop_branch = operation(plan, plan.root, *header_id, header.statements().len(), PlanRole::Terminator)?;
+    let Terminator::Goto { target: join_id } = validate::source_block(root, *then_id, &work).map_err(|_| ())?.terminator() else { return Err(()); };
+    let then_assign = geometry_operation(plan, &book, *then_id, 0, PlanRole::Statement)?;
+    let else_assign = geometry_operation(plan, &book, *else_id, 0, PlanRole::Statement)?;
+    let decrement = geometry_operation(plan, &book, *join_id, 0, PlanRole::Statement)?;
+    let inner_branch = geometry_operation(plan, &book, *body_id, body.statements().len(), PlanRole::Terminator)?;
+    let loop_branch = geometry_operation(plan, &book, *header_id, header.statements().len(), PlanRole::Terminator)?;
     let unary_child = |id: usize| -> Result<usize, ()> {
+        book.work(1)?;
         let [child] = plan.operations.get(id).ok_or(())?.children.as_slice() else { return Err(()); };
         Ok(*child)
     };
     let binary_children = |id: usize| -> Result<(usize, usize), ()> {
+        book.work(1)?;
         let [left, right] = plan.operations.get(id).ok_or(())?.children.as_slice() else { return Err(()); };
         Ok((*left, *right))
     };
     let argument = unary_child(shape.step_call)?;
     let step_binary = shape.step_subtract;
     let (step_left, step_right) = binary_children(step_binary)?;
-    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function == FunctionId(1)
-        && op.role == PlanRole::Terminator && op.children.as_slice() == [step_binary]);
-    let step_return = returns.next().ok_or(())?.0;
-    if returns.next().is_some() { return Err(()); }
+    let step_return = unique_geometry_operation(plan, &book, |op| op.function == FunctionId(1)
+        && op.role == PlanRole::Terminator && op.children.as_slice() == [step_binary])?;
     let inner_binary = unary_child(inner_branch)?;
     let (inner_left, inner_right) = binary_children(inner_binary)?;
     let loop_binary = unary_child(loop_branch)?;
@@ -1158,31 +1273,32 @@ pub(super) fn nominal_loop_geometry(plan: &NativePlanV1<'_>) -> Result<super::ge
     let values = VectorKey { vector: GeometryVector::Values, instance: 0 };
     let frames = VectorKey { vector: GeometryVector::Frames, instance: 0 };
     let root_slots = VectorKey { vector: GeometryVector::FrameSlots, instance: 1 };
-    let mut walk = ComputeGeometryWalk::new(first_loop_condition_geometry(plan)?)?;
-    if walk.book.rows().len() != 18 || walk.book.state(tasks).length != 1 || walk.book.state(values).length != 0 {
+    let mut walk = ComputeGeometryWalk { book };
+    if walk.book.rows().len() != 18 || walk.book.state(tasks)?.length != 1 || walk.book.state(values)?.length != 0 {
         return Err(());
     }
     // Each static expression has one storage publication per occurrence.
     // Queue growth after the existing seed prefix is rejected, as EV2 fixes.
-    fn binary(w: &mut ComputeGeometryWalk, tasks: VectorKey, values: VectorKey,
+    fn binary(w: &mut ComputeGeometryWalk<'_>, tasks: VectorKey, values: VectorKey,
         op: usize, left: usize, right: usize) -> Result<(), ()> {
         w.pop(tasks)?; w.push(tasks)?; w.push(tasks)?; w.push(tasks)?;
         w.pop(tasks)?; w.publish(left, values)?;
         w.pop(tasks)?; w.publish(right, values)?;
         w.pop(tasks)?; w.pop(values)?; w.pop(values)?; w.publish(op, values)
     }
-    fn condition(w: &mut ComputeGeometryWalk, tasks: VectorKey, values: VectorKey,
+    fn condition(w: &mut ComputeGeometryWalk<'_>, tasks: VectorKey, values: VectorKey,
         binary_op: usize, left: usize, right: usize) -> Result<(), ()> {
         w.pop(tasks)?; w.push(tasks)?; w.push(tasks)?;
         binary(w, tasks, values, binary_op, left, right)?;
         w.pop(tasks)?; w.pop(values)?; w.push(tasks)
     }
     for (index, iteration) in path.iter().enumerate() {
+        walk.book.work(1)?;
         let step_slots = VectorKey { vector: GeometryVector::FrameSlots,
             instance: u32::try_from(index).map_err(|_| ())?.checked_add(3).ok_or(())? };
         // Let lookup, argument, nested entry and exact return publication.
         walk.pop(tasks)?; walk.push(tasks)?;
-        walk.begin(shape.next_let)?;
+        walk.book.begin(shape.next_let)?;
         if index == 0 {
             walk.cut(shape.next_let, &[ReserveRequest { key: root_slots, additional: 1 }], Publication::FrameSlot)?;
             walk.book.change_length(root_slots, 2)?;
@@ -1191,7 +1307,7 @@ pub(super) fn nominal_loop_geometry(plan: &NativePlanV1<'_>) -> Result<super::ge
         walk.pop(tasks)?; walk.push(tasks)?; walk.push(tasks)?;
         walk.pop(tasks)?; walk.publish(argument, values)?;
         walk.pop(tasks)?;
-        walk.begin(shape.step_entry)?;
+        walk.book.begin(shape.step_entry)?;
         walk.cut(shape.step_entry, &[ReserveRequest { key: frames, additional: 1 },
             ReserveRequest { key: step_slots, additional: 1 }], Publication::Frame)?;
         walk.book.change_length(frames, 2)?; walk.book.change_length(step_slots, 1)?; walk.pop(values)?;
@@ -1208,19 +1324,19 @@ pub(super) fn nominal_loop_geometry(plan: &NativePlanV1<'_>) -> Result<super::ge
         if iteration.inner_true { walk.pop(tasks)?; walk.publish(then_rhs, values)?; }
         else { binary(&mut walk, tasks, values, else_binary, else_left, else_right)?; }
         walk.pop(tasks)?; walk.pop(values)?;
-        walk.begin(assignment)?; walk.cut(assignment, &[], Publication::LookupOnly)?;
+        walk.book.begin(assignment)?; walk.cut(assignment, &[], Publication::LookupOnly)?;
         // Arm Goto, joined field assignment, then loop-back Goto.
         walk.pop(tasks)?; walk.push(tasks)?;
         walk.pop(tasks)?; walk.push(tasks)?; walk.push(tasks)?; walk.push(tasks)?;
         binary(&mut walk, tasks, values, decrement_binary, decrement_left, decrement_right)?;
         walk.pop(tasks)?; walk.pop(values)?;
-        walk.begin(decrement)?; walk.cut(decrement, &[], Publication::LookupOnly)?;
+        walk.book.begin(decrement)?; walk.cut(decrement, &[], Publication::LookupOnly)?;
         walk.pop(tasks)?; walk.push(tasks)?;
         condition(&mut walk, tasks, values, loop_binary, loop_left, loop_right)?;
     }
     if walk.book.rows().len() != 1_422 || walk.book.current() != 1_264 || walk.book.maximum_attempted() != 1_328
-        || walk.book.state(tasks).length != 1 || walk.book.state(values).length != 0
-        || walk.book.state(frames).length != 1 { return Err(()); }
+        || walk.book.state(tasks)?.length != 1 || walk.book.state(values)?.length != 0
+        || walk.book.state(frames)?.length != 1 { return Err(()); }
     Ok(walk.book)
 }
 
@@ -1230,11 +1346,43 @@ pub(super) fn nominal_loop_geometry(plan: &NativePlanV1<'_>) -> Result<super::ge
 /// neither proves slot VACATE/MOVE events nor validates any stop suffix.
 pub(super) fn nominal_complete_geometry(plan: &NativePlanV1<'_>)
     -> Result<super::geometry::GeometryBook, ()> {
+    let shape = structure(plan)?;
+    let path = nominal_control_path(plan)?;
+    let book = nominal_loop_from_source(plan, &shape, &path, GeometryRun::proposal())?;
+    nominal_exit_into(plan, &shape, book)?.into_proposal()
+}
+
+fn geometry_mismatch() -> ExecutionError {
+    ExecutionError::integrity("N1 shared compute geometry construction")
+}
+
+/// Regenerate the complete source-owned geometry with bounded retained
+/// scratch. Each cut is compared to its candidate row before advancing.
+pub(super) fn check_accounted_geometry(
+    plan: &NativePlanV1<'_>,
+    shape: &ComputeStructure,
+    path: &[ComputeIteration],
+    budget: &Budget<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    budget.work(1)?;
+    if path.len() != 64 || plan.geometry.len() != 1_425 {
+        return Err(geometry_mismatch());
+    }
+    let book = GeometryRun::checked(&plan.geometry, budget)?;
+    let checked = nominal_loop_from_source(plan, shape, path, book)
+        .and_then(|book| nominal_exit_into(plan, shape, book));
+    // Preserve the first configured error after the shared walker unwinds.
+    budget.work(0)?;
+    checked.map(|_| ()).map_err(|()| geometry_mismatch())
+}
+
+fn nominal_exit_into<'b>(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
+    book: GeometryRun<'b>) -> Result<GeometryRun<'b>, ()> {
     use crate::hir::ExprType;
     use super::geometry::{ReserveRequest, VectorKey};
     use super::plan::Publication;
     use super::plan::GeometryVector;
-    let shape = structure(plan)?;
+    book.work(2)?;
     let ret = plan.operations.get(shape.root_return).ok_or(())?;
     let [operand] = ret.children.as_slice() else { return Err(()); };
     let expression = plan.operations.get(*operand).and_then(|op| op.expression.as_ref()).ok_or(())?;
@@ -1245,10 +1393,10 @@ pub(super) fn nominal_complete_geometry(plan: &NativePlanV1<'_>)
     let frames = VectorKey { vector: GeometryVector::Frames, instance: 0 };
     let root_slots = VectorKey { vector: GeometryVector::FrameSlots, instance: 1 };
     let fields = VectorKey { vector: GeometryVector::PublicFields, instance: 1 };
-    let mut walk = ComputeGeometryWalk::new(nominal_loop_geometry(plan)?)?;
-    if walk.book.rows().len() != 1_422 || walk.book.state(tasks).length != 1
-        || walk.book.state(values).length != 0 || walk.book.state(frames).length != 1
-        || walk.book.state(root_slots).length != 2 || walk.book.state(fields).length != 2 {
+    let mut walk = ComputeGeometryWalk { book };
+    if walk.book.rows().len() != 1_422 || walk.book.state(tasks)?.length != 1
+        || walk.book.state(values)?.length != 0 || walk.book.state(frames)?.length != 1
+        || walk.book.state(root_slots)?.length != 2 || walk.book.state(fields)?.length != 2 {
         return Err(());
     }
     // The queued Drive schedules Return and its operand. The Move's existing
@@ -1256,7 +1404,7 @@ pub(super) fn nominal_complete_geometry(plan: &NativePlanV1<'_>)
     walk.pop(tasks)?;
     walk.push(tasks)?; walk.push(tasks)?;
     walk.pop(tasks)?;
-    walk.begin(*operand)?;
+    walk.book.begin(*operand)?;
     walk.cut(*operand, &[], Publication::LookupOnly)?;
     // Moving the public record out of the slot temporarily removes its
     // payload from Machine::storage; value publication charges it again.
@@ -1266,14 +1414,14 @@ pub(super) fn nominal_complete_geometry(plan: &NativePlanV1<'_>)
     walk.book.change_length(fields, 2)?; walk.book.change_length(values, 1)?;
     // Return pops the operand before publishing it back to the value vector.
     walk.pop(tasks)?; walk.pop(values)?; walk.book.drop_vector(fields)?;
-    walk.begin(shape.root_return)?;
+    walk.book.begin(shape.root_return)?;
     walk.cut(shape.root_return, &[ReserveRequest { key: fields, additional: 2 },
         ReserveRequest { key: values, additional: 1 }], Publication::Value)?;
     walk.book.change_length(fields, 2)?; walk.book.change_length(values, 1)?;
     walk.book.drop_vector(root_slots)?; walk.book.change_length(frames, 0)?;
     if walk.book.rows().len() != 1_425 || walk.book.current() != 1_136 || walk.book.maximum_attempted() != 1_328
-        || walk.book.state(tasks).length != 0 || walk.book.state(values).length != 1
-        || walk.book.state(frames).length != 0 { return Err(()); }
+        || walk.book.state(tasks)?.length != 0 || walk.book.state(values)?.length != 1
+        || walk.book.state(frames)?.length != 0 { return Err(()); }
     Ok(walk.book)
 }
 
@@ -1319,47 +1467,47 @@ pub(super) fn seed_initialization_geometry(plan: &NativePlanV1<'_>) -> Result<su
     seed_initialization_with_limit(plan, 1_328)
 }
 fn seed_initialization_with_limit(plan: &NativePlanV1<'_>, limit: u64) -> Result<super::geometry::GeometryBook, ()> {
+    let shape = structure(plan)?;
+    let mut book = GeometryRun::proposal();
+    seed_prefix_into(plan, &shape, &mut book, limit)?;
+    seed_initialization_into(plan, &shape, &mut book, limit)?;
+    book.into_proposal()
+}
+
+fn seed_initialization_into(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
+    book: &mut GeometryRun<'_>, limit: u64) -> Result<(), ()> {
     use super::geometry::{ReserveRequest, VectorKey};
     use super::plan::{GeometryVector, Publication};
-    let shape = structure(plan)?;
-    let mut book = seed_prefix_with_limit(plan, limit)?;
     let tasks = VectorKey { vector: GeometryVector::Tasks, instance: 0 };
     let frames = VectorKey { vector: GeometryVector::Frames, instance: 0 };
     let values = VectorKey { vector: GeometryVector::Values, instance: 0 };
     let record_fields = VectorKey { vector: GeometryVector::PublicFields, instance: 1 };
-    let mut ordinals = [0_u16; 64];
-    for row in book.rows() {
-        let slot = ordinals.get_mut(row.operation).ok_or(())?;
-        if *slot != row.cut_ordinal { return Err(()); }
-        *slot = slot.checked_add(1).ok_or(())?;
-    }
     macro_rules! reserve {
         ($op:expr, $requests:expr, $publication:expr) => {{
             let op = $op;
-            let ordinal = ordinals.get_mut(op).ok_or(())?;
-            let current = *ordinal; *ordinal = ordinal.checked_add(1).ok_or(())?;
-            if !book.reserve(op, 1, current, $requests, $publication, limit)? { return Err(()); }
+            let (occurrence, ordinal) = book.next_cut(op, true)?;
+            if !book.reserve(op, occurrence, ordinal, $requests, $publication, limit)? { return Err(()); }
         }};
     }
     macro_rules! pop {
         ($key:expr) => {{ let key = $key;
-            book.change_length(key, book.state(key).length.checked_sub(1).ok_or(())?)?;
+            book.change_length(key, book.state(key)?.length.checked_sub(1).ok_or(())?)?;
         }};
     }
+    book.work(1)?;
     let fields = &plan.operations.get(shape.record_build).ok_or(())?.children;
     let [first, second] = fields.as_slice() else { return Err(()) };
-    let seed_return = plan.operations.iter().position(|op| op.function == FunctionId(0)
-        && op.role == PlanRole::Terminator && op.children.as_slice() == [shape.record_build]).ok_or(())?;
+    let seed_return = unique_geometry_operation(plan, book, |op| op.function == FunctionId(0)
+        && op.role == PlanRole::Terminator && op.children.as_slice() == [shape.record_build])?;
     for &field in [first, second] {
         pop!(tasks);
-        let before = book.state(values).length;
+        let before = book.state(values)?.length;
         reserve!(field, &[ReserveRequest { key: values, additional: 1 }], Publication::Value);
         book.change_length(values, before.checked_add(1).ok_or(())?)?;
     }
     pop!(tasks); // Record action
-    let ordinal = ordinals.get_mut(shape.record_build).ok_or(())?;
-    let current = *ordinal; *ordinal = ordinal.checked_add(1).ok_or(())?;
-    if !book.reserve_staged(shape.record_build, 1, current,
+    let (occurrence, ordinal) = book.next_cut(shape.record_build, true)?;
+    if !book.reserve_staged(shape.record_build, occurrence, ordinal,
         &[ReserveRequest { key: record_fields, additional: 2 }], Publication::PublicField, limit)? { return Err(()); }
     pop!(values); pop!(values);
     reserve!(shape.record_build, &[ReserveRequest { key: record_fields, additional: 2 },
@@ -1376,7 +1524,7 @@ fn seed_initialization_with_limit(plan: &NativePlanV1<'_>, limit: u64) -> Result
     if book.rows().len() != 15 || book.current() != 1_200 || book.maximum_attempted() != 1_200 {
         return Err(());
     }
-    Ok(book)
+    Ok(())
 }
 
 /// Continue the proposed nominal initialization only as far as the first
@@ -1386,64 +1534,69 @@ pub(super) fn first_loop_condition_geometry(plan: &NativePlanV1<'_>) -> Result<s
     first_loop_condition_with_limit(plan, 1_328)
 }
 fn first_loop_condition_with_limit(plan: &NativePlanV1<'_>, limit: u64) -> Result<super::geometry::GeometryBook, ()> {
+    let shape = structure(plan)?;
+    let mut book = GeometryRun::proposal();
+    seed_prefix_into(plan, &shape, &mut book, limit)?;
+    seed_initialization_into(plan, &shape, &mut book, limit)?;
+    first_loop_condition_into(plan, &shape, &mut book, limit)?;
+    book.into_proposal()
+}
+
+fn first_loop_condition_into(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
+    book: &mut GeometryRun<'_>, limit: u64) -> Result<(), ()> {
     use super::geometry::{ReserveRequest, VectorKey};
     use super::plan::{GeometryVector, Publication};
-    let shape = structure(plan)?;
-    let mut book = seed_initialization_with_limit(plan, limit)?;
     let tasks = VectorKey { vector: GeometryVector::Tasks, instance: 0 };
     let values = VectorKey { vector: GeometryVector::Values, instance: 0 };
-    let root = plan.executable.function(FunctionId(2)).map_err(|_| ())?;
+    let work = |n| geometry_source_work(book, n);
+    let root = validate::source_function(plan, FunctionId(2), &work).map_err(|_| ())?;
+    book.work(1)?;
     let start_block = plan.operations.get(shape.initial_let).ok_or(())?.block;
-    let Terminator::Goto { target } = root.block(start_block).terminator() else { return Err(()) };
+    let Terminator::Goto { target } = validate::source_block(root, start_block, &work).map_err(|_| ())?.terminator() else { return Err(()) };
     let mut branch = None;
     for index in shape.branches {
+        book.work(1)?;
         let op = plan.operations.get(index).ok_or(())?;
-        let Terminator::Branch { condition, .. } = root.block(op.block).terminator() else { return Err(()) };
+        let Terminator::Branch { condition, .. } = validate::source_block(root, op.block, &work).map_err(|_| ())?.terminator() else { return Err(()) };
         if matches!(&condition.kind, ExprKind::Binary { op: BinaryOp::LessEqual, left, .. }
             if matches!(&left.kind, ExprKind::IntegerLiteral(1))) {
             if branch.replace(index).is_some() { return Err(()); }
         }
     }
     let branch = branch.ok_or(())?;
+    book.work(3)?;
     if plan.operations[branch].block != *target { return Err(()); }
     let [binary] = plan.operations[branch].children.as_slice() else { return Err(()) };
     let [left, right] = plan.operations[*binary].children.as_slice() else { return Err(()) };
-    let mut ordinals = [0_u16; 64];
-    for row in book.rows() {
-        let slot = ordinals.get_mut(row.operation).ok_or(())?;
-        if *slot != row.cut_ordinal { return Err(()); }
-        *slot = slot.checked_add(1).ok_or(())?;
+    fn pop(book: &mut GeometryRun<'_>, key: VectorKey) -> Result<(), ()> {
+        book.change_length(key, book.state(key)?.length.checked_sub(1).ok_or(())?)
     }
-    fn pop(book: &mut super::geometry::GeometryBook, key: VectorKey) -> Result<(), ()> {
-        book.change_length(key, book.state(key).length.checked_sub(1).ok_or(())?)
-    }
-    fn push(book: &mut super::geometry::GeometryBook, key: VectorKey) -> Result<(), ()> {
-        let old = book.state(key);
+    fn push(book: &mut GeometryRun<'_>, key: VectorKey) -> Result<(), ()> {
+        let old = book.state(key)?;
         // The fixed seed prefix already retained the capacity for this queue.
         if old.length >= old.capacity { return Err(()); }
         book.change_length(key, old.length.checked_add(1).ok_or(())?)
     }
-    fn publish(book: &mut super::geometry::GeometryBook, ordinals: &mut [u16; 64],
+    fn publish(book: &mut GeometryRun<'_>,
         operation: usize, values: VectorKey, limit: u64) -> Result<(), ()> {
-        let before = book.state(values).length;
-        let ordinal = ordinals.get_mut(operation).ok_or(())?;
-        let n = *ordinal; *ordinal = ordinal.checked_add(1).ok_or(())?;
-        if !book.reserve(operation, 1, n, &[ReserveRequest { key: values, additional: 1 }],
+        let before = book.state(values)?.length;
+        let (occurrence, ordinal) = book.next_cut(operation, true)?;
+        if !book.reserve(operation, occurrence, ordinal, &[ReserveRequest { key: values, additional: 1 }],
             Publication::Value, limit)? { return Err(()); }
         book.change_length(values, before.checked_add(1).ok_or(())?)
     }
-    pop(&mut book, tasks)?; push(&mut book, tasks)?; // root entry Goto
-    pop(&mut book, tasks)?; push(&mut book, tasks)?; push(&mut book, tasks)?; // Select, condition
-    pop(&mut book, tasks)?; push(&mut book, tasks)?; push(&mut book, tasks)?; push(&mut book, tasks)?;
-    pop(&mut book, tasks)?; publish(&mut book, &mut ordinals, *left, values, limit)?;
-    pop(&mut book, tasks)?; publish(&mut book, &mut ordinals, *right, values, limit)?;
-    pop(&mut book, tasks)?; pop(&mut book, values)?; pop(&mut book, values)?;
-    publish(&mut book, &mut ordinals, *binary, values, limit)?;
-    pop(&mut book, tasks)?; pop(&mut book, values)?; push(&mut book, tasks)?; // true successor Drive
+    pop(book, tasks)?; push(book, tasks)?; // root entry Goto
+    pop(book, tasks)?; push(book, tasks)?; push(book, tasks)?; // Select, condition
+    pop(book, tasks)?; push(book, tasks)?; push(book, tasks)?; push(book, tasks)?;
+    pop(book, tasks)?; publish(book, *left, values, limit)?;
+    pop(book, tasks)?; publish(book, *right, values, limit)?;
+    pop(book, tasks)?; pop(book, values)?; pop(book, values)?;
+    publish(book, *binary, values, limit)?;
+    pop(book, tasks)?; pop(book, values)?; push(book, tasks)?; // true successor Drive
     if book.rows().len() != 18 || book.current() != 1_200 || book.maximum_attempted() != 1_200 {
         return Err(());
     }
-    Ok(book)
+    Ok(())
 }
 
 /// Model only the fixed 1327/1328 first-step-entry storage neighbors. The
@@ -2080,6 +2233,67 @@ mod branch_proposal_tests {
         assert_eq!(cut.operation, shape.root_entry);
         assert!(!cut.succeeded && !cut.retained);
         assert!(storage_limit_prefix(&candidate, 0).is_err());
+    }
+
+    #[test]
+    fn compute_accounted_geometry_rejects_same_bytes_with_wrong_live_queue() {
+        use super::super::{compute_join_budget::with_budget, fixture::Request};
+        use crate::execution::ErrorKind;
+
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
+        let root = fixture.executable().entry("compute").unwrap();
+        let request = Request::new(fixture, root).unwrap();
+        let contract = admit::admit(request.fixture(), root).unwrap();
+        let mut candidate = plan::lower(request.fixture(), &contract).unwrap();
+        let shape = structure(&candidate).unwrap();
+        let path = nominal_control_path(&candidate).unwrap();
+        candidate.geometry = nominal_complete_geometry(&candidate).unwrap().rows().to_vec();
+
+        let check = |attempt: &super::super::fixture::Attempt<'_>, candidate: &NativePlanV1<'_>| {
+            // SAFETY: geometry uses budget-owned cursor scratch and both
+            // borrowed inputs outlive the callback without ownership transfer.
+            unsafe { with_budget(attempt, |budget| {
+                check_accounted_geometry(candidate, &shape, &path, budget)
+            }) }
+        };
+        let probe_work = 1_000_000;
+        let probe_storage = 1_000;
+        let attempt = request.begin_attempt(probe_work, probe_storage).unwrap();
+        check(&attempt, &candidate).unwrap();
+        let exact_work = probe_work - attempt.remaining().0;
+        let (_, exact_storage, _, disposed) = request.attempt_storage_snapshot();
+        assert_eq!(disposed, 1);
+        attempt.finish_closed().unwrap();
+
+        let attempt = request.begin_attempt(exact_work, exact_storage).unwrap();
+        check(&attempt, &candidate).unwrap();
+        assert_eq!(attempt.remaining().0, 0);
+        assert_eq!(request.attempt_storage_snapshot(), (0, exact_storage, exact_storage, 1));
+        attempt.finish_closed().unwrap();
+
+        for (work, storage, limit, peak, disposed) in [
+            (exact_work - 1, exact_storage, "N1 attempt work", exact_storage, 1),
+            (exact_work, exact_storage - 1, "N1 attempt storage", 0, 0),
+        ] {
+            let attempt = request.begin_attempt(work, storage).unwrap();
+            let failure = check(&attempt, &candidate).unwrap_err();
+            assert_eq!(failure.kind, ErrorKind::ConfiguredLimit(limit));
+            let balance = attempt.remaining();
+            assert_eq!(check(&attempt, &candidate), Err(failure.clone()));
+            assert_eq!(attempt.remaining(), balance);
+            assert_eq!(request.attempt_storage_snapshot(), (0, peak, storage, disposed));
+            assert_eq!(attempt.finish_closed(), Err(failure));
+        }
+
+        // The root Move lookup has unchanged byte limits and components.
+        // Change only its independently derived live queue population.
+        candidate.geometry[1_422].live_tasks_before += 1;
+        let attempt = request.begin_attempt(exact_work, exact_storage).unwrap();
+        let failure = check(&attempt, &candidate).unwrap_err();
+        assert_eq!(failure, geometry_mismatch());
+        assert_eq!(attempt.finish_closed(), Err(failure));
+        assert_eq!(request.attempt_storage_snapshot(), (0, exact_storage, exact_storage, 1));
+        eprintln!("compute geometry: {exact_work} construction work units, {exact_storage} peak scratch bytes");
     }
 
     #[test]

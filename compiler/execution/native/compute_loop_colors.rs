@@ -9,15 +9,16 @@ use super::{
     carrier::SLOT_CAPACITY,
     compute_plan, liveness,
     plan::{NativePlanV1, Transfer},
-    validate::{self, HoldStaticAssociation},
+    validate::{self, HoldStaticAssociation, SourceWork},
 };
 use crate::{
     execution::{contract::Contract, ExecutionError},
     hir::{ExprKind, FunctionId},
+    mir::Terminator,
 };
 
 pub(super) const OPERATIONS: usize = 40;
-const SITES: usize = 27;
+const SITES: usize = compute_plan::VALUE_SITES;
 const OVERLAPS: usize = 59;
 const MAXIMUM_LIVE: u32 = 5;
 
@@ -25,7 +26,8 @@ fn invalid() -> ExecutionError {
     ExecutionError::integrity("N1 original compute held/live colors")
 }
 
-struct Interference {
+struct Interference<'a> {
+    work: SourceWork<'a>,
     live: u64,
     held: u64,
     // For each operation, lower-numbered operations which coexist with it.
@@ -43,9 +45,10 @@ fn bit(operation: usize) -> Result<u64, ExecutionError> {
     }
 }
 
-impl Interference {
-    fn new() -> Self {
+impl<'a> Interference<'a> {
+    fn new(work: SourceWork<'a>) -> Self {
         Self {
+            work,
             live: 0,
             held: 0,
             edges: [0; OPERATIONS],
@@ -56,12 +59,14 @@ impl Interference {
     }
 
     fn start(&mut self, operation: usize) -> Result<u64, ExecutionError> {
+        (self.work)(1)?;
         let bit = bit(operation)?;
         if self.live & bit != 0 {
             return Err(invalid());
         }
         let mut live = self.live;
         while live != 0 {
+            (self.work)(1)?;
             let other = live.trailing_zeros() as usize;
             let lesser = operation.min(other);
             let greater = operation.max(other);
@@ -87,6 +92,7 @@ impl Interference {
     }
 
     fn convert_hold(&mut self, operation: usize) -> Result<(), ExecutionError> {
+        (self.work)(1)?;
         let bit = bit(operation)?;
         if self.held & bit == 0 {
             return Err(invalid());
@@ -99,6 +105,7 @@ impl Interference {
     }
 
     fn end(&mut self, operation: usize) -> Result<(), ExecutionError> {
+        (self.work)(1)?;
         let bit = bit(operation)?;
         if self.live & bit == 0 || self.held & bit != 0 {
             return Err(invalid());
@@ -114,6 +121,7 @@ impl Interference {
     }
 
     fn binary(&mut self, plan: &NativePlanV1<'_>, operation: usize) -> Result<(), ExecutionError> {
+        (self.work)(1)?;
         let [left, right] = children(plan, operation)?;
         self.reserve(left)?;
         self.reserve(right)?;
@@ -152,10 +160,79 @@ fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Proof, Exe
     let recurrence = compute_plan::nominal_control_path(plan).map_err(|_| invalid())?;
     validate::compute_nominal_recurrence_from_original(plan, retained, plan.root, &recurrence)?;
     let shape = compute_plan::structure(plan).map_err(|_| invalid())?;
-    let [header, inner] = compute_plan::branch_operation_proposals(plan).map_err(|_| invalid())?;
-    let true_assignment = usize::try_from(inner.true_successor.operation).map_err(|_| invalid())?;
-    let false_assignment =
-        usize::try_from(inner.false_successor.operation).map_err(|_| invalid())?;
+    let sites = compute_plan::successful_value_sites(plan).map_err(|_| invalid())?;
+    let occurrences = compute_plan::occurrence_proposal(plan).map_err(|_| invalid())?;
+    derive_from_source(
+        plan,
+        &shape,
+        &recurrence,
+        &sites,
+        &occurrences.by_operation,
+        &|_| Ok(()),
+    )
+}
+
+pub(super) fn colors_from_source(
+    plan: &NativePlanV1<'_>,
+    shape: &compute_plan::ComputeStructure,
+    recurrence: &[compute_plan::ComputeIteration],
+    sites: &[liveness::Site],
+    occurrences: &[u32],
+    work: SourceWork<'_>,
+) -> Result<[Option<u16>; OPERATIONS], ExecutionError> {
+    Ok(derive_from_source(plan, shape, recurrence, sites, occurrences, work)?.colors)
+}
+
+fn derive_from_source(
+    plan: &NativePlanV1<'_>,
+    shape: &compute_plan::ComputeStructure,
+    recurrence: &[compute_plan::ComputeIteration],
+    sites: &[liveness::Site],
+    occurrences: &[u32],
+    work: SourceWork<'_>,
+) -> Result<Proof, ExecutionError> {
+    use super::plan::PlanRole;
+    work(1)?;
+    if plan.operations.len() != OPERATIONS || occurrences.len() != OPERATIONS {
+        return Err(invalid());
+    }
+    let original = validate::source_function(plan, plan.root, work)?;
+    let branch = |operation: usize| -> Result<_, ExecutionError> {
+        work(1)?;
+        let op = plan.operations.get(operation).ok_or_else(invalid)?;
+        let source = validate::source_block(original, op.block, work)?;
+        let Terminator::Branch {
+            then_target,
+            else_target,
+            ..
+        } = source.terminator()
+        else {
+            return Err(invalid());
+        };
+        let [condition] = children(plan, operation)?;
+        let successor = |target| {
+            let block = validate::source_block(original, target, work)?;
+            let role = if block.statements().is_empty() {
+                PlanRole::Terminator
+            } else {
+                PlanRole::Statement
+            };
+            validate::unique_source_operation(plan, work, |candidate| {
+                Ok(candidate.function == plan.root
+                    && candidate.block == target
+                    && candidate.statement == 0
+                    && candidate.role == role)
+            })
+        };
+        Ok((
+            condition,
+            successor(*then_target)?,
+            successor(*else_target)?,
+        ))
+    };
+    let (header_condition, loop_body, loop_exit) = branch(shape.branches[0])?;
+    let (inner_condition, true_assignment, false_assignment) = branch(shape.branches[1])?;
+    work(shape.field_assignments.len())?;
     let Some(decrement) = shape
         .field_assignments
         .into_iter()
@@ -163,14 +240,15 @@ fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Proof, Exe
     else {
         return Err(invalid());
     };
-    if header.true_successor.operation as usize != shape.next_let
-        || header.false_successor.operation as usize != shape.root_return
+    if loop_body != shape.next_let
+        || loop_exit != shape.root_return
         || true_assignment == false_assignment
         || !shape.field_assignments.contains(&true_assignment)
         || !shape.field_assignments.contains(&false_assignment)
     {
         return Err(invalid());
     }
+    work(6)?;
     let [argument] = children(plan, shape.step_call)?;
     let [seed_left, seed_right] = children(plan, shape.record_build)?;
     let [direct] = children(plan, true_assignment)?;
@@ -178,7 +256,8 @@ fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Proof, Exe
     let [decremented] = children(plan, decrement)?;
     let [root_operand] = children(plan, shape.root_return)?;
 
-    let mut graph = Interference::new();
+    work(2 * OPERATIONS)?;
+    let mut graph = Interference::new(work);
     // The seed seam is included because its static sites take part in the
     // same greedy assignment, even while seed and loop lifetimes are disjoint.
     graph.hold(shape.seed_call)?;
@@ -192,8 +271,9 @@ fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Proof, Exe
     graph.transfer(shape.seed_call, shape.initial_let)?;
 
     for (iteration, expected) in recurrence.iter().enumerate() {
-        graph.binary(plan, header.condition)?;
-        graph.end(header.condition)?;
+        work(1)?;
+        graph.binary(plan, header_condition)?;
+        graph.end(header_condition)?;
         if iteration != 0 {
             // FA8 begins the vacancy after the successful reused lookup.
             // No old LOCAL interferes with the initializer or step hold.
@@ -210,8 +290,8 @@ fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Proof, Exe
         if graph.materialized[shape.next_let] != expected.proposed_next_generation {
             return Err(invalid());
         }
-        graph.binary(plan, inner.condition)?;
-        graph.end(inner.condition)?;
+        graph.binary(plan, inner_condition)?;
+        graph.end(inner_condition)?;
         let rhs = if expected.inner_true {
             graph.reserve(direct)?;
             direct
@@ -225,14 +305,15 @@ fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Proof, Exe
         graph.binary(plan, decremented)?;
         graph.end(decremented)?;
     }
-    graph.binary(plan, header.condition)?;
-    graph.end(header.condition)?;
+    graph.binary(plan, header_condition)?;
+    graph.end(header_condition)?;
 
     // Preserve the closing lifetime overlap in the canonical source graph.
     // These relationships do not install or validate any Return template.
     graph.transfer(shape.initial_let, root_operand)?;
     graph.transfer(root_operand, shape.root_return)?;
     graph.end(shape.next_let)?;
+    work(2 * OPERATIONS)?;
     if graph.live != bit(shape.root_return)?
         || graph.held != 0
         || graph.holds != 65
@@ -248,34 +329,42 @@ fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Proof, Exe
         return Err(invalid());
     }
 
-    let sites = compute_plan::successful_value_sites(plan).map_err(|_| invalid())?;
-    let occurrences = compute_plan::occurrence_proposal(plan).map_err(|_| invalid())?;
-    if sites.len() != SITES
-        || sites.iter().any(|site| {
-            let operation = site.key.operation as usize;
-            site.key.within_operation != 0
-                || graph.materialized[operation] != occurrences.by_operation[operation]
-        })
-    {
+    if sites.len() != SITES {
         return Err(invalid());
     }
-    let keys: Vec<_> = sites.iter().map(|site| site.key).collect();
-    let mut edges = Vec::new();
-    edges.try_reserve_exact(OVERLAPS).map_err(|_| invalid())?;
-    for (left, a) in keys.iter().enumerate() {
-        for (right, b) in keys.iter().enumerate().skip(left + 1) {
-            if graph.edges[b.operation as usize] & bit(a.operation as usize)? != 0 {
-                edges.push((left as u16, right as u16));
-            }
-        }
-    }
-    if edges.len() != OVERLAPS {
-        return Err(invalid());
-    }
+    work(OPERATIONS)?;
     let mut colors = [None; OPERATIONS];
-    let assigned = liveness::color(&keys, &edges).map_err(|_| invalid())?;
-    for (site, row) in keys.into_iter().zip(assigned) {
-        colors[site.operation as usize] = Some(row);
+    let mut projected_edges = 0;
+    // Sites are checked in source-operation order. Each row holds exactly
+    // the lower-numbered neighbors of this site in the same interference
+    // graph, so their assigned colors determine the lowest available row.
+    for site in sites {
+        work(1)?;
+        let operation = site.key.operation as usize;
+        if site.key.within_operation != 0
+            || graph.materialized.get(operation) != occurrences.get(operation)
+            || colors.get(operation) != Some(&None)
+        {
+            return Err(invalid());
+        }
+        let mut used = 0_u32;
+        let mut lower = graph.edges[operation];
+        while lower != 0 {
+            work(1)?;
+            let neighbor = lower.trailing_zeros() as usize;
+            let color = colors[neighbor].ok_or_else(invalid)?;
+            used |= 1_u32 << color;
+            projected_edges += 1;
+            lower &= lower - 1;
+        }
+        let row = used.trailing_ones();
+        if row as usize >= SLOT_CAPACITY {
+            return Err(invalid());
+        }
+        colors[operation] = Some(row as u16);
+    }
+    if projected_edges != OVERLAPS {
+        return Err(invalid());
     }
     Ok(Proof {
         edges: graph.edges,

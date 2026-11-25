@@ -6,10 +6,10 @@
 //! the actual first failed cut still require invocation-local evidence.
 
 use super::{
-    block_first, contained_relationship, entry_operation, finish_template, goto_edge, pack32,
-    template_base, Completion, CompletionDisposition, CompletionTarget, CutKind, EventCondition,
-    EventKind, EventOperand, ExitTarget, LimitSuffix, NativePlanV1, OperationFacts, PlanRole,
-    ReachRelationship, Responsibility, TemplateStep, NO_OPERAND, NO_OPERATION,
+    finish_template, template_base, Completion, CompletionDisposition, CompletionTarget, CutKind,
+    EdgeKind, EventCondition, EventKind, EventOperand, ExitTarget, LimitSuffix, NativePlanV1,
+    OperationFacts, PlanRole, ReachRelationship, Responsibility, TemplateAssembly, TemplateStep,
+    NO_OPERAND, NO_OPERATION,
 };
 use crate::{
     execution::{
@@ -26,11 +26,17 @@ fn mismatch() -> ExecutionError {
     ExecutionError::integrity("N1 compute Goto facts and fuel suffix")
 }
 
-fn normal_facts(entry: usize, next: ReachRelationship) -> OperationFacts {
+fn normal_facts(
+    entry: usize,
+    next: ReachRelationship,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<OperationFacts, ExecutionError> {
     use EventCondition::{Always, OnSuccess};
     use EventKind::{Cut, OpComplete, OpReached};
     use EventOperand as O;
 
+    let mut template = assembly.rows(3)?;
+    assembly.work(1)?;
     let mut fuel = template_base(
         Cut,
         Always,
@@ -39,46 +45,58 @@ fn normal_facts(entry: usize, next: ReachRelationship) -> OperationFacts {
         O::AttemptedFuel,
     );
     fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    assembly.work(1)?;
     let reached = template_base(
         OpReached,
         Always,
         O::WorkId,
-        O::Pack32_16_16(
-            Box::new(O::ParentWorkId),
-            Box::new(O::Constant(u64::from(NO_OPERAND))),
-            Box::new(O::Constant(0)),
-        ),
-        pack32(O::ContinuationOperation, O::ProducerOperation),
+        assembly.triple(
+            O::ParentWorkId,
+            O::Constant(u64::from(NO_OPERAND)),
+            O::Constant(0),
+        )?,
+        assembly.pair(O::ContinuationOperation, O::ProducerOperation)?,
     );
+    template.push(reached);
+    assembly.work(1)?;
     let mut complete = template_base(
         OpComplete,
         OnSuccess,
         O::WorkId,
-        pack32(O::Constant(2), O::Constant(u64::from(NO_OPERATION))),
-        pack32(O::NextWorkId, O::Constant(u64::from(next.operation))),
+        assembly.pair(O::Constant(2), O::Constant(u64::from(NO_OPERATION)))?,
+        assembly.pair(O::NextWorkId, O::Constant(u64::from(next.operation)))?,
     );
     complete.completion = Some(Completion {
         disposition: CompletionDisposition::Control,
         result_slot: None,
         target: CompletionTarget::Fresh { relationship: next },
     });
-    let mut template = vec![fuel, reached, complete];
+    template.push(complete);
+    assembly.work(template.len() + 1)?;
     finish_template(&mut template);
-    OperationFacts {
+    assembly.work(1)?;
+    Ok(OperationFacts {
         fuel_charge: 1,
         structural_depth: 0,
         continuation: Some(entry),
         slots: Vec::new(),
         template,
         responsibility: Responsibility::Generated,
-    }
+    })
 }
 
-fn fuel_suffix(operation: usize, entry: usize) -> LimitSuffix {
+fn fuel_suffix(
+    operation: usize,
+    entry: usize,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<LimitSuffix, ExecutionError> {
     use EventCondition::OnFailure;
     use EventKind::{ActivationLeave, LimitStop, Terminal};
     use EventOperand as O;
 
+    let mut steps = assembly.rows(3)?;
+    assembly.work(1)?;
     let mut stop = template_base(
         LimitStop,
         OnFailure,
@@ -89,16 +107,20 @@ fn fuel_suffix(operation: usize, entry: usize) -> LimitSuffix {
     stop.cut = Some(CutKind::Fuel);
     stop.success_target = ExitTarget::Continue(1);
     stop.failure_target = ExitTarget::LimitUnwind;
+    steps.push(stop);
+    assembly.work(1)?;
     let mut leave = template_base(
         ActivationLeave,
         OnFailure,
         O::ActivationId,
-        pack32(O::Constant(operation as u64), O::Constant(entry as u64)),
-        pack32(O::Constant(u64::from(NO_OPERATION)), O::Constant(3)),
+        assembly.pair(O::Constant(operation as u64), O::Constant(entry as u64))?,
+        assembly.pair(O::Constant(u64::from(NO_OPERATION)), O::Constant(3))?,
     );
     leave.activation = O::Constant(0);
     leave.success_target = ExitTarget::Continue(2);
     leave.failure_target = ExitTarget::LimitUnwind;
+    steps.push(leave);
+    assembly.work(1)?;
     let mut terminal = template_base(
         Terminal,
         OnFailure,
@@ -108,14 +130,16 @@ fn fuel_suffix(operation: usize, entry: usize) -> LimitSuffix {
     );
     terminal.success_target = ExitTarget::LimitUnwind;
     terminal.failure_target = ExitTarget::LimitUnwind;
-    LimitSuffix {
+    steps.push(terminal);
+    assembly.work(1)?;
+    Ok(LimitSuffix {
         operation,
         cut: CutKind::Fuel,
         cut_template_index: 0,
         storage_ordinal: None,
         primary: 4,
-        steps: vec![stop, leave, terminal],
-    }
+        steps,
+    })
 }
 
 fn packing_is(operand: &EventOperand, low: &EventOperand, high: &EventOperand) -> bool {
@@ -144,45 +168,62 @@ fn check_original(
     source: BasicBlockId,
     facts: &OperationFacts,
     suffix: &LimitSuffix,
+    assembly: &TemplateAssembly<'_, '_, '_>,
 ) -> Result<(), ExecutionError> {
     use EventCondition::{Always, OnFailure, OnSuccess};
     use EventKind::{ActivationLeave, Cut, LimitStop, OpComplete, OpReached, Terminal};
     use EventOperand as O;
     use ExitTarget::{Continue, LimitUnwind, Return};
 
+    assembly.work(1)?;
     if retained.entry() != COMPUTE || retained.functions().first() != Some(&COMPUTE) {
         return Err(mismatch());
     }
-    let original = retained.executable.function(COMPUTE)?;
-    let block = original
-        .blocks()
-        .find_map(|(id, block)| (id == source).then_some(block))
-        .ok_or_else(mismatch)?;
+    let original = assembly.source_function(retained.executable, COMPUTE)?;
+    let original_block = |requested| {
+        for (id, block) in original.blocks() {
+            assembly.work(1)?;
+            if id == requested {
+                return Ok(block);
+            }
+        }
+        Err(mismatch())
+    };
+    let block = original_block(source)?;
+    assembly.work(1)?;
     let Terminator::Goto { target } = block.terminator() else {
         return Err(mismatch());
     };
     // The root is the first closure function. Its retained Contract
     // ordinals become plan indices by adding the sole preceding Entry.
     let site = |block, statement, role| {
-        let mut sites = retained.sites().iter().filter(|site| {
-            site.function == COMPUTE
+        let mut found = None;
+        for site in retained.sites() {
+            assembly.work(1)?;
+            if site.function == COMPUTE
                 && site.block == block
                 && site.statement == statement
                 && site.role == role
-        });
-        let found = sites.next().ok_or_else(mismatch)?;
-        if sites.next().is_some() {
-            return Err(mismatch());
+                && found.replace(site.ordinal).is_some()
+            {
+                return Err(mismatch());
+            }
         }
-        found.ordinal.checked_add(1).ok_or_else(mismatch)
+        found
+            .ok_or_else(mismatch)?
+            .checked_add(1)
+            .ok_or_else(mismatch)
     };
-    let target_role = if original.block(*target).statements().is_empty() {
+    let target_block = original_block(*target)?;
+    assembly.work(1)?;
+    let target_role = if target_block.statements().is_empty() {
         Role::Terminator
     } else {
         Role::Statement
     };
     let original_operation = site(source, block.statements().len(), Role::Terminator)?;
     let target_operation = u32::try_from(site(*target, 0, target_role)?).map_err(|_| mismatch())?;
+    assembly.work(1)?;
     if operation != original_operation
         || facts.fuel_charge != 1
         || facts.structural_depth != 0
@@ -205,11 +246,14 @@ fn check_original(
         producer_operation: operation_u32,
         selected_target: Some(*target),
     };
-    if !facts
-        .template
-        .iter()
-        .all(|row| no_slot_fields(row) && row.activation == O::ActivationId)
-        || fuel.kind != Cut
+    for row in &facts.template {
+        assembly.work(1)?;
+        if !no_slot_fields(row) || row.activation != O::ActivationId {
+            return Err(mismatch());
+        }
+    }
+    assembly.work(3)?;
+    if fuel.kind != Cut
         || fuel.condition != Always
         || fuel.cut != Some(CutKind::Fuel)
         || fuel.subject != O::Constant(1)
@@ -268,17 +312,22 @@ fn check_original(
     let [stop, leave, terminal] = suffix.steps.as_slice() else {
         return Err(mismatch());
     };
+    for row in &suffix.steps {
+        assembly.work(1)?;
+        if !no_slot_fields(row)
+            || row.condition != OnFailure
+            || row.failure_target != LimitUnwind
+            || row.completion.is_some()
+        {
+            return Err(mismatch());
+        }
+    }
+    assembly.work(4)?;
     if suffix.operation != original_operation
         || suffix.cut != CutKind::Fuel
         || suffix.cut_template_index != 0
         || suffix.storage_ordinal.is_some()
         || suffix.primary != 4
-        || !suffix.steps.iter().all(|row| {
-            no_slot_fields(row)
-                && row.condition == OnFailure
-                && row.failure_target == LimitUnwind
-                && row.completion.is_none()
-        })
         || stop.kind != LimitStop
         || stop.cut != Some(CutKind::Fuel)
         || stop.activation != O::ActivationId
@@ -322,56 +371,231 @@ pub(in crate::execution::native) fn populate_compute_gotos(
     validate::structural_approval(plan, retained, COMPUTE)?;
     validate::relationships(plan)?;
     validate::edges(plan)?;
-    let entry = entry_operation(plan, COMPUTE)?;
-    let mut proposals = Vec::new();
-    proposals.try_reserve_exact(4).map_err(|_| mismatch())?;
-    for (index, operation) in plan.operations.iter().enumerate() {
-        if operation.function != COMPUTE || operation.role != PlanRole::Terminator {
-            continue;
-        }
-        let function = plan.executable.function(COMPUTE)?;
-        if !matches!(
-            function.block(operation.block).terminator(),
-            Terminator::Goto { .. }
-        ) {
-            continue;
-        }
-        if proposals.len() == 4
-            || operation.facts.is_some()
+    let (gotos, suffixes) = construct(plan, retained, &mut TemplateAssembly::Retained)?;
+    if gotos.iter().any(|(operation, _)| {
+        plan.operations[*operation].facts.is_some()
             || plan
                 .limit_suffixes
                 .iter()
-                .any(|suffix| suffix.operation == index)
-        {
-            return Err(mismatch());
-        }
-        let edge = goto_edge(plan, COMPUTE, operation.block)?;
-        let next = block_first(plan, COMPUTE, edge.target)?;
-        let relation = contained_relationship(plan, entry, index, next, Some(edge.target))?;
-        let facts = normal_facts(entry, relation);
-        let suffix = fuel_suffix(index, entry);
-        check_original(retained, index, operation.block, &facts, &suffix)?;
-        proposals.push((index, facts, suffix));
-    }
-    if proposals.len() != 4 {
+                .any(|suffix| suffix.operation == *operation)
+    }) {
         return Err(mismatch());
     }
     plan.limit_suffixes
-        .try_reserve_exact(proposals.len())
+        .try_reserve_exact(suffixes.len())
         .map_err(|_| mismatch())?;
-    for (index, facts, suffix) in proposals {
-        plan.operations[index].facts = Some(facts);
-        plan.limit_suffixes.push(suffix);
+    for (operation, facts) in gotos {
+        plan.operations[operation].facts = Some(facts);
+    }
+    plan.limit_suffixes.extend(suffixes);
+    Ok(())
+}
+
+type GotoFacts = [(usize, OperationFacts); 4];
+
+/// Construct from the already checked candidate CFG, and re-derive each
+/// relationship and terminal suffix's operands using the retained Contract.
+/// The only outer heap allocation is the exact suffix vector.
+pub(super) fn construct(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<(GotoFacts, Vec<LimitSuffix>), ExecutionError> {
+    const ENTRY: usize = 0;
+    let mut gotos = [None, None, None, None];
+    let mut suffixes = assembly.rows(gotos.len())?;
+    for (index, operation) in plan.operations.iter().enumerate() {
+        assembly.work(1)?;
+        if operation.function != COMPUTE || operation.role != PlanRole::Terminator {
+            continue;
+        }
+        let mut edge = None;
+        for candidate in &plan.edges {
+            assembly.work(1)?;
+            if candidate.function == COMPUTE
+                && candidate.source == operation.block
+                && candidate.kind == EdgeKind::Goto
+                && edge.replace(candidate).is_some()
+            {
+                return Err(mismatch());
+            }
+        }
+        let Some(edge) = edge else { continue };
+        let cell = gotos.get_mut(suffixes.len()).ok_or_else(mismatch)?;
+        let producer = u32::try_from(index).map_err(|_| mismatch())?;
+        let mut relationship = None;
+        for candidate in &plan.relationships {
+            assembly.work(1)?;
+            if candidate.parent_operation == ENTRY as u32
+                && candidate.producer_operation == producer
+                && candidate.selected_target == Some(edge.target)
+                && relationship.replace(*candidate).is_some()
+            {
+                return Err(mismatch());
+            }
+        }
+        let facts = normal_facts(ENTRY, relationship.ok_or_else(mismatch)?, assembly)?;
+        let suffix = fuel_suffix(index, ENTRY, assembly)?;
+        check_original(retained, index, operation.block, &facts, &suffix, assembly)?;
+        assembly.work(2)?;
+        *cell = Some((index, facts));
+        suffixes.push(suffix);
+    }
+    assembly.work(1)?;
+    let [Some(a), Some(b), Some(c), Some(d)] = gotos else {
+        return Err(mismatch());
+    };
+    Ok(([a, b, c, d], suffixes))
+}
+
+pub(super) fn check_accounted_cuts(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    facts: &GotoFacts,
+    cuts_after_entry: &[super::super::accounted_compute_cut_ledger::ComputeCut],
+    assembly: &TemplateAssembly<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    use super::super::{accounted_compute_cut_ledger::CutSite, accounted_machine_next::NextGate};
+    use crate::mir::Origin;
+
+    let mut seen = [false; 4];
+    let unit = retained.schema().fuel_unit();
+    for cut in cuts_after_entry {
+        assembly.work(1)?;
+        if cut.operation == 0 {
+            return Err(mismatch());
+        }
+        for (index, (operation, _)) in facts.iter().enumerate() {
+            assembly.work(1)?;
+            if cut.operation as usize != *operation {
+                continue;
+            }
+            assembly.work(1)?;
+            let operation = &plan.operations[*operation];
+            if cut.kind != NextGate::Fuel
+                || cut.site != CutSite::Charge
+                || cut.before.checked_add(unit) != Some(cut.prospective)
+                || cut.origin
+                    != (Origin {
+                        kind: operation.origin_kind,
+                        span: operation.origin,
+                    })
+                || cut.expression.is_some()
+            {
+                return Err(mismatch());
+            }
+            seen[index] = true;
+            break;
+        }
+    }
+    assembly.work(seen.len())?;
+    if seen != [true; 4] {
+        return Err(mismatch());
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::pack32;
     use super::*;
     use crate::execution::native::{admit, compute_plan, fixture::Fixture, plan};
 
     const GOTOS: [(usize, usize, u32); 4] = [(3, 4, 1), (19, 25, 2), (24, 25, 62), (29, 4, 64)];
+
+    #[test]
+    fn compute_construction_bad_goto_successor_releases_partial_templates() {
+        use crate::{
+            execution::native::{
+                accounted_compute_cut_ledger::{ComputeCut, CutSite},
+                accounted_machine_next::NextGate,
+                fixture::Request,
+            },
+            mir::{Origin, OriginKind},
+        };
+        use std::mem::size_of;
+
+        // Prepare a retained source and a deliberately corrupt test input
+        // before the attempt. The integrated positive runs on actual checked
+        // cuts and a structural candidate built by the attempt itself.
+        let request =
+            Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), COMPUTE).unwrap();
+        let original = admit::admit(request.fixture(), COMPUTE).unwrap();
+        let mut candidate = plan::lower(request.fixture(), &original).unwrap();
+        let (operation, successor, _) = GOTOS[0];
+        let relation = candidate
+            .relationships
+            .iter_mut()
+            .find(|relationship| {
+                relationship.producer_operation == operation as u32
+                    && relationship.operation == successor as u32
+            })
+            .unwrap();
+        relation.operation += 1;
+
+        let span = original.executable.program.function(COMPUTE).span();
+        let [frame, task, ..] = original.schedule().machine;
+        let frame = frame as u64;
+        let task = task as u64;
+        let cuts = [
+            (
+                NextGate::Fuel,
+                CutSite::Charge,
+                0,
+                original.schema().fuel_unit(),
+            ),
+            (NextGate::CallDepth, CutSite::Depth, 0, 1),
+            (NextGate::Storage, CutSite::Frame, 0, frame),
+            (NextGate::Storage, CutSite::Queue, frame, frame + task),
+        ]
+        .map(|(kind, site, before, prospective)| ComputeCut {
+            operation: 0,
+            occurrence: 0,
+            kind,
+            site,
+            before,
+            prospective,
+            origin: Origin {
+                kind: OriginKind::FunctionBoundary,
+                span,
+            },
+            expression: None,
+        });
+
+        const WORK: usize = 5_000_000;
+        const STORAGE: usize = 20_000_000;
+        let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+        let owner = &attempt;
+        // SAFETY: candidate is re-bound as a local, so every accounted
+        // allocation within its scope dies before the closure returns.
+        let result = unsafe {
+            attempt.with_temporary_scope(move |cleanup| {
+                let mut candidate = candidate;
+                let error = plan::populate_compute_control_accounted(
+                    &mut candidate,
+                    &original,
+                    owner,
+                    cleanup,
+                    &cuts,
+                )
+                .unwrap_err();
+                assert!(candidate.operations.iter().all(|op| op.facts.is_none()));
+                assert!(candidate.limit_suffixes.is_empty());
+                Err(error)
+            })
+        };
+        assert_eq!(result, Err(mismatch()));
+        // Entry (7 rows, 14 boxes), first Goto (6 rows, 13 boxes), and the
+        // tentative shared suffix vector (four positions). None survives.
+        let peak = 13 * size_of::<TemplateStep>()
+            + 27 * size_of::<EventOperand>()
+            + 4 * size_of::<LimitSuffix>();
+        assert_eq!(request.attempt_storage_snapshot(), (0, peak, STORAGE, 31));
+        let remaining = attempt.remaining();
+        assert_eq!(attempt.work(0), Err(mismatch()));
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.finish_closed(), Err(mismatch()));
+    }
 
     #[test]
     fn compute_evidence_slice_gotos_bind_original_successors_and_failed_fuel() {
@@ -396,11 +620,26 @@ mod tests {
                 if relationship.operation as usize == next)
             );
             let block = candidate.operations[operation].block;
-            check_original(&retained, operation, block, facts, suffix).unwrap();
+            check_original(
+                &retained,
+                operation,
+                block,
+                facts,
+                suffix,
+                &TemplateAssembly::Retained,
+            )
+            .unwrap();
 
             let reject = |facts: &OperationFacts, suffix: &LimitSuffix| {
                 assert_eq!(
-                    check_original(&retained, operation, block, facts, suffix),
+                    check_original(
+                        &retained,
+                        operation,
+                        block,
+                        facts,
+                        suffix,
+                        &TemplateAssembly::Retained
+                    ),
                     Err(mismatch())
                 );
             };

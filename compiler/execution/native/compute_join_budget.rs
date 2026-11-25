@@ -42,6 +42,13 @@ pub(super) unsafe fn with_budget<'request>(
 }
 
 impl Budget<'_, '_, '_> {
+    pub(super) fn require_attempt(&self, attempt: &Attempt<'_>) -> Result<(), ExecutionError> {
+        if !std::ptr::eq(self.attempt, attempt) {
+            return Err(ExecutionError::integrity("N1 foreign construction budget"));
+        }
+        self.work(0)
+    }
+
     pub(super) fn work(&self, units: usize) -> Result<(), ExecutionError> {
         self.attempt.work(units)
     }

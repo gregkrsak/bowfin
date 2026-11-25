@@ -7987,40 +7987,144 @@ fn compute_joined_timeline_reconciles_original_payloads_and_all_stops() {
         compute_joined_evidence::{self, Control},
         fixture::{Fixture, Request},
     };
-    let root = FunctionId(2);
-    let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap();
-    // Reuse the construction limits of the focused compute frontier probe.
-    // The ordinary private-gate diagnostic limits remain separate.
-    let attempt = request.begin_attempt(9_000_000, 20_000_000).unwrap();
-    {
-        let admitted = admit_accounted(&attempt).unwrap();
+    const WORK: usize = 9_000_000;
+    const STORAGE: usize = 20_000_000;
+    let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), FunctionId(2))
+        .unwrap();
+    let run = |attempt: &super::fixture::Attempt<'_>| -> Result<_, ExecutionError> {
+        let admitted = admit_accounted(attempt)?;
         let original = admitted.contract();
-        let base = lower(request.fixture(), original).unwrap();
-        let proposal = super::test_gate::checked_compute_plan(base, original).unwrap();
+        // The proposal assembly still uses the predecessor path. All work
+        // measured below validates or replays that already-built proposal.
+        let base = lower(request.fixture(), original)?;
+        let proposal = super::test_gate::checked_compute_plan(base, original)?;
         let mut checked = None;
         lower_accounted_with(&admitted, |view| {
             if let CandidateFault::CheckedComputeCuts(cuts) = view {
                 checked = Some((|| {
-                    super::compute_limit_frontier::check(&proposal, original, cuts, true)?;
                     let before = attempt.remaining();
                     let joined = compute_joined_evidence::check(
                         &admitted, &proposal, cuts, Control::None, true,
                     )?;
                     let after = attempt.remaining();
                     assert_eq!(before.1, after.1);
-                    eprintln!(
-                        "compute joined pre-emission timeline binding {joined:02x?}; {} charged construction work units",
-                        before.0 - after.0,
-                    );
-                    Ok::<(), ExecutionError>(())
+                    Ok((joined, before.0 - after.0))
                 })());
             }
-        })
-        .unwrap();
-        checked.expect("checked cut ledger").unwrap();
-    }
+        })?;
+        checked.expect("checked cut ledger")
+    };
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let (joined, joined_work) = run(&attempt).unwrap();
+    let used = WORK - attempt.remaining().0;
+    let (live, peak, _, disposed) = request.attempt_storage_snapshot();
+    assert_eq!(live, 0);
     attempt.finish_closed().unwrap();
+
+    let binding = |bytes: [u8; 32]| -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    let timeline = binding(joined.timeline);
+    let candidate = binding(joined.candidate);
+    assert_eq!(timeline, "9def1c3efafe40a2c150398d799fd4ff9788b919285896ecadb06c417c47689b");
+    assert_eq!(candidate, "39e43454ffdab3b5f084308d400363793719ecde101e0bad4ed14d412c90ee93");
+    eprintln!(
+        "compute joined pre-emission timeline binding {timeline}; candidate binding {candidate}; {joined_work} joined work units, {used} measured total work units, {peak} peak bytes, {disposed} disposals",
+    );
+
+    let attempt = request.begin_attempt(used, peak).unwrap();
+    assert_eq!(run(&attempt), Ok((joined, joined_work)));
+    assert_eq!(attempt.remaining(), (0, peak, 1));
+    assert_eq!(request.attempt_storage_snapshot(), (0, peak, peak, disposed));
+    attempt.finish_closed().unwrap();
+
+    for (work, storage, limit) in [
+        (used - 1, peak, "N1 attempt work"),
+        (used, peak - 1, "N1 attempt storage"),
+    ] {
+        let attempt = request.begin_attempt(work, storage).unwrap();
+        let error = run(&attempt).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConfiguredLimit(limit));
+        let (live, failure_peak, _, failure_disposed) = request.attempt_storage_snapshot();
+        assert_eq!(live, 0);
+        assert!(failure_peak > 0 && failure_disposed > 0);
+        let remaining = attempt.remaining();
+        assert_eq!(run(&attempt), Err(error.clone()));
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.finish_closed(), Err(error));
+    }
+
+    // Exercise the existing lower diagnostic allowance directly. The
+    // assembled proposal is still supplied on this test route, so this
+    // receipt measures only the charged parts of the attempt.
+    let attempt = request.begin_attempt(5_000_000, STORAGE).unwrap();
+    let error = run(&attempt).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
     assert_eq!(request.attempt_storage_snapshot().0, 0);
+    let remaining = attempt.remaining();
+    assert_eq!(run(&attempt), Err(error.clone()));
+    assert_eq!(attempt.remaining(), remaining);
+    eprintln!("compute joined checkpoint at 5,000,000 work units rejected with {} work remaining", remaining.0);
+    assert_eq!(attempt.finish_closed(), Err(error));
+}
+
+#[test]
+fn compute_construction_control_facts_share_the_checked_shape_and_cut_budget() {
+    use super::{admit::admit_accounted, fixture::{Fixture, Request}};
+    use crate::execution::ErrorKind;
+
+    const WORK: usize = 5_000_000;
+    const STORAGE: usize = 20_000_000;
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
+    let run = |attempt: &super::fixture::Attempt<'_>, cut_count: &mut usize| {
+        let admitted = admit_accounted(attempt)?;
+        lower_accounted_with_compute_control_facts(&admitted, ComputeEnd::RootReturn, true, |view| {
+            if let CandidateFault::CheckedComputeCuts(cuts) = view {
+                *cut_count = cuts.len();
+            }
+        })
+    };
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let mut cut_count = 0;
+    run(&attempt, &mut cut_count).unwrap();
+    assert_eq!(cut_count, 4_258);
+    let used = WORK - attempt.remaining().0;
+    let (live, peak, _, disposed) = request.attempt_storage_snapshot();
+    assert_eq!(live, 0);
+    assert!(peak > 0 && disposed > 0);
+    attempt.finish_closed().unwrap();
+    eprintln!("compute shared structural and control-fact slice used {used} work units, {peak} peak bytes, {disposed} disposals");
+
+    let attempt = request.begin_attempt(used, peak).unwrap();
+    cut_count = 0;
+    run(&attempt, &mut cut_count).unwrap();
+    assert_eq!(cut_count, 4_258);
+    assert_eq!(attempt.remaining(), (0, peak, 1));
+    assert_eq!(request.attempt_storage_snapshot(), (0, peak, peak, disposed));
+    attempt.finish_closed().unwrap();
+
+    for (work, storage, limit) in [
+        (used - 1, peak, "N1 attempt work"),
+        (used, peak - 1, "N1 attempt storage"),
+    ] {
+        let attempt = request.begin_attempt(work, storage).unwrap();
+        cut_count = 0;
+        let error = run(&attempt, &mut cut_count).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConfiguredLimit(limit));
+        let (live, failure_peak, _, failure_disposed) = request.attempt_storage_snapshot();
+        assert_eq!(live, 0);
+        assert!(failure_peak > 0 && failure_disposed > 0);
+        let remaining = attempt.remaining();
+        cut_count = 0;
+        assert_eq!(run(&attempt, &mut cut_count), Err(error.clone()));
+        assert_eq!(cut_count, 0);
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.finish_closed(), Err(error));
+    }
 }
 
 #[test]
@@ -8203,6 +8307,15 @@ fn lower_accounted_compute_to(
 fn lower_accounted_to(
     admitted: &super::admit::AdmittedAttempt<'_, '_>,
     compute_end: ComputeEnd,
+    fault: impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    lower_accounted_with_compute_control_facts(admitted, compute_end, false, fault)
+}
+
+fn lower_accounted_with_compute_control_facts(
+    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    compute_end: ComputeEnd,
+    check_compute_control_facts: bool,
     mut fault: impl FnMut(CandidateFault<'_>),
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
@@ -8210,6 +8323,13 @@ fn lower_accounted_to(
     let executable = attempt.fixture().executable();
     if !std::ptr::eq(executable, contract.executable) || contract.entry() != attempt.root() {
         return Err(ExecutionError::integrity("N1 accounted plan association"));
+    }
+    if check_compute_control_facts
+        && (attempt.root() != FunctionId(2) || compute_end != ComputeEnd::RootReturn)
+    {
+        return Err(attempt.fail(ExecutionError::integrity(
+            "N1 foreign compute control facts route",
+        )));
     }
     // SAFETY: this closure returns only unit. Its functions, operations, edges,
     // and nested Vec/Box owners are local; normal return drops them explicitly,
@@ -9159,6 +9279,34 @@ fn lower_accounted_to(
                                 )));
                                 ledger.validate(admitted)?;
                                 fault(CandidateFault::CheckedComputeCuts(&ledger.rows));
+                                if check_compute_control_facts {
+                                    attempt.work(1)?;
+                                    // Transfer the checked structure; each owner
+                                    // and its eventual cleanup remain in this scope.
+                                    let mut shape = NativePlanV1 {
+                                        fixture: attempt.fixture(),
+                                        executable,
+                                        root: candidate.root,
+                                        functions: std::mem::take(&mut candidate.functions),
+                                        edges: std::mem::take(&mut candidate.edges),
+                                        operations: std::mem::take(&mut candidate.operations),
+                                        relationships: std::mem::take(
+                                            &mut candidate.relationships,
+                                        ),
+                                        geometry: Vec::new(),
+                                        limit_suffixes: Vec::new(),
+                                        qualified_next_let: None,
+                                        maxima: None,
+                                        association: None,
+                                    };
+                                    populate_compute_control_accounted(
+                                        &mut shape,
+                                        contract,
+                                        attempt,
+                                        local_cleanup,
+                                        &ledger.rows,
+                                    )?;
+                                }
                                 if compute_end == ComputeEnd::ReviewCompletion {
                                     attempt.work(0)?;
                                 }
@@ -10157,6 +10305,70 @@ fn template_base(kind: EventKind, condition: EventCondition, subject: EventOpera
 fn pack32(left: EventOperand, right: EventOperand) -> EventOperand {
     EventOperand::Pack32(Box::new(left), Box::new(right))
 }
+
+/// Allocation and row construction shared by the retained proposal and the
+/// scoped compute template builders. An accounted caller owns the returned
+/// vectors and nested boxes until the cleanup scope proves their destruction.
+enum TemplateAssembly<'scope, 'attempt, 'request> {
+    Retained,
+    Accounted {
+        attempt: &'attempt super::Attempt<'request>,
+        cleanup: &'scope mut super::CleanupScope<'attempt, 'request>,
+    },
+}
+
+impl TemplateAssembly<'_, '_, '_> {
+    fn work(&self, units: usize) -> Result<(), ExecutionError> {
+        match self {
+            Self::Retained => Ok(()),
+            Self::Accounted { attempt, .. } => attempt.work(units),
+        }
+    }
+
+    fn source_function<'a>(
+        &self,
+        executable: &'a CheckedExecutable,
+        function: FunctionId,
+    ) -> Result<&'a crate::mir::MirFunction, ExecutionError> {
+        match self {
+            Self::Retained => executable.function(function),
+            Self::Accounted { attempt, .. } => function_accounted(attempt, executable, function),
+        }
+    }
+
+    fn rows<T>(&mut self, capacity: usize) -> Result<Vec<T>, ExecutionError> {
+        let mut rows = Vec::new();
+        match self {
+            Self::Retained => rows.try_reserve_exact(capacity).map_err(|_| relation_error())?,
+            Self::Accounted { attempt, cleanup } => {
+                cleanup.reserve_allocation(1)?;
+                attempt.reserve_vec(&mut rows, capacity, cleanup)?;
+            }
+        }
+        Ok(rows)
+    }
+
+    fn boxed(&mut self, operand: EventOperand) -> Result<Box<EventOperand>, ExecutionError> {
+        match self {
+            Self::Retained => Ok(Box::new(operand)),
+            Self::Accounted { attempt, cleanup } => {
+                cleanup.reserve_allocation(1)?;
+                attempt.try_box(operand, cleanup)
+            }
+        }
+    }
+
+    fn pair(&mut self, a: EventOperand, b: EventOperand) -> Result<EventOperand, ExecutionError> {
+        self.work(1)?;
+        Ok(EventOperand::Pack32(self.boxed(a)?, self.boxed(b)?))
+    }
+
+    fn triple(&mut self, a: EventOperand, b: EventOperand, c: EventOperand) -> Result<EventOperand, ExecutionError> {
+        self.work(1)?;
+        Ok(EventOperand::Pack32_16_16(self.boxed(a)?, self.boxed(b)?, self.boxed(c)?))
+    }
+}
+
 fn finish_template(template: &mut [TemplateStep]) {
     let len = template.len();
     for index in 0..len {
@@ -11933,36 +12145,133 @@ pub(super) fn populate_compute_root_entry(plan: &mut NativePlanV1<'_>) -> Result
             cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 {
         return Err(relation_error());
     }
-    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
+    plan.operations[entry].facts = Some(compute_root_entry_facts(plan.root, &mut TemplateAssembly::Retained)?);
+    Ok(())
+}
+
+fn compute_root_entry_facts(
+    root: FunctionId,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<OperationFacts, ExecutionError> {
+    let mut template = assembly.rows(7)?;
+    assembly.work(1)?;
     let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
         EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
     fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    assembly.work(1)?;
     template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
+        assembly.triple(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(NO_OPERAND)),
+            EventOperand::Constant(0))?,
+        assembly.pair(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)?));
+    assembly.work(1)?;
     let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
         EventOperand::PriorCallDepth, EventOperand::CallDepth);
     depth.cut = Some(CutKind::CallDepth); template.push(depth);
+    assembly.work(1)?;
     let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
         EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
     frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
+    assembly.work(1)?;
     template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(plan.root.0 as u64), EventOperand::Constant(u64::from(NO_OPERATION))),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
-            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))))));
+        assembly.pair(EventOperand::Constant(root.0 as u64), EventOperand::Constant(u64::from(NO_OPERATION)))?,
+        assembly.triple(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(0),
+            EventOperand::Constant(u64::from(NO_OPERAND)))?));
+    assembly.work(1)?;
     let mut drive = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
         EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
     drive.cut = Some(CutKind::LogicalStorage); drive.growth_component = Some(0); template.push(drive);
+    assembly.work(1)?;
     let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(4), EventOperand::Constant(u64::from(NO_OPERATION))),
-        pack32(EventOperand::Constant(0), EventOperand::Constant(u64::from(NO_OPERATION))));
+        assembly.pair(EventOperand::Constant(4), EventOperand::Constant(u64::from(NO_OPERATION)))?,
+        assembly.pair(EventOperand::Constant(0), EventOperand::Constant(u64::from(NO_OPERATION)))?);
     complete.completion = Some(Completion { disposition: CompletionDisposition::Terminal, result_slot: None,
         target: CompletionTarget::NoSuccessor });
-    template.push(complete); finish_template(&mut template);
+    template.push(complete);
+    assembly.work(template.len() + 1)?;
+    finish_template(&mut template);
+    assembly.work(5)?;
     for step in &mut template[..5] { step.activation = EventOperand::Constant(0); }
-    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: None, slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    assembly.work(1)?;
+    Ok(OperationFacts { fuel_charge: 1, structural_depth: 0,
+        continuation: None, slots: Vec::new(), template, responsibility: Responsibility::Generated })
+}
+
+/// Construct only compute's root Entry and four Gotos on the already checked
+/// structural candidate. The same attempt owns both retained plan storage
+/// and the nested rows and operands here. The enclosing cleanup scope must
+/// outlive the candidate; this routine installs no facts until all five pass.
+pub(super) fn populate_compute_control_accounted<'a, 's>(
+    plan: &mut NativePlanV1<'_>,
+    original: &contract::Contract<'_>,
+    attempt: &'s super::Attempt<'a>,
+    cleanup: &mut super::CleanupScope<'s, 'a>,
+    cuts: &[super::accounted_compute_cut_ledger::ComputeCut],
+) -> Result<(), ExecutionError> {
+    use super::{accounted_compute_cut_ledger::CutSite, accounted_machine_next::NextGate};
+
+    const ROOT: FunctionId = FunctionId(2);
+    attempt.require_executable(original.executable)?;
+    cleanup.require_attempt(attempt)?;
+    attempt.work(1)?;
+    if plan.root != ROOT || original.entry() != ROOT || attempt.root() != ROOT
+        || !std::ptr::eq(plan.executable, original.executable)
+        || !std::ptr::eq(plan.fixture, attempt.fixture())
+        || !plan.geometry.is_empty() || plan.limit_suffixes.capacity() != 0
+        || plan.qualified_next_let.is_some()
+    {
+        return Err(relation_error());
+    }
+
+    let mut assembly = TemplateAssembly::Accounted { attempt, cleanup };
+    let source = assembly.source_function(original.executable, ROOT)?;
+    assembly.work(2)?;
+    let function_span = original.executable.program.function(ROOT).span();
+    let first = plan.operations.first().ok_or_else(relation_error)?;
+    if (first.function, first.block, first.role, first.statement, first.origin)
+        != (ROOT, source.entry(), PlanRole::Entry, usize::MAX, function_span)
+    {
+        return Err(relation_error());
+    }
+    for (index, row) in plan.operations.iter().enumerate() {
+        assembly.work(1)?;
+        if row.facts.is_some() || (index != 0 && row.role == PlanRole::Entry && row.function == ROOT) {
+            return Err(relation_error());
+        }
+    }
+
+    assembly.work(1)?;
+    let [frame, task, ..] = original.schedule().machine;
+    let frame = u64::try_from(frame).map_err(|_| relation_error())?;
+    let task = u64::try_from(task).map_err(|_| relation_error())?;
+    let queued = frame.checked_add(task).ok_or_else(relation_error)?;
+    if frame == 0 || task == 0 { return Err(relation_error()); }
+    let expected = [
+        (NextGate::Fuel, CutSite::Charge, 0, original.schema().fuel_unit()),
+        (NextGate::CallDepth, CutSite::Depth, 0, 1),
+        (NextGate::Storage, CutSite::Frame, 0, frame),
+        (NextGate::Storage, CutSite::Queue, frame, queued),
+    ];
+    let origin = Origin { kind: crate::mir::OriginKind::FunctionBoundary, span: function_span };
+    for (index, (kind, site, before, prospective)) in expected.into_iter().enumerate() {
+        assembly.work(1)?;
+        let cut = cuts.get(index).ok_or_else(relation_error)?;
+        if (cut.operation, cut.occurrence, cut.kind, cut.site, cut.before, cut.prospective, cut.origin, cut.expression)
+            != (0, 0, kind, site, before, prospective, origin, None)
+        {
+            return Err(relation_error());
+        }
+    }
+
+    let root = compute_root_entry_facts(ROOT, &mut assembly)?;
+    super::validate::root_entry_facts(ROOT, &root, |work| assembly.work(work))?;
+    let (gotos, suffixes) = compute_operation_facts::construct(plan, original, &mut assembly)?;
+    compute_operation_facts::check_accounted_cuts(plan, original, &gotos, &cuts[expected.len()..], &assembly)?;
+    assembly.work(6)?;
+    plan.operations[0].facts = Some(root);
+    for (operation, facts) in gotos {
+        plan.operations[operation].facts = Some(facts);
+    }
+    plan.limit_suffixes = suffixes;
     Ok(())
 }
 

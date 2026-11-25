@@ -6,19 +6,108 @@ use crate::{hir::{ExprKind, TypedExpr}, mir::{BasicBlockId, Statement, Terminato
 use super::plan::{NativePlanV1, PlanOperation, PlanRole};
 
 fn mismatch() -> ExecutionError { ExecutionError::integrity("N1 plan correspondence") }
+
+pub(super) type SourceWork<'a> = &'a dyn Fn(usize) -> Result<(), ExecutionError>;
+
+fn no_work(_: usize) -> Result<(), ExecutionError> { Ok(()) }
+
+pub(super) fn source_function<'a>(
+    plan: &NativePlanV1<'a>, id: FunctionId, work: SourceWork<'_>,
+) -> Result<&'a crate::mir::MirFunction, ExecutionError> {
+    plan.executable.function_with_work(id, || work(1))
+}
+
+pub(super) fn expression_matches(
+    candidate: &TypedExpr, original: &TypedExpr, work: SourceWork<'_>,
+) -> Result<bool, ExecutionError> {
+    work(1)?;
+    if candidate.ty != original.ty || candidate.span != original.span { return Ok(false); }
+    Ok(match (&candidate.kind, &original.kind) {
+        (ExprKind::RecordConstruct { record: a, fields: af },
+         ExprKind::RecordConstruct { record: b, fields: bf }) => {
+            if a != b || af.len() != bf.len() || bf.len() != 2 { return Ok(false); }
+            for (a, b) in af.iter().zip(bf) {
+                work(1)?;
+                if a.field != b.field || a.span != b.span || !expression_matches(&a.value, &b.value, work)? {
+                    return Ok(false);
+                }
+            }
+            true
+        },
+        (ExprKind::Call { function: a, arguments: aa },
+         ExprKind::Call { function: b, arguments: ba }) => {
+            if a != b || aa.len() != ba.len() || ba.len() > 1 { return Ok(false); }
+            for (a, b) in aa.iter().zip(ba) {
+                if !expression_matches(a, b, work)? { return Ok(false); }
+            }
+            true
+        },
+        (ExprKind::Binary { op: a, left: al, right: ar },
+         ExprKind::Binary { op: b, left: bl, right: br }) =>
+            a == b && expression_matches(al, bl, work)? && expression_matches(ar, br, work)?,
+        (ExprKind::BoolLiteral(a), ExprKind::BoolLiteral(b)) => a == b,
+        (ExprKind::IntegerLiteral(a), ExprKind::IntegerLiteral(b)) |
+        (ExprKind::FormedRangeLiteral(a), ExprKind::FormedRangeLiteral(b)) => a == b,
+        (ExprKind::Parameter(a), ExprKind::Parameter(b)) => a == b,
+        (ExprKind::Local(a), ExprKind::Local(b)) => a == b,
+        (ExprKind::CopyFieldRead { owner: a, record: ar, field: af },
+         ExprKind::CopyFieldRead { owner: b, record: br, field: bf }) =>
+            a == b && ar == br && af == bf,
+        _ => false,
+    })
+}
+
+fn statement_matches(
+    candidate: &Statement, original: &Statement, work: SourceWork<'_>,
+) -> Result<bool, ExecutionError> {
+    work(1)?;
+    Ok(match (candidate, original) {
+        (Statement::Let { local: a, span: asp, initializer: av },
+         Statement::Let { local: b, span: bsp, initializer: bv }) =>
+            a == b && asp == bsp && expression_matches(av, bv, work)?,
+        (Statement::CopyFieldAssign {
+            owner: a, record: ar, field: af, owner_span: aos, field_span: afs, span: asp, value: av,
+         }, Statement::CopyFieldAssign {
+            owner: b, record: br, field: bf, owner_span: bos, field_span: bfs, span: bsp, value: bv,
+         }) => a == b && ar == br && af == bf && aos == bos && afs == bfs && asp == bsp
+            && expression_matches(av, bv, work)?,
+        _ => false,
+    })
+}
+
+fn terminator_matches(
+    candidate: &Terminator, original: &Terminator, work: SourceWork<'_>,
+) -> Result<bool, ExecutionError> {
+    work(1)?;
+    Ok(match (candidate, original) {
+        (Terminator::Goto { target: a }, Terminator::Goto { target: b }) => a == b,
+        (Terminator::Branch { condition: a, then_target: at, else_target: ae },
+         Terminator::Branch { condition: b, then_target: bt, else_target: be }) =>
+            at == bt && ae == be && expression_matches(a, b, work)?,
+        (Terminator::Return { value: a }, Terminator::Return { value: b }) =>
+            expression_matches(a, b, work)?,
+        _ => false,
+    })
+}
 fn compare(ops: &[PlanOperation], cursor: &mut usize, f: FunctionId, b: BasicBlockId,
            statement: usize, role: PlanRole, origin: crate::lexer::Span,
-           expression: Option<&TypedExpr>) -> Result<(), ExecutionError> {
+           expression: Option<&TypedExpr>, work: SourceWork<'_>) -> Result<(), ExecutionError> {
+    work(1)?;
     let op = ops.get(*cursor).ok_or_else(mismatch)?;
     if op.function != f || op.block != b || op.statement != statement || op.role != role ||
-        op.origin != origin || op.expression.as_ref() != expression { return Err(mismatch()); }
+        op.origin != origin { return Err(mismatch()); }
+    match (op.expression.as_ref(), expression) {
+        (Some(candidate), Some(original)) if expression_matches(candidate, original, work)? => (),
+        (None, None) => (),
+        _ => return Err(mismatch()),
+    }
     *cursor += 1;
     Ok(())
 }
 fn expression(ops: &[PlanOperation], cursor: &mut usize, f: FunctionId, b: BasicBlockId,
-              statement: usize, expr: &TypedExpr) -> Result<(), ExecutionError> {
+              statement: usize, expr: &TypedExpr, work: SourceWork<'_>) -> Result<(), ExecutionError> {
     let parent = *cursor;
-    compare(ops,cursor,f,b,statement,PlanRole::Expression,expr.span,Some(expr))?;
+    compare(ops,cursor,f,b,statement,PlanRole::Expression,expr.span,Some(expr),work)?;
     // FA3 fixes at most two direct semantic operands for every admitted N1
     // expression. Keep this independent walk on the stack; an uncharged Vec
     // allocation here would be outside the future shared validation budget.
@@ -30,7 +119,7 @@ fn expression(ops: &[PlanOperation], cursor: &mut usize, f: FunctionId, b: Basic
             for field in fields {
                 children[count] = *cursor;
                 count += 1;
-                expression(ops,cursor,f,b,statement,&field.value)?;
+                expression(ops,cursor,f,b,statement,&field.value,work)?;
             }
         },
         ExprKind::Call { arguments, .. } => {
@@ -38,21 +127,22 @@ fn expression(ops: &[PlanOperation], cursor: &mut usize, f: FunctionId, b: Basic
             for arg in arguments {
                 children[count] = *cursor;
                 count += 1;
-                expression(ops,cursor,f,b,statement,arg)?;
+                expression(ops,cursor,f,b,statement,arg,work)?;
             }
         },
         ExprKind::Binary { left, right, .. } => {
             children[count] = *cursor;
             count += 1;
-            expression(ops,cursor,f,b,statement,left)?;
+            expression(ops,cursor,f,b,statement,left,work)?;
             children[count] = *cursor;
             count += 1;
-            expression(ops,cursor,f,b,statement,right)?;
+            expression(ops,cursor,f,b,statement,right,work)?;
         },
         ExprKind::BoolLiteral(_) | ExprKind::IntegerLiteral(_) | ExprKind::FormedRangeLiteral(_) |
         ExprKind::Parameter(_) | ExprKind::Local(_) | ExprKind::CopyFieldRead { .. } => (),
         _ => return Err(mismatch()),
     }
+    work(count)?;
     if ops[parent].children.as_slice() != &children[..count] { return Err(mismatch()); }
     Ok(())
 }
@@ -60,40 +150,68 @@ pub(super) fn structural(plan: &NativePlanV1<'_>) -> Result<(), ExecutionError> 
     // Re-admit the original retained executable, not another emitted plan.
     if !std::ptr::eq(plan.fixture.executable(), plan.executable) { return Err(mismatch()); }
     let contract = super::admit::admit(plan.fixture, plan.root)?;
+    structural_from_approval(plan, &contract, &no_work)
+}
+
+/// The retained contract was independently admitted and owns its source
+/// identity. Rewalk every proposed coordinate and source value without doing
+/// another detached Contract extraction.
+pub(super) fn structural_approval_accounted(
+    plan: &NativePlanV1<'_>, retained: &super::super::contract::Contract<'_>,
+    budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    structural_from_approval(plan, retained, &|units| budget.work(units))
+}
+
+fn structural_from_approval(
+    plan: &NativePlanV1<'_>, contract: &super::super::contract::Contract<'_>,
+    work: SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    work(1)?;
+    if contract.entry() != plan.root || !std::ptr::eq(contract.executable, plan.executable)
+        || !std::ptr::eq(plan.fixture.executable(), plan.executable) {
+        return Err(mismatch());
+    }
     if plan.functions.len() != contract.functions().len() { return Err(mismatch()); }
     let mut cursor = 0;
     for (planned, &f) in plan.functions.iter().zip(contract.functions()) {
-        let original = plan.executable.function(f)?;
+        work(1)?;
+        let original = source_function(plan, f, work)?;
         if planned.id != f || planned.entry != original.entry() || planned.blocks.len() != original.blocks().len() {
             return Err(mismatch());
         }
         compare(&plan.operations,&mut cursor,f,original.entry(),usize::MAX,PlanRole::Entry,
-                plan.executable.program.function(f).span(),None)?;
+                plan.executable.program.function(f).span(),None,work)?;
         if !plan.operations[cursor - 1].children.is_empty() { return Err(mismatch()); }
         for (pblock, (bid, block)) in planned.blocks.iter().zip(original.blocks()) {
-            let origin = plan.executable.origin(f,bid)?;
-            if pblock.id != bid || pblock.origin != origin || pblock.statements != block.statements() ||
-                &pblock.terminator != block.terminator() { return Err(mismatch()); }
-            for (index, stmt) in block.statements().iter().enumerate() {
+            work(1)?;
+            let origin = plan.executable.origin_with_work(f, bid, || work(1))?;
+            if pblock.id != bid || pblock.origin != origin
+                || pblock.statements.len() != block.statements().len()
+                || !terminator_matches(&pblock.terminator, block.terminator(), work)? {
+                return Err(mismatch());
+            }
+            for (index, (candidate, stmt)) in pblock.statements.iter().zip(block.statements()).enumerate() {
+                if !statement_matches(candidate, stmt, work)? { return Err(mismatch()); }
                 let (span, value) = match stmt {
                     Statement::Let { span, initializer, .. } => (*span, initializer),
                     Statement::CopyFieldAssign { span, value, .. } => (*span, value),
                     _ => return Err(mismatch()),
                 };
-                compare(&plan.operations,&mut cursor,f,bid,index,PlanRole::Statement,span,None)?;
+                compare(&plan.operations,&mut cursor,f,bid,index,PlanRole::Statement,span,None,work)?;
                 if plan.operations[cursor - 1].children.as_slice() != [cursor] { return Err(mismatch()); }
-                expression(&plan.operations,&mut cursor,f,bid,index,value)?;
+                expression(&plan.operations,&mut cursor,f,bid,index,value,work)?;
             }
             let index = block.statements().len();
-            compare(&plan.operations,&mut cursor,f,bid,index,PlanRole::Terminator,origin.span,None)?;
+            compare(&plan.operations,&mut cursor,f,bid,index,PlanRole::Terminator,origin.span,None,work)?;
             match block.terminator() {
                 Terminator::Branch { condition, .. } => {
                     if plan.operations[cursor - 1].children.as_slice() != [cursor] { return Err(mismatch()); }
-                    expression(&plan.operations,&mut cursor,f,bid,index,condition)?;
+                    expression(&plan.operations,&mut cursor,f,bid,index,condition,work)?;
                 },
                 Terminator::Return { value } => {
                     if plan.operations[cursor - 1].children.as_slice() != [cursor] { return Err(mismatch()); }
-                    expression(&plan.operations,&mut cursor,f,bid,index,value)?;
+                    expression(&plan.operations,&mut cursor,f,bid,index,value,work)?;
                 },
                 Terminator::Goto { .. } => if !plan.operations[cursor - 1].children.is_empty() { return Err(mismatch()); },
                 _ => return Err(mismatch()),
@@ -103,6 +221,7 @@ pub(super) fn structural(plan: &NativePlanV1<'_>) -> Result<(), ExecutionError> 
     if cursor != plan.operations.len() { return Err(mismatch()); }
     let mut site_cursor = 0;
     for op in &plan.operations {
+        work(1)?;
         if op.role == PlanRole::Entry {
             if op.contract_site.is_some() { return Err(mismatch()); }
         } else {
@@ -116,7 +235,7 @@ pub(super) fn structural(plan: &NativePlanV1<'_>) -> Result<(), ExecutionError> 
         let expected = if op.role == PlanRole::Entry {
             crate::mir::OriginKind::FunctionBoundary
         } else {
-            plan.executable.origin(op.function, op.block)?.kind
+            plan.executable.origin_with_work(op.function, op.block, || work(1))?.kind
         };
         if op.origin_kind != expected { return Err(mismatch()); }
     }
@@ -222,24 +341,33 @@ pub(super) fn compute_nominal_recurrence_from_original(
     plan: &NativePlanV1<'_>, retained: &super::super::contract::Contract<'_>,
     expected_root: FunctionId, rows: &[super::compute_plan::ComputeIteration],
 ) -> Result<(), ExecutionError> {
-    use crate::{ast::BinaryOp, hir::{ExprType, FieldId, LocalId, Place, RangeTypeId, RecordId}};
     if expected_root != FunctionId(2) || rows.len() != 64 { return Err(mismatch()); }
     structural_approval(plan, retained, expected_root)?;
     relationships(plan)?;
     edges(plan)?;
+    validate_compute_recurrence_from_source(retained, rows, &no_work)
+}
+
+pub(super) fn validate_compute_recurrence_from_source(
+    retained: &super::super::contract::Contract<'_>,
+    rows: &[super::compute_plan::ComputeIteration], work: SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    use crate::{ast::BinaryOp, hir::{ExprType, FieldId, LocalId, Place, RangeTypeId, RecordId}};
+    work(1)?;
+    if retained.entry() != FunctionId(2) || rows.len() != 64 { return Err(mismatch()); }
     let executable = retained.executable;
-    let root = executable.function(expected_root)?;
-    let seed = executable.function(FunctionId(0))?;
-    let step = executable.function(FunctionId(1))?;
+    let root = executable.function_with_work(retained.entry(), || work(1))?;
+    let seed = executable.function_with_work(FunctionId(0), || work(1))?;
+    let step = executable.function_with_work(FunctionId(1), || work(1))?;
     if root.blocks().len() != 7 || seed.blocks().len() != 1 || step.blocks().len() != 1 {
         return Err(mismatch());
     }
-    let entry = root.block(root.entry());
+    let entry = source_block(root, root.entry(), work)?;
     if !matches!(entry.statements(), [Statement::Let { local: LocalId(0), initializer, .. }]
         if matches!(&initializer.kind, ExprKind::Call { function, arguments }
             if *function == FunctionId(0) && arguments.is_empty())) { return Err(mismatch()); }
     let Terminator::Goto { target: header_id } = entry.terminator() else { return Err(mismatch()); };
-    let header = root.block(*header_id);
+    let header = source_block(root, *header_id, work)?;
     if !header.statements().is_empty() { return Err(mismatch()); }
     let Terminator::Branch { condition, then_target: body_id, else_target: return_id } = header.terminator()
         else { return Err(mismatch()); };
@@ -248,10 +376,10 @@ pub(super) fn compute_nominal_recurrence_from_original(
     let ExprKind::IntegerLiteral(minimum) = &low.kind else { return Err(mismatch()); };
     if !matches!(&remaining.kind, ExprKind::CopyFieldRead { owner: Place::Local(LocalId(0)),
         record: RecordId(0), field: FieldId(1) }) { return Err(mismatch()); }
-    let returning = root.block(*return_id);
+    let returning = source_block(root, *return_id, work)?;
     if !returning.statements().is_empty() || !matches!(returning.terminator(), Terminator::Return { value }
         if matches!(&value.kind, ExprKind::Local(LocalId(0)))) { return Err(mismatch()); }
-    let body = root.block(*body_id);
+    let body = source_block(root, *body_id, work)?;
     if !matches!(body.statements(), [Statement::Let { local: LocalId(1), initializer, .. }]
         if matches!(&initializer.kind, ExprKind::Call { function, arguments }
             if *function == FunctionId(1) && arguments.len() == 1 && matches!(&arguments[0].kind,
@@ -264,8 +392,8 @@ pub(super) fn compute_nominal_recurrence_from_original(
         else { return Err(mismatch()); };
     if !matches!(&next.kind, ExprKind::Local(LocalId(1))) { return Err(mismatch()); }
     let ExprKind::IntegerLiteral(threshold) = &threshold.kind else { return Err(mismatch()); };
-    let then_block = root.block(*then_target);
-    let else_block = root.block(*else_target);
+    let then_block = source_block(root, *then_target, work)?;
+    let else_block = source_block(root, *else_target, work)?;
     let [Statement::CopyFieldAssign { owner: LocalId(0), record: RecordId(0), field: FieldId(0),
         value: then_value, .. }] = then_block.statements() else { return Err(mismatch()); };
     if !matches!(&then_value.kind, ExprKind::Local(LocalId(1))) { return Err(mismatch()); }
@@ -278,7 +406,7 @@ pub(super) fn compute_nominal_recurrence_from_original(
     let (Terminator::Goto { target: join_id }, Terminator::Goto { target: other_join }) =
         (then_block.terminator(), else_block.terminator()) else { return Err(mismatch()); };
     if join_id != other_join { return Err(mismatch()); }
-    let join = root.block(*join_id);
+    let join = source_block(root, *join_id, work)?;
     let [Statement::CopyFieldAssign { owner: LocalId(0), record: RecordId(0), field: FieldId(1),
         value: decrement, .. }] = join.statements() else { return Err(mismatch()); };
     let ExprKind::Binary { op: BinaryOp::Subtract, left: dec_left, right: dec_right } = &decrement.kind
@@ -300,10 +428,11 @@ pub(super) fn compute_nominal_recurrence_from_original(
         *else_target,
         *join_id,
     ];
+    work(blocks.len())?;
     if !distinct_compute_blocks(blocks) {
         return Err(mismatch());
     }
-    let seed_block = seed.block(seed.entry());
+    let seed_block = source_block(seed, seed.entry(), work)?;
     if !seed_block.statements().is_empty() { return Err(mismatch()); }
     let Terminator::Return { value: record } = seed_block.terminator() else { return Err(mismatch()); };
     let ExprKind::RecordConstruct { record: RecordId(0), fields } = &record.kind else { return Err(mismatch()); };
@@ -313,7 +442,7 @@ pub(super) fn compute_nominal_recurrence_from_original(
         || x_field.value.ty != ExprType::Range(RangeTypeId(0)) { return Err(mismatch()); }
     let (ExprKind::FormedRangeLiteral(initial_left), ExprKind::FormedRangeLiteral(initial_x)) =
         (&left_field.value.kind, &x_field.value.kind) else { return Err(mismatch()); };
-    let step_block = step.block(step.entry());
+    let step_block = source_block(step, step.entry(), work)?;
     if !step_block.statements().is_empty() { return Err(mismatch()); }
     let Terminator::Return { value: subtraction } = step_block.terminator() else { return Err(mismatch()); };
     let ExprKind::Binary { op: BinaryOp::Subtract, left: parameter, right: subtrahend } = &subtraction.kind
@@ -337,6 +466,7 @@ pub(super) fn compute_nominal_recurrence_from_original(
     ]) {
         return Err(mismatch());
     }
+    work(2)?;
     let ranges = executable.program.ranges();
     let word = ranges.get(0).filter(|range| range.id == RangeTypeId(0)).ok_or_else(mismatch)?;
     let steps = ranges.get(1).filter(|range| range.id == RangeTypeId(1)).ok_or_else(mismatch)?;
@@ -347,6 +477,7 @@ pub(super) fn compute_nominal_recurrence_from_original(
     let mut x = bounded(i128::from(*initial_x), word.min, word.max)?;
     let mut left = bounded(i128::from(*initial_left), steps.min, steps.max)?;
     for (index, row) in rows.iter().enumerate() {
+        work(1)?;
         if i128::from(left) < i128::from(*minimum) { return Err(mismatch()); }
         let value = bounded(i128::from(x).checked_sub(i128::from(*step_delta)).ok_or_else(mismatch)?, word.min, word.max)?;
         let condition = i128::from(value) <= i128::from(*threshold);
@@ -552,8 +683,6 @@ pub(super) fn trap_root_entry_shape(plan: &NativePlanV1<'_>) -> Result<(), Execu
 }
 
 fn root_entry_shape(plan: &NativePlanV1<'_>, expected_root: usize) -> Result<(), ExecutionError> {
-    use super::plan::{Completion, CompletionDisposition, CompletionTarget, CutKind as K,
-        EventCondition as C, EventKind as E, EventOperand as O, ExitTarget, Responsibility};
     structural(plan)?;
     relationships(plan)?;
     edges(plan)?;
@@ -561,7 +690,17 @@ fn root_entry_shape(plan: &NativePlanV1<'_>, expected_root: usize) -> Result<(),
     let mut entries = plan.operations.iter().enumerate().filter(|(_, op)| op.role == PlanRole::Entry && op.function == plan.root);
     let (index, op) = entries.next().ok_or_else(mismatch)?;
     if entries.next().is_some() || index != 0 { return Err(mismatch()); }
-    let facts = op.facts.as_ref().ok_or_else(mismatch)?;
+    root_entry_facts(plan.root, op.facts.as_ref().ok_or_else(mismatch)?, |_| Ok(()))
+}
+
+pub(super) fn root_entry_facts(
+    root: FunctionId,
+    facts: &super::plan::OperationFacts,
+    mut work: impl FnMut(usize) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    use super::plan::{Completion, CompletionDisposition, CompletionTarget, CutKind as K,
+        EventCondition as C, EventKind as E, EventOperand as O, ExitTarget, Responsibility};
+    work(1)?;
     if facts.fuel_charge != 1 || facts.structural_depth != 0 || facts.continuation.is_some()
         || !facts.slots.is_empty() || facts.responsibility != Responsibility::Generated || facts.template.len() != 7
     { return Err(mismatch()); }
@@ -572,6 +711,7 @@ fn root_entry_shape(plan: &NativePlanV1<'_>, expected_root: usize) -> Result<(),
         (E::OpComplete,C::OnSuccess,None),
     ];
     for (i, step) in facts.template.iter().enumerate() {
+        work(1)?;
         if (step.kind, step.condition, step.cut) != signature[i] || step.child.is_some()
             || step.suspension_reason.is_some() || step.source_slot.is_some() || step.destination_slot.is_some()
             || step.transfer.is_some() || step.slot_action.is_some() || step.mask_before != 0 || step.mask_after != 0
@@ -582,23 +722,31 @@ fn root_entry_shape(plan: &NativePlanV1<'_>, expected_root: usize) -> Result<(),
             || step.activation != if i < 5 { O::Constant(0) } else { O::ActivationId }
         { return Err(mismatch()); }
     }
-    let pack = |a, b| O::Pack32(Box::new(a), Box::new(b));
-    let triple = |a, b, c| O::Pack32_16_16(Box::new(a), Box::new(b), Box::new(c));
+    let pair = |actual: &O, a: O, b: O|
+        matches!(actual, O::Pack32(a0, b0) if **a0 == a && **b0 == b);
+    let triple = |actual: &O, a: O, b: O, c: O|
+        matches!(actual, O::Pack32_16_16(a0, b0, c0) if **a0 == a && **b0 == b && **c0 == c);
     let none = u64::from(u32::MAX);
     let no_operand = u64::from(u16::MAX);
-    let expected = [
-        (O::Constant(1), O::CurrentFuel, O::AttemptedFuel),
-        (O::WorkId, triple(O::ParentWorkId,O::Constant(no_operand),O::Constant(0)), pack(O::ContinuationOperation,O::ProducerOperation)),
-        (O::Constant(2), O::PriorCallDepth, O::CallDepth),
-        (O::Constant(4), O::CurrentStorage, O::AttemptedStorage),
-        (O::ActivationId, pack(O::Constant(plan.root.0 as u64),O::Constant(none)),
-            triple(O::Constant(none),O::Constant(0),O::Constant(no_operand))),
-        (O::Constant(4), O::CurrentStorage, O::AttemptedStorage),
-        (O::WorkId, pack(O::Constant(4),O::Constant(none)), pack(O::Constant(0),O::Constant(none))),
-    ];
     for (i, step) in facts.template.iter().enumerate() {
-        if (step.subject.clone(), step.payload0.clone(), step.payload1.clone()) != expected[i]
-            || step.completion != if i == 6 { Some(Completion { disposition: CompletionDisposition::Terminal,
+        work(1)?;
+        let (subject, a, b) = (&step.subject, &step.payload0, &step.payload1);
+        let exact = match i {
+            0 => matches!((subject, a, b), (O::Constant(1), O::CurrentFuel, O::AttemptedFuel)),
+            1 => *subject == O::WorkId
+                && triple(a, O::ParentWorkId, O::Constant(no_operand), O::Constant(0))
+                && pair(b, O::ContinuationOperation, O::ProducerOperation),
+            2 => matches!((subject, a, b), (O::Constant(2), O::PriorCallDepth, O::CallDepth)),
+            3 | 5 => matches!((subject, a, b), (O::Constant(4), O::CurrentStorage, O::AttemptedStorage)),
+            4 => *subject == O::ActivationId
+                && pair(a, O::Constant(root.0 as u64), O::Constant(none))
+                && triple(b, O::Constant(none), O::Constant(0), O::Constant(no_operand)),
+            6 => *subject == O::WorkId
+                && pair(a, O::Constant(4), O::Constant(none))
+                && pair(b, O::Constant(0), O::Constant(none)),
+            _ => false,
+        };
+        if !exact || step.completion != if i == 6 { Some(Completion { disposition: CompletionDisposition::Terminal,
                 result_slot: None, target: CompletionTarget::NoSuccessor }) } else { None }
         { return Err(mismatch()); }
     }
@@ -610,52 +758,78 @@ fn root_entry_shape(plan: &NativePlanV1<'_>, expected_root: usize) -> Result<(),
 /// does not prove dynamic work IDs, actual selected edges, queue custody,
 /// suspension ordering, or terminal replay; it cannot seal a native plan.
 pub(super) fn relationships(plan: &NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use super::plan::ReachRelationship;
     structural(plan)?;
+    relationships_from_source(plan, &no_work)
+}
+
+pub(super) fn relationships_accounted(
+    plan: &NativePlanV1<'_>, budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    relationships_from_source(plan, &|units| budget.work(units))
+}
+
+pub(super) fn unique_source_operation(
+    plan: &NativePlanV1<'_>, work: SourceWork<'_>,
+    matches: impl Fn(&PlanOperation) -> Result<bool, ExecutionError>,
+) -> Result<usize, ExecutionError> {
+    let mut found = None;
+    for (index, op) in plan.operations.iter().enumerate() {
+        work(1)?;
+        if matches(op)? && found.replace(index).is_some() { return Err(mismatch()); }
+    }
+    found.ok_or_else(mismatch)
+}
+
+pub(super) fn source_block<'a>(
+    function: &'a crate::mir::MirFunction, block: BasicBlockId, work: SourceWork<'_>,
+) -> Result<&'a crate::mir::BasicBlock, ExecutionError> {
+    for (id, node) in function.blocks() {
+        work(1)?;
+        if id == block { return Ok(node); }
+    }
+    Err(mismatch())
+}
+
+fn relationships_from_source(plan: &NativePlanV1<'_>, work: SourceWork<'_>) -> Result<(), ExecutionError> {
+    use super::plan::ReachRelationship;
+    work(1)?;
     if plan.operations.len() > 64 || plan.relationships.len() > 128 { return Err(mismatch()); }
-    // Preserve the existing 128-relationship admission bound without a
-    // heap allocation outside the future shared validation budget. The FC6
-    // slice gives at most 23 operand edges, 3 entry-to-body edges, 5
-    // sequential edges, 18 CFG edges, 23 callee-entry edges and 1 root:
-    // at most 73 relationships before duplicate rejection.
-    let mut expected = [None::<ReachRelationship>; 128];
+    // Earlier comparisons established that the candidate prefix equals the
+    // expected source prefix. Use that prefix for the uniqueness check
+    // instead of retaining a second relationship table.
     let mut expected_len = 0usize;
-    fn add(rows: &mut [Option<ReachRelationship>; 128], len: &mut usize,
-        row: ReachRelationship) -> Result<(), ExecutionError> {
-        if *len >= rows.len() || rows[..*len].contains(&Some(row)) { return Err(mismatch()); }
-        rows[*len] = Some(row);
+    let add = |len: &mut usize, row: ReachRelationship| -> Result<(), ExecutionError> {
+        work(1)?;
+        if plan.relationships.get(*len) != Some(&row) { return Err(mismatch()); }
+        for expected in &plan.relationships[..*len] {
+            work(1)?;
+            if *expected == row { return Err(mismatch()); }
+        }
         *len += 1;
         Ok(())
-    }
+    };
     let id = |index: usize| -> Result<u32, ExecutionError> {
         if index >= plan.operations.len() { return Err(mismatch()); }
         u32::try_from(index).map_err(|_| mismatch())
     };
-    let entry = |function: FunctionId| -> Result<usize, ExecutionError> {
-        let mut matches = plan.operations.iter().enumerate().filter(|(_, op)|
-            op.function == function && op.role == PlanRole::Entry);
-        let first = matches.next().map(|(index, _)| index).ok_or_else(mismatch)?;
-        if matches.next().is_some() { return Err(mismatch()); }
-        Ok(first)
-    };
+    let entry = |function: FunctionId| unique_source_operation(plan, work, |op|
+        Ok(op.function == function && op.role == PlanRole::Entry));
     let block_first = |function: FunctionId, block_id: BasicBlockId| -> Result<usize, ExecutionError> {
-        let original = plan.executable.function(function)?;
-        let (_, block) = original.blocks().find(|(id, _)| *id == block_id).ok_or_else(mismatch)?;
+        let original = source_function(plan, function, work)?;
+        let block = source_block(original, block_id, work)?;
         let role = if block.statements().is_empty() { PlanRole::Terminator } else { PlanRole::Statement };
-        let mut matches = plan.operations.iter().enumerate().filter(|(_, op)|
-            op.function == function && op.block == block_id && op.statement == 0 && op.role == role);
-        let first = matches.next().map(|(index, _)| index).ok_or_else(mismatch)?;
-        if matches.next().is_some() { return Err(mismatch()); }
-        Ok(first)
+        unique_source_operation(plan, work, |op| Ok(op.function == function
+            && op.block == block_id && op.statement == 0 && op.role == role))
     };
     let root = id(entry(plan.root)?)?;
-    add(&mut expected, &mut expected_len, ReachRelationship { operation: root, parent_operation: u32::MAX,
+    add(&mut expected_len, ReachRelationship { operation: root, parent_operation: u32::MAX,
         operand_ordinal: u16::MAX, parent_operand_arity: 0, continuation_operation: u32::MAX,
         producer_operation: u32::MAX, selected_target: None })?;
     for (index, op) in plan.operations.iter().enumerate() {
+        work(1)?;
         let parent_id = id(index)?;
-        let original = plan.executable.function(op.function)?;
-        let (_, block) = original.blocks().find(|(block_id, _)| *block_id == op.block).ok_or_else(mismatch)?;
+        let original = source_function(plan, op.function, work)?;
+        let block = source_block(original, op.block, work)?;
         let arity = match op.role {
             PlanRole::Entry => 0,
             PlanRole::Statement => match block.statements().get(op.statement) {
@@ -679,14 +853,14 @@ pub(super) fn relationships(plan: &NativePlanV1<'_>) -> Result<(), ExecutionErro
         };
         if arity > 2 || op.children.len() != arity { return Err(mismatch()); }
         for (ordinal, child) in op.children.iter().enumerate() {
-            add(&mut expected, &mut expected_len, ReachRelationship { operation: id(*child)?, parent_operation: parent_id,
+            add(&mut expected_len, ReachRelationship { operation: id(*child)?, parent_operation: parent_id,
                 operand_ordinal: u16::try_from(ordinal).map_err(|_| mismatch())?,
                 parent_operand_arity: u16::try_from(arity).map_err(|_| mismatch())?,
                 continuation_operation: parent_id, producer_operation: parent_id, selected_target: None })?;
         }
         let mut contained = |parent: usize, child: usize, selected_target: Option<BasicBlockId>| -> Result<(), ExecutionError> {
             let parent_id = id(parent)?;
-            add(&mut expected, &mut expected_len, ReachRelationship { operation: id(child)?, parent_operation: parent_id,
+            add(&mut expected_len, ReachRelationship { operation: id(child)?, parent_operation: parent_id,
                 operand_ordinal: u16::MAX, parent_operand_arity: 0,
                 continuation_operation: parent_id, producer_operation: id(index)?, selected_target })
         };
@@ -695,11 +869,9 @@ pub(super) fn relationships(plan: &NativePlanV1<'_>) -> Result<(), ExecutionErro
             PlanRole::Statement => {
                 let next = op.statement.checked_add(1).ok_or_else(mismatch)?;
                 let role = if next < block.statements().len() { PlanRole::Statement } else { PlanRole::Terminator };
-                let mut matches = plan.operations.iter().enumerate().filter(|(_, candidate)|
-                    candidate.function == op.function && candidate.block == op.block &&
-                    candidate.statement == next && candidate.role == role);
-                let child = matches.next().map(|(n, _)| n).ok_or_else(mismatch)?;
-                if matches.next().is_some() { return Err(mismatch()); }
+                let child = unique_source_operation(plan, work, |candidate|
+                    Ok(candidate.function == op.function && candidate.block == op.block
+                        && candidate.statement == next && candidate.role == role))?;
                 contained(entry(op.function)?, child, None)?;
             },
             PlanRole::Terminator => match block.terminator() {
@@ -717,10 +889,7 @@ pub(super) fn relationships(plan: &NativePlanV1<'_>) -> Result<(), ExecutionErro
             },
         }
     }
-    if expected_len != plan.relationships.len()
-        || expected[..expected_len].iter().zip(&plan.relationships)
-            .any(|(expected, actual)| expected.as_ref() != Some(actual))
-    { return Err(mismatch()); }
+    if expected_len != plan.relationships.len() { return Err(mismatch()); }
     Ok(())
 }
 
@@ -748,14 +917,22 @@ pub(super) struct HoldStaticAssociation {
 /// authenticated in ordered replay, with all work charged to its shared budget.
 pub(super) fn derive_hold_static_association(plan: &NativePlanV1<'_>, call: usize)
     -> Result<HoldStaticAssociation, ExecutionError> {
-    use super::plan::ReachRelationship;
     relationships(plan)?;
+    hold_static_association_from_source(plan, call, &no_work)
+}
+
+pub(super) fn hold_static_association_from_source(
+    plan: &NativePlanV1<'_>, call: usize, work: SourceWork<'_>,
+) -> Result<HoldStaticAssociation, ExecutionError> {
+    use super::plan::ReachRelationship;
+    work(1)?;
     let call_op = plan.operations.get(call).ok_or_else(mismatch)?;
     if call_op.role != PlanRole::Expression || call_op.function != plan.root { return Err(mismatch()); }
     let call_expr = call_op.expression.as_ref().ok_or_else(mismatch)?;
     let ExprKind::Call { function: callee, arguments } = &call_expr.kind else { return Err(mismatch()); };
     if *callee == plan.root || arguments.len() > 1 { return Err(mismatch()); }
-    let callee_mir = plan.executable.function(*callee)?;
+    let callee_mir = source_function(plan, *callee, work)?;
+    work(1)?;
     let mut blocks = callee_mir.blocks();
     let (block_id, block) = blocks.next().ok_or_else(mismatch)?;
     if blocks.next().is_some() || block_id != callee_mir.entry() || !block.statements().is_empty() {
@@ -763,20 +940,15 @@ pub(super) fn derive_hold_static_association(plan: &NativePlanV1<'_>, call: usiz
     }
     let Terminator::Return { value } = block.terminator() else { return Err(mismatch()); };
     if value.ty != call_expr.ty { return Err(mismatch()); }
-    let unique = |role: PlanRole| -> Result<usize, ExecutionError> {
-        let mut matches = plan.operations.iter().enumerate().filter(|(_, op)|
-            op.function == *callee && op.block == block_id && op.role == role);
-        let index = matches.next().map(|(index, _)| index).ok_or_else(mismatch)?;
-        if matches.next().is_some() { return Err(mismatch()); }
-        Ok(index)
-    };
+    let unique = |role: PlanRole| unique_source_operation(plan, work, |op|
+        Ok(op.function == *callee && op.block == block_id && op.role == role));
     let entry = unique(PlanRole::Entry)?;
     let ret = unique(PlanRole::Terminator)?;
     let ret_op = plan.operations.get(ret).ok_or_else(mismatch)?;
     let [operand] = ret_op.children.as_slice() else { return Err(mismatch()); };
-    if plan.operations.get(*operand).and_then(|op| op.expression.as_ref()) != Some(value) {
-        return Err(mismatch());
-    }
+    let proposal = plan.operations.get(*operand).and_then(|op| op.expression.as_ref())
+        .ok_or_else(mismatch)?;
+    if !expression_matches(proposal, value, work)? { return Err(mismatch()); }
     let id = |index: usize| u32::try_from(index).map_err(|_| mismatch());
     let (call, entry, ret) = (id(call)?, id(entry)?, id(ret)?);
     let entry_row = ReachRelationship { operation: entry, parent_operation: call,
@@ -785,10 +957,13 @@ pub(super) fn derive_hold_static_association(plan: &NativePlanV1<'_>, call: usiz
     let return_row = ReachRelationship { operation: ret, parent_operation: entry,
         operand_ordinal: u16::MAX, parent_operand_arity: 0,
         continuation_operation: entry, producer_operation: entry, selected_target: None };
-    if plan.relationships.iter().filter(|row| **row == entry_row).count() != 1 ||
-        plan.relationships.iter().filter(|row| **row == return_row).count() != 1 {
-        return Err(mismatch());
+    let mut associations = [0usize; 2];
+    for row in &plan.relationships {
+        work(1)?;
+        associations[0] += usize::from(*row == entry_row);
+        associations[1] += usize::from(*row == return_row);
     }
+    if associations != [1, 1] { return Err(mismatch()); }
     Ok(HoldStaticAssociation { caller: call_op.function, callee: *callee, call, entry,
         return_operation: ret, continuation: call,
         arguments: u16::try_from(arguments.len()).map_err(|_| mismatch())? })
@@ -807,20 +982,36 @@ pub(super) fn validate_hold_static_association(plan: &NativePlanV1<'_>,
 /// function/block order, including both Branch alternatives in written order.
 /// A dynamically selected edge still needs its same-invocation Bool proof.
 pub(super) fn edges(plan: &NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use super::plan::{EdgeKind, PlanEdge};
     structural(plan)?;
     let contract = super::admit::admit(plan.fixture, plan.root)?;
-    let mut edges = Vec::<PlanEdge>::new();
-    edges.try_reserve_exact(18).map_err(|_| mismatch())?;
-    for &function in contract.functions() {
-        let original = plan.executable.function(function)?;
+    edges_from_source(plan, &contract, &no_work)
+}
+
+pub(super) fn edges_accounted(
+    plan: &NativePlanV1<'_>, retained: &super::super::contract::Contract<'_>,
+    budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    edges_from_source(plan, retained, &|units| budget.work(units))
+}
+
+fn edges_from_source(
+    plan: &NativePlanV1<'_>, retained: &super::super::contract::Contract<'_>,
+    work: SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    use super::plan::{EdgeKind, PlanEdge};
+    let mut cursor = 0;
+    for &function in retained.functions() {
+        let original = source_function(plan, function, work)?;
         for (source, block) in original.blocks() {
+            work(1)?;
             let mut add = |target: BasicBlockId, kind: EdgeKind| -> Result<(), ExecutionError> {
-                if edges.len() >= 18 || !original.blocks().any(|(candidate, _)| candidate == target) {
-                    return Err(mismatch());
-                }
-                edges.push(PlanEdge { id: u32::try_from(edges.len()).map_err(|_| mismatch())?,
-                    function, source, target, kind });
+                work(1)?;
+                if cursor >= 18 { return Err(mismatch()); }
+                source_block(original, target, work)?;
+                let expected = PlanEdge { id: u32::try_from(cursor).map_err(|_| mismatch())?,
+                    function, source, target, kind };
+                if plan.edges.get(cursor) != Some(&expected) { return Err(mismatch()); }
+                cursor += 1;
                 Ok(())
             };
             match block.terminator() {
@@ -834,7 +1025,7 @@ pub(super) fn edges(plan: &NativePlanV1<'_>) -> Result<(), ExecutionError> {
             }
         }
     }
-    if edges != plan.edges { return Err(mismatch()); }
+    if cursor != plan.edges.len() { return Err(mismatch()); }
     Ok(())
 }
 
@@ -4894,7 +5085,7 @@ mod tests {
         let op = &candidate.operations[parent];
         let mut cursor = parent;
         assert!(expression(&candidate.operations, &mut cursor, op.function, op.block,
-            op.statement, op.expression.as_ref().unwrap()).is_err());
+            op.statement, op.expression.as_ref().unwrap(), &no_work).is_err());
 
         let mut candidate = plan::lower(&fixture, &contract).unwrap();
         let parent = candidate.operations.iter().position(|op| matches!(
@@ -4908,7 +5099,7 @@ mod tests {
         let op = &candidate.operations[parent];
         let mut cursor = parent;
         assert!(expression(&candidate.operations, &mut cursor, op.function, op.block,
-            op.statement, op.expression.as_ref().unwrap()).is_err());
+            op.statement, op.expression.as_ref().unwrap(), &no_work).is_err());
     }
 
     #[test]

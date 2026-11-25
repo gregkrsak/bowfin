@@ -103,9 +103,12 @@ pub(super) struct StopVerifier {
     rejected_generation_control: bool,
 }
 
-impl Default for StopVerifier {
-    fn default() -> Self {
-        Self {
+impl StopVerifier {
+    pub(super) fn new(budget: &Budget<'_, '_, '_>) -> Result<Self, ExecutionError> {
+        // The open-work, activation and limit arrays stay live through every
+        // cut. Pay for initializing their elements before retention.
+        budget.work(WORK_DEPTH + ACTIVATION_DEPTH + 8)?;
+        Ok(Self {
             open: OpenWork::EMPTY,
             active: [None; ACTIVATION_DEPTH],
             depth: 0,
@@ -118,7 +121,7 @@ impl Default for StopVerifier {
             actual: None,
             rejected_ownership_control: false,
             rejected_generation_control: false,
-        }
+        })
     }
 }
 
@@ -131,12 +134,15 @@ fn activation_operand(operand: &EventOperand, selected: WorkPoint) -> Option<u32
     }
 }
 
-fn select_suffix<'a>(
+/// Probe independently checked, ordered descriptors without walking the
+/// whole suffix table at every cut or non-cut position.
+pub(super) fn select_suffix_at<'a>(
     plan: &'a NativePlanV1<'_>,
-    visit: CutWork,
+    operation: usize,
+    occurrence: u32,
+    template_index: usize,
     budget: &Budget<'_, '_, '_>,
-) -> Result<&'a LimitSuffix, ExecutionError> {
-    let operation = visit.cut.operation as usize;
+) -> Result<Option<&'a LimitSuffix>, ExecutionError> {
     budget.work(1)?;
     if plan
         .next_let_qualification()
@@ -145,11 +151,9 @@ fn select_suffix<'a>(
         // The occurrence selector indexes one visit and can inspect up to
         // three cut descriptors before checking the corresponding suffix.
         budget.work(6)?;
-        return plan
-            .operation_limit_suffix_at(operation, visit.occurrence, visit.template_index)
-            .ok_or_else(mismatch);
+        return Ok(plan.operation_limit_suffix_at(operation, occurrence, template_index));
     }
-    let target = (operation, visit.template_index);
+    let target = (operation, template_index);
     let mut low = 0;
     let mut high = plan.limit_suffixes.len();
     while low < high {
@@ -159,10 +163,10 @@ fn select_suffix<'a>(
         match (suffix.operation, suffix.cut_template_index).cmp(&target) {
             Ordering::Less => low = middle + 1,
             Ordering::Greater => high = middle,
-            Ordering::Equal => return Ok(suffix),
+            Ordering::Equal => return Ok(Some(suffix)),
         }
     }
-    Err(mismatch())
+    Ok(None)
 }
 
 impl StopVerifier {
@@ -281,6 +285,7 @@ impl StopVerifier {
             self.maxima[dimension] = visit.cut.prospective;
         }
 
+        budget.work(2)?;
         let facts = plan
             .operation_facts_at(selected.operation as usize, selected.occurrence)
             .ok_or_else(mismatch)?;
@@ -288,8 +293,10 @@ impl StopVerifier {
             .template
             .get(visit.template_index)
             .ok_or_else(mismatch)?;
+        budget.work(WORK_DEPTH)?;
         let mut candidate_work = self.open;
         let reached = if visit.cut.kind == NextGate::Fuel {
+            budget.work(1)?;
             let successor = visit.template_index.checked_add(1).ok_or_else(mismatch)?;
             let reached = facts.template.get(successor).ok_or_else(mismatch)?;
             if self.reached.checked_add(1) != Some(selected.work)
@@ -448,12 +455,19 @@ impl StopVerifier {
         mut open: OpenWork,
         budget: &Budget<'_, '_, '_>,
     ) -> Result<Disposition, ExecutionError> {
-        let suffix = select_suffix(plan, visit, budget)?;
+        let suffix = select_suffix_at(
+            plan,
+            visit.cut.operation as usize,
+            visit.occurrence,
+            visit.template_index,
+            budget,
+        )?
+        .ok_or_else(mismatch)?;
         compute_work_evidence::check_limit_suffix_rows_accounted(budget, visit, suffix)?;
         let [_, leaves @ .., _] = suffix.steps.as_slice() else {
             return Err(mismatch());
         };
-        budget.work(before.rows.len())?;
+        budget.work(before.rows.len() + WORK_DEPTH + ACTIVATION_DEPTH)?;
         let mut result = Disposition {
             stopped: open.pop()?,
             abandoned: [None; WORK_DEPTH - 1],
@@ -480,19 +494,25 @@ impl StopVerifier {
                 return Err(mismatch());
             }
             result.activations[index] = Some(identity);
-            while open
-                .last()
-                .is_some_and(|point| point.activation == identity.id)
-            {
+            loop {
+                budget.work(1)?;
+                if !open
+                    .last()
+                    .is_some_and(|point| point.activation == identity.id)
+                {
+                    break;
+                }
                 budget.work(1)?;
                 *result.abandoned.get_mut(abandoned).ok_or_else(mismatch)? = Some(open.pop()?);
                 abandoned += 1;
             }
+            budget.work(1)?;
             if result
                 .retained
                 .hold
                 .is_some_and(|hold| hold.callee == identity.id)
             {
+                budget.work(1)?;
                 let hold = result.retained.hold.take().ok_or_else(mismatch)?;
                 if result.abandoned_hold.is_some()
                     || hold.caller != identity.parent

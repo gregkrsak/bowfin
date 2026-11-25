@@ -112,11 +112,13 @@ impl<'a> Oracle<'a> {
         for _ in 0..MUTATION_SITES * MAX_OCCURRENCES {
             mutations.push(None)?;
         }
+        budget.work(OPERATIONS)?;
         let mut oracle = Self {
             values,
             mutations,
             mutation_sites: budget.boxed([ABSENT; OPERATIONS])?,
         };
+        budget.work(OPERATIONS + MUTATION_SITES)?;
         let mut state = budget.boxed(WalkState {
             values: [0; OPERATIONS],
             mutations: [0; MUTATION_SITES],
@@ -272,6 +274,7 @@ impl<'a> Oracle<'a> {
                 let mut bits = [0; 2];
                 let mut mask = 0u8;
                 for initializer in [first, second] {
+                    source.budget.work(1)?;
                     let (index, ty) = source.field(*record, initializer.field)?;
                     let value = self
                         .evaluate(source, state, frame, &initializer.value, depth + 1)?
@@ -363,6 +366,7 @@ impl<'a> Oracle<'a> {
             }
             _ => return Err(invalid()),
         };
+        source.budget.work(2)?;
         let mut frame = source.budget.boxed(Frame {
             activation,
             call_depth: depth,
@@ -496,6 +500,7 @@ impl<'a, 's, 'b, 'c, 'd> Source<'a, 's, 'b, 'c, 'd> {
         retained: &'a Contract<'s>,
         budget: &'a Budget<'b, 'c, 'd>,
     ) -> Result<Self, ExecutionError> {
+        budget.work(1)?;
         if !std::ptr::eq(plan.executable, retained.executable)
             || plan.root != retained.entry()
             || plan.operations.len() != OPERATIONS
@@ -503,6 +508,7 @@ impl<'a, 's, 'b, 'c, 'd> Source<'a, 's, 'b, 'c, 'd> {
         {
             return Err(invalid());
         }
+        budget.work(OPERATIONS + 3)?;
         let mut map = budget.boxed(SourceMap {
             by_contract: [ABSENT; OPERATIONS],
             entries: [ABSENT; 3],
@@ -558,6 +564,7 @@ impl<'a, 's, 'b, 'c, 'd> Source<'a, 's, 'b, 'c, 'd> {
     }
 
     fn at(&self, site: usize) -> Result<usize, ExecutionError> {
+        self.budget.work(1)?;
         self.map
             .by_contract
             .get(site)
@@ -611,12 +618,13 @@ impl<'a, 's, 'b, 'c, 'd> Source<'a, 's, 'b, 'c, 'd> {
             .get(record.0)
             .filter(|r| r.id == record && r.fields.len() == 2)
             .ok_or_else(invalid)?;
-        let index = declaration
-            .fields
-            .iter()
-            .position(|&id| id == field)
-            .ok_or_else(invalid)?;
-        Ok((index, metadata.range_type().ok_or_else(invalid)?))
+        for (index, &id) in declaration.fields.iter().enumerate() {
+            self.budget.work(1)?;
+            if id == field {
+                return Ok((index, metadata.range_type().ok_or_else(invalid)?));
+            }
+        }
+        Err(invalid())
     }
 
     fn range(&self, ty: ExprType, value: i128) -> Result<Value, ExecutionError> {

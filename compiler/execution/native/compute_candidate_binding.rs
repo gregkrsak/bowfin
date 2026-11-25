@@ -1,23 +1,179 @@
 //! Stable association of the private compute proposal with its retained source.
 //! These diagnostic bytes cannot be used as a validated-plan or product hash.
 
-use super::{canonical, plan, validate};
+use super::{
+    admit::AdmittedAttempt,
+    canonical::{self, Writer},
+    compute_join_budget::Budget,
+    fixture::Fixture,
+    plan::{self, NativePlanV1},
+    sha256::Stream,
+    validate,
+};
 use crate::execution::{contract::Contract, ExecutionError};
 
 fn mismatch() -> ExecutionError {
     ExecutionError::integrity("N1 compute candidate evidence association")
 }
 
+/// Stream the existing diagnostic association from the caller's retained
+/// admission, source correspondence and proposal. The hash does not seal the
+/// candidate or confer native entry.
+pub(super) fn digest_accounted(
+    candidate: &NativePlanV1<'_>,
+    admitted: &AdmittedAttempt<'_, '_>,
+    budget: &Budget<'_, '_, '_>,
+) -> Result<[u8; 32], ExecutionError> {
+    let attempt = admitted.attempt();
+    budget.require_attempt(attempt)?;
+    budget.work(1)?;
+    if !std::ptr::eq(candidate.fixture, attempt.fixture()) {
+        return Err(mismatch());
+    }
+    budget.work(1)?;
+    let original = admitted.contract();
+    let root = original.entry();
+    let function = original
+        .executable
+        .program
+        .functions()
+        .get(root.0)
+        .ok_or_else(mismatch)?;
+    let actual = function.name().as_bytes();
+    let expected = b"compute";
+    if function.id() != root || actual.len() != expected.len() {
+        return Err(mismatch());
+    }
+    for (actual, expected) in actual.iter().zip(expected) {
+        budget.work(1)?;
+        if actual != expected {
+            return Err(mismatch());
+        }
+    }
+    validate::structural_approval_accounted(candidate, original, budget)?;
+    validate::relationships_accounted(candidate, budget)?;
+    validate::edges_accounted(candidate, original, budget)?;
+    budget.work(1)?;
+    let qualified = qualification(candidate)?;
+
+    budget.work(Hash::INITIAL_WORK + 64)?;
+    let mut hash = budget.boxed(Hash {
+        stream: Stream::new(),
+        words: [0; 64],
+        bytes: 0,
+    })?;
+    budget.work(4 * 32)?;
+    let mut digests = budget.boxed([[0; 32]; 4])?;
+
+    budget.work(32)?;
+    digests[0] = hash.encode(budget, |writer| writer.bytes(Fixture::frozen_bytes()))?;
+    budget.work(32)?;
+    digests[0] = hash.encode(budget, |writer| {
+        canonical::write_approved_contract_record(writer, candidate, original, &digests[0])
+    })?;
+    budget.work(32)?;
+    digests[1] = hash.encode(budget, |writer| {
+        canonical::write_edges(writer, &candidate.edges)?;
+        canonical::write_relationships(writer, &candidate.relationships)?;
+        write_facts(writer, candidate, qualified)
+    })?;
+    budget.work(32)?;
+    digests[2] = hash.encode(budget, |writer| write_geometry(writer, candidate))?;
+    budget.work(32)?;
+    digests[3] = hash.encode(budget, |writer| write_suffixes(writer, candidate))?;
+    hash.encode(budget, |writer| write_record(writer, root.0, &digests))
+}
+
+#[derive(Clone, Copy)]
+struct Hash {
+    stream: Stream,
+    words: [u32; 64],
+    bytes: usize,
+}
+
+impl Hash {
+    // Eight state words, its block and fill count, and the byte count.
+    const INITIAL_WORK: usize = 8 + 64 + 1 + 1;
+
+    fn encode(
+        &mut self,
+        budget: &Budget<'_, '_, '_>,
+        encode: impl FnOnce(&mut Writer<'_>) -> Result<(), ExecutionError>,
+    ) -> Result<[u8; 32], ExecutionError> {
+        budget.work(Self::INITIAL_WORK)?;
+        self.stream = Stream::new();
+        self.bytes = 0;
+        {
+            let mut sink = |bytes: &[u8]| self.write(budget, bytes);
+            let work = |units| budget.work(units);
+            encode(&mut Writer::streaming_metered(&mut sink, &work))?;
+        }
+        let remainder = self.bytes % 64;
+        let blocks = if remainder < 56 { 1 } else { 2 };
+        let padding = blocks * 64 - remainder;
+        budget.work(padding + blocks * Stream::BLOCK_WORK + 32)?;
+        let bits = u64::try_from(self.bytes)
+            .ok()
+            .and_then(|bytes| bytes.checked_mul(8))
+            .ok_or_else(mismatch)?;
+        Ok(self.stream.finish_with_scratch(bits, &mut self.words))
+    }
+
+    fn write(&mut self, budget: &Budget<'_, '_, '_>, bytes: &[u8]) -> Result<(), ExecutionError> {
+        let end = self.bytes.checked_add(bytes.len()).ok_or_else(mismatch)?;
+        let blocks = end / 64 - self.bytes / 64;
+        let work = bytes
+            .len()
+            .checked_add(
+                blocks
+                    .checked_mul(Stream::BLOCK_WORK)
+                    .ok_or_else(mismatch)?,
+            )
+            .ok_or_else(mismatch)?;
+        budget.work(work)?;
+        self.stream.update_with_scratch(bytes, &mut self.words);
+        self.bytes = end;
+        Ok(())
+    }
+}
+
 pub(super) fn digest(
     candidate: &plan::NativePlanV1<'_>,
     original: &Contract<'_>,
 ) -> Result<[u8; 32], ExecutionError> {
-    use canonical::Writer;
-
     let root = candidate.fixture.executable().entry("compute")?;
     validate::structural_approval(candidate, original, root)?;
     validate::relationships(candidate)?;
     validate::edges(candidate)?;
+    let qualified = qualification(candidate)?;
+
+    let (_, approval) = canonical::approved_contract_record(candidate)?;
+    let mut facts = Writer::new();
+    canonical::edges(&mut facts, candidate)?;
+    canonical::relationships(&mut facts, candidate)?;
+    write_facts(&mut facts, candidate, qualified)?;
+
+    let mut geometry = Writer::new();
+    write_geometry(&mut geometry, candidate)?;
+
+    let mut suffixes = Writer::new();
+    write_suffixes(&mut suffixes, candidate)?;
+
+    let mut record = Writer::new();
+    write_record(
+        &mut record,
+        root.0,
+        &[
+            approval,
+            facts.finish()?.1,
+            geometry.finish()?.1,
+            suffixes.finish()?.1,
+        ],
+    )?;
+    Ok(record.finish()?.1)
+}
+
+fn qualification(candidate: &NativePlanV1<'_>) -> Result<usize, ExecutionError> {
     let Some((qualified, 64, [9, 10], 6)) = candidate.next_let_qualification() else {
         return Err(mismatch());
     };
@@ -29,79 +185,75 @@ pub(super) fn digest(
         return Err(mismatch());
     }
 
-    let (_, approval) = canonical::approved_contract_record(candidate)?;
-    let mut facts = Writer::new();
-    canonical::edges(&mut facts, candidate)?;
-    canonical::relationships(&mut facts, candidate)?;
+    Ok(qualified)
+}
+
+fn write_facts(
+    facts: &mut Writer<'_>,
+    candidate: &NativePlanV1<'_>,
+    qualified: usize,
+) -> Result<(), ExecutionError> {
     facts.index(candidate.operations.len())?;
     for (index, operation) in candidate.operations.iter().enumerate() {
+        facts.work(1)?;
         if index != qualified {
-            canonical::operation(&mut facts, operation)?;
+            canonical::operation(facts, operation)?;
             continue;
         }
-        let mut first = operation.clone();
-        first.facts = Some(
+        facts.work(1)?;
+        canonical::operation_with_facts(
+            facts,
+            operation,
             candidate
                 .operation_facts_at(index, 1)
-                .ok_or_else(mismatch)?
-                .clone(),
-        );
-        canonical::operation(&mut facts, &first)?;
+                .ok_or_else(mismatch)?,
+        )?;
+        facts.work(1)?;
         canonical::operation_facts(
-            &mut facts,
+            facts,
             candidate
                 .operation_facts_at(index, 2)
                 .ok_or_else(mismatch)?,
         )?;
     }
-    plan::compute_loop_next::write_occurrence_binding(candidate, &mut facts)?;
+    plan::compute_loop_next::write_occurrence_binding(candidate, facts)
+}
 
-    let mut geometry = Writer::new();
+fn write_geometry(
+    geometry: &mut Writer<'_>,
+    candidate: &NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     geometry.index(candidate.geometry.len())?;
     for cut in &candidate.geometry {
-        canonical::geometry_cut(&mut geometry, cut)?;
+        canonical::geometry_cut(geometry, cut)?;
     }
+    Ok(())
+}
 
-    let mut suffixes = Writer::new();
+fn write_suffixes(
+    suffixes: &mut Writer<'_>,
+    candidate: &NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     suffixes.index(candidate.limit_suffixes.len())?;
     for suffix in &candidate.limit_suffixes {
-        canonical::limit_suffix(&mut suffixes, suffix)?;
+        canonical::limit_suffix(suffixes, suffix)?;
     }
-    for occurrence in [1, 2] {
-        let variant = candidate
-            .operation_facts_at(qualified, occurrence)
-            .ok_or_else(mismatch)?;
-        suffixes.u32(occurrence)?;
-        suffixes.index(
-            variant
-                .template
-                .iter()
-                .filter(|row| row.cut.is_some())
-                .count(),
-        )?;
-        for (index, row) in variant.template.iter().enumerate() {
-            if row.cut.is_some() {
-                let suffix = candidate
-                    .operation_limit_suffix_at(qualified, occurrence, index)
-                    .ok_or_else(mismatch)?;
-                canonical::limit_suffix(&mut suffixes, suffix)?;
-            }
-        }
-    }
+    plan::compute_loop_next::write_occurrence_suffixes(candidate, suffixes)
+}
 
-    let mut record = Writer::new();
+fn write_record(
+    record: &mut Writer<'_>,
+    root: usize,
+    digests: &[[u8; 32]; 4],
+) -> Result<(), ExecutionError> {
     record.bytes(b"Bowfin N1 compute candidate evidence")?;
     record.u32(1)?;
-    record.index(root.0)?;
-    for digest in [
-        approval,
-        facts.finish()?.1,
-        geometry.finish()?.1,
-        suffixes.finish()?.1,
-    ] {
-        record.bytes(&digest)?;
+    record.index(root)?;
+    for digest in digests {
+        record.work(1)?;
+        record.bytes(digest)?;
     }
-    Ok(record.finish()?.1)
+    Ok(())
 }
 
 #[test]
@@ -126,4 +278,123 @@ fn compute_candidate_association_changes_with_storage_cut_and_vacancy() {
     let other_fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
     let foreign = admit::admit(&other_fixture, root).unwrap();
     assert!(digest(&plan, &foreign).is_err());
+}
+
+#[test]
+fn compute_candidate_association_streams_with_exact_budget_and_disposal() {
+    use super::{admit, compute_join_budget::with_budget, fixture::Request, test_gate};
+    use crate::{execution::ErrorKind, hir::FunctionId};
+
+    const PRIOR_BINDING: [u8; 32] = [
+        0x39, 0xe4, 0x34, 0x54, 0xff, 0xda, 0xb3, 0xb5, 0xf0, 0x84, 0x30, 0x8d, 0x40, 0x03, 0x63,
+        0x79, 0x37, 0x19, 0xec, 0xde, 0x10, 0x1e, 0x0b, 0xad, 0x4e, 0xd1, 0x4d, 0x41, 0x2c, 0x90,
+        0xee, 0x93,
+    ];
+    const WORK: usize = 9_000_000;
+    const STORAGE: usize = 20_000_000;
+
+    let root = FunctionId(2);
+    let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap();
+    let fixture = request.fixture();
+    let original = admit::admit(fixture, root).unwrap();
+    let mut candidate =
+        test_gate::checked_compute_plan(plan::lower(fixture, &original).unwrap(), &original)
+            .unwrap();
+    assert_eq!(digest(&candidate, &original), Ok(PRIOR_BINDING));
+
+    // The proposal above is an input for this encoding control. The bounded
+    // construction and joined checks exercise their shared attempts separately.
+    fn observe(
+        attempt: &super::Attempt<'_>,
+        candidate: &NativePlanV1<'_>,
+    ) -> Result<[u8; 32], ExecutionError> {
+        let admitted = admit::admit_accounted(attempt)?;
+        let mut output = None;
+        // SAFETY: only the fixed association digest leaves the scope. The
+        // encoding's boxed SHA and subdigests are destroyed on either exit.
+        unsafe {
+            with_budget(attempt, |budget| {
+                output = Some(digest_accounted(candidate, &admitted, budget)?);
+                Ok(())
+            })?;
+        }
+        Ok(output.expect("successful encoding published its digest"))
+    }
+
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    assert_eq!(observe(&attempt, &candidate), Ok(PRIOR_BINDING));
+    let used = WORK - attempt.remaining().0;
+    let (live, peak, _, disposed) = request.attempt_storage_snapshot();
+    assert_eq!(live, 0);
+    attempt.finish_closed().unwrap();
+    println!(
+        "candidate encoding and retained admission: work {used}, peak {peak}, disposed {disposed}"
+    );
+
+    let attempt = request.begin_attempt(used, peak).unwrap();
+    assert_eq!(observe(&attempt, &candidate), Ok(PRIOR_BINDING));
+    assert_eq!(attempt.remaining().0, 0);
+    assert_eq!(
+        request.attempt_storage_snapshot(),
+        (0, peak, peak, disposed)
+    );
+    attempt.finish_closed().unwrap();
+
+    for (work, storage, cause) in [
+        (used - 1, peak, "N1 attempt work"),
+        (used, peak - 1, "N1 attempt storage"),
+    ] {
+        let attempt = request.begin_attempt(work, storage).unwrap();
+        let error = observe(&attempt, &candidate).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConfiguredLimit(cause));
+        let (live, rejected_peak, available, released) = request.attempt_storage_snapshot();
+        assert_eq!((live, available), (0, storage));
+        assert!(rejected_peak > 0 && rejected_peak <= storage);
+        assert!(released > 0 && released <= disposed);
+        let remaining = attempt.remaining();
+        assert_eq!(observe(&attempt, &candidate), Err(error.clone()));
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.finish_closed(), Err(error));
+    }
+
+    // A one-short whole-attempt cap stops during admission, which has a
+    // higher peak than encoding. Retain a controlled buffer after admission
+    // to leave exactly one byte short for the two encoder allocations.
+    let attempt = request.begin_attempt(WORK, peak).unwrap();
+    let error = {
+        let admitted = admit::admit_accounted(&attempt).unwrap();
+        let (live, _, available, released) = request.attempt_storage_snapshot();
+        let encoding = std::mem::size_of::<Hash>() + std::mem::size_of::<[[u8; 32]; 4]>();
+        let padding = available.checked_sub(encoding - 1).unwrap();
+        // SAFETY: both the controlled buffer and any encoder scratch are
+        // destroyed inside this unit-returning scope, including on error.
+        let error = unsafe {
+            with_budget(&attempt, |budget| {
+                let _padding = budget.buffer::<u8>(padding)?;
+                digest_accounted(&candidate, &admitted, budget)?;
+                Ok(())
+            })
+        }
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+        assert_eq!(
+            request.attempt_storage_snapshot(),
+            (live, peak, available, released + 2),
+        );
+        error
+    };
+    assert_eq!(request.attempt_storage_snapshot().0, 0);
+    assert_eq!(attempt.finish_closed(), Err(error));
+
+    let attempt = request.begin_attempt(used, peak).unwrap();
+    let source = candidate.operations[4].origin;
+    candidate.operations[4].origin.end -= 1;
+    let error = observe(&attempt, &candidate).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Integrity("N1 plan correspondence"));
+    candidate.operations[4].origin = source;
+    let remaining = attempt.remaining();
+    assert_eq!(observe(&attempt, &candidate), Err(error.clone()));
+    assert_eq!(attempt.remaining(), remaining);
+    assert_eq!(request.attempt_storage_snapshot().0, 0);
+    assert_eq!(attempt.finish_closed(), Err(error));
 }

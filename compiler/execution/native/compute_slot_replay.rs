@@ -4,21 +4,24 @@
 use super::{
     accounted_compute_cut_ledger::CutSite,
     carrier::SLOT_CAPACITY,
-    compute_loop_colors::{self, OPERATIONS},
-    compute_plan::{self, ComputeStructure},
+    compute_join_budget::Budget,
+    compute_loop_colors::OPERATIONS,
+    compute_plan::ComputeStructure,
     compute_slot_payloads::{Oracle, Value},
-    compute_work_evidence::{TimelineBoundary, TimelineEvent, TimelinePosition, WorkPoint},
+    compute_work_evidence::{
+        PreparedWork, TimelineBoundary, TimelineEvent, TimelinePosition, WorkPoint,
+    },
     liveness::{Site, SiteRole},
     plan::{
         ActivationSource, EventCondition, EventKind, EventOperand, ExitTarget, GenerationRule,
         NativePlanV1, PlanRole, SlotAction, SlotRole, SlotValueKind, SuspensionReason,
         TemplateStep, Transfer,
     },
-    validate::{self, HoldStaticAssociation},
+    validate::HoldStaticAssociation,
 };
 use crate::{
     ast::BinaryOp,
-    execution::{contract::Contract, ExecutionError},
+    execution::ExecutionError,
     hir::{ExprKind, ExprType, Place},
     mir::Statement,
 };
@@ -288,36 +291,36 @@ pub(super) struct Replay<'a, 'p, 'f, 'o> {
 impl<'a, 'p, 'f, 'o> Replay<'a, 'p, 'f, 'o> {
     pub(super) fn new(
         plan: &'p NativePlanV1<'f>,
-        original: &Contract<'_>,
+        source: &PreparedWork<'_>,
         oracle: &'a Oracle<'o>,
+        budget: &Budget<'_, '_, '_>,
     ) -> Result<Self, ExecutionError> {
-        validate::structural_approval(plan, original, original.entry())?;
-        let shape = compute_plan::structure(plan).map_err(|_| phase())?;
-        let colors = compute_loop_colors::colors(plan, original)?;
-        let occurrence = compute_plan::occurrence_proposal(plan).map_err(|_| phase())?;
+        budget.work(1)?;
+        if !std::ptr::eq(plan, source.plan) {
+            return Err(phase());
+        }
+        budget.work(4 * OPERATIONS + SLOT_CAPACITY + SEGMENT_SLOTS)?;
         let mut sites = [None; OPERATIONS];
-        let source_sites = compute_plan::successful_value_sites(plan).map_err(|_| phase())?;
-        for Site { key, role, subject } in source_sites {
+        for &Site { key, role, subject } in &source.sites {
+            budget.work(1)?;
             let index = key.operation as usize;
-            if key.within_operation != 0 || colors.get(index).copied().flatten().is_none() {
+            if key.within_operation != 0 || source.colors.get(index).copied().flatten().is_none() {
                 return Err(phase());
             }
             sites[index] = Some(SitePosition {
                 role,
                 subject,
-                visits: occurrence.by_operation[index],
+                visits: source.occurrences[index],
             });
         }
-        let seed = validate::derive_hold_static_association(plan, shape.seed_call)?;
-        let step = validate::derive_hold_static_association(plan, shape.step_call)?;
         Ok(Self {
             plan,
             oracle,
-            shape,
+            shape: source.shape,
             sites,
-            colors,
-            seed,
-            step,
+            colors: source.colors,
+            seed: source.seed,
+            step: source.step,
             inventory: Inventory {
                 rows: [Row::EMPTY; SLOT_CAPACITY],
                 hold: None,
