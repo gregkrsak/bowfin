@@ -15,7 +15,7 @@ pub(super) struct VectorKey { pub(super) vector: GeometryVector, pub(super) inst
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ReserveRequest { pub(super) key: VectorKey, pub(super) additional: u32 }
 
-fn unit(vector: GeometryVector) -> u64 {
+pub(super) fn unit(vector: GeometryVector) -> u64 {
     match vector {
         GeometryVector::Frames => 88, GeometryVector::Tasks => 136,
         GeometryVector::Values => 48, GeometryVector::FrameSlots => 64,
@@ -50,6 +50,12 @@ pub(super) enum GeometryRun<'a> {
 pub(super) enum GeometryDestination<'a> {
     Expected(&'a [GeometryCut]),
     Constructed {
+        rows: &'a mut Vec<GeometryCut>,
+        allocate_components: &'a mut dyn FnMut(usize) -> Result<Vec<ReserveComponent>, ExecutionError>,
+    },
+    Projected {
+        seed: &'a [GeometryCut],
+        operations: &'a [usize; 6],
         rows: &'a mut Vec<GeometryCut>,
         allocate_components: &'a mut dyn FnMut(usize) -> Result<Vec<ReserveComponent>, ExecutionError>,
     },
@@ -133,6 +139,21 @@ impl<'a> GeometryRun<'a> {
         }
     }
 
+    pub(super) fn projecting(
+        seed: &'a [GeometryCut],
+        operations: &'a [usize; 6],
+        rows: &'a mut Vec<GeometryCut>,
+        allocate_components: &'a mut dyn FnMut(usize) -> Result<Vec<ReserveComponent>, ExecutionError>,
+        budget: &'a Attempt<'_>,
+        cursor: &'a mut GeometryCursor,
+    ) -> Self {
+        Self::Metered {
+            destination: GeometryDestination::Projected { seed, operations, rows, allocate_components },
+            budget,
+            cursor,
+        }
+    }
+
     pub(super) fn into_proposal(self) -> Result<GeometryBook, ()> {
         match self {
             Self::Proposal(book, _) => Ok(book),
@@ -179,13 +200,11 @@ impl<'a> GeometryRun<'a> {
         Ok((*occurrence, cut))
     }
 
-    pub(super) fn rows(&self) -> &[GeometryCut] {
+    /// Count every visited geometry cut even when only selected owners are retained.
+    pub(super) fn row_count(&self) -> usize {
         match self {
-            Self::Proposal(book, _) => book.rows(),
-            Self::Metered { destination, cursor, .. } => match destination {
-                GeometryDestination::Expected(expected) => &expected[..cursor.rows],
-                GeometryDestination::Constructed { rows, .. } => rows,
-            },
+            Self::Proposal(book, _) => book.rows().len(),
+            Self::Metered { cursor, .. } => cursor.rows,
         }
     }
 
@@ -264,23 +283,40 @@ impl<'a> GeometryRun<'a> {
         if occurrence == 0 || requests.len() > 2 {
             return Err(());
         }
-        let expected = match &*destination {
+        let (expected, selected) = match &*destination {
             GeometryDestination::Expected(rows) => {
-                let row = rows.get(cursor.rows).ok_or(())?;
-                if row.components.len() != requests.len()
-                    || (row.operation, row.occurrence, row.cut_ordinal, row.publication, row.limit,
-                        row.current_bytes) != (operation, occurrence, ordinal, publication, limit, cursor.current) {
-                    return Err(());
-                }
-                Some(row)
+                (Some(rows.get(cursor.rows).ok_or(())?), false)
             }
             GeometryDestination::Constructed { rows, .. } => {
                 if rows.len() != cursor.rows || rows.len() == rows.capacity() {
                     return Err(());
                 }
-                None
+                (None, true)
+            }
+            GeometryDestination::Projected { seed, operations, rows, .. } => {
+                if let Some(row) = seed.get(cursor.rows) {
+                    (Some(row), false)
+                } else {
+                    let mut selected = false;
+                    for &owner in operations.iter() {
+                        budget.debit(1)?;
+                        if owner == operation {
+                            selected = true;
+                            break;
+                        }
+                    }
+                    if selected && rows.len() == rows.capacity() { return Err(()); }
+                    (None, selected)
+                }
             }
         };
+        if let Some(row) = expected {
+            if row.components.len() != requests.len()
+                || (row.operation, row.occurrence, row.cut_ordinal, row.publication, row.limit,
+                    row.current_bytes) != (operation, occurrence, ordinal, publication, limit, cursor.current) {
+                return Err(());
+            }
+        }
         let mut prospective = cursor.current;
         budget.debit(2)?;
         let mut components = [None, None];
@@ -332,7 +368,12 @@ impl<'a> GeometryRun<'a> {
             }
             cursor.current = prospective;
         }
-        if let GeometryDestination::Constructed { rows, allocate_components } = destination {
+        if selected {
+            let (rows, allocate_components) = match destination {
+                GeometryDestination::Constructed { rows, allocate_components }
+                | GeometryDestination::Projected { rows, allocate_components, .. } => (rows, allocate_components),
+                GeometryDestination::Expected(_) => return Err(()),
+            };
             let mut owned = allocate_components(requests.len()).map_err(|_| ())?;
             for component in components.into_iter().take(requests.len()) {
                 budget.debit(1)?;

@@ -1556,51 +1556,24 @@ fn prepare_from_source<'p>(
     original: &Contract<'_>,
     work: super::validate::SourceWork<'_>,
 ) -> Result<PreparedWork<'p>, ExecutionError> {
-    use super::validate;
-    let shape = compute_plan::structure_from_source(plan, work)?;
-    let root = validate::source_function(plan, original.entry(), work)?;
-    let Terminator::Goto { target: header } =
-        validate::source_block(root, root.entry(), work)?.terminator()
-    else {
-        return Err(mismatch());
-    };
-    let Terminator::Branch {
-        then_target: body, ..
-    } = validate::source_block(root, *header, work)?.terminator()
-    else {
-        return Err(mismatch());
-    };
-    work(64)?;
-    let mut iterations = [compute_plan::ComputeIteration::default(); 64];
-    let mut count = 0;
-    compute_plan::nominal_control_from_source(plan, &shape, work, |row| {
-        work(1)?;
-        *iterations.get_mut(count).ok_or_else(mismatch)? = row;
-        count += 1;
-        Ok(())
-    })?;
-    if count != iterations.len() {
-        return Err(mismatch());
-    }
-    validate::validate_compute_recurrence_from_source(original, &iterations, work)?;
-    let occurrences = compute_plan::occurrences_from_source(plan, &shape, work)?.by_operation;
-    let sites = compute_plan::value_sites_from_source(plan, &shape, work)?;
-    let colors = super::compute_loop_colors::colors_from_source(
-        plan,
-        &shape,
-        &iterations,
-        &sites,
-        &occurrences,
-        work,
-    )?;
-    let seed = validate::hold_static_association_from_source(plan, shape.seed_call, work)?;
-    let step = validate::hold_static_association_from_source(plan, shape.step_call, work)?;
+    let super::compute_loop_colors::LoopSource {
+        root_entry,
+        header,
+        body,
+        shape,
+        iterations,
+        occurrences,
+        colors,
+        sites,
+        seed,
+        step,
+    } = super::compute_loop_colors::prepare_from_source(plan, original, work)?;
     Ok(PreparedWork {
         plan,
         original: std::ptr::from_ref(original).cast(),
-        root_entry: u32::try_from(shape.root_entry).map_err(|_| mismatch())?,
-        header: *header,
-        body: *body,
+        root_entry,
+        header,
+        body,
         shape,
         iterations,
         occurrences,

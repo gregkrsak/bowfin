@@ -7,6 +7,7 @@
 
 use super::{
     carrier::SLOT_CAPACITY,
+    compute_join_budget::Budget,
     compute_plan, liveness,
     plan::{NativePlanV1, Transfer},
     validate::{self, HoldStaticAssociation, SourceWork},
@@ -14,16 +15,125 @@ use super::{
 use crate::{
     execution::{contract::Contract, ExecutionError},
     hir::{ExprKind, FunctionId},
-    mir::Terminator,
+    mir::{BasicBlockId, Terminator},
 };
 
 pub(super) const OPERATIONS: usize = 40;
+const ITERATIONS: usize = 64;
 const SITES: usize = compute_plan::VALUE_SITES;
 const OVERLAPS: usize = 59;
 const MAXIMUM_LIVE: u32 = 5;
 
 fn invalid() -> ExecutionError {
     ExecutionError::integrity("N1 original compute held/live colors")
+}
+
+/// Original-source recurrence and its canonical live-plus-held row coloring.
+/// This is bounded source metadata with no borrow of the mutable proposal.
+#[derive(Clone, Copy)]
+pub(super) struct LoopSource {
+    pub(super) root_entry: u32,
+    pub(super) header: BasicBlockId,
+    pub(super) body: BasicBlockId,
+    pub(super) shape: compute_plan::ComputeStructure,
+    pub(super) iterations: [compute_plan::ComputeIteration; ITERATIONS],
+    pub(super) occurrences: [u32; OPERATIONS],
+    pub(super) colors: [Option<u16>; OPERATIONS],
+    pub(super) sites: [liveness::Site; SITES],
+    pub(super) seed: HoldStaticAssociation,
+    pub(super) step: HoldStaticAssociation,
+}
+
+pub(super) fn prepare_accounted(
+    plan: &NativePlanV1<'_>,
+    original: &Contract<'_>,
+    budget: &Budget<'_, '_, '_>,
+) -> Result<LoopSource, ExecutionError> {
+    validate::structural_approval_accounted(plan, original, budget)?;
+    validate::edges_accounted(plan, original, budget)?;
+    validate::relationships_accounted(plan, budget)?;
+    prepare_from_source(plan, original, &|units| budget.work(units))
+}
+
+pub(super) fn prepare_from_source(
+    plan: &NativePlanV1<'_>,
+    original: &Contract<'_>,
+    work: SourceWork<'_>,
+) -> Result<LoopSource, ExecutionError> {
+    let shape = compute_plan::structure_from_source(plan, work)?;
+    let root = validate::source_function(plan, original.entry(), work)?;
+    let Terminator::Goto { target: header } =
+        validate::source_block(root, root.entry(), work)?.terminator()
+    else {
+        return Err(invalid());
+    };
+    let Terminator::Branch {
+        then_target: body, ..
+    } = validate::source_block(root, *header, work)?.terminator()
+    else {
+        return Err(invalid());
+    };
+    work(ITERATIONS)?;
+    let mut iterations = [compute_plan::ComputeIteration::default(); ITERATIONS];
+    let mut count = 0;
+    compute_plan::nominal_control_from_source(plan, &shape, work, |row| {
+        work(1)?;
+        *iterations.get_mut(count).ok_or_else(invalid)? = row;
+        count += 1;
+        Ok(())
+    })?;
+    if count != iterations.len() {
+        return Err(invalid());
+    }
+    // Re-evaluate the numeric loop and each generation from the retained
+    // original MIR before its results can drive the liveness graph.
+    validate::validate_compute_recurrence_from_source(original, &iterations, work)?;
+    let occurrences = compute_plan::occurrences_from_source(plan, &shape, work)?.by_operation;
+    let sites = compute_plan::value_sites_from_source(plan, &shape, work)?;
+    let colors = colors_from_source(plan, &shape, &iterations, &sites, &occurrences, work)?;
+    let seed = validate::hold_static_association_from_source(plan, shape.seed_call, work)?;
+    let step = validate::hold_static_association_from_source(plan, shape.step_call, work)?;
+    Ok(LoopSource {
+        root_entry: u32::try_from(shape.root_entry).map_err(|_| invalid())?,
+        header: *header,
+        body: *body,
+        shape,
+        iterations,
+        occurrences,
+        colors,
+        sites,
+        seed,
+        step,
+    })
+}
+
+impl LoopSource {
+    /// Bind the installed subset's slot rows to the independently derived
+    /// graph. Exact operation-local slot roles and exits are checked by the
+    /// corresponding family validators.
+    pub(super) fn check_installed_colors(
+        &self,
+        plan: &NativePlanV1<'_>,
+        budget: &Budget<'_, '_, '_>,
+    ) -> Result<(), ExecutionError> {
+        for (operation, proposed) in plan.operations.iter().enumerate() {
+            budget.work(1)?;
+            let Some(facts) = &proposed.facts else {
+                continue;
+            };
+            let color = self.colors.get(operation).ok_or_else(invalid)?;
+            match (color, facts.slots.as_slice()) {
+                (None, []) => (),
+                (Some(expected), [slot])
+                    if slot.operation == operation && slot.color == *expected =>
+                {
+                    ()
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Interference<'a> {

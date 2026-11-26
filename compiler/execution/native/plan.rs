@@ -7821,6 +7821,9 @@ enum CandidateFault<'c> {
     CheckedComputeCuts(&'c [super::accounted_compute_cut_ledger::ComputeCut]),
     ComputeSeedAssembly(ComputeSeedAssembly),
     ComputeSeedTransferDestination(&'c mut u16),
+    ComputeLoopAssembly(ComputeLoopAssembly),
+    ComputeLoopGeometryStorage(&'c mut bool),
+    ComputeBranchSuccessorOperand(&'c mut u64),
     TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
     TrapCutLedger(FaultRows<'c, super::accounted_trap_cut_ledger::TrapCut>),
     TrapLiveCuts(FaultRows<'c, super::accounted_trap_live_cuts::TrapLiveCut>),
@@ -8249,6 +8252,107 @@ fn compute_construction_seed_stops_on_exact_debit_and_destroys_partial_owners() 
 }
 
 #[test]
+fn compute_construction_loop_branch_shares_limits_and_destroys_partial_owners() {
+    use super::{admit::admit_accounted, fixture::{Fixture, Request}};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Control {
+        Nominal,
+        NestedGeometry,
+        SuccessorOperand,
+    }
+    const WORK: usize = 5_000_000;
+    const STORAGE: usize = 20_000_000;
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    ).unwrap();
+    let run = |attempt: &super::fixture::Attempt<'_>,
+               phase: &mut Option<ComputeLoopAssembly>,
+               control: Control| {
+        let admitted = admit_accounted(attempt)?;
+        lower_accounted_with_compute_facts(
+            &admitted, ComputeEnd::RootReturn, Some(ComputeFactsEnd::Branch), |view| match view {
+                CandidateFault::ComputeLoopAssembly(stage) => *phase = Some(stage),
+                CandidateFault::ComputeLoopGeometryStorage(constrain) => {
+                    *constrain = control == Control::NestedGeometry;
+                }
+                CandidateFault::ComputeBranchSuccessorOperand(operation) => {
+                    if control == Control::SuccessorOperand {
+                        // Keep the independently checked relationship intact.
+                        assert_eq!(*operation, 15);
+                        *operation = 16;
+                    }
+                }
+                _ => {}
+            },
+        )
+    };
+
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let mut phase = None;
+    run(&attempt, &mut phase, Control::Nominal).unwrap();
+    assert_eq!(phase, Some(ComputeLoopAssembly::Complete));
+    let work = WORK - attempt.remaining().0;
+    let (live, peak, available, disposed) = request.attempt_storage_snapshot();
+    assert_eq!((live, available), (0, STORAGE));
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted loop Branch prefix: {work} work, {peak} peak bytes, {disposed} disposals");
+
+    let attempt = request.begin_attempt(work, peak).unwrap();
+    phase = None;
+    run(&attempt, &mut phase, Control::Nominal).unwrap();
+    assert_eq!(phase, Some(ComputeLoopAssembly::Complete));
+    assert_eq!(attempt.remaining(), (0, peak, 1));
+    assert_eq!(request.attempt_storage_snapshot(), (0, peak, peak, disposed));
+    attempt.finish_closed().unwrap();
+
+    for (limit, storage, control, stop) in [
+        (work - 1, peak, Control::Nominal, Some(ComputeLoopAssembly::InstalledEvidence)),
+        (work, peak - 1, Control::Nominal, None),
+        (work, peak, Control::NestedGeometry, Some(ComputeLoopAssembly::Geometry)),
+        (work, peak, Control::SuccessorOperand, Some(ComputeLoopAssembly::InstalledEvidence)),
+    ] {
+        let attempt = request.begin_attempt(limit, storage).unwrap();
+        phase = None;
+        let error = run(&attempt, &mut phase, control).unwrap_err();
+        assert_eq!(phase, stop);
+        let denied = attempt.construction_denial();
+        if control == Control::SuccessorOperand {
+            assert_eq!(error.kind, ErrorKind::Integrity("N1 compute loop Branch and predicate facts"));
+            assert!(denied.is_none());
+        } else {
+            let detail = denied.expect("configured denial recorded");
+            if limit < work {
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+                assert_eq!(detail.resource, "work");
+            } else {
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+                assert_eq!(detail.resource, "storage");
+            }
+            assert_eq!(detail.requested, detail.available + 1);
+            if control == Control::NestedGeometry {
+                assert_eq!(detail.requested, std::mem::size_of::<ReserveComponent>());
+            }
+        }
+        let (live, partial_peak, available, released) = request.attempt_storage_snapshot();
+        assert_eq!((live, available), (0, storage));
+        assert!(released > 0 && partial_peak > 0);
+        if control == Control::NestedGeometry {
+            assert!(released > 1_202); // predecessor plus newly owned geometry/scratch
+        }
+        eprintln!("accounted Branch rejection: caps {limit}/{storage}, control {control:?}, phase {phase:?}, {error:?}, denied {denied:?}, peak {partial_peak}, disposals {released}");
+        let remaining = attempt.remaining();
+        phase = None;
+        assert_eq!(run(&attempt, &mut phase, Control::Nominal), Err(error.clone()));
+        assert_eq!(phase, None);
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.construction_denial(), denied);
+        assert_eq!(attempt.finish_closed(), Err(error));
+    }
+}
+
+#[test]
 fn compute_loop_ordinary_configured_stops_preserve_source_custody() {
     use super::{
         admit::admit_accounted,
@@ -8447,6 +8551,7 @@ fn lower_accounted_with_compute_control_facts(
 enum ComputeFactsEnd {
     Control,
     Seed,
+    Branch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8457,6 +8562,16 @@ enum ComputeSeedAssembly {
     InitialLet,
     SeedFacts,
     Suffixes,
+    InstalledEvidence,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComputeLoopAssembly {
+    Source,
+    Geometry,
+    Facts,
+    Install,
     InstalledEvidence,
     Complete,
 }
@@ -9448,7 +9563,7 @@ fn lower_accounted_with_compute_facts(
                                         maxima: None,
                                         association: None,
                                     };
-                                    if facts_end == ComputeFactsEnd::Seed {
+                                    if facts_end != ComputeFactsEnd::Control {
                                         fault(CandidateFault::ComputeSeedAssembly(
                                             ComputeSeedAssembly::Control,
                                         ));
@@ -9460,8 +9575,17 @@ fn lower_accounted_with_compute_facts(
                                         local_cleanup,
                                         &ledger.rows,
                                     )?;
-                                    if facts_end == ComputeFactsEnd::Seed {
+                                    if facts_end != ComputeFactsEnd::Control {
                                         construct_compute_seed_accounted(
+                                            &mut shape,
+                                            admitted,
+                                            local_cleanup,
+                                            &ledger.rows,
+                                            &mut fault,
+                                        )?;
+                                    }
+                                    if facts_end == ComputeFactsEnd::Branch {
+                                        construct_compute_loop_accounted(
                                             &mut shape,
                                             admitted,
                                             local_cleanup,
@@ -10955,70 +11079,222 @@ fn short_color(plan: &NativePlanV1<'_>, operation: usize, role: super::liveness:
 }
 
 /// Build one already-MIR-identified scalar leaf. The caller independently
-/// selects whether the result is a literal or an actual parameter-slot copy;
-/// no peer value or runtime expected-state reconstruction is used.
-fn scalar_leaf_template(plan: &NativePlanV1<'_>, operation: usize, role: SlotRole, color: u16,
-    nominal: u32, depth: u8, parent: usize, exit: usize, path: LifetimePath,
-    value: Option<i64>, source_color: Option<u16>)
-    -> Result<OperationFacts, ExecutionError>
-{
-    if color >= 16 || source_color.is_some_and(|source| source >= 16 || source == color) ||
-        value.is_some() == source_color.is_some() { return Err(relation_error()); }
+/// selects whether the result is a literal or an actual parameter-slot copy.
+fn scalar_leaf_template(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+    role: SlotRole,
+    color: u16,
+    nominal: u32,
+    depth: u8,
+    parent: usize,
+    exit: usize,
+    path: LifetimePath,
+    value: Option<i64>,
+    source_color: Option<u16>,
+) -> Result<OperationFacts, ExecutionError> {
     let op = plan.operations.get(operation).ok_or_else(relation_error)?;
-    let incoming = plan.relationships.iter().copied().find(|row| row.operation as usize == operation &&
-        row.parent_operation as usize == parent && row.operand_ordinal != NO_OPERAND).ok_or_else(relation_error)?;
-    if !relationship_matches(plan, incoming) { return Err(relation_error()); }
-    let op_id = u32::try_from(operation).map_err(|_| relation_error())?;
-    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path, operation: exit, kind: LifetimeExitKind::Vacant });
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation, role, subject: op_id, owner_function: op.function,
-        value_kind: SlotValueKind::Range, nominal_type: nominal, activation: ActivationSource::Current,
-        generation: GenerationRule::FirstForSemanticIdentity, color, exits });
-    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
-            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth_cut = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
-        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth_cut.cut = Some(CutKind::ExpressionDepth); template.push(depth_cut);
-    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    let role_tag = match role { SlotRole::Expression => 3, SlotRole::CallArgument => 5,
-        _ => return Err(relation_error()) };
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-        EventOperand::Constant(u64::from(color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(color)),
-            Box::new(EventOperand::Constant(role_tag)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(op_id)), EventOperand::Constant(u64::from(nominal))));
-    reserve.destination_slot = Some(color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
+    let incoming = plan
+        .relationships
+        .iter()
+        .copied()
+        .find(|row| {
+            row.operation as usize == operation
+                && row.parent_operation as usize == parent
+                && row.operand_ordinal != NO_OPERAND
+        })
+        .ok_or_else(relation_error)?;
+    if !relationship_matches(plan, incoming) {
+        return Err(relation_error());
+    }
+    scalar_leaf_rows(
+        op.function,
+        incoming,
+        role,
+        color,
+        nominal,
+        depth,
+        exit,
+        path,
+        value,
+        source_color,
+        None,
+        &mut TemplateAssembly::Retained,
+    )
+}
+
+/// Encode a scalar leaf from an already checked original operand association.
+/// The caller supplies the retained owner and any additional configured exit.
+fn scalar_leaf_rows(
+    function: FunctionId,
+    incoming: ReachRelationship,
+    role: SlotRole,
+    color: u16,
+    nominal: u32,
+    depth: u8,
+    exit: usize,
+    path: LifetimePath,
+    value: Option<i64>,
+    source_color: Option<u16>,
+    retained_at: Option<usize>,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<OperationFacts, ExecutionError> {
+    use EventOperand as O;
+    assembly.work(1)?;
+    if color >= 16
+        || source_color.is_some_and(|source| source >= 16 || source == color)
+        || value.is_some() == source_color.is_some()
+        || incoming.operand_ordinal == NO_OPERAND
+    {
+        return Err(relation_error());
+    }
+    let operation = incoming.operation as usize;
+    let parent = incoming.parent_operation as usize;
+    let mut exits = assembly.rows(1 + usize::from(retained_at.is_some()))?;
+    assembly.work(1)?;
+    exits.push(LifetimeExit {
+        path,
+        operation: exit,
+        kind: LifetimeExitKind::Vacant,
+    });
+    if let Some(operation) = retained_at {
+        assembly.work(1)?;
+        exits.push(LifetimeExit {
+            path: LifetimePath::ConfiguredLimit,
+            operation,
+            kind: LifetimeExitKind::RetainedAtTerminal,
+        });
+    }
+    let mut slots = assembly.rows(1)?;
+    assembly.work(1)?;
+    slots.push(SlotSite {
+        operation,
+        role,
+        subject: incoming.operation,
+        owner_function: function,
+        value_kind: SlotValueKind::Range,
+        nominal_type: nominal,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color,
+        exits,
+    });
+    let mut template = assembly.rows(7)?;
+    assembly.work(7)?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        O::Constant(1),
+        O::CurrentFuel,
+        O::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        O::WorkId,
+        assembly.triple(
+            O::ParentWorkId,
+            O::Constant(u64::from(incoming.operand_ordinal)),
+            O::Constant(u64::from(incoming.parent_operand_arity)),
+        )?,
+        assembly.pair(O::ContinuationOperation, O::ProducerOperation)?,
+    ));
+    let mut depth_cut = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        O::Constant(3),
+        O::PriorExpressionDepth,
+        O::ExpressionDepth,
+    );
+    depth_cut.cut = Some(CutKind::ExpressionDepth);
+    template.push(depth_cut);
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        O::Constant(4),
+        O::CurrentStorage,
+        O::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    let role_tag = match role {
+        SlotRole::Expression => 3,
+        SlotRole::CallArgument => 5,
+        _ => return Err(relation_error()),
+    };
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        O::Constant(u64::from(color) | (1_u64 << 16)),
+        assembly.triple(
+            O::NextSlotGeneration(color),
+            O::Constant(role_tag),
+            O::Constant(1),
+        )?,
+        assembly.pair(
+            O::Constant(u64::from(incoming.operation)),
+            O::Constant(u64::from(nominal)),
+        )?,
+    );
+    reserve.destination_slot = Some(color);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
     if let Some(literal) = value {
-        let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-            EventOperand::Constant(u64::from(color) | (3_u64 << 16)),
-            EventOperand::Constant(literal as u64), EventOperand::Constant(0));
-        available.destination_slot = Some(color); available.slot_action = Some(SlotAction::Available); template.push(available);
+        let mut available = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnSuccess,
+            O::Constant(u64::from(color) | (3_u64 << 16)),
+            O::Constant(literal as u64),
+            O::Constant(0),
+        );
+        available.destination_slot = Some(color);
+        available.slot_action = Some(SlotAction::Available);
+        template.push(available);
     } else if let Some(source) = source_color {
-        let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
-            EventOperand::Constant(u64::from(source) | (u64::from(color) << 16)),
-            pack32(EventOperand::SlotGeneration(source), EventOperand::SlotGeneration(color)),
-            pack32(EventOperand::ActivationId, EventOperand::Constant(1)));
-        transfer.source_slot = Some(source); transfer.destination_slot = Some(color);
-        transfer.transfer = Some(Transfer::Copy); template.push(transfer);
-    } else { return Err(relation_error()); }
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    template.push(complete); finish_template(&mut template);
-    Ok(OperationFacts { fuel_charge: 1, structural_depth: depth, continuation: Some(parent),
-        slots, template, responsibility: Responsibility::Generated })
+        let mut transfer = template_base(
+            EventKind::SlotTransfer,
+            EventCondition::OnCopy,
+            O::Constant(u64::from(source) | (u64::from(color) << 16)),
+            assembly.pair(O::SlotGeneration(source), O::SlotGeneration(color))?,
+            assembly.pair(O::ActivationId, O::Constant(1))?,
+        );
+        transfer.source_slot = Some(source);
+        transfer.destination_slot = Some(color);
+        transfer.transfer = Some(Transfer::Copy);
+        template.push(transfer);
+    } else {
+        return Err(relation_error());
+    }
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        O::WorkId,
+        assembly.pair(O::Constant(1), O::Constant(u64::from(color)))?,
+        assembly.pair(
+            O::ParentWorkId,
+            O::Constant(u64::from(incoming.parent_operation)),
+        )?,
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    template.push(complete);
+    assembly.work(template.len() + 2)?;
+    finish_template(&mut template);
+    Ok(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: depth,
+        continuation: Some(parent),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    })
 }
 
 /// Derive argument, parameter-read, and raw-subtraction-operand templates for
@@ -12564,6 +12840,124 @@ fn construct_compute_seed_accounted<'a, 's>(
             }
             compute_seed_hold::check_accounted(&seed_source, plan, &plan.geometry, budget, attempt)?;
             fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::Complete));
+            Ok(())
+        })
+    }
+}
+
+/// Extend the disposable seed plan through the two original comparisons.
+/// The installed facts and their geometry stay with the existing attempt.
+fn construct_compute_loop_accounted<'a, 's>(
+    plan: &mut NativePlanV1<'_>,
+    admitted: &super::admit::AdmittedAttempt<'a, 's>,
+    cleanup: &mut super::CleanupScope<'s, 'a>,
+    cuts: &[super::accounted_compute_cut_ledger::ComputeCut],
+    fault: &mut impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    use super::{compute_join_budget::with_budget, compute_loop_colors, compute_plan};
+
+    let attempt = admitted.attempt();
+    let original = admitted.contract();
+    cleanup.require_attempt(attempt)?;
+    // SAFETY: the source table and control scratch die in this scope. The
+    // local plan owns geometry, facts and suffixes until the enclosing
+    // accounted structural scope destroys them, including on rejection.
+    unsafe {
+        with_budget(attempt, |budget| {
+            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Source));
+            let source = budget.boxed(compute_loop_colors::prepare_accounted(
+                plan, original, budget,
+            )?)?;
+            let comparisons = compute_loop_branches::source_accounted(
+                plan, original, &source.shape, &TemplateAssembly::Accounted { attempt, cleanup },
+            )?;
+            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Geometry));
+            let mut constrain_geometry = false;
+            fault(CandidateFault::ComputeLoopGeometryStorage(&mut constrain_geometry));
+            let geometry = {
+                let _reservation = if constrain_geometry {
+                    // The control leaves the loop history and cursor funded
+                    // and denies the first nested component by one byte.
+                    use std::mem::size_of;
+                    let room = compute_plan::LOOP_BRANCH_GEOMETRY_ROWS * size_of::<GeometryCut>()
+                        + size_of::<super::geometry::GeometryCursor>()
+                        + size_of::<ReserveComponent>() - 1;
+                    let spare = attempt.remaining().1.checked_sub(room).ok_or_else(relation_error)?;
+                    Some(budget.buffer::<u8>(spare)?)
+                } else {
+                    None
+                };
+                compute_plan::construct_loop_geometry_accounted(
+                    plan, &source.shape, &source.iterations, attempt, cleanup,
+                )?
+            };
+
+            let mut assembly = TemplateAssembly::Accounted { attempt, cleanup };
+            compute_loop_branches::check_geometry_accounted(
+                plan, &comparisons, &source.iterations, &geometry, cuts, &assembly,
+            )?;
+
+            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Facts));
+            let branch = compute_loop_branches::propose_accounted(
+                plan, comparisons, &source.colors, &mut assembly,
+            )?;
+            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Install));
+            let mut suffixes = assembly.rows(plan.limit_suffixes.len() + branch.suffixes.len())?;
+            for suffix in std::mem::take(&mut plan.limit_suffixes).into_iter().chain(branch.suffixes) {
+                assembly.work(1)?;
+                suffixes.push(suffix);
+            }
+            let key = |row: &LimitSuffix| (row.operation, row.cut_template_index);
+            budget.sort_by(&mut suffixes, |a, b| key(a).cmp(&key(b)))?;
+            for pair in suffixes.windows(2) {
+                assembly.work(1)?;
+                if key(&pair[0]) >= key(&pair[1]) {
+                    return Err(relation_error());
+                }
+            }
+            let mut rows = assembly.rows(plan.geometry.len() + geometry.len())?;
+            for row in std::mem::take(&mut plan.geometry).into_iter().chain(geometry) {
+                assembly.work(1)?;
+                rows.push(row);
+            }
+            for (operation, facts) in branch.facts {
+                assembly.work(1)?;
+                let slot = &mut plan.operations.get_mut(operation).ok_or_else(relation_error)?.facts;
+                if slot.is_some() {
+                    return Err(relation_error());
+                }
+                *slot = Some(facts);
+            }
+            assembly.work(2)?;
+            plan.limit_suffixes = suffixes;
+            plan.geometry = rows;
+
+            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::InstalledEvidence));
+            budget.work(1)?;
+            let header = source.shape.branches[0];
+            let false_completion = plan.operations.get_mut(header)
+                .and_then(|operation| operation.facts.as_mut())
+                .and_then(|facts| facts.template.get_mut(7))
+                .ok_or_else(relation_error)?;
+            let EventOperand::Pack32(_, successor) = &mut false_completion.payload1 else {
+                return Err(relation_error());
+            };
+            let EventOperand::Constant(successor) = successor.as_mut() else {
+                return Err(relation_error());
+            };
+            fault(CandidateFault::ComputeBranchSuccessorOperand(successor));
+            compute_loop_branches::check_installed_accounted(
+                plan, &comparisons, &source.colors, &assembly,
+            )?;
+            source.check_installed_colors(plan, budget)?;
+            budget.work(plan.operations.len())?;
+            if plan.operations.iter().filter(|operation| operation.facts.is_some()).count() != 20
+                || plan.limit_suffixes.len() != 59
+                || plan.geometry.len() != 15 + compute_plan::LOOP_BRANCH_GEOMETRY_ROWS
+            {
+                return Err(relation_error());
+            }
+            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Complete));
             Ok(())
         })
     }

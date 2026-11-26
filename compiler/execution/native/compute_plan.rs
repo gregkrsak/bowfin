@@ -875,7 +875,7 @@ fn seed_prefix_into(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
     push(book, shape.record_build, tasks, limit)?; // Record
     push(book, shape.record_build, tasks, limit)?; // second field
     push(book, shape.record_build, tasks, limit)?; // first field
-    if book.rows().len() != 9 || book.current() != 1_056 || book.maximum_attempted() != 1_056 {
+    if book.row_count() != 9 || book.current() != 1_056 || book.maximum_attempted() != 1_056 {
         return Err(());
     }
     Ok(())
@@ -1275,7 +1275,7 @@ fn nominal_loop_into<'b>(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
     let frames = VectorKey { vector: GeometryVector::Frames, instance: 0 };
     let root_slots = VectorKey { vector: GeometryVector::FrameSlots, instance: 1 };
     let mut walk = ComputeGeometryWalk { book };
-    if walk.book.rows().len() != 18 || walk.book.state(tasks)?.length != 1 || walk.book.state(values)?.length != 0 {
+    if walk.book.row_count() != 18 || walk.book.state(tasks)?.length != 1 || walk.book.state(values)?.length != 0 {
         return Err(());
     }
     // Each static expression has one storage publication per occurrence.
@@ -1335,7 +1335,7 @@ fn nominal_loop_into<'b>(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
         walk.pop(tasks)?; walk.push(tasks)?;
         condition(&mut walk, tasks, values, loop_binary, loop_left, loop_right)?;
     }
-    if walk.book.rows().len() != 1_422 || walk.book.current() != 1_264 || walk.book.maximum_attempted() != 1_328
+    if walk.book.row_count() != 1_422 || walk.book.current() != 1_264 || walk.book.maximum_attempted() != 1_328
         || walk.book.state(tasks)?.length != 1 || walk.book.state(values)?.length != 0
         || walk.book.state(frames)?.length != 1 { return Err(()); }
     Ok(walk.book)
@@ -1396,7 +1396,7 @@ fn nominal_exit_into<'b>(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
     let root_slots = VectorKey { vector: GeometryVector::FrameSlots, instance: 1 };
     let fields = VectorKey { vector: GeometryVector::PublicFields, instance: 1 };
     let mut walk = ComputeGeometryWalk { book };
-    if walk.book.rows().len() != 1_422 || walk.book.state(tasks)?.length != 1
+    if walk.book.row_count() != 1_422 || walk.book.state(tasks)?.length != 1
         || walk.book.state(values)?.length != 0 || walk.book.state(frames)?.length != 1
         || walk.book.state(root_slots)?.length != 2 || walk.book.state(fields)?.length != 2 {
         return Err(());
@@ -1421,7 +1421,7 @@ fn nominal_exit_into<'b>(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
         ReserveRequest { key: values, additional: 1 }], Publication::Value)?;
     walk.book.change_length(fields, 2)?; walk.book.change_length(values, 1)?;
     walk.book.drop_vector(root_slots)?; walk.book.change_length(frames, 0)?;
-    if walk.book.rows().len() != 1_425 || walk.book.current() != 1_136 || walk.book.maximum_attempted() != 1_328
+    if walk.book.row_count() != 1_425 || walk.book.current() != 1_136 || walk.book.maximum_attempted() != 1_328
         || walk.book.state(tasks)?.length != 0 || walk.book.state(values)?.length != 1
         || walk.book.state(frames)?.length != 0 { return Err(()); }
     Ok(walk.book)
@@ -1471,6 +1471,7 @@ pub(super) fn seed_initialization_geometry(plan: &NativePlanV1<'_>) -> Result<su
 
 const SEED_GEOMETRY_ROWS: usize = 15;
 const COMPLETE_GEOMETRY_ROWS: usize = 1_425;
+pub(super) const LOOP_BRANCH_GEOMETRY_ROWS: usize = 3 * (65 + 64);
 
 /// Construct the seed geometry directly into the caller's attempt-owned rows.
 /// The caller's cleanup scope must outlive the returned allocation owners.
@@ -1481,6 +1482,78 @@ pub(super) fn construct_seed_geometry_accounted(
     cleanup: &mut CleanupScope<'_, '_>,
 ) -> Result<Vec<GeometryCut>, ExecutionError> {
     construct_geometry_accounted(plan, shape, attempt, cleanup, false)
+}
+
+/// Reconstruct the geometry through the last false header from the retained
+/// source recurrence. Check the installed seed prefix in place and own only
+/// storage cuts belonging to the two predicates and their eager operands.
+pub(super) fn construct_loop_geometry_accounted(
+    plan: &NativePlanV1<'_>,
+    shape: &ComputeStructure,
+    iterations: &[ComputeIteration; 64],
+    attempt: &Attempt<'_>,
+    cleanup: &mut CleanupScope<'_, '_>,
+) -> Result<Vec<GeometryCut>, ExecutionError> {
+    cleanup.require_attempt(attempt)?;
+    attempt.require_executable(plan.executable)?;
+    attempt.work(1)?;
+    if plan.root != FunctionId(2)
+        || plan.root != attempt.root()
+        || plan.geometry.len() != SEED_GEOMETRY_ROWS
+    {
+        return Err(geometry_mismatch());
+    }
+
+    attempt.work(8)?;
+    let mut operations = [0; 6];
+    for (branch, selected) in shape.branches.into_iter().zip(operations.chunks_exact_mut(3)) {
+        attempt.work(5)?;
+        let Some(branch) = plan.operations.get(branch) else {
+            return Err(geometry_mismatch());
+        };
+        let [predicate] = branch.children.as_slice() else {
+            return Err(geometry_mismatch());
+        };
+        let Some(condition) = plan.operations.get(*predicate) else {
+            return Err(geometry_mismatch());
+        };
+        let [left, right] = condition.children.as_slice() else {
+            return Err(geometry_mismatch());
+        };
+        attempt.work(selected.len())?;
+        selected.copy_from_slice(&[*predicate, *left, *right]);
+    }
+    for (index, owner) in operations.iter().enumerate() {
+        attempt.work(1 + index)?;
+        if operations[..index].contains(owner) {
+            return Err(geometry_mismatch());
+        }
+    }
+
+    let mut geometry = Vec::new();
+    cleanup.reserve_allocation(1)?;
+    attempt.reserve_vec(&mut geometry, LOOP_BRANCH_GEOMETRY_ROWS, cleanup)?;
+    // SAFETY: the cursor is dropped before scratch is released. The rows
+    // and any component allocations remain bound to the caller's cleanup.
+    unsafe {
+        attempt.with_temporary_scope(|scratch| {
+            let cursor = GeometryCursor::prepare(|units| attempt.work(units))?;
+            scratch.reserve_allocation(1)?;
+            let mut cursor = attempt.try_box(cursor, scratch)?;
+            let mut components = |capacity| reserve_geometry_components(attempt, cleanup, capacity);
+            let book = GeometryRun::projecting(
+                &plan.geometry, &operations, &mut geometry, &mut components, attempt, &mut cursor,
+            );
+            let checked = nominal_loop_from_source(plan, shape, iterations, book).map(drop);
+            attempt.work(0)?;
+            checked.map_err(|()| geometry_mismatch())
+        })
+    }?;
+    attempt.work(1)?;
+    if geometry.len() != LOOP_BRANCH_GEOMETRY_ROWS {
+        return Err(geometry_mismatch());
+    }
+    Ok(geometry)
 }
 
 /// Construct all compute geometry into one reserved history. The first
@@ -1626,7 +1699,7 @@ fn seed_initialization_into(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
     pop!(tasks); pop!(values); book.drop_vector(record_fields)?;
     reserve!(shape.initial_let, &[ReserveRequest { key: record_fields, additional: 2 }], Publication::FrameSlot);
     book.change_length(record_fields, 2)?;
-    if book.rows().len() != 15 || book.current() != 1_200 || book.maximum_attempted() != 1_200 {
+    if book.row_count() != 15 || book.current() != 1_200 || book.maximum_attempted() != 1_200 {
         return Err(());
     }
     Ok(())
@@ -1698,7 +1771,7 @@ fn first_loop_condition_into(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
     pop(book, tasks)?; pop(book, values)?; pop(book, values)?;
     publish(book, *binary, values, limit)?;
     pop(book, tasks)?; pop(book, values)?; push(book, tasks)?; // true successor Drive
-    if book.rows().len() != 18 || book.current() != 1_200 || book.maximum_attempted() != 1_200 {
+    if book.row_count() != 18 || book.current() != 1_200 || book.maximum_attempted() != 1_200 {
         return Err(());
     }
     Ok(())

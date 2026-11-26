@@ -507,30 +507,45 @@ pub(super) fn compute_branch_proposals_from_original(
     plan: &NativePlanV1<'_>, retained: &super::super::contract::Contract<'_>,
     expected_root: FunctionId, proposed: &[super::compute_plan::ComputeBranchProposal],
 ) -> Result<(), ExecutionError> {
-    use crate::hir::ExprType;
-    use super::plan::{EdgeKind, PlanEdge, ReachRelationship};
     if expected_root != FunctionId(2) || proposed.len() != 2 { return Err(mismatch()); }
     structural_approval(plan, retained, expected_root)?;
     relationships(plan)?;
     edges(plan)?;
-    let root = retained.executable.function(expected_root)?;
+    compute_branches_from_source(plan, retained, &no_work, |index, branch| {
+        if proposed.get(index) != Some(&branch) { return Err(mismatch()); }
+        Ok(())
+    })
+}
+
+/// Re-derive Branch owners and ordered successors from the caller's
+/// structurally checked original Contract. No repeated admission is needed.
+pub(super) fn compute_branches_from_source(
+    plan: &NativePlanV1<'_>, retained: &super::super::contract::Contract<'_>,
+    work: SourceWork<'_>,
+    mut emit: impl FnMut(usize, super::compute_plan::ComputeBranchProposal) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    use crate::hir::ExprType;
+    use super::plan::{EdgeKind, PlanEdge, ReachRelationship};
+    work(1)?;
+    let expected_root = retained.entry();
+    if expected_root != FunctionId(2) || plan.root != expected_root
+        || !std::ptr::eq(retained.executable, plan.executable) { return Err(mismatch()); }
+    let root = source_function(plan, expected_root, work)?;
     let id = |index: usize| -> Result<u32, ExecutionError> {
         u32::try_from(index).map_err(|_| mismatch())
     };
     let locate = |function: FunctionId, block: BasicBlockId, statement: usize, role: PlanRole|
         -> Result<usize, ExecutionError> {
-        let mut rows = plan.operations.iter().enumerate().filter(|(_, op)|
-            op.function == function && op.block == block && op.statement == statement && op.role == role);
-        let index = rows.next().map(|(index, _)| index).ok_or_else(mismatch)?;
-        if rows.next().is_some() { return Err(mismatch()); }
-        Ok(index)
+        unique_source_operation(plan, work, |op| Ok(op.function == function
+            && op.block == block && op.statement == statement && op.role == role))
     };
     let root_entry = id(locate(expected_root, root.entry(), usize::MAX, PlanRole::Entry)?)?;
     let mut edge_id = 0_u32;
     let mut branch_index = 0_usize;
     for &function in retained.functions() {
-        let source = retained.executable.function(function)?;
+        let source = source_function(plan, function, work)?;
         for (block_id, block) in source.blocks() {
+            work(1)?;
             match block.terminator() {
                 Terminator::Goto { .. } => edge_id = edge_id.checked_add(1).ok_or_else(mismatch)?,
                 Terminator::Branch { condition, then_target, else_target } => {
@@ -541,8 +556,10 @@ pub(super) fn compute_branch_proposals_from_original(
                     let operation = locate(function, block_id, block.statements().len(), PlanRole::Terminator)?;
                     let branch = plan.operations.get(operation).ok_or_else(mismatch)?;
                     let [child] = branch.children.as_slice() else { return Err(mismatch()); };
+                    let proposed_condition = plan.operations.get(*child)
+                        .and_then(|op| op.expression.as_ref()).ok_or_else(mismatch)?;
                     if condition.ty != ExprType::Bool
-                        || plan.operations.get(*child).and_then(|op| op.expression.as_ref()) != Some(condition) {
+                        || !expression_matches(proposed_condition, condition, work)? {
                         return Err(mismatch());
                     }
                     let branch_id = id(operation)?;
@@ -550,7 +567,7 @@ pub(super) fn compute_branch_proposals_from_original(
                         operand_ordinal: 0, parent_operand_arity: 1,
                         continuation_operation: branch_id, producer_operation: branch_id, selected_target: None };
                     let successor = |target: BasicBlockId| -> Result<ReachRelationship, ExecutionError> {
-                        let target_block = root.block(target);
+                        let target_block = source_block(root, target, work)?;
                         let role = if target_block.statements().is_empty() { PlanRole::Terminator } else { PlanRole::Statement };
                         Ok(ReachRelationship { operation: id(locate(expected_root, target, 0, role)?)?,
                             parent_operation: root_entry, operand_ordinal: u16::MAX, parent_operand_arity: 0,
@@ -562,7 +579,8 @@ pub(super) fn compute_branch_proposals_from_original(
                         if_false: PlanEdge { id: false_id, function, source: block_id, target: *else_target, kind: EdgeKind::BranchFalse },
                         true_successor: successor(*then_target)?, false_successor: successor(*else_target)?,
                     };
-                    if proposed.get(branch_index) != Some(&expected) { return Err(mismatch()); }
+                    work(1)?;
+                    emit(branch_index, expected)?;
                     branch_index = branch_index.checked_add(1).ok_or_else(mismatch)?;
                 },
                 Terminator::Return { .. } => (),
@@ -570,7 +588,7 @@ pub(super) fn compute_branch_proposals_from_original(
             }
         }
     }
-    if branch_index != proposed.len() || edge_id as usize != plan.edges.len() { return Err(mismatch()); }
+    if branch_index != 2 || edge_id as usize != plan.edges.len() { return Err(mismatch()); }
     Ok(())
 }
 
