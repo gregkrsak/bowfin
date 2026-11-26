@@ -37,6 +37,11 @@ impl<'a> Writer<'a> {
         }
     }
 
+    pub(super) fn offset(&self) -> Result<usize, ExecutionError> {
+        self.work(1)?;
+        Ok(self.length)
+    }
+
     pub(super) fn bytes(&mut self, value: &[u8]) -> Result<(), ExecutionError> {
         self.work(1)?;
         let size = self.length.checked_add(value.len()).ok_or_else(invalid)?;
@@ -486,6 +491,13 @@ pub(super) fn operation(writer: &mut Writer, operation: &super::plan::PlanOperat
 pub(super) fn operation_with_facts(
     writer: &mut Writer, operation: &super::plan::PlanOperation, facts: &super::plan::OperationFacts,
 ) -> Result<(), ExecutionError> {
+    operation_identity(writer, operation)?;
+    operation_facts(writer, facts)
+}
+
+pub(super) fn operation_identity(
+    writer: &mut Writer, operation: &super::plan::PlanOperation,
+) -> Result<(), ExecutionError> {
     use super::plan::PlanRole;
     use crate::mir::OriginKind;
     writer.work(1)?;
@@ -506,7 +518,7 @@ pub(super) fn operation_with_facts(
     if operation.children.len() > 64 { return Err(invalid()); }
     writer.index(operation.children.len())?;
     for &child in &operation.children { writer.index(child)?; }
-    operation_facts(writer, facts)
+    Ok(())
 }
 
 /// Canonical encoding of an operation's proposed attributes. This routine

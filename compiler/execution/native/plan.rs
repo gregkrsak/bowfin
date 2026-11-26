@@ -7844,6 +7844,7 @@ enum CandidateFault<'c> {
     ComputeScheduleGeometryOwner(&'c mut usize),
     ComputeScheduleGeometryOrder(&'c mut [usize]),
     ComputeSchedulePublished(&'c [usize]),
+    ComputeEncoding(super::compute_candidate_binding::EncodingProbe<'c>),
     TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
     TrapCutLedger(FaultRows<'c, super::accounted_trap_cut_ledger::TrapCut>),
     TrapLiveCuts(FaultRows<'c, super::accounted_trap_live_cuts::TrapLiveCut>),
@@ -9239,6 +9240,304 @@ fn compute_construction_canonical_schedule_checks_order_and_destroys_rejections(
 }
 
 #[test]
+fn compute_construction_canonical_encoding_borrows_only_complete_checked_bytes() {
+    use super::{
+        admit::admit_accounted,
+        compute_candidate_binding::{EncodingProbe, EncodingStage},
+        fixture::{Fixture, Request},
+    };
+    use std::fmt::{Display, Formatter};
+
+    struct Hex<'a>(&'a [u8]);
+    impl Display for Hex<'_> {
+        fn fmt(&self, writer: &mut Formatter<'_>) -> std::fmt::Result {
+            for byte in self.0 {
+                write!(writer, "{byte:02x}")?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Control {
+        Nominal,
+        ReverseInput,
+        SwapOrder,
+        WrongReuseCut,
+        NestedStorage,
+        LateStorage,
+        ShortLength,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct EncodingWitness {
+        lengths: [usize; 4],
+        digests: [[u8; 32]; 4],
+        record_length: usize,
+        digest: [u8; 32],
+        offsets: [usize; 7],
+    }
+
+    #[derive(Default)]
+    struct Observation {
+        schedule: Option<ComputeScheduleAssembly>,
+        stage: Option<EncodingStage>,
+        publication: Option<EncodingWitness>,
+        callbacks: usize,
+    }
+
+    const WORK: usize = 5_000_000;
+    const STORAGE: usize = 20_000_000;
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
+    let run = |attempt: &super::fixture::Attempt<'_>, seen: &mut Observation, control, capture| {
+        let admitted = admit_accounted(attempt)?;
+        lower_accounted_with_compute_facts(
+            &admitted,
+            ComputeEnd::RootReturn,
+            Some(ComputeFactsEnd::Encoding),
+            |view| {
+                seen.callbacks += 1;
+                match view {
+                    CandidateFault::ComputeScheduleAssembly(phase) => seen.schedule = Some(phase),
+                    CandidateFault::ComputeScheduleReverseInput(reverse) => {
+                        *reverse = control == Control::ReverseInput;
+                    }
+                    CandidateFault::ComputeScheduleGeometryOrder(order) => {
+                        if control == Control::SwapOrder {
+                            order.swap(0, 1);
+                        }
+                    }
+                    CandidateFault::ComputeScheduleQualification(change) => {
+                        if control == Control::WrongReuseCut {
+                            *change = Some(compute_schedule::QualificationFault::ReuseCutIndex);
+                        }
+                    }
+                    CandidateFault::ComputeEncoding(probe) => {
+                        assert_eq!(seen.schedule, Some(ComputeScheduleAssembly::Complete));
+                        match probe {
+                            EncodingProbe::Stage(stage) => seen.stage = Some(stage),
+                            EncodingProbe::ConstrainFacts(denial) => {
+                                *denial = control == Control::NestedStorage;
+                            }
+                            EncodingProbe::ConstrainRecord(denial) => {
+                                *denial = control == Control::LateStorage;
+                            }
+                            EncodingProbe::DeclaredRecordLength(length) => {
+                                if control == Control::ShortLength {
+                                    *length -= 1;
+                                }
+                            }
+                            EncodingProbe::Published(output) => {
+                                let offsets = output.offsets;
+                                let [approval, facts, geometry, suffixes] = output.sections;
+                                let witness = EncodingWitness {
+                                    lengths: [
+                                        approval.len(),
+                                        facts.len(),
+                                        geometry.len(),
+                                        suffixes.len(),
+                                    ],
+                                    digests: *output.digests,
+                                    record_length: output.record.len(),
+                                    digest: output.digest,
+                                    offsets: [
+                                        offsets.operations,
+                                        offsets.qualified_operation,
+                                        offsets.first_template,
+                                        offsets.reuse_template,
+                                        offsets.after_qualified,
+                                        offsets.binding,
+                                        offsets.qualified_suffixes,
+                                    ],
+                                };
+                                if capture {
+                                    for (index, section) in
+                                        ["approval", "facts", "geometry", "suffixes"]
+                                            .into_iter()
+                                            .enumerate()
+                                    {
+                                        eprintln!(
+                                            "CP2_SECTION {section} {} {}",
+                                            witness.lengths[index],
+                                            Hex(&witness.digests[index])
+                                        );
+                                        eprintln!(
+                                            "CP2_SECTION_HEX {section} {}",
+                                            Hex(output.sections[index])
+                                        );
+                                    }
+                                    eprintln!("CP2_OUTPUT_SHA256 {}", Hex(&output.digest));
+                                    eprintln!("CP2_CANONICAL_RECORD_HEX {}", Hex(output.record));
+                                    eprintln!("CP2_QUALIFIED_OFFSETS {:?}", witness.offsets);
+                                    eprintln!(
+                                        "CP2_QUALIFIED_FIRST_FACTS_HEX {}",
+                                        Hex(&facts[offsets.first_template..offsets.reuse_template])
+                                    );
+                                    eprintln!(
+                                        "CP2_QUALIFIED_REUSED_FACTS_HEX {}",
+                                        Hex(&facts[offsets.reuse_template..offsets.after_qualified])
+                                    );
+                                    eprintln!(
+                                        "CP2_QUALIFIED_VISITS_HEX {}",
+                                        Hex(&facts[offsets.binding..])
+                                    );
+                                    eprintln!(
+                                        "CP2_QUALIFIED_SUFFIX_HEX {}",
+                                        Hex(&suffixes[offsets.qualified_suffixes..])
+                                    );
+                                }
+                                assert!(seen.publication.replace(witness).is_none());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        )
+    };
+
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let mut nominal = Observation::default();
+    run(&attempt, &mut nominal, Control::Nominal, true).unwrap();
+    assert_eq!(nominal.stage, Some(EncodingStage::Publication));
+    let witness = nominal.publication.as_ref().unwrap();
+    assert_eq!(witness.record_length, 172);
+    assert!(witness
+        .lengths
+        .iter()
+        .all(|&size| size > 0 && size <= 65_536));
+    let encoded = witness.lengths.into_iter().sum::<usize>() + witness.record_length;
+    let work = WORK - attempt.remaining().0;
+    let (live, peak, available, disposed) = request.attempt_storage_snapshot();
+    assert_eq!((live, available), (0, STORAGE));
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted encoding prefix: {work} work, {peak} peak bytes, {disposed} disposals, final live {live}; 40 positions, 117 suffixes, 1425 geometry rows, 64 qualified visits, {encoded} encoded bytes");
+
+    let attempt = request.begin_attempt(work, peak).unwrap();
+    let mut repeat = Observation::default();
+    run(&attempt, &mut repeat, Control::Nominal, false).unwrap();
+    assert_eq!(repeat.publication, nominal.publication);
+    assert_eq!(repeat.callbacks, nominal.callbacks);
+    assert_eq!(attempt.remaining(), (0, peak, 1));
+    assert_eq!(
+        request.attempt_storage_snapshot(),
+        (0, peak, peak, disposed)
+    );
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted encoding exact repetition: caps {work}/{peak}, same component widths, offsets and SHA-256s, zero work remaining, final live 0, {disposed} disposals");
+
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let mut reversed = Observation::default();
+    run(&attempt, &mut reversed, Control::ReverseInput, false).unwrap();
+    assert_eq!(reversed.publication, nominal.publication);
+    assert_eq!(request.attempt_storage_snapshot().0, 0);
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted encoding reverse insertion: same component widths, offsets and SHA-256s");
+
+    for (cap_work, cap_storage, control, stage) in [
+        (
+            work - 1,
+            peak,
+            Control::Nominal,
+            Some(EncodingStage::Publication),
+        ),
+        (work, peak - 1, Control::Nominal, None),
+        (
+            work,
+            peak,
+            Control::NestedStorage,
+            Some(EncodingStage::Facts),
+        ),
+        (
+            work,
+            peak,
+            Control::LateStorage,
+            Some(EncodingStage::Record),
+        ),
+        (
+            work,
+            peak,
+            Control::ShortLength,
+            Some(EncodingStage::Publication),
+        ),
+        (work, peak, Control::SwapOrder, None),
+        (work, peak, Control::WrongReuseCut, None),
+    ] {
+        let attempt = request.begin_attempt(cap_work, cap_storage).unwrap();
+        let mut seen = Observation::default();
+        let first_error = run(&attempt, &mut seen, control, false).unwrap_err();
+        assert_eq!((seen.stage, seen.publication), (stage, None));
+        let denied = attempt.construction_denial();
+        match control {
+            Control::Nominal if cap_work < work => {
+                assert_eq!(
+                    first_error.kind,
+                    ErrorKind::ConfiguredLimit("N1 attempt work")
+                );
+                let denied = denied.unwrap();
+                assert_eq!(denied.resource, "work");
+                assert_eq!(denied.requested, denied.available + 1);
+            }
+            Control::Nominal | Control::NestedStorage | Control::LateStorage => {
+                assert_eq!(
+                    first_error.kind,
+                    ErrorKind::ConfiguredLimit("N1 attempt storage")
+                );
+                let denied = denied.unwrap();
+                assert_eq!(denied.resource, "storage");
+                assert_eq!(denied.requested, denied.available + 1);
+                match control {
+                    Control::NestedStorage => assert_eq!(denied.requested, witness.lengths[1]),
+                    Control::LateStorage => assert_eq!(denied.requested, witness.record_length),
+                    Control::Nominal => assert!(seen.schedule.is_none()),
+                    _ => unreachable!(),
+                }
+            }
+            _ => {
+                let detail = match control {
+                    Control::ShortLength => "N1 compute candidate encoding boundary",
+                    Control::SwapOrder => "N1 compute canonical geometry order",
+                    Control::WrongReuseCut => "N1 compute canonical fact/suffix schedule",
+                    _ => unreachable!(),
+                };
+                assert_eq!(first_error.kind, ErrorKind::Integrity(detail));
+                assert_eq!(denied, None);
+            }
+        }
+        let (live, rejected_peak, available, released) = request.attempt_storage_snapshot();
+        assert_eq!((live, available), (0, cap_storage));
+        assert!(released > 0);
+        let remaining = attempt.remaining();
+        eprintln!("accounted encoding rejection: caps {cap_work}/{cap_storage}, control {control:?}, schedule {:?}, stage {:?}, {first_error:?}, denied {denied:?}, remaining {remaining:?}, peak {rejected_peak}, disposals {released}, final live {live}", seen.schedule, seen.stage);
+        let mut retry = Observation::default();
+        assert_eq!(
+            run(&attempt, &mut retry, Control::Nominal, false),
+            Err(first_error.clone())
+        );
+        assert_eq!(
+            (
+                retry.schedule,
+                retry.stage,
+                retry.callbacks,
+                retry.publication
+            ),
+            (None, None, 0, None)
+        );
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.construction_denial(), denied);
+        assert_eq!(
+            request.attempt_storage_snapshot(),
+            (0, rejected_peak, cap_storage, released)
+        );
+        assert_eq!(attempt.finish_closed(), Err(first_error));
+    }
+}
+
+#[test]
 fn compute_loop_ordinary_configured_stops_preserve_source_custody() {
     use super::{
         admit::admit_accounted,
@@ -9443,6 +9742,7 @@ enum ComputeFactsEnd {
     Exit,
     Caller,
     Schedule,
+    Encoding,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10528,6 +10828,7 @@ fn lower_accounted_with_compute_facts(
                                             | ComputeFactsEnd::Exit
                                             | ComputeFactsEnd::Caller
                                             | ComputeFactsEnd::Schedule
+                                            | ComputeFactsEnd::Encoding
                                     ) {
                                         construct_compute_loop_accounted(
                                             &mut shape,
@@ -13889,31 +14190,39 @@ fn construct_compute_loop_accounted<'a, 's>(
                     | ComputeFactsEnd::Exit
                     | ComputeFactsEnd::Caller
                     | ComputeFactsEnd::Schedule
+                    | ComputeFactsEnd::Encoding
             ) {
                 let assignments = construct_compute_assignments_accounted(
                     plan, admitted, cleanup, cuts, &source, budget, fault,
                 )?;
                 if matches!(
                     end,
-                    ComputeFactsEnd::Step | ComputeFactsEnd::Exit | ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule
+                    ComputeFactsEnd::Step
+                        | ComputeFactsEnd::Exit
+                        | ComputeFactsEnd::Caller
+                        | ComputeFactsEnd::Schedule
+                        | ComputeFactsEnd::Encoding
                 ) {
                     construct_compute_step_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
                     )?;
                 }
-                if matches!(end, ComputeFactsEnd::Exit | ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule) {
+                if matches!(
+                    end,
+                    ComputeFactsEnd::Exit | ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding
+                ) {
                     construct_compute_exit_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
                     )?;
                 }
-                if matches!(end, ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule) {
+                if matches!(end, ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding) {
                     construct_compute_caller_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
                     )?;
                 }
-                if end == ComputeFactsEnd::Schedule {
+                if matches!(end, ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding) {
                     construct_compute_schedule_accounted(
-                        plan, admitted, cleanup, &source, evidence.1, budget, fault,
+                        plan, admitted, cleanup, (&source, evidence.1), budget, end, fault,
                     )?;
                 }
             }
@@ -14386,9 +14695,12 @@ fn construct_compute_schedule_accounted<'a, 's>(
     plan: &mut NativePlanV1<'_>,
     admitted: &super::admit::AdmittedAttempt<'a, 's>,
     cleanup: &mut super::CleanupScope<'s, 'a>,
-    source: &super::compute_loop_colors::LoopSource,
-    ordered: &super::accounted_occurrences::OrderedNominal,
+    (source, ordered): (
+        &super::compute_loop_colors::LoopSource,
+        &super::accounted_occurrences::OrderedNominal,
+    ),
     budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+    end: ComputeFactsEnd,
     fault: &mut impl FnMut(CandidateFault<'_>),
 ) -> Result<(), ExecutionError> {
     use super::compute_plan;
@@ -14471,6 +14783,15 @@ fn construct_compute_schedule_accounted<'a, 's>(
     fault(CandidateFault::ComputeScheduleAssembly(
         ComputeScheduleAssembly::Complete,
     ));
+    if end == ComputeFactsEnd::Encoding {
+        super::compute_candidate_binding::encode_scheduled_accounted(
+            facts.plan(),
+            admitted,
+            geometry_order.as_slice(),
+            budget,
+            &mut |probe| fault(CandidateFault::ComputeEncoding(probe)),
+        )?;
+    }
     Ok(())
 }
 

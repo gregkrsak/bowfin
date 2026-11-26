@@ -4,8 +4,8 @@
 use super::{
     admit::AdmittedAttempt,
     canonical::{self, Writer},
-    compute_join_budget::Budget,
-    fixture::Fixture,
+    compute_join_budget::{Budget, Buffer},
+    fixture::{Attempt, Fixture},
     plan::{self, NativePlanV1},
     sha256::Stream,
     validate,
@@ -14,6 +14,252 @@ use crate::execution::{contract::Contract, ExecutionError};
 
 fn mismatch() -> ExecutionError {
     ExecutionError::integrity("N1 compute candidate evidence association")
+}
+
+fn encoding_boundary() -> ExecutionError {
+    ExecutionError::integrity("N1 compute candidate encoding boundary")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EncodingStage {
+    Fixture,
+    Approval,
+    Facts,
+    Geometry,
+    Suffixes,
+    Record,
+    Publication,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EncodingOffsets {
+    pub(super) operations: usize,
+    pub(super) qualified_operation: usize,
+    /// Start of each `OperationFacts` body, before its fuel and depth fields.
+    pub(super) first_template: usize,
+    pub(super) reuse_template: usize,
+    pub(super) after_qualified: usize,
+    pub(super) binding: usize,
+    pub(super) qualified_suffixes: usize,
+}
+
+pub(super) struct EncodedCompute<'a> {
+    /// Existing approval, facts, geometry and suffix encodings, respectively.
+    pub(super) sections: [&'a [u8]; 4],
+    pub(super) digests: &'a [[u8; 32]; 4],
+    pub(super) record: &'a [u8],
+    pub(super) digest: [u8; 32],
+    pub(super) offsets: EncodingOffsets,
+}
+
+pub(super) enum EncodingProbe<'a> {
+    Stage(EncodingStage),
+    ConstrainFacts(&'a mut bool),
+    ConstrainRecord(&'a mut bool),
+    DeclaredRecordLength(&'a mut usize),
+    Published(EncodedCompute<'a>),
+}
+
+/// Encode the existing diagnostic v1 components directly from the already
+/// checked live owner. The caller provides its checked chronological geometry
+/// order and preserves the borrow through publication. No partial section or
+/// seal leaves the shared cleanup scope.
+pub(super) fn encode_scheduled_accounted(
+    candidate: &NativePlanV1<'_>,
+    admitted: &AdmittedAttempt<'_, '_>,
+    geometry_order: &[usize],
+    budget: &Budget<'_, '_, '_>,
+    probe: &mut impl FnMut(EncodingProbe<'_>),
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    budget.require_attempt(attempt)?;
+    let original = admitted.contract();
+    budget.work(1)?;
+    if !std::ptr::eq(candidate.fixture, attempt.fixture())
+        || !std::ptr::eq(candidate.executable, original.executable)
+        || candidate.root != original.entry()
+        || geometry_order.len() != candidate.geometry.len()
+    {
+        return Err(mismatch());
+    }
+    let qualified = qualification(candidate)?;
+
+    probe(EncodingProbe::Stage(EncodingStage::Fixture));
+    budget.work(Hash::INITIAL_WORK + 64)?;
+    let mut hash = budget.boxed(Hash {
+        stream: Stream::new(),
+        words: [0; 64],
+        bytes: 0,
+    })?;
+    let fixture_digest = hash.encode(budget, |writer| writer.bytes(Fixture::frozen_bytes()))?;
+
+    probe(EncodingProbe::Stage(EncodingStage::Approval));
+    let approval = encode_section(
+        budget,
+        &mut hash,
+        |_| Ok(None),
+        |writer| {
+            canonical::write_approved_contract_record(writer, candidate, original, &fixture_digest)
+        },
+    )?;
+
+    probe(EncodingProbe::Stage(EncodingStage::Facts));
+    let facts = encode_section(
+        budget,
+        &mut hash,
+        |length| {
+            let mut constrain = false;
+            probe(EncodingProbe::ConstrainFacts(&mut constrain));
+            constrain_allocation(attempt, budget, length, constrain)
+        },
+        |writer| {
+            canonical::write_edges(writer, &candidate.edges)?;
+            canonical::write_relationships(writer, &candidate.relationships)?;
+            writer.work(6)?;
+            let mut offsets = FactOffsets::default();
+            write_fact_rows(writer, candidate, qualified, Some(&mut offsets))?;
+            Ok(offsets)
+        },
+    )?;
+
+    probe(EncodingProbe::Stage(EncodingStage::Geometry));
+    let geometry = encode_section(
+        budget,
+        &mut hash,
+        |_| Ok(None),
+        |writer| {
+            writer.index(geometry_order.len())?;
+            for &row in geometry_order {
+                writer.work(1)?;
+                canonical::geometry_cut(writer, candidate.geometry.get(row).ok_or_else(mismatch)?)?;
+            }
+            Ok(())
+        },
+    )?;
+
+    probe(EncodingProbe::Stage(EncodingStage::Suffixes));
+    let suffixes = encode_section(
+        budget,
+        &mut hash,
+        |_| Ok(None),
+        |writer| {
+            write_fixed_suffixes(writer, candidate)?;
+            let offset = writer.offset()?;
+            plan::compute_loop_next::write_occurrence_suffixes(candidate, writer)?;
+            Ok(offset)
+        },
+    )?;
+
+    probe(EncodingProbe::Stage(EncodingStage::Record));
+    budget.work(4 * 32)?;
+    let digests = budget.boxed([
+        approval.digest,
+        facts.digest,
+        geometry.digest,
+        suffixes.digest,
+    ])?;
+    let mut declared = 0;
+    let record = encode_section(
+        budget,
+        &mut hash,
+        |length| {
+            budget.work(1)?;
+            declared = length;
+            probe(EncodingProbe::DeclaredRecordLength(&mut declared));
+            let mut constrain = false;
+            probe(EncodingProbe::ConstrainRecord(&mut constrain));
+            constrain_allocation(attempt, budget, length, constrain)
+        },
+        |writer| write_record(writer, original.entry().0, &digests),
+    )?;
+
+    probe(EncodingProbe::Stage(EncodingStage::Publication));
+    budget.work(1)?;
+    if record.bytes.len() != declared {
+        return Err(encoding_boundary());
+    }
+    budget.work(4 + 7 + 32)?;
+    let output = EncodedCompute {
+        sections: [
+            approval.bytes.as_slice(),
+            facts.bytes.as_slice(),
+            geometry.bytes.as_slice(),
+            suffixes.bytes.as_slice(),
+        ],
+        digests: &digests,
+        record: record.bytes.as_slice(),
+        digest: record.digest,
+        offsets: EncodingOffsets {
+            operations: facts.witness.operations,
+            qualified_operation: facts.witness.qualified_operation,
+            first_template: facts.witness.first_template,
+            reuse_template: facts.witness.reuse_template,
+            after_qualified: facts.witness.after_qualified,
+            binding: facts.witness.binding,
+            qualified_suffixes: suffixes.witness,
+        },
+    };
+    budget.work(1)?;
+    probe(EncodingProbe::Published(output));
+    Ok(())
+}
+
+struct EncodedSection<'a, T> {
+    bytes: Buffer<'a, u8>,
+    digest: [u8; 32],
+    witness: T,
+}
+
+fn encode_section<'b, T: Eq>(
+    budget: &'b Budget<'_, '_, '_>,
+    hash: &mut Hash,
+    before_allocation: impl FnOnce(usize) -> Result<Option<Buffer<'b, u8>>, ExecutionError>,
+    encode: impl Fn(&mut Writer<'_>) -> Result<T, ExecutionError>,
+) -> Result<EncodedSection<'b, T>, ExecutionError> {
+    let work = |units| budget.work(units);
+    let mut discard = |_: &[u8]| Ok(());
+    let (length, measured) = {
+        let mut writer = Writer::streaming_metered(&mut discard, &work);
+        let measured = encode(&mut writer)?;
+        (writer.offset()?, measured)
+    };
+    let _reservation = before_allocation(length)?;
+    let mut bytes = budget.buffer(length)?;
+    let witness = {
+        let mut sink = |bytes_to_write: &[u8]| bytes.extend_from_slice(bytes_to_write);
+        encode(&mut Writer::streaming_metered(&mut sink, &work))?
+    };
+    budget.work(1 + std::mem::size_of::<T>())?;
+    if bytes.len() != length || witness != measured {
+        return Err(encoding_boundary());
+    }
+    hash.reset(budget)?;
+    hash.write(budget, bytes.as_slice())?;
+    let digest = hash.finish(budget)?;
+    Ok(EncodedSection {
+        bytes,
+        digest,
+        witness,
+    })
+}
+
+fn constrain_allocation<'b>(
+    attempt: &Attempt<'_>,
+    budget: &'b Budget<'_, '_, '_>,
+    length: usize,
+    constrain: bool,
+) -> Result<Option<Buffer<'b, u8>>, ExecutionError> {
+    if !constrain {
+        return Ok(None);
+    }
+    budget.work(1)?;
+    let room = length.checked_sub(1).ok_or_else(encoding_boundary)?;
+    let spare = attempt
+        .remaining()
+        .1
+        .checked_sub(room)
+        .ok_or_else(encoding_boundary)?;
+    Ok(Some(budget.buffer(spare)?))
 }
 
 /// Stream the existing diagnostic association from the caller's retained
@@ -100,14 +346,23 @@ impl Hash {
         budget: &Budget<'_, '_, '_>,
         encode: impl FnOnce(&mut Writer<'_>) -> Result<(), ExecutionError>,
     ) -> Result<[u8; 32], ExecutionError> {
-        budget.work(Self::INITIAL_WORK)?;
-        self.stream = Stream::new();
-        self.bytes = 0;
+        self.reset(budget)?;
         {
             let mut sink = |bytes: &[u8]| self.write(budget, bytes);
             let work = |units| budget.work(units);
             encode(&mut Writer::streaming_metered(&mut sink, &work))?;
         }
+        self.finish(budget)
+    }
+
+    fn reset(&mut self, budget: &Budget<'_, '_, '_>) -> Result<(), ExecutionError> {
+        budget.work(Self::INITIAL_WORK)?;
+        self.stream = Stream::new();
+        self.bytes = 0;
+        Ok(())
+    }
+
+    fn finish(&mut self, budget: &Budget<'_, '_, '_>) -> Result<[u8; 32], ExecutionError> {
         let remainder = self.bytes % 64;
         let blocks = if remainder < 56 { 1 } else { 2 };
         let padding = blocks * 64 - remainder;
@@ -193,6 +448,28 @@ fn write_facts(
     candidate: &NativePlanV1<'_>,
     qualified: usize,
 ) -> Result<(), ExecutionError> {
+    write_fact_rows(facts, candidate, qualified, None)
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct FactOffsets {
+    operations: usize,
+    qualified_operation: usize,
+    first_template: usize,
+    reuse_template: usize,
+    after_qualified: usize,
+    binding: usize,
+}
+
+fn write_fact_rows(
+    facts: &mut Writer<'_>,
+    candidate: &NativePlanV1<'_>,
+    qualified: usize,
+    mut offsets: Option<&mut FactOffsets>,
+) -> Result<(), ExecutionError> {
+    if let Some(offsets) = offsets.as_deref_mut() {
+        offsets.operations = facts.offset()?;
+    }
     facts.index(candidate.operations.len())?;
     for (index, operation) in candidate.operations.iter().enumerate() {
         facts.work(1)?;
@@ -201,20 +478,35 @@ fn write_facts(
             continue;
         }
         facts.work(1)?;
-        canonical::operation_with_facts(
+        if let Some(offsets) = offsets.as_deref_mut() {
+            offsets.qualified_operation = facts.offset()?;
+        }
+        canonical::operation_identity(facts, operation)?;
+        if let Some(offsets) = offsets.as_deref_mut() {
+            offsets.first_template = facts.offset()?;
+        }
+        canonical::operation_facts(
             facts,
-            operation,
             candidate
                 .operation_facts_at(index, 1)
                 .ok_or_else(mismatch)?,
         )?;
         facts.work(1)?;
+        if let Some(offsets) = offsets.as_deref_mut() {
+            offsets.reuse_template = facts.offset()?;
+        }
         canonical::operation_facts(
             facts,
             candidate
                 .operation_facts_at(index, 2)
                 .ok_or_else(mismatch)?,
         )?;
+        if let Some(offsets) = offsets.as_deref_mut() {
+            offsets.after_qualified = facts.offset()?;
+        }
+    }
+    if let Some(offsets) = offsets {
+        offsets.binding = facts.offset()?;
     }
     plan::compute_loop_next::write_occurrence_binding(candidate, facts)
 }
@@ -234,11 +526,19 @@ fn write_suffixes(
     suffixes: &mut Writer<'_>,
     candidate: &NativePlanV1<'_>,
 ) -> Result<(), ExecutionError> {
+    write_fixed_suffixes(suffixes, candidate)?;
+    plan::compute_loop_next::write_occurrence_suffixes(candidate, suffixes)
+}
+
+fn write_fixed_suffixes(
+    suffixes: &mut Writer<'_>,
+    candidate: &NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     suffixes.index(candidate.limit_suffixes.len())?;
     for suffix in &candidate.limit_suffixes {
         canonical::limit_suffix(suffixes, suffix)?;
     }
-    plan::compute_loop_next::write_occurrence_suffixes(candidate, suffixes)
+    Ok(())
 }
 
 fn write_record(
