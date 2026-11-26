@@ -74,6 +74,10 @@ pub(super) enum ProjectionPrior<'a> {
         branch: ProjectionGroup<'a>,
         assignment: ProjectionGroup<'a>,
     },
+    SeedAndGroups {
+        seed: &'a [GeometryCut],
+        groups: [Option<ProjectionGroup<'a>>; 4],
+    },
 }
 
 pub(super) struct ProjectionGroup<'a> {
@@ -464,6 +468,20 @@ impl<'a> ProjectionPrior<'a> {
                     return Ok(Some(row));
                 }
                 assignment.row(owner, budget)
+            }
+            Self::SeedAndGroups { seed, groups } => {
+                budget.debit(1)?;
+                if let Some(row) = seed.get(index) {
+                    return Ok(Some(row));
+                }
+                for group in groups.iter_mut() {
+                    budget.debit(1)?;
+                    let Some(group) = group else { break };
+                    if let Some(row) = group.row(owner, budget)? {
+                        return Ok(Some(row));
+                    }
+                }
+                Ok(None)
             }
         }
     }

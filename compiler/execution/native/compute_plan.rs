@@ -1485,6 +1485,8 @@ pub(super) const LOOP_ASSIGNMENT_GEOMETRY_ROWS: usize = 2 * 2 + 4 * (62 + 64);
 const SEED_AND_BRANCH_ROWS: usize = SEED_GEOMETRY_ROWS + LOOP_BRANCH_GEOMETRY_ROWS;
 const SEED_BRANCH_ASSIGNMENT_ROWS: usize = SEED_AND_BRANCH_ROWS + LOOP_ASSIGNMENT_GEOMETRY_ROWS;
 pub(super) const STEP_GEOMETRY_ROWS: usize = 64 * 5;
+const SEED_BRANCH_ASSIGNMENT_STEP_ROWS: usize = SEED_BRANCH_ASSIGNMENT_ROWS + STEP_GEOMETRY_ROWS;
+pub(super) const EXIT_GEOMETRY_ROWS: usize = 3;
 
 /// Construct the seed geometry directly into the caller's attempt-owned rows.
 /// The caller's cleanup scope must outlive the returned allocation owners.
@@ -1525,6 +1527,7 @@ pub(super) fn construct_loop_geometry_accounted(
         ProjectionPrior::Seed(&plan.geometry),
         &operations,
         LOOP_BRANCH_GEOMETRY_ROWS,
+        false,
         attempt,
         cleanup,
     )
@@ -1607,6 +1610,7 @@ pub(super) fn construct_assignment_geometry_accounted(
         },
         operations,
         LOOP_ASSIGNMENT_GEOMETRY_ROWS,
+        false,
         attempt,
         cleanup,
     )?;
@@ -1669,12 +1673,86 @@ pub(super) fn construct_step_geometry_accounted(
         },
         &step.operations,
         STEP_GEOMETRY_ROWS,
+        false,
         attempt,
         cleanup,
     )?;
     work(1)?;
     if consumed_branch != branch.len() || consumed_assignment != assignment.len() {
         return Err(step_geometry_mismatch());
+    }
+    Ok(geometry)
+}
+
+/// Recheck installed predecessor geometry in place and construct the three
+/// exit storage rows. The cursor still visits all source-only caller cuts.
+pub(super) fn construct_exit_geometry_accounted(
+    plan: &NativePlanV1<'_>,
+    original: &crate::execution::contract::Contract<'_>,
+    source: &super::compute_loop_colors::LoopSource,
+    assignment_operations: &[usize; 10],
+    attempt: &Attempt<'_>,
+    cleanup: &mut CleanupScope<'_, '_>,
+) -> Result<Vec<GeometryCut>, ExecutionError> {
+    let bad = exit_geometry_mismatch;
+    let work = |n| attempt.work(n);
+    cleanup.require_attempt(attempt)?;
+    attempt.require_executable(original.executable)?;
+    work(2)?;
+    if plan.root != attempt.root() || plan.geometry.len() != SEED_BRANCH_ASSIGNMENT_STEP_ROWS {
+        return Err(bad());
+    }
+    let exit = exit_cut_sources(plan, original, source, &work)?;
+    let branch_operations = branch_geometry_operations(plan, &source.shape, attempt)?;
+    let step = step_cut_sources(plan, &source.shape, &work)?;
+    for operation in exit.operations {
+        work(1 + branch_operations.len() + assignment_operations.len() + step.operations.len())?;
+        if branch_operations.contains(&operation)
+            || assignment_operations.contains(&operation)
+            || step.operations.contains(&operation)
+        {
+            return Err(bad());
+        }
+    }
+    work(6)?;
+    let (seed, prior) = plan.geometry.split_at(SEED_GEOMETRY_ROWS);
+    let (branch, prior) = prior.split_at(LOOP_BRANCH_GEOMETRY_ROWS);
+    let (assignment, step_rows) = prior.split_at(LOOP_ASSIGNMENT_GEOMETRY_ROWS);
+    let (mut consumed_branch, mut consumed_assignment, mut consumed_step) = (0, 0, 0);
+    let groups = [
+        Some(ProjectionGroup {
+            rows: branch,
+            operations: &branch_operations,
+            consumed: &mut consumed_branch,
+        }),
+        Some(ProjectionGroup {
+            rows: assignment,
+            operations: assignment_operations,
+            consumed: &mut consumed_assignment,
+        }),
+        Some(ProjectionGroup {
+            rows: step_rows,
+            operations: &step.operations,
+            consumed: &mut consumed_step,
+        }),
+        None,
+    ];
+    let geometry = construct_projected_geometry_accounted(
+        plan,
+        &source.shape,
+        &source.iterations,
+        ProjectionPrior::SeedAndGroups { seed, groups },
+        &exit.operations,
+        EXIT_GEOMETRY_ROWS,
+        true,
+        attempt,
+        cleanup,
+    )?;
+    work(3)?;
+    if (consumed_branch, consumed_assignment, consumed_step)
+        != (branch.len(), assignment.len(), step_rows.len())
+    {
+        return Err(bad());
     }
     Ok(geometry)
 }
@@ -1686,6 +1764,7 @@ fn construct_projected_geometry_accounted(
     prior: ProjectionPrior<'_>,
     operations: &[usize],
     count: usize,
+    through_exit: bool,
     attempt: &Attempt<'_>,
     cleanup: &mut CleanupScope<'_, '_>,
 ) -> Result<Vec<GeometryCut>, ExecutionError> {
@@ -1708,7 +1787,14 @@ fn construct_projected_geometry_accounted(
                 attempt,
                 &mut cursor,
             );
-            let checked = nominal_loop_from_source(plan, shape, iterations, book).map(drop);
+            let checked =
+                nominal_loop_from_source(plan, shape, iterations, book).and_then(|book| {
+                    if through_exit {
+                        nominal_exit_into(plan, shape, book).map(drop)
+                    } else {
+                        Ok(())
+                    }
+                });
             attempt.work(0)?;
             checked.map_err(|()| geometry_mismatch())
         })
@@ -2430,6 +2516,332 @@ pub(super) fn check_step_geometry_accounted(
     }
     work(2)?;
     if check.find_step(&step)?.is_some() || check.rows.next().is_some() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn exit_geometry_mismatch() -> ExecutionError {
+    ExecutionError::integrity("N1 compute exit cut geometry")
+}
+
+struct ExitCutSources {
+    operations: [usize; 2],
+    origin: crate::mir::Origin,
+    operand: crate::lexer::Span,
+    header_predicate: usize,
+    header_origin: crate::mir::Origin,
+    condition: crate::lexer::Span,
+}
+
+fn exit_cut_sources(
+    plan: &NativePlanV1<'_>,
+    original: &crate::execution::contract::Contract<'_>,
+    source: &super::compute_loop_colors::LoopSource,
+    work: SourceWork<'_>,
+) -> Result<ExitCutSources, ExecutionError> {
+    use crate::hir::ExprType;
+    let bad = exit_geometry_mismatch;
+    work(3)?;
+    if plan.root != FunctionId(2)
+        || plan.root != original.entry()
+        || !std::ptr::eq(original.executable, plan.executable)
+    {
+        return Err(bad());
+    }
+    let root = validate::source_function(plan, plan.root, work)?;
+    let header = validate::source_block(root, source.header, work)?;
+    work(3)?;
+    let Terminator::Branch {
+        condition,
+        else_target,
+        ..
+    } = header.terminator()
+    else {
+        return Err(bad());
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::LessEqual,
+        left,
+        right,
+    } = &condition.kind
+    else {
+        return Err(bad());
+    };
+    let ExprKind::IntegerLiteral(minimum) = &left.kind else {
+        return Err(bad());
+    };
+    work(3)?;
+    let final_turn = source.iterations.last().ok_or_else(bad)?;
+    if !matches!(
+        right.kind,
+        ExprKind::CopyFieldRead {
+            owner: Place::Local(LocalId(0)),
+            record: RecordId(0),
+            field: FieldId(1),
+        }
+    ) || final_turn.after_left >= *minimum
+    {
+        return Err(bad());
+    }
+    let returning = validate::source_block(root, *else_target, work)?;
+    work(3)?;
+    let Terminator::Return { value } = returning.terminator() else {
+        return Err(bad());
+    };
+    if !returning.statements().is_empty()
+        || value.ty != ExprType::Record(RecordId(0))
+        || !matches!(value.kind, ExprKind::Local(LocalId(0)))
+    {
+        return Err(bad());
+    }
+    let ret = validate::unique_source_operation(plan, work, |op| {
+        Ok((op.function, op.block, op.role, op.statement)
+            == (plan.root, *else_target, PlanRole::Terminator, 0))
+    })?;
+    work(7)?;
+    let [operand] = plan.operations[ret].children.as_slice() else {
+        return Err(bad());
+    };
+    let operand_op = plan.operations.get(*operand).ok_or_else(bad)?;
+    let [header_predicate] = plan
+        .operations
+        .get(source.shape.branches[0])
+        .ok_or_else(bad)?
+        .children
+        .as_slice()
+    else {
+        return Err(bad());
+    };
+    if [ret, *operand] != [15, 16]
+        || ret != source.shape.root_return
+        || (
+            operand_op.function,
+            operand_op.block,
+            operand_op.role,
+            operand_op.statement,
+        ) != (plan.root, *else_target, PlanRole::Expression, 0)
+        || !validate::expression_matches(
+            operand_op.expression.as_ref().ok_or_else(bad)?,
+            value,
+            work,
+        )?
+        || source.occurrences[ret] != 1
+        || source.occurrences[*operand] != 1
+        || source.occurrences[source.shape.branches[0]] != 65
+    {
+        return Err(bad());
+    }
+    Ok(ExitCutSources {
+        operations: [ret, *operand],
+        origin: original
+            .executable
+            .origin_with_work(plan.root, *else_target, || work(1))?,
+        operand: value.span,
+        header_predicate: *header_predicate,
+        header_origin: original
+            .executable
+            .origin_with_work(plan.root, source.header, || work(1))?,
+        condition: condition.span,
+    })
+}
+
+/// Independently compare the installed exit rows against the original cut
+/// ledger. Earlier maxima distinguish actual first-failure frontiers from
+/// tail cuts which remain conditional under the fixed invocation limits.
+pub(super) fn check_exit_geometry_accounted(
+    plan: &NativePlanV1<'_>,
+    original: &crate::execution::contract::Contract<'_>,
+    source: &super::compute_loop_colors::LoopSource,
+    cuts: &[ComputeCut],
+    assembly: &TemplateAssembly<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    let bad = exit_geometry_mismatch;
+    let TemplateAssembly::Accounted { attempt, cleanup } = assembly else {
+        return Err(bad());
+    };
+    cleanup.require_attempt(attempt)?;
+    attempt.require_executable(original.executable)?;
+    let work = |n| assembly.work(n);
+    work(3)?;
+    if attempt.root() != original.entry()
+        || cuts.len() != CUTS
+        || plan.geometry.len() != SEED_BRANCH_ASSIGNMENT_STEP_ROWS + EXIT_GEOMETRY_ROWS
+    {
+        return Err(bad());
+    }
+    let exit = exit_cut_sources(plan, original, source, &work)?;
+    use CutSite::{Charge, Depth, MoveLookup, ReturnPublication, ValuePublication};
+    use NextGate::{ExpressionDepth, Fuel, Storage};
+    let schedule = [
+        (0, Fuel, Charge),
+        (1, Fuel, Charge),
+        (1, ExpressionDepth, Depth),
+        (1, Storage, MoveLookup),
+        (1, Storage, ValuePublication),
+        (0, Storage, ReturnPublication),
+    ];
+    let (prior, tail) = cuts.split_at(CUTS - schedule.len());
+    let mut maxima = [1; 4];
+    for cut in prior {
+        work(3)?;
+        if exit.operations.contains(&(cut.operation as usize)) {
+            return Err(bad());
+        }
+        let dimension = AssignmentGeometryEvidence::dimension(cut.kind);
+        maxima[dimension] = maxima[dimension].max(cut.prospective);
+    }
+    work(8)?;
+    let header = prior.last().ok_or_else(bad)?;
+    if (
+        header.operation as usize,
+        header.kind,
+        header.site,
+        header.origin,
+        header.expression,
+        header.before,
+        header.prospective,
+    ) != (
+        exit.header_predicate,
+        NextGate::Storage,
+        CutSite::ValuePublication,
+        exit.header_origin,
+        Some(exit.condition),
+        1_264,
+        1_264,
+    ) {
+        return Err(bad());
+    }
+    let mut rows = plan.geometry[SEED_BRANCH_ASSIGNMENT_STEP_ROWS..].iter();
+    for (cut, (owner, kind, site)) in tail.iter().zip(schedule) {
+        work(9)?;
+        let occurrence = header
+            .occurrence
+            .checked_add(3 + owner as u32)
+            .ok_or_else(bad)?;
+        let (before, prospective) = match site {
+            Charge => (u64::from(occurrence), u64::from(occurrence) + 1),
+            Depth => (0, 1),
+            MoveLookup => (1_264, 1_264),
+            ValuePublication | ReturnPublication => (1_216, 1_264),
+            _ => return Err(bad()),
+        };
+        if (
+            cut.operation as usize,
+            cut.occurrence,
+            cut.kind,
+            cut.site,
+            cut.before,
+            cut.prospective,
+            cut.expression,
+            cut.origin,
+        ) != (
+            exit.operations[owner],
+            occurrence,
+            kind,
+            site,
+            before,
+            prospective,
+            (owner == 1).then_some(exit.operand),
+            exit.origin,
+        ) {
+            return Err(bad());
+        }
+        let dimension = AssignmentGeometryEvidence::dimension(kind);
+        let frontier = prospective > maxima[dimension];
+        maxima[dimension] = maxima[dimension].max(prospective);
+        if frontier != (kind == Fuel) {
+            return Err(bad());
+        }
+        if kind == Storage {
+            check_exit_storage(rows.next().ok_or_else(bad)?, cut, &work)?;
+        }
+    }
+    work(1)?;
+    if rows.next().is_some() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn check_exit_storage(
+    row: &GeometryCut,
+    cut: &ComputeCut,
+    work: SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    use super::plan::ReserveComponent;
+    let bad = exit_geometry_mismatch;
+    work(12)?;
+    let (publication, ordinal, tasks) = match cut.site {
+        CutSite::MoveLookup => (Publication::LookupOnly, 0, 1),
+        CutSite::ValuePublication => (Publication::Value, 1, 1),
+        CutSite::ReturnPublication => (Publication::Value, 0, 0),
+        _ => return Err(bad()),
+    };
+    if (
+        row.operation,
+        row.occurrence,
+        row.cut_ordinal,
+        row.publication,
+        row.limit,
+        row.current_bytes,
+        row.prospective_bytes,
+        row.live_frames_before,
+        row.live_tasks_before,
+        row.live_values_before,
+    ) != (
+        cut.operation as usize,
+        1,
+        ordinal,
+        publication,
+        1_328,
+        cut.before,
+        cut.prospective,
+        1,
+        tasks,
+        0,
+    ) || !row.retained
+        || !row.succeeded
+    {
+        return Err(bad());
+    }
+    work(1 + 7 * row.components.len())?;
+    let components = [
+        ReserveComponent {
+            vector: GeometryVector::PublicFields,
+            instance: 1,
+            before: VectorState {
+                length: 0,
+                capacity: 0,
+            },
+            after: VectorState {
+                length: 0,
+                capacity: 2,
+            },
+            unit_bytes: super::geometry::unit(GeometryVector::PublicFields),
+            grows: true,
+        },
+        ReserveComponent {
+            vector: GeometryVector::Values,
+            instance: 0,
+            before: VectorState {
+                length: 0,
+                capacity: 2,
+            },
+            after: VectorState {
+                length: 0,
+                capacity: 2,
+            },
+            unit_bytes: super::geometry::unit(GeometryVector::Values),
+            grows: false,
+        },
+    ];
+    let expected = if publication == Publication::LookupOnly {
+        &[][..]
+    } else {
+        &components[..]
+    };
+    if row.components.as_slice() != expected {
         return Err(bad());
     }
     Ok(())

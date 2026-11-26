@@ -7830,6 +7830,9 @@ enum CandidateFault<'c> {
     ComputeStepAssembly(ComputeStepAssembly),
     ComputeStepGeometryStorage(&'c mut bool),
     ComputeStepReturnActivation(&'c mut EventOperand),
+    ComputeExitAssembly(ComputeExitAssembly),
+    ComputeExitGeometryStorage(&'c mut bool),
+    ComputeExitDeliveryHalf(&'c mut u8),
     TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
     TrapCutLedger(FaultRows<'c, super::accounted_trap_cut_ledger::TrapCut>),
     TrapLiveCuts(FaultRows<'c, super::accounted_trap_live_cuts::TrapLiveCut>),
@@ -8683,6 +8686,168 @@ fn compute_construction_step_shares_limits_and_destroys_partial_owners() {
 }
 
 #[test]
+fn compute_construction_exit_shares_limits_and_destroys_partial_owners() {
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Control {
+        Nominal,
+        NestedGeometry,
+        DeliveryHalf,
+    }
+
+    #[derive(Default)]
+    struct Observation {
+        phase: Option<ComputeExitAssembly>,
+        callbacks: usize,
+        step_complete: bool,
+        deliveries: usize,
+    }
+
+    const WORK: usize = 5_000_000;
+    const STORAGE: usize = 20_000_000;
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
+    let run =
+        |attempt: &super::fixture::Attempt<'_>, observed: &mut Observation, control: Control| {
+            let admitted = admit_accounted(attempt)?;
+            lower_accounted_with_compute_facts(
+                &admitted,
+                ComputeEnd::RootReturn,
+                Some(ComputeFactsEnd::Exit),
+                |view| {
+                    observed.callbacks += 1;
+                    match view {
+                        CandidateFault::ComputeStepAssembly(
+                            ComputeStepAssembly::Complete,
+                        ) => {
+                            observed.step_complete = true;
+                        }
+                        CandidateFault::ComputeExitAssembly(stage) => {
+                            assert!(observed.step_complete);
+                            observed.phase = Some(stage);
+                        }
+                        CandidateFault::ComputeExitGeometryStorage(constrain) => {
+                            *constrain = control == Control::NestedGeometry;
+                        }
+                        CandidateFault::ComputeExitDeliveryHalf(half) => {
+                            observed.deliveries += 1;
+                            // Keep the original delivery slot. Read its wrong field.
+                            assert_eq!(*half, 1);
+                            if control == Control::DeliveryHalf {
+                                *half = 0;
+                            }
+                        }
+                        _ => {}
+                    }
+                },
+            )
+        };
+
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let mut observed = Observation::default();
+    run(&attempt, &mut observed, Control::Nominal).unwrap();
+    assert_eq!(observed.phase, Some(ComputeExitAssembly::Complete));
+    assert_eq!(observed.deliveries, 1);
+    let work = WORK - attempt.remaining().0;
+    let (live, peak, available, disposed) = request.attempt_storage_snapshot();
+    assert_eq!((live, available), (0, STORAGE));
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted exit prefix: {work} work, {peak} peak bytes, {disposed} disposals, final live {live}; 37 facts, 106 suffixes, 1233 geometry rows");
+
+    let attempt = request.begin_attempt(work, peak).unwrap();
+    let mut repeated = Observation::default();
+    run(&attempt, &mut repeated, Control::Nominal).unwrap();
+    assert_eq!(repeated.phase, observed.phase);
+    assert_eq!(repeated.deliveries, 1);
+    assert_eq!(repeated.callbacks, observed.callbacks);
+    assert_eq!(attempt.remaining(), (0, peak, 1));
+    assert_eq!(
+        request.attempt_storage_snapshot(),
+        (0, peak, peak, disposed)
+    );
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted exit exact repetition: caps {work}/{peak}, counts 37/106/1233, zero work remaining, final live 0, {disposed} disposals");
+
+    use ComputeExitAssembly::{Geometry, InstalledEvidence};
+    for (limit, storage, control, stop, deliveries) in [
+        (work - 1, peak, Control::Nominal, Some(InstalledEvidence), 1),
+        (work, peak - 1, Control::Nominal, None, 0),
+        (work, peak, Control::NestedGeometry, Some(Geometry), 0),
+        (
+            work,
+            peak,
+            Control::DeliveryHalf,
+            Some(InstalledEvidence),
+            1,
+        ),
+    ] {
+        let attempt = request.begin_attempt(limit, storage).unwrap();
+        let mut observed = Observation::default();
+        let error = run(&attempt, &mut observed, control).unwrap_err();
+        assert_eq!((observed.phase, observed.deliveries), (stop, deliveries));
+        assert_eq!(observed.step_complete, stop.is_some());
+        let denied = attempt.construction_denial();
+        if control == Control::DeliveryHalf {
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 compute exit delivery right half")
+            );
+            assert!(denied.is_none());
+        } else {
+            let detail = denied.expect("one-short construction debit");
+            if limit < work {
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+                assert_eq!(
+                    (detail.resource, detail.requested, detail.available),
+                    ("work", 40, 39)
+                );
+            } else {
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+                assert_eq!(detail.resource, "storage");
+                if control == Control::NestedGeometry {
+                    assert_eq!(
+                        detail.requested,
+                        2 * std::mem::size_of::<ReserveComponent>()
+                    );
+                }
+            }
+            assert_eq!(detail.requested, detail.available + 1);
+        }
+        let (live, partial_peak, available, released) = request.attempt_storage_snapshot();
+        assert_eq!((live, available), (0, storage));
+        assert!(released > 0 && partial_peak > 0);
+        if control == Control::NestedGeometry {
+            assert!(released > 3_144);
+        }
+        let remaining = attempt.remaining();
+        eprintln!("accounted exit rejection: caps {limit}/{storage}, control {control:?}, phase {:?}, {error:?}, denied {denied:?}, remaining {remaining:?}, peak {partial_peak}, disposals {released}, final live {live}", observed.phase);
+        let mut retry = Observation::default();
+        assert_eq!(
+            run(&attempt, &mut retry, Control::Nominal),
+            Err(error.clone())
+        );
+        assert_eq!(
+            (retry.phase, retry.callbacks, retry.deliveries),
+            (None, 0, 0)
+        );
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.construction_denial(), denied);
+        assert_eq!(
+            request.attempt_storage_snapshot(),
+            (0, partial_peak, storage, released)
+        );
+        assert_eq!(attempt.finish_closed(), Err(error));
+    }
+}
+
+#[test]
 fn compute_loop_ordinary_configured_stops_preserve_source_custody() {
     use super::{
         admit::admit_accounted,
@@ -8884,6 +9049,7 @@ enum ComputeFactsEnd {
     Branch,
     Assignment,
     Step,
+    Exit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8920,6 +9086,15 @@ enum ComputeAssignmentAssembly {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ComputeStepAssembly {
+    Geometry,
+    Facts,
+    Install,
+    InstalledEvidence,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComputeExitAssembly {
     Geometry,
     Facts,
     Install,
@@ -9940,6 +10115,7 @@ fn lower_accounted_with_compute_facts(
                                         ComputeFactsEnd::Branch
                                             | ComputeFactsEnd::Assignment
                                             | ComputeFactsEnd::Step
+                                            | ComputeFactsEnd::Exit
                                     ) {
                                         construct_compute_loop_accounted(
                                             &mut shape,
@@ -13294,12 +13470,20 @@ fn construct_compute_loop_accounted<'a, 's>(
                 return Err(relation_error());
             }
             fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Complete));
-            if matches!(end, ComputeFactsEnd::Assignment | ComputeFactsEnd::Step) {
+            if matches!(
+                end,
+                ComputeFactsEnd::Assignment | ComputeFactsEnd::Step | ComputeFactsEnd::Exit
+            ) {
                 let assignments = construct_compute_assignments_accounted(
                     plan, admitted, cleanup, cuts, &source, budget, fault,
                 )?;
-                if end == ComputeFactsEnd::Step {
+                if matches!(end, ComputeFactsEnd::Step | ComputeFactsEnd::Exit) {
                     construct_compute_step_accounted(
+                        plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
+                    )?;
+                }
+                if end == ComputeFactsEnd::Exit {
+                    construct_compute_exit_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
                     )?;
                 }
@@ -13546,6 +13730,121 @@ fn construct_compute_step_accounted<'a, 's>(
     }
     fault(CandidateFault::ComputeStepAssembly(
         ComputeStepAssembly::Complete,
+    ));
+    Ok(())
+}
+
+fn construct_compute_exit_accounted<'a, 's>(
+    plan: &mut NativePlanV1<'_>,
+    admitted: &super::admit::AdmittedAttempt<'a, 's>,
+    cleanup: &mut super::CleanupScope<'s, 'a>,
+    (cuts, ordered): (
+        &[super::accounted_compute_cut_ledger::ComputeCut],
+        &super::accounted_occurrences::OrderedNominal,
+    ),
+    source: &super::compute_loop_colors::LoopSource,
+    assignments: &[usize; 10],
+    budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+    fault: &mut impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    use super::{compute_plan, geometry::GeometryCursor};
+    use std::mem::size_of;
+
+    let attempt = admitted.attempt();
+    let original = admitted.contract();
+    budget.require_attempt(attempt)?;
+    cleanup.require_attempt(attempt)?;
+
+    fault(CandidateFault::ComputeExitAssembly(
+        ComputeExitAssembly::Geometry,
+    ));
+    let mut constrain = false;
+    fault(CandidateFault::ComputeExitGeometryStorage(&mut constrain));
+    let geometry = {
+        let _reservation = if constrain {
+            // Fund the outer row vector and cursor, leaving one byte too little
+            // for the owned operand publication's two components.
+            let room = compute_plan::EXIT_GEOMETRY_ROWS * size_of::<GeometryCut>()
+                + size_of::<GeometryCursor>()
+                + 2 * size_of::<ReserveComponent>()
+                - 1;
+            let spare = attempt
+                .remaining()
+                .1
+                .checked_sub(room)
+                .ok_or_else(relation_error)?;
+            Some(budget.buffer::<u8>(spare)?)
+        } else {
+            None
+        };
+        compute_plan::construct_exit_geometry_accounted(
+            plan,
+            original,
+            source,
+            assignments,
+            attempt,
+            cleanup,
+        )?
+    };
+
+    fault(CandidateFault::ComputeExitAssembly(
+        ComputeExitAssembly::Facts,
+    ));
+    let mut assembly = TemplateAssembly::Accounted { attempt, cleanup };
+    let proposed =
+        compute_exit_operations::propose_accounted(plan, original, source, &mut assembly)?;
+    budget.work(1)?;
+    let returned = proposed.facts[0].0;
+
+    fault(CandidateFault::ComputeExitAssembly(
+        ComputeExitAssembly::Install,
+    ));
+    install_compute_loop_facts(
+        plan,
+        proposed.facts,
+        proposed.suffixes,
+        geometry,
+        budget,
+        &mut assembly,
+    )?;
+
+    fault(CandidateFault::ComputeExitAssembly(
+        ComputeExitAssembly::InstalledEvidence,
+    ));
+    budget.work(1)?;
+    let delivery = plan
+        .operations
+        .get_mut(returned)
+        .and_then(|operation| operation.facts.as_mut())
+        .and_then(|facts| facts.template.get_mut(8))
+        .ok_or_else(relation_error)?;
+    let EventOperand::ValueBits { half, .. } = &mut delivery.payload1 else {
+        return Err(relation_error());
+    };
+    fault(CandidateFault::ComputeExitDeliveryHalf(half));
+    compute_exit_operations::check_accounted(plan, admitted, source, ordered, budget)?;
+    compute_plan::check_exit_geometry_accounted(plan, original, source, cuts, &assembly)?;
+    source.check_installed_colors(plan, budget)?;
+    budget.work(plan.operations.len())?;
+    if plan
+        .operations
+        .iter()
+        .enumerate()
+        .any(|(id, operation)| operation.facts.is_some() == matches!(id, 8..=10))
+        || plan.operations.len() != 40
+        || plan.qualified_next_let.is_some()
+        || plan.limit_suffixes.len() != 106
+        || plan.geometry.len()
+            != 15
+                + compute_plan::LOOP_BRANCH_GEOMETRY_ROWS
+                + compute_plan::LOOP_ASSIGNMENT_GEOMETRY_ROWS
+                + compute_plan::STEP_GEOMETRY_ROWS
+                + compute_plan::EXIT_GEOMETRY_ROWS
+    {
+        return Err(relation_error());
+    }
+    fault(CandidateFault::ComputeExitAssembly(
+        ComputeExitAssembly::Complete,
     ));
     Ok(())
 }
