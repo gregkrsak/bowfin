@@ -54,10 +54,20 @@ pub(super) enum GeometryDestination<'a> {
         allocate_components: &'a mut dyn FnMut(usize) -> Result<Vec<ReserveComponent>, ExecutionError>,
     },
     Projected {
-        seed: &'a [GeometryCut],
-        operations: &'a [usize; 6],
+        prior: ProjectionPrior<'a>,
+        operations: &'a [usize],
         rows: &'a mut Vec<GeometryCut>,
         allocate_components: &'a mut dyn FnMut(usize) -> Result<Vec<ReserveComponent>, ExecutionError>,
+    },
+}
+
+pub(super) enum ProjectionPrior<'a> {
+    Seed(&'a [GeometryCut]),
+    SeedAndBranch {
+        seed: &'a [GeometryCut],
+        branch: &'a [GeometryCut],
+        branch_operations: &'a [usize; 6],
+        consumed_branch: &'a mut usize,
     },
 }
 
@@ -140,15 +150,23 @@ impl<'a> GeometryRun<'a> {
     }
 
     pub(super) fn projecting(
-        seed: &'a [GeometryCut],
-        operations: &'a [usize; 6],
+        prior: ProjectionPrior<'a>,
+        operations: &'a [usize],
         rows: &'a mut Vec<GeometryCut>,
-        allocate_components: &'a mut dyn FnMut(usize) -> Result<Vec<ReserveComponent>, ExecutionError>,
+        allocate_components: &'a mut dyn FnMut(
+            usize,
+        )
+            -> Result<Vec<ReserveComponent>, ExecutionError>,
         budget: &'a Attempt<'_>,
         cursor: &'a mut GeometryCursor,
     ) -> Self {
         Self::Metered {
-            destination: GeometryDestination::Projected { seed, operations, rows, allocate_components },
+            destination: GeometryDestination::Projected {
+                prior,
+                operations,
+                rows,
+                allocate_components,
+            },
             budget,
             cursor,
         }
@@ -283,7 +301,7 @@ impl<'a> GeometryRun<'a> {
         if occurrence == 0 || requests.len() > 2 {
             return Err(());
         }
-        let (expected, selected) = match &*destination {
+        let (expected, selected) = match &mut *destination {
             GeometryDestination::Expected(rows) => {
                 (Some(rows.get(cursor.rows).ok_or(())?), false)
             }
@@ -293,18 +311,11 @@ impl<'a> GeometryRun<'a> {
                 }
                 (None, true)
             }
-            GeometryDestination::Projected { seed, operations, rows, .. } => {
-                if let Some(row) = seed.get(cursor.rows) {
+            GeometryDestination::Projected { prior, operations, rows, .. } => {
+                if let Some(row) = prior.row(cursor.rows, operation, budget)? {
                     (Some(row), false)
                 } else {
-                    let mut selected = false;
-                    for &owner in operations.iter() {
-                        budget.debit(1)?;
-                        if owner == operation {
-                            selected = true;
-                            break;
-                        }
-                    }
+                    let selected = metered_contains(operations, operation, budget)?;
                     if selected && rows.len() == rows.capacity() { return Err(()); }
                     (None, selected)
                 }
@@ -400,6 +411,51 @@ impl<'a> GeometryRun<'a> {
         cursor.rows += 1;
         Ok(succeeded)
     }
+}
+
+impl<'a> ProjectionPrior<'a> {
+    fn row(
+        &mut self,
+        index: usize,
+        owner: usize,
+        budget: &dyn GeometryDebit,
+    ) -> Result<Option<&'a GeometryCut>, ()> {
+        match self {
+            Self::Seed(seed) => Ok(seed.get(index)),
+            Self::SeedAndBranch {
+                seed,
+                branch,
+                branch_operations,
+                consumed_branch,
+            } => {
+                budget.debit(1)?;
+                if let Some(row) = seed.get(index) {
+                    return Ok(Some(row));
+                }
+                if metered_contains(branch_operations.as_slice(), owner, budget)? {
+                    budget.debit(1)?;
+                    let row = branch.get(**consumed_branch).ok_or(())?;
+                    **consumed_branch += 1;
+                    return Ok(Some(row));
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn metered_contains(
+    operations: &[usize],
+    owner: usize,
+    budget: &dyn GeometryDebit,
+) -> Result<bool, ()> {
+    for operation in operations {
+        budget.debit(1)?;
+        if *operation == owner {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn find_vector(vectors: &[Option<(VectorKey, VectorState)>], key: VectorKey,

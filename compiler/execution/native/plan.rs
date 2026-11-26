@@ -7824,6 +7824,9 @@ enum CandidateFault<'c> {
     ComputeLoopAssembly(ComputeLoopAssembly),
     ComputeLoopGeometryStorage(&'c mut bool),
     ComputeBranchSuccessorOperand(&'c mut u64),
+    ComputeAssignmentAssembly(ComputeAssignmentAssembly),
+    ComputeAssignmentGeometryStorage(&'c mut bool),
+    ComputeAssignmentDestination(&'c mut u32),
     TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
     TrapCutLedger(FaultRows<'c, super::accounted_trap_cut_ledger::TrapCut>),
     TrapLiveCuts(FaultRows<'c, super::accounted_trap_live_cuts::TrapLiveCut>),
@@ -8353,6 +8356,167 @@ fn compute_construction_loop_branch_shares_limits_and_destroys_partial_owners() 
 }
 
 #[test]
+fn compute_construction_loop_assignments_shares_limits_and_destroys_partial_owners() {
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Control {
+        Nominal,
+        NestedGeometry,
+        DestinationField,
+    }
+
+    #[derive(Default)]
+    struct Observation {
+        phase: Option<ComputeAssignmentAssembly>,
+        callbacks: usize,
+        branch_complete: bool,
+        destinations: usize,
+    }
+
+    const WORK: usize = 5_000_000;
+    const STORAGE: usize = 20_000_000;
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
+    let run =
+        |attempt: &super::fixture::Attempt<'_>, observed: &mut Observation, control: Control| {
+            let admitted = admit_accounted(attempt)?;
+            lower_accounted_with_compute_facts(
+                &admitted,
+                ComputeEnd::RootReturn,
+                Some(ComputeFactsEnd::Assignment),
+                |view| {
+                    observed.callbacks += 1;
+                    match view {
+                        CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Complete) => {
+                            observed.branch_complete = true;
+                        }
+                        CandidateFault::ComputeAssignmentAssembly(stage) => {
+                            assert!(observed.branch_complete);
+                            observed.phase = Some(stage);
+                        }
+                        CandidateFault::ComputeAssignmentGeometryStorage(constrain) => {
+                            *constrain = control == Control::NestedGeometry;
+                        }
+                        CandidateFault::ComputeAssignmentDestination(field) => {
+                            observed.destinations += 1;
+                            // Preserve the complete template and slot identities.
+                            // Only the retained record's destination field is changed.
+                            assert_eq!(*field, 1);
+                            if control == Control::DestinationField {
+                                *field = 0;
+                            }
+                        }
+                        _ => {}
+                    }
+                },
+            )
+        };
+
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let mut observed = Observation::default();
+    run(&attempt, &mut observed, Control::Nominal).unwrap();
+    assert_eq!(observed.phase, Some(ComputeAssignmentAssembly::Complete));
+    assert_eq!(observed.destinations, 1);
+    let work = WORK - attempt.remaining().0;
+    let (live, peak, available, disposed) = request.attempt_storage_snapshot();
+    assert_eq!((live, available), (0, STORAGE));
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted assignment prefix: {work} work, {peak} peak bytes, {disposed} disposals, final live {live}; 30 facts, 86 suffixes, 910 geometry rows");
+
+    let attempt = request.begin_attempt(work, peak).unwrap();
+    let mut repeated = Observation::default();
+    run(&attempt, &mut repeated, Control::Nominal).unwrap();
+    assert_eq!(repeated.phase, observed.phase);
+    assert_eq!(repeated.destinations, 1);
+    assert_eq!(repeated.callbacks, observed.callbacks);
+    assert_eq!(attempt.remaining(), (0, peak, 1));
+    assert_eq!(
+        request.attempt_storage_snapshot(),
+        (0, peak, peak, disposed)
+    );
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted assignment exact repetition: caps {work}/{peak}, counts 30/86/910, zero work remaining, final live 0, {disposed} disposals");
+
+    use ComputeAssignmentAssembly::{Geometry, InstalledEvidence};
+    for (limit, storage, control, stop, destinations) in [
+        (work - 1, peak, Control::Nominal, Some(InstalledEvidence), 1),
+        (work, peak - 1, Control::Nominal, None, 0),
+        (work, peak, Control::NestedGeometry, Some(Geometry), 0),
+        (
+            work,
+            peak,
+            Control::DestinationField,
+            Some(InstalledEvidence),
+            1,
+        ),
+    ] {
+        let attempt = request.begin_attempt(limit, storage).unwrap();
+        let mut observed = Observation::default();
+        let error = run(&attempt, &mut observed, control).unwrap_err();
+        assert_eq!(
+            (observed.phase, observed.destinations),
+            (stop, destinations)
+        );
+        assert_eq!(observed.branch_complete, stop.is_some());
+        let denied = attempt.construction_denial();
+        if control == Control::DestinationField {
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 compute assignment destination field")
+            );
+            assert!(denied.is_none());
+        } else {
+            let detail = denied.expect("one-short construction debit");
+            if limit < work {
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt work"));
+                assert_eq!(
+                    (detail.resource, detail.requested, detail.available),
+                    ("work", 40, 39)
+                );
+            } else {
+                assert_eq!(error.kind, ErrorKind::ConfiguredLimit("N1 attempt storage"));
+                assert_eq!(detail.resource, "storage");
+                if control == Control::NestedGeometry {
+                    assert_eq!(detail.requested, std::mem::size_of::<ReserveComponent>());
+                }
+            }
+            assert_eq!(detail.requested, detail.available + 1);
+        }
+        let (live, partial_peak, available, released) = request.attempt_storage_snapshot();
+        assert_eq!((live, available), (0, storage));
+        assert!(released > 0 && partial_peak > 0);
+        if control == Control::NestedGeometry {
+            assert!(released > 1_883);
+        }
+        let remaining = attempt.remaining();
+        eprintln!("accounted assignment rejection: caps {limit}/{storage}, control {control:?}, phase {:?}, {error:?}, denied {denied:?}, remaining {remaining:?}, peak {partial_peak}, disposals {released}, final live {live}", observed.phase);
+        let mut retry = Observation::default();
+        assert_eq!(
+            run(&attempt, &mut retry, Control::Nominal),
+            Err(error.clone())
+        );
+        assert_eq!(
+            (retry.phase, retry.callbacks, retry.destinations),
+            (None, 0, 0)
+        );
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.construction_denial(), denied);
+        assert_eq!(
+            request.attempt_storage_snapshot(),
+            (0, partial_peak, storage, released)
+        );
+        assert_eq!(attempt.finish_closed(), Err(error));
+    }
+}
+
+#[test]
 fn compute_loop_ordinary_configured_stops_preserve_source_custody() {
     use super::{
         admit::admit_accounted,
@@ -8552,6 +8716,7 @@ enum ComputeFactsEnd {
     Control,
     Seed,
     Branch,
+    Assignment,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8568,6 +8733,16 @@ enum ComputeSeedAssembly {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ComputeLoopAssembly {
+    Source,
+    Geometry,
+    Facts,
+    Install,
+    InstalledEvidence,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComputeAssignmentAssembly {
     Source,
     Geometry,
     Facts,
@@ -9584,12 +9759,16 @@ fn lower_accounted_with_compute_facts(
                                             &mut fault,
                                         )?;
                                     }
-                                    if facts_end == ComputeFactsEnd::Branch {
+                                    if matches!(
+                                        facts_end,
+                                        ComputeFactsEnd::Branch | ComputeFactsEnd::Assignment
+                                    ) {
                                         construct_compute_loop_accounted(
                                             &mut shape,
                                             admitted,
                                             local_cleanup,
                                             &ledger.rows,
+                                            facts_end,
                                             &mut fault,
                                         )?;
                                     }
@@ -12845,13 +13024,14 @@ fn construct_compute_seed_accounted<'a, 's>(
     }
 }
 
-/// Extend the disposable seed plan through the two original comparisons.
-/// The installed facts and their geometry stay with the existing attempt.
+/// Extend the disposable seed plan with original loop facts. The checked
+/// recurrence and colors stay live through the selected installation boundary.
 fn construct_compute_loop_accounted<'a, 's>(
     plan: &mut NativePlanV1<'_>,
     admitted: &super::admit::AdmittedAttempt<'a, 's>,
     cleanup: &mut super::CleanupScope<'s, 'a>,
     cuts: &[super::accounted_compute_cut_ledger::ComputeCut],
+    end: ComputeFactsEnd,
     fault: &mut impl FnMut(CandidateFault<'_>),
 ) -> Result<(), ExecutionError> {
     use super::{compute_join_budget::with_budget, compute_loop_colors, compute_plan};
@@ -12902,35 +13082,9 @@ fn construct_compute_loop_accounted<'a, 's>(
                 plan, comparisons, &source.colors, &mut assembly,
             )?;
             fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Install));
-            let mut suffixes = assembly.rows(plan.limit_suffixes.len() + branch.suffixes.len())?;
-            for suffix in std::mem::take(&mut plan.limit_suffixes).into_iter().chain(branch.suffixes) {
-                assembly.work(1)?;
-                suffixes.push(suffix);
-            }
-            let key = |row: &LimitSuffix| (row.operation, row.cut_template_index);
-            budget.sort_by(&mut suffixes, |a, b| key(a).cmp(&key(b)))?;
-            for pair in suffixes.windows(2) {
-                assembly.work(1)?;
-                if key(&pair[0]) >= key(&pair[1]) {
-                    return Err(relation_error());
-                }
-            }
-            let mut rows = assembly.rows(plan.geometry.len() + geometry.len())?;
-            for row in std::mem::take(&mut plan.geometry).into_iter().chain(geometry) {
-                assembly.work(1)?;
-                rows.push(row);
-            }
-            for (operation, facts) in branch.facts {
-                assembly.work(1)?;
-                let slot = &mut plan.operations.get_mut(operation).ok_or_else(relation_error)?.facts;
-                if slot.is_some() {
-                    return Err(relation_error());
-                }
-                *slot = Some(facts);
-            }
-            assembly.work(2)?;
-            plan.limit_suffixes = suffixes;
-            plan.geometry = rows;
+            install_compute_loop_facts(
+                plan, branch.facts, branch.suffixes, geometry, budget, &mut assembly,
+            )?;
 
             fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::InstalledEvidence));
             budget.work(1)?;
@@ -12958,9 +13112,193 @@ fn construct_compute_loop_accounted<'a, 's>(
                 return Err(relation_error());
             }
             fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Complete));
+            if end == ComputeFactsEnd::Assignment {
+                construct_compute_assignments_accounted(
+                    plan, admitted, cleanup, cuts, &source, budget, fault,
+                )?;
+            }
             Ok(())
         })
     }
+}
+
+fn construct_compute_assignments_accounted<'a, 's>(
+    plan: &mut NativePlanV1<'_>,
+    admitted: &super::admit::AdmittedAttempt<'a, 's>,
+    cleanup: &mut super::CleanupScope<'s, 'a>,
+    cuts: &[super::accounted_compute_cut_ledger::ComputeCut],
+    source: &super::compute_loop_colors::LoopSource,
+    budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+    fault: &mut impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    use super::{compute_plan, geometry::GeometryCursor};
+    use std::mem::size_of;
+
+    let attempt = admitted.attempt();
+    let original = admitted.contract();
+    budget.require_attempt(attempt)?;
+    cleanup.require_attempt(attempt)?;
+    fault(CandidateFault::ComputeAssignmentAssembly(
+        ComputeAssignmentAssembly::Source,
+    ));
+    let assignments = budget.boxed(compute_loop_assignments::derive_source_accounted(
+        plan,
+        original,
+        source,
+        &TemplateAssembly::Accounted { attempt, cleanup },
+    )?)?;
+    budget.work(10)?;
+    let ids = assignments.operations();
+
+    fault(CandidateFault::ComputeAssignmentAssembly(
+        ComputeAssignmentAssembly::Geometry,
+    ));
+    let mut constrain = false;
+    fault(CandidateFault::ComputeAssignmentGeometryStorage(
+        &mut constrain,
+    ));
+    let geometry = {
+        let _reservation = if constrain {
+            // Leave the assignment row owner and its cursor funded, with one
+            // byte missing for the first nested component.
+            let room = compute_plan::LOOP_ASSIGNMENT_GEOMETRY_ROWS * size_of::<GeometryCut>()
+                + size_of::<GeometryCursor>()
+                + size_of::<ReserveComponent>()
+                - 1;
+            let spare = attempt
+                .remaining()
+                .1
+                .checked_sub(room)
+                .ok_or_else(relation_error)?;
+            Some(budget.buffer::<u8>(spare)?)
+        } else {
+            None
+        };
+        compute_plan::construct_assignment_geometry_accounted(
+            plan,
+            &source.shape,
+            &source.iterations,
+            &ids,
+            attempt,
+            cleanup,
+        )?
+    };
+
+    fault(CandidateFault::ComputeAssignmentAssembly(
+        ComputeAssignmentAssembly::Facts,
+    ));
+    let mut assembly = TemplateAssembly::Accounted { attempt, cleanup };
+    let proposed = compute_loop_assignments::propose_accounted(
+        plan,
+        &assignments,
+        &source.colors,
+        &mut assembly,
+    )?;
+
+    fault(CandidateFault::ComputeAssignmentAssembly(
+        ComputeAssignmentAssembly::Install,
+    ));
+    install_compute_loop_facts(
+        plan,
+        proposed.facts,
+        proposed.suffixes,
+        geometry,
+        budget,
+        &mut assembly,
+    )?;
+
+    fault(CandidateFault::ComputeAssignmentAssembly(
+        ComputeAssignmentAssembly::InstalledEvidence,
+    ));
+    budget.work(1)?;
+    let left_field = plan
+        .operations
+        .get_mut(assignments.families[2].operation)
+        .and_then(|operation| operation.facts.as_mut())
+        .and_then(|facts| facts.template.get_mut(4))
+        .ok_or_else(relation_error)?;
+    fault(CandidateFault::ComputeAssignmentDestination(
+        &mut left_field.detail,
+    ));
+    compute_loop_assignments::check_installed_accounted(plan, original, source, budget)?;
+    compute_plan::check_assignment_geometry_accounted(
+        plan,
+        &source.iterations,
+        &ids,
+        cuts,
+        &assembly,
+    )?;
+    source.check_installed_colors(plan, budget)?;
+    budget.work(plan.operations.len())?;
+    if plan
+        .operations
+        .iter()
+        .filter(|operation| operation.facts.is_some())
+        .count()
+        != 30
+        || plan.limit_suffixes.len() != 86
+        || plan.geometry.len()
+            != 15
+                + compute_plan::LOOP_BRANCH_GEOMETRY_ROWS
+                + compute_plan::LOOP_ASSIGNMENT_GEOMETRY_ROWS
+    {
+        return Err(relation_error());
+    }
+    fault(CandidateFault::ComputeAssignmentAssembly(
+        ComputeAssignmentAssembly::Complete,
+    ));
+    Ok(())
+}
+
+/// Move one checked loop family's partial owners into the disposable plan.
+fn install_compute_loop_facts<const N: usize>(
+    plan: &mut NativePlanV1<'_>,
+    new_facts: [(usize, OperationFacts); N],
+    new_suffixes: Vec<LimitSuffix>,
+    geometry: Vec<GeometryCut>,
+    budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    let mut suffixes = assembly.rows(plan.limit_suffixes.len() + new_suffixes.len())?;
+    for suffix in std::mem::take(&mut plan.limit_suffixes)
+        .into_iter()
+        .chain(new_suffixes)
+    {
+        assembly.work(1)?;
+        suffixes.push(suffix);
+    }
+    let key = |row: &LimitSuffix| (row.operation, row.cut_template_index);
+    budget.sort_by(&mut suffixes, |left, right| key(left).cmp(&key(right)))?;
+    for pair in suffixes.windows(2) {
+        assembly.work(1)?;
+        if key(&pair[0]) >= key(&pair[1]) {
+            return Err(relation_error());
+        }
+    }
+    let mut rows = assembly.rows(plan.geometry.len() + geometry.len())?;
+    for row in std::mem::take(&mut plan.geometry)
+        .into_iter()
+        .chain(geometry)
+    {
+        assembly.work(1)?;
+        rows.push(row);
+    }
+    for (operation, facts) in new_facts {
+        assembly.work(1)?;
+        let slot = &mut plan
+            .operations
+            .get_mut(operation)
+            .ok_or_else(relation_error)?
+            .facts;
+        if slot.is_some() {
+            return Err(relation_error());
+        }
+        *slot = Some(facts);
+    }
+    assembly.work(2)?;
+    plan.limit_suffixes = suffixes;
+    plan.geometry = rows;
+    Ok(())
 }
 
 /// Propose only the root Entry occurrence for `trap`. This does not validate
