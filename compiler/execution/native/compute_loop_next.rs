@@ -1,19 +1,26 @@
 //! Pre-emission source proof for the recurring next Let, step Call and its
 //! first operand. The two Let templates have distinct occurrence predicates.
 
+use super::super::{
+    compute_loop_colors::LoopSource,
+    validate::{self, SourceWork},
+};
 use super::{
     contained_relationship, finish_template, operand_relationship, pack32, relationship_matches,
     template_base, ActivationSource, Completion, CompletionDisposition, CompletionTarget, CutKind,
     EventCondition, EventKind, EventOperand as Operand, ExitTarget, Fa8OccurrenceCase,
     GenerationRule, GeometryVector, LifetimeExit, LifetimeExitKind, LifetimePath, LimitSuffix,
     NativePlanV1, OperationFacts, PlanRole, Publication, ReachRelationship, Responsibility,
-    SlotAction, SlotRole, SlotSite, SlotValueKind, SuspensionReason, TemplateStep, Transfer,
-    NO_OPERATION,
+    SlotAction, SlotRole, SlotSite, SlotValueKind, SuspensionReason, TemplateAssembly,
+    TemplateStep, Transfer, NO_OPERAND, NO_OPERATION,
 };
 use crate::{
-    execution::{contract::Contract, ExecutionError},
+    execution::{
+        contract::{Contract, Role},
+        ExecutionError,
+    },
     hir::{ExprKind, ExprType, FieldId, FunctionId, LocalId, Place, RangeTypeId, RecordId},
-    mir::{Statement, Terminator},
+    mir::{OriginKind, Statement, Terminator},
 };
 
 use CutKind::{ExpressionDepth, Fuel, LogicalStorage};
@@ -141,7 +148,7 @@ impl QualifiedNextLet {
     }
 }
 
-struct Source {
+pub(super) struct Source {
     binding: usize,
     call: usize,
     argument: usize,
@@ -154,7 +161,7 @@ struct Source {
 }
 
 #[derive(Clone, Copy)]
-struct Colors {
+pub(super) struct Colors {
     state: u16,
     local: u16,
     result: u16,
@@ -276,6 +283,333 @@ fn source(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Source, Ex
     })
 }
 
+// Independently rebind the three caller sites against the retained original
+// MIR, admitted Contract and metered source/relationship proof. The callee
+// slots and their transfer rows belong to the already installed Step family.
+pub(super) fn source_accounted(
+    plan: &NativePlanV1<'_>,
+    original: &Contract<'_>,
+    source: &LoopSource,
+    work: SourceWork<'_>,
+) -> Result<Source, ExecutionError> {
+    const ROOT: FunctionId = FunctionId(2);
+    const STEP: FunctionId = FunctionId(1);
+    let shape = &source.shape;
+    work(1)?;
+    if plan.root != ROOT
+        || original.entry() != ROOT
+        || !std::ptr::eq(plan.executable, original.executable)
+    {
+        return Err(rejected());
+    }
+    let root = validate::source_function(plan, ROOT, work)?;
+    let entry = validate::source_block(root, root.entry(), work)?;
+    let Terminator::Goto { target: header } = entry.terminator() else {
+        return Err(rejected());
+    };
+    let header_block = validate::source_block(root, *header, work)?;
+    let Terminator::Branch {
+        then_target: body, ..
+    } = header_block.terminator()
+    else {
+        return Err(rejected());
+    };
+    let body_block = validate::source_block(root, *body, work)?;
+    let [Statement::Let {
+        local: LocalId(1),
+        span,
+        initializer,
+    }] = body_block.statements()
+    else {
+        return Err(rejected());
+    };
+    let ExprKind::Call {
+        function: STEP,
+        arguments,
+    } = &initializer.kind
+    else {
+        return Err(rejected());
+    };
+    let [argument] = arguments.as_slice() else {
+        return Err(rejected());
+    };
+    work(1)?;
+    if (*header, *body) != (source.header, source.body)
+        || initializer.ty != ExprType::Range(RangeTypeId(0))
+        || argument.ty != initializer.ty
+        || !matches!(
+            argument.kind,
+            ExprKind::CopyFieldRead {
+                owner: Place::Local(LocalId(0)),
+                record: RecordId(0),
+                field: FieldId(0),
+            }
+        )
+        || !matches!(body_block.terminator(), Terminator::Branch { .. })
+    {
+        return Err(rejected());
+    }
+    let locals = original.executable.program.locals();
+    work(2)?;
+    let state = locals.first().ok_or_else(rejected)?;
+    let next = locals.get(1).ok_or_else(rejected)?;
+    if (
+        state.function,
+        state.id,
+        state.ty,
+        next.function,
+        next.id,
+        next.ty,
+    ) != (
+        ROOT,
+        LocalId(0),
+        crate::hir::ValueType::Record(RecordId(0)),
+        ROOT,
+        LocalId(1),
+        crate::hir::ValueType::Range(RangeTypeId(0)),
+    ) {
+        return Err(rejected());
+    }
+    let binding = shape.next_let;
+    let call = shape.step_call;
+    let callee = shape.step_entry;
+    let arg = *match plan
+        .operations
+        .get(call)
+        .ok_or_else(rejected)?
+        .children
+        .as_slice()
+    {
+        [arg] => arg,
+        _ => return Err(rejected()),
+    };
+    work(6)?;
+    if (
+        shape.initial_let,
+        binding,
+        call,
+        arg,
+        callee,
+        shape.root_return,
+    ) != (1, 8, 9, 10, 35, 15)
+        || [binding, call, arg, callee].map(|id| source.occurrences[id]) != [64; 4]
+    {
+        return Err(rejected());
+    }
+    let header_index = shape.branches[0];
+    let following_index = shape.branches[1];
+    let mut child_relationships = [None; 2];
+    for (index, operation, origin, expression, child) in [
+        (0, binding, *span, None, Some(call)),
+        (1, call, initializer.span, Some(initializer), Some(arg)),
+        (2, arg, argument.span, Some(argument), None),
+    ] {
+        let (role, candidate_role) = if expression.is_some() {
+            (Role::Expression, PlanRole::Expression)
+        } else {
+            (Role::Statement, PlanRole::Statement)
+        };
+        let mut ordinal = None;
+        for site in original.sites() {
+            work(1)?;
+            if (
+                site.function,
+                site.block,
+                site.statement,
+                site.role,
+                site.origin,
+            ) == (ROOT, *body, 0, role, origin)
+                && ordinal.replace(site.ordinal).is_some()
+            {
+                return Err(rejected());
+            }
+        }
+        work(1)?;
+        let operation_row = plan.operations.get(operation).ok_or_else(rejected)?;
+        if (
+            operation_row.function,
+            operation_row.block,
+            operation_row.statement,
+            operation_row.role,
+            operation_row.origin,
+            operation_row.contract_site,
+        ) != (
+            ROOT,
+            *body,
+            0,
+            candidate_role,
+            origin,
+            Some(ordinal.ok_or_else(rejected)?),
+        ) || match child {
+            Some(id) => operation_row.children.as_slice() != [id],
+            None => !operation_row.children.is_empty(),
+        } || match (operation_row.expression.as_ref(), expression) {
+            (Some(candidate), Some(expected)) => {
+                !validate::expression_matches(candidate, expected, work)?
+            }
+            (None, None) => false,
+            _ => true,
+        } {
+            return Err(rejected());
+        }
+        if let Some(child) = child {
+            work(1)?;
+            child_relationships[index] = Some(ReachRelationship {
+                operation: child as u32,
+                parent_operation: operation as u32,
+                operand_ordinal: 0,
+                parent_operand_arity: 1,
+                continuation_operation: operation as u32,
+                producer_operation: operation as u32,
+                selected_target: None,
+            });
+        }
+    }
+    let header_origin = original
+        .executable
+        .origin_with_work(ROOT, *header, || work(1))?;
+    work(3)?;
+    let [Some(call_reach), Some(arg_reach)] = child_relationships else {
+        return Err(rejected());
+    };
+    let header_op = plan.operations.get(header_index).ok_or_else(rejected)?;
+    let following_op = plan.operations.get(following_index).ok_or_else(rejected)?;
+    if (
+        header_op.function,
+        header_op.block,
+        header_op.statement,
+        header_op.role,
+    ) != (
+        ROOT,
+        *header,
+        header_block.statements().len(),
+        PlanRole::Terminator,
+    ) || (
+        following_op.function,
+        following_op.block,
+        following_op.statement,
+        following_op.role,
+    ) != (
+        ROOT,
+        *body,
+        body_block.statements().len(),
+        PlanRole::Terminator,
+    ) || header_origin.kind != OriginKind::While
+    {
+        return Err(rejected());
+    }
+    let hold = validate::hold_static_association_from_source(plan, call, work)?;
+    if hold != source.step
+        || (
+            hold.caller,
+            hold.callee,
+            hold.call,
+            hold.entry,
+            hold.continuation,
+            hold.arguments,
+        ) != (ROOT, STEP, call as u32, callee as u32, call as u32, 1)
+    {
+        return Err(rejected());
+    }
+    let contained = |operation: usize, parent: usize, producer: usize, target| ReachRelationship {
+        operation: operation as u32,
+        parent_operation: parent as u32,
+        operand_ordinal: NO_OPERAND,
+        parent_operand_arity: 0,
+        continuation_operation: parent as u32,
+        producer_operation: producer as u32,
+        selected_target: target,
+    };
+    let binding_reach = contained(binding, shape.root_entry, header_index, Some(*body));
+    let successor = contained(following_index, shape.root_entry, binding, None);
+    let callee_reach = contained(callee, call, call, None);
+    let expected = [
+        binding_reach,
+        call_reach,
+        arg_reach,
+        successor,
+        callee_reach,
+    ];
+    let mut seen = [0_u8; 5];
+    for relationship in &plan.relationships {
+        work(expected.len())?;
+        for (count, original) in seen.iter_mut().zip(expected) {
+            if *relationship == original {
+                *count = count.checked_add(1).ok_or_else(rejected)?;
+            } else if relationship.operation == original.operation {
+                return Err(rejected());
+            }
+        }
+    }
+    if seen != [1; 5] {
+        return Err(rejected());
+    }
+    Ok(Source {
+        binding,
+        call,
+        argument: arg,
+        callee,
+        root_return: shape.root_return,
+        binding_reach,
+        call_reach,
+        arg_reach,
+        successor,
+    })
+}
+
+pub(super) fn colors_accounted(
+    s: &Source,
+    source: &LoopSource,
+    work: SourceWork<'_>,
+) -> Result<Colors, ExecutionError> {
+    const CAPACITY: usize = super::super::carrier::SLOT_CAPACITY;
+    work(4)?;
+    let [Some(state), Some(local), Some(result), Some(argument)] =
+        [source.shape.initial_let, s.binding, s.call, s.argument].map(|id| source.colors[id])
+    else {
+        return Err(rejected());
+    };
+    work(7)?;
+    if [state, local, result, argument]
+        .into_iter()
+        .any(|color| usize::from(color) >= CAPACITY)
+        || state != 0
+        || [local, result, argument].contains(&state)
+        || result == argument
+        || result == local
+    {
+        return Err(rejected());
+    }
+    Ok(Colors {
+        state,
+        local,
+        result,
+        argument,
+    })
+}
+
+pub(super) fn propose_accounted(
+    plan: &NativePlanV1<'_>,
+    original: &Contract<'_>,
+    source: &LoopSource,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<NextOperations, ExecutionError> {
+    let TemplateAssembly::Accounted { attempt, cleanup } = &*assembly else {
+        return Err(rejected());
+    };
+    attempt.require_executable(original.executable)?;
+    cleanup.require_attempt(attempt)?;
+    assembly.work(1)?;
+    if plan.root != attempt.root() || !std::ptr::eq(plan.fixture, attempt.fixture()) {
+        return Err(rejected());
+    }
+    let work = &|units| assembly.work(units);
+    let s = source_accounted(plan, original, source, work)?;
+    let colors = colors_accounted(&s, source, work)?;
+    build(&s, colors, assembly)
+}
+
+#[cfg(test)]
 fn pack3(first: Operand, second: u16, third: u16) -> Operand {
     Operand::Pack32_16_16(
         Box::new(first),
@@ -309,21 +643,29 @@ fn cut(kind: CutKind, condition: EventCondition) -> TemplateStep {
     row
 }
 
-fn reached(incoming: ReachRelationship) -> TemplateStep {
-    template_base(
+fn reached(
+    incoming: ReachRelationship,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
+    Ok(template_base(
         OpReached,
         Always,
         Operand::WorkId,
-        pack3(
+        assembly.triple(
             Operand::ParentWorkId,
-            incoming.operand_ordinal,
-            incoming.parent_operand_arity,
-        ),
-        pack32(Operand::ContinuationOperation, Operand::ProducerOperation),
-    )
+            Operand::Constant(u64::from(incoming.operand_ordinal)),
+            Operand::Constant(u64::from(incoming.parent_operand_arity)),
+        )?,
+        assembly.pair(Operand::ContinuationOperation, Operand::ProducerOperation)?,
+    ))
 }
 
-fn suspend(owner: usize, child: usize, reason: SuspensionReason) -> TemplateStep {
+fn suspend(
+    owner: usize,
+    child: usize,
+    reason: SuspensionReason,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
     let tag = match reason {
         SuspensionReason::Child => 1,
         SuspensionReason::Call => 2,
@@ -333,12 +675,12 @@ fn suspend(owner: usize, child: usize, reason: SuspensionReason) -> TemplateStep
         OpSuspend,
         OnSuccess,
         Operand::WorkId,
-        pack32(Operand::ChildWorkId, constant(child)),
-        pack32(constant(owner), constant(tag)),
+        assembly.pair(Operand::ChildWorkId, constant(child))?,
+        assembly.pair(constant(owner), constant(tag))?,
     );
     row.child = Some(child);
     row.suspension_reason = Some(reason);
-    row
+    Ok(row)
 }
 
 fn write(
@@ -364,18 +706,27 @@ fn write(
     row
 }
 
-fn reserve(slot: u16, role: u16, subject: u32) -> TemplateStep {
-    write(
+fn reserve(
+    slot: u16,
+    role: u16,
+    subject: u32,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
+    Ok(write(
         slot,
         1,
         OnSuccess,
         SlotAction::Reserve,
-        pack3(Operand::NextSlotGeneration(slot), role, 1),
-        pack32(
+        assembly.triple(
+            Operand::NextSlotGeneration(slot),
+            Operand::Constant(u64::from(role)),
+            Operand::Constant(1),
+        )?,
+        assembly.pair(
             Operand::Constant(u64::from(subject)),
             Operand::Constant(u64::from(WORD)),
-        ),
-    )
+        )?,
+    ))
 }
 
 fn vacate(slot: u16, condition: EventCondition) -> TemplateStep {
@@ -389,24 +740,32 @@ fn vacate(slot: u16, condition: EventCondition) -> TemplateStep {
     )
 }
 
-fn copy_result(source: u16, destination: u16) -> TemplateStep {
+fn copy_result(
+    source: u16,
+    destination: u16,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
     let mut row = template_base(
         SlotTransfer,
         OnCopy,
         Operand::Constant(u64::from(source) | (u64::from(destination) << 16)),
-        pack32(
+        assembly.pair(
             Operand::SlotGeneration(source),
             Operand::SlotGeneration(destination),
-        ),
-        pack32(Operand::ActivationId, Operand::Constant(1)),
+        )?,
+        assembly.pair(Operand::ActivationId, Operand::Constant(1))?,
     );
     row.source_slot = Some(source);
     row.destination_slot = Some(destination);
     row.transfer = Some(Transfer::Copy);
-    row
+    Ok(row)
 }
 
-fn complete(result: Option<u16>, target: CompletionTarget) -> TemplateStep {
+fn complete(
+    result: Option<u16>,
+    target: CompletionTarget,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
     let (disposition, tag, color) = match result {
         Some(color) => (CompletionDisposition::Value, 1, u64::from(color)),
         None => (CompletionDisposition::NoValue, 3, u64::from(NO_OPERATION)),
@@ -422,15 +781,15 @@ fn complete(result: Option<u16>, target: CompletionTarget) -> TemplateStep {
         OpComplete,
         OnSuccess,
         Operand::WorkId,
-        pack32(Operand::Constant(tag), Operand::Constant(color)),
-        pack32(work, Operand::Constant(u64::from(operation))),
+        assembly.pair(Operand::Constant(tag), Operand::Constant(color))?,
+        assembly.pair(work, Operand::Constant(u64::from(operation)))?,
     );
     row.completion = Some(Completion {
         disposition,
         result_slot: result,
         target,
     });
-    row
+    Ok(row)
 }
 
 fn exit(path: LifetimePath, operation: usize, kind: LifetimeExitKind) -> LifetimeExit {
@@ -468,57 +827,78 @@ fn facts(
     continuation: usize,
     site: SlotSite,
     mut template: Vec<TemplateStep>,
-) -> OperationFacts {
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<OperationFacts, ExecutionError> {
+    assembly.work(template.len())?;
     finish_template(&mut template);
-    OperationFacts {
+    let mut slots = assembly.rows(1)?;
+    assembly.work(1)?;
+    slots.push(site);
+    Ok(OperationFacts {
         fuel_charge: 1,
         structural_depth: depth,
         continuation: Some(continuation),
-        slots: vec![site],
+        slots,
         template,
         responsibility: Responsibility::Generated,
-    }
+    })
 }
 
-fn binding(s: &Source, colors: Colors, reused: bool) -> OperationFacts {
-    let mut rows = vec![
-        cut(Fuel, Always),
-        reached(s.binding_reach),
-        cut(LogicalStorage, Always),
-    ];
+fn binding(
+    s: &Source,
+    colors: Colors,
+    reused: bool,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<OperationFacts, ExecutionError> {
+    let row_count = 9 + usize::from(reused);
+    let mut rows = assembly.rows(row_count)?;
+    assembly.work(row_count)?;
+    rows.push(cut(Fuel, Always));
+    rows.push(reached(s.binding_reach, assembly)?);
+    rows.push(cut(LogicalStorage, Always));
     if reused {
         rows.push(vacate(colors.local, OnSuccess));
     }
-    rows.extend([
-        suspend(s.binding, s.call, SuspensionReason::Child),
-        cut(LogicalStorage, OnSuccess),
-        reserve(colors.local, 2, NEXT_SUBJECT),
-        copy_result(colors.result, colors.local),
-        vacate(colors.result, OnCopy),
-        complete(
-            None,
-            CompletionTarget::Fresh {
-                relationship: s.successor,
-            },
-        ),
-    ]);
+    rows.push(suspend(
+        s.binding,
+        s.call,
+        SuspensionReason::Child,
+        assembly,
+    )?);
+    rows.push(cut(LogicalStorage, OnSuccess));
+    rows.push(reserve(colors.local, 2, NEXT_SUBJECT, assembly)?);
+    rows.push(copy_result(colors.result, colors.local, assembly)?);
+    rows.push(vacate(colors.result, OnCopy));
+    rows.push(complete(
+        None,
+        CompletionTarget::Fresh {
+            relationship: s.successor,
+        },
+        assembly,
+    )?);
     // The old value crosses the next header and its true-edge selected Let.
     // It retires either at the next successful lookup or at root Return.
-    let mut exits = vec![
-        exit(LifetimePath::Normal, s.binding, LifetimeExitKind::Vacant),
-        exit(
-            LifetimePath::Normal,
-            s.root_return,
-            LifetimeExitKind::Vacant,
-        ),
-    ];
-    exits.extend((4..=8).chain(11..=29).map(|operation| {
-        exit(
+    let retired_on_failure = (4..=8).chain(11..=29);
+    let mut exits = assembly.rows(26)?;
+    assembly.work(2)?;
+    exits.push(exit(
+        LifetimePath::Normal,
+        s.binding,
+        LifetimeExitKind::Vacant,
+    ));
+    exits.push(exit(
+        LifetimePath::Normal,
+        s.root_return,
+        LifetimeExitKind::Vacant,
+    ));
+    for operation in retired_on_failure {
+        assembly.work(1)?;
+        exits.push(exit(
             LifetimePath::ConfiguredLimit,
             operation,
             LifetimeExitKind::RetainedAtTerminal,
-        )
-    }));
+        ));
+    }
     let generation = if reused {
         GenerationRule::NextForSemanticIdentity
     } else {
@@ -536,23 +916,46 @@ fn binding(s: &Source, colors: Colors, reused: bool) -> OperationFacts {
             exits,
         ),
         rows,
+        assembly,
     )
 }
 
-fn initializer(s: &Source, colors: Colors) -> OperationFacts {
-    let rows = vec![
-        cut(Fuel, Always),
-        reached(s.call_reach),
-        cut(ExpressionDepth, Always),
-        suspend(s.call, s.argument, SuspensionReason::Child),
-        suspend(s.call, s.callee, SuspensionReason::Call),
-        complete(
-            Some(colors.result),
-            CompletionTarget::ResumeParent {
-                parent_operation: s.binding as u32,
-            },
-        ),
-    ];
+fn initializer(
+    s: &Source,
+    colors: Colors,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<OperationFacts, ExecutionError> {
+    let mut rows = assembly.rows(6)?;
+    assembly.work(6)?;
+    rows.push(cut(Fuel, Always));
+    rows.push(reached(s.call_reach, assembly)?);
+    rows.push(cut(ExpressionDepth, Always));
+    rows.push(suspend(
+        s.call,
+        s.argument,
+        SuspensionReason::Child,
+        assembly,
+    )?);
+    rows.push(suspend(s.call, s.callee, SuspensionReason::Call, assembly)?);
+    rows.push(complete(
+        Some(colors.result),
+        CompletionTarget::ResumeParent {
+            parent_operation: s.binding as u32,
+        },
+        assembly,
+    )?);
+    let mut exits = assembly.rows(2)?;
+    assembly.work(2)?;
+    exits.push(exit(
+        LifetimePath::Normal,
+        s.binding,
+        LifetimeExitKind::Vacant,
+    ));
+    exits.push(exit(
+        LifetimePath::ConfiguredLimit,
+        s.binding,
+        LifetimeExitKind::RetainedAtTerminal,
+    ));
     facts(
         1,
         s.binding,
@@ -562,46 +965,57 @@ fn initializer(s: &Source, colors: Colors) -> OperationFacts {
             s.call as u32,
             colors.result,
             GenerationRule::NextForSemanticIdentity,
-            vec![
-                exit(LifetimePath::Normal, s.binding, LifetimeExitKind::Vacant),
-                exit(
-                    LifetimePath::ConfiguredLimit,
-                    s.binding,
-                    LifetimeExitKind::RetainedAtTerminal,
-                ),
-            ],
+            exits,
         ),
         rows,
+        assembly,
     )
 }
 
-fn argument(s: &Source, colors: Colors) -> OperationFacts {
-    let rows = vec![
-        cut(Fuel, Always),
-        reached(s.arg_reach),
-        cut(ExpressionDepth, Always),
-        cut(LogicalStorage, Always),
-        reserve(colors.argument, 5, s.argument as u32),
-        // CopyFieldRead materializes a new scalar. The owner generation is a
-        // record and cannot be the source of a scalar SLOT_TRANSFER.
-        write(
-            colors.argument,
-            3,
-            OnSuccess,
-            SlotAction::Available,
-            Operand::ValueBits {
-                slot: colors.state,
-                half: 0,
-            },
-            Operand::Constant(0),
-        ),
-        complete(
-            Some(colors.argument),
-            CompletionTarget::ResumeParent {
-                parent_operation: s.call as u32,
-            },
-        ),
-    ];
+fn argument(
+    s: &Source,
+    colors: Colors,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<OperationFacts, ExecutionError> {
+    let mut rows = assembly.rows(7)?;
+    assembly.work(7)?;
+    rows.push(cut(Fuel, Always));
+    rows.push(reached(s.arg_reach, assembly)?);
+    rows.push(cut(ExpressionDepth, Always));
+    rows.push(cut(LogicalStorage, Always));
+    rows.push(reserve(colors.argument, 5, s.argument as u32, assembly)?);
+    // CopyFieldRead materializes a new scalar. The owner generation is a
+    // record and cannot be the source of a scalar SLOT_TRANSFER.
+    rows.push(write(
+        colors.argument,
+        3,
+        OnSuccess,
+        SlotAction::Available,
+        Operand::ValueBits {
+            slot: colors.state,
+            half: 0,
+        },
+        Operand::Constant(0),
+    ));
+    rows.push(complete(
+        Some(colors.argument),
+        CompletionTarget::ResumeParent {
+            parent_operation: s.call as u32,
+        },
+        assembly,
+    )?);
+    let mut exits = assembly.rows(2)?;
+    assembly.work(2)?;
+    exits.push(exit(
+        LifetimePath::Normal,
+        s.callee,
+        LifetimeExitKind::Vacant,
+    ));
+    exits.push(exit(
+        LifetimePath::ConfiguredLimit,
+        s.callee,
+        LifetimeExitKind::RetainedAtTerminal,
+    ));
     facts(
         2,
         s.call,
@@ -611,30 +1025,31 @@ fn argument(s: &Source, colors: Colors) -> OperationFacts {
             s.argument as u32,
             colors.argument,
             GenerationRule::NextForSemanticIdentity,
-            vec![
-                exit(LifetimePath::Normal, s.callee, LifetimeExitKind::Vacant),
-                exit(
-                    LifetimePath::ConfiguredLimit,
-                    s.callee,
-                    LifetimeExitKind::RetainedAtTerminal,
-                ),
-            ],
+            exits,
         ),
         rows,
+        assembly,
     )
 }
 
-fn suffixes(
+fn append_suffixes(
+    suffixes: &mut Vec<LimitSuffix>,
     operation: usize,
     incoming: ReachRelationship,
     rows: &[TemplateStep],
-) -> Vec<LimitSuffix> {
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
     let mut storage_ordinal = 0;
-    let mut suffixes = Vec::new();
     for (index, row) in rows.iter().enumerate() {
+        assembly.work(1)?;
         let Some(kind) = row.cut else {
             continue;
         };
+        if suffixes.len() == suffixes.capacity() {
+            return Err(rejected());
+        }
+        let mut steps = assembly.rows(3)?;
+        assembly.work(3)?;
         let (tag, primary, before, after) = cut_data(kind);
         let ordinal = if kind == LogicalStorage {
             let ordinal = storage_ordinal;
@@ -645,33 +1060,36 @@ fn suffixes(
         };
         let mut stop = template_base(LimitStop, OnFailure, Operand::Constant(tag), before, after);
         stop.cut = Some(kind);
+        stop.success_target = ExitTarget::Continue(1);
+        stop.failure_target = ExitTarget::LimitUnwind;
+        steps.push(stop);
         let mut leave = template_base(
             ActivationLeave,
             OnFailure,
             Operand::ActivationId,
-            pack32(
+            assembly.pair(
                 constant(operation),
                 Operand::Constant(u64::from(incoming.parent_operation)),
-            ),
-            pack32(
+            )?,
+            assembly.pair(
                 Operand::Constant(u64::from(NO_OPERATION)),
                 Operand::Constant(3),
-            ),
+            )?,
         );
         leave.activation = Operand::Constant(0);
-        let terminal = template_base(
+        leave.success_target = ExitTarget::Continue(2);
+        leave.failure_target = ExitTarget::LimitUnwind;
+        steps.push(leave);
+        let mut terminal = template_base(
             Terminal,
             OnFailure,
             Operand::Constant(u64::from(primary)),
             Operand::CurrentFuel,
             Operand::StorageHighWater,
         );
-        let mut steps = vec![stop, leave, terminal];
-        finish_template(&mut steps);
-        for row in &mut steps {
-            row.failure_target = ExitTarget::LimitUnwind;
-        }
-        steps[2].success_target = ExitTarget::LimitUnwind;
+        terminal.success_target = ExitTarget::LimitUnwind;
+        terminal.failure_target = ExitTarget::LimitUnwind;
+        steps.push(terminal);
         suffixes.push(LimitSuffix {
             operation,
             cut: kind,
@@ -681,7 +1099,62 @@ fn suffixes(
             steps,
         });
     }
-    suffixes
+    Ok(())
+}
+
+fn build(
+    s: &Source,
+    colors: Colors,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<NextOperations, ExecutionError> {
+    let first = binding(s, colors, false, assembly)?;
+    let reused = binding(s, colors, true, assembly)?;
+    let call = initializer(s, colors, assembly)?;
+    let arg = argument(s, colors, assembly)?;
+    let mut first_limits = assembly.rows(3)?;
+    let mut reused_limits = assembly.rows(3)?;
+    let mut common_limits = assembly.rows(5)?;
+    append_suffixes(
+        &mut first_limits,
+        s.binding,
+        s.binding_reach,
+        &first.template,
+        assembly,
+    )?;
+    append_suffixes(
+        &mut reused_limits,
+        s.binding,
+        s.binding_reach,
+        &reused.template,
+        assembly,
+    )?;
+    append_suffixes(
+        &mut common_limits,
+        s.call,
+        s.call_reach,
+        &call.template,
+        assembly,
+    )?;
+    append_suffixes(
+        &mut common_limits,
+        s.argument,
+        s.arg_reach,
+        &arg.template,
+        assembly,
+    )?;
+    if (first_limits.len(), reused_limits.len(), common_limits.len()) != (3, 3, 5) {
+        return Err(rejected());
+    }
+    Ok(NextOperations {
+        binding: BindingTemplates {
+            first,
+            reused,
+            first_limits,
+            reused_limits,
+        },
+        common: [(s.call, call), (s.argument, arg)],
+        common_limits,
+    })
 }
 
 fn lane32(lane: &Operand, first: Operand, second: Operand) -> bool {
@@ -733,6 +1206,23 @@ fn suspension(row: &TemplateStep, owner: usize, child: usize, reason: Suspension
 }
 
 type Row = (EventKind, EventCondition, Option<CutKind>);
+type CallerWork<'a> = super::super::validate::SourceWork<'a>;
+
+fn checked_relationship(
+    plan: &NativePlanV1<'_>,
+    expected: ReachRelationship,
+    work: CallerWork<'_>,
+) -> Result<(), ExecutionError> {
+    let mut found = false;
+    for row in &plan.relationships {
+        work(1)?;
+        if *row == expected {
+            require(!found)?;
+            found = true;
+        }
+    }
+    require(found)
+}
 
 fn check_template(
     plan: &NativePlanV1<'_>,
@@ -742,7 +1232,9 @@ fn check_template(
     expected: &[Row],
     target: CompletionTarget,
     result: Option<u16>,
+    work: CallerWork<'_>,
 ) -> Result<(), ExecutionError> {
+    work(1)?;
     let rows = &facts.template;
     require(
         rows.len() == expected.len()
@@ -752,6 +1244,7 @@ fn check_template(
             && facts.responsibility == Responsibility::Generated,
     )?;
     for (index, (row, &(kind, condition, cut))) in rows.iter().zip(expected).enumerate() {
+        work(1)?;
         let success = if index + 1 == rows.len() {
             ExitTarget::Return
         } else {
@@ -800,7 +1293,9 @@ fn check_template(
         }
     }
 
-    let reach = &rows[1];
+    // The reached row owns one triple and one pair of leaf operands.
+    work(1 + 4 + 3)?;
+    let reach = rows.get(1).ok_or_else(rejected)?;
     require(
         reach.subject == Operand::WorkId
             && lane3(
@@ -815,19 +1310,38 @@ fn check_template(
                 Operand::ProducerOperation,
             ),
     )?;
+    // The source identity and relationships were derived before checking
+    // installed rows. Require exact membership and completion linkage here
+    // without an unmetered walk over a detached relationship proposal.
+    checked_relationship(plan, source, work)?;
+    work(1)?;
+    require(source.parent_operation != NO_OPERATION && result.map_or(true, |color| color < 16))?;
     let row = rows.last().ok_or_else(rejected)?;
     let completion = row.completion.ok_or_else(rejected)?;
     let (disposition, tag, color) = match result {
         Some(color) => (CompletionDisposition::Value, 1, u64::from(color)),
         None => (CompletionDisposition::NoValue, 3, u64::from(NO_OPERATION)),
     };
-    let (work, operation) = match target {
-        CompletionTarget::Fresh { relationship } => (Operand::NextWorkId, relationship.operation),
+    let (next_work, operation) = match target {
+        CompletionTarget::Fresh { relationship } => {
+            work(1)?;
+            require(
+                relationship.parent_operation == source.parent_operation
+                    && relationship.producer_operation == source.operation
+                    && relationship.operand_ordinal == super::NO_OPERAND
+                    && relationship.parent_operand_arity == 0,
+            )?;
+            checked_relationship(plan, relationship, work)?;
+            (Operand::NextWorkId, relationship.operation)
+        }
         CompletionTarget::ResumeParent { parent_operation } => {
+            work(1)?;
+            require(parent_operation == source.parent_operation)?;
             (Operand::ParentWorkId, parent_operation)
         }
         CompletionTarget::NoSuccessor => return Err(rejected()),
     };
+    work(2 + 3 + 3)?;
     require(
         completion
             == Completion {
@@ -835,10 +1349,13 @@ fn check_template(
                 result_slot: result,
                 target,
             }
-            && super::completion_matches(plan, source.operation as usize, source, completion)
             && row.subject == Operand::WorkId
             && lane32(&row.payload0, constant(tag), Operand::Constant(color))
-            && lane32(&row.payload1, work, Operand::Constant(u64::from(operation))),
+            && lane32(
+                &row.payload1,
+                next_work,
+                Operand::Constant(u64::from(operation)),
+            ),
     )
 }
 
@@ -846,8 +1363,28 @@ fn check_suffixes(
     rows: &[LimitSuffix],
     expected: &[(usize, usize, usize, CutKind, Option<u16>)],
 ) -> Result<(), ExecutionError> {
+    check_suffixes_paid(rows, expected, &|_| Ok(()))
+}
+
+fn check_suffixes_paid(
+    rows: &[LimitSuffix],
+    expected: &[(usize, usize, usize, CutKind, Option<u16>)],
+    work: CallerWork<'_>,
+) -> Result<(), ExecutionError> {
+    work(1)?;
     require(rows.len() == expected.len())?;
-    for (suffix, &(operation, parent, index, kind, ordinal)) in rows.iter().zip(expected) {
+    let mut rows = rows.iter();
+    check_suffix_rows(&mut || Ok(rows.next()), expected, work)
+}
+
+fn check_suffix_rows<'a>(
+    next: &mut impl FnMut() -> Result<Option<&'a LimitSuffix>, ExecutionError>,
+    expected: &[(usize, usize, usize, CutKind, Option<u16>)],
+    work: CallerWork<'_>,
+) -> Result<(), ExecutionError> {
+    for &(operation, parent, index, kind, ordinal) in expected {
+        work(1)?;
+        let suffix = next()?.ok_or_else(rejected)?;
         let (tag, primary, before, after) = cut_data(kind);
         require(
             (
@@ -861,6 +1398,7 @@ fn check_suffixes(
         let [stop, leave, terminal] = suffix.steps.as_slice() else {
             return Err(rejected());
         };
+        work(3 + 3 + 3)?;
         require(
             stop.kind == LimitStop
                 && stop.cut == Some(kind)
@@ -890,6 +1428,7 @@ fn check_suffixes(
             ExitTarget::Continue(2),
             ExitTarget::LimitUnwind,
         ]) {
+            work(1)?;
             require(
                 row.condition == OnFailure
                     && row.failure_target == ExitTarget::LimitUnwind
@@ -908,7 +1447,8 @@ fn check_suffixes(
             )?;
         }
     }
-    Ok(())
+    work(1)?;
+    require(next()?.is_none())
 }
 
 fn validate(
@@ -917,38 +1457,80 @@ fn validate(
     colors: Colors,
     proposal: &NextOperations,
 ) -> Result<(), ExecutionError> {
+    let mut suffixes = proposal.common_limits.iter();
+    validate_rows(
+        plan,
+        s,
+        colors,
+        &proposal.binding,
+        proposal.common.each_ref().map(|(id, facts)| (*id, facts)),
+        &mut || Ok(suffixes.next()),
+        &|_| Ok(()),
+    )
+}
+
+fn validate_rows<'a>(
+    plan: &NativePlanV1<'_>,
+    s: &Source,
+    colors: Colors,
+    binding: &BindingTemplates,
+    common: [(usize, &OperationFacts); 2],
+    common_suffix: &mut impl FnMut() -> Result<Option<&'a LimitSuffix>, ExecutionError>,
+    work: CallerWork<'_>,
+) -> Result<(), ExecutionError> {
+    const FIRST: [Row; 9] = [
+        (Cut, Always, Some(Fuel)),
+        (OpReached, Always, None),
+        (Cut, Always, Some(LogicalStorage)),
+        (OpSuspend, OnSuccess, None),
+        (Cut, OnSuccess, Some(LogicalStorage)),
+        (SlotWrite, OnSuccess, None),
+        (SlotTransfer, OnCopy, None),
+        (SlotWrite, OnCopy, None),
+        (OpComplete, OnSuccess, None),
+    ];
+    const REUSED: [Row; 10] = [
+        (Cut, Always, Some(Fuel)),
+        (OpReached, Always, None),
+        (Cut, Always, Some(LogicalStorage)),
+        (SlotWrite, OnSuccess, None),
+        (OpSuspend, OnSuccess, None),
+        (Cut, OnSuccess, Some(LogicalStorage)),
+        (SlotWrite, OnSuccess, None),
+        (SlotTransfer, OnCopy, None),
+        (SlotWrite, OnCopy, None),
+        (OpComplete, OnSuccess, None),
+    ];
+    work(1)?;
     let binding_parent = s.binding_reach.parent_operation as usize;
     let target = CompletionTarget::Fresh {
         relationship: s.successor,
     };
-    for (facts, reused) in [
-        (&proposal.binding.first, false),
-        (&proposal.binding.reused, true),
-    ] {
-        let mut expected = vec![
-            (Cut, Always, Some(Fuel)),
-            (OpReached, Always, None),
-            (Cut, Always, Some(LogicalStorage)),
-        ];
-        if reused {
-            expected.push((SlotWrite, OnSuccess, None));
-        }
-        expected.extend([
-            (OpSuspend, OnSuccess, None),
-            (Cut, OnSuccess, Some(LogicalStorage)),
-            (SlotWrite, OnSuccess, None),
-            (SlotTransfer, OnCopy, None),
-            (SlotWrite, OnCopy, None),
-            (OpComplete, OnSuccess, None),
-        ]);
-        check_template(plan, facts, s.binding_reach, 0, &expected, target, None)?;
+    for (facts, reused) in [(&binding.first, false), (&binding.reused, true)] {
+        work(1)?;
+        let expected: &[Row] = if reused { &REUSED } else { &FIRST };
+        check_template(
+            plan,
+            facts,
+            s.binding_reach,
+            0,
+            expected,
+            target,
+            None,
+            work,
+        )?;
         let child = if reused {
+            work(1)?;
             require(vacancy(&facts.template[3], colors.local))?;
             4
         } else {
             3
         };
         let copy = &facts.template[child + 3];
+        // The suspension owns two pairs, the reserve a triple and pair,
+        // and the transfer two more pairs. Charge their packed operands
+        // and the four slot/suspension rows before comparing them.
+        work(4 + (3 + 3) + (4 + 3) + (3 + 3))?;
         require(
             suspension(
                 &facts.template[child],
@@ -971,11 +1553,11 @@ fn validate(
                 && lane32(&copy.payload1, Operand::ActivationId, Operand::Constant(1))
                 && vacancy(&facts.template[child + 4], colors.result),
         )?;
-        check_suffixes(
+        check_suffixes_paid(
             if reused {
-                &proposal.binding.reused_limits
+                &binding.reused_limits
             } else {
-                &proposal.binding.first_limits
+                &binding.first_limits
             },
             &[
                 (s.binding, binding_parent, 0, Fuel, None),
@@ -988,11 +1570,13 @@ fn validate(
                     Some(1),
                 ),
             ],
+            work,
         )?;
     }
 
-    let [(call, call_facts), (argument, arg_facts)] = &proposal.common;
-    require((*call, *argument) == (s.call, s.argument))?;
+    work(1)?;
+    let [(call, call_facts), (argument, arg_facts)] = common;
+    require((call, argument) == (s.call, s.argument))?;
     check_template(
         plan,
         call_facts,
@@ -1010,7 +1594,9 @@ fn validate(
             parent_operation: s.binding as u32,
         },
         Some(colors.result),
+        work,
     )?;
+    work(2 + 4 * 3)?;
     require(
         suspension(
             &call_facts.template[3],
@@ -1043,8 +1629,21 @@ fn validate(
             parent_operation: s.call as u32,
         },
         Some(colors.argument),
+        work,
     )?;
     let available = &arg_facts.template[5];
+    work(1)?;
+    if available.payload0
+        != (Operand::ValueBits {
+            slot: colors.state,
+            half: 0,
+        })
+    {
+        return Err(ExecutionError::integrity(
+            "N1 compute next argument owner field",
+        ));
+    }
+    work(2 + 4 + 3)?;
     require(
         registration(
             &arg_facts.template[4],
@@ -1054,15 +1653,10 @@ fn validate(
         ) && available.destination_slot == Some(colors.argument)
             && available.slot_action == Some(SlotAction::Available)
             && available.subject == Operand::Constant(u64::from(colors.argument) | (3 << 16))
-            && available.payload0
-                == (Operand::ValueBits {
-                    slot: colors.state,
-                    half: 0,
-                })
             && available.payload1 == Operand::Constant(0),
     )?;
-    check_suffixes(
-        &proposal.common_limits,
+    check_suffix_rows(
+        common_suffix,
         &[
             (s.call, s.binding, 0, Fuel, None),
             (s.call, s.binding, 2, ExpressionDepth, None),
@@ -1070,11 +1664,12 @@ fn validate(
             (s.argument, s.call, 2, ExpressionDepth, None),
             (s.argument, s.call, 3, LogicalStorage, Some(0)),
         ],
+        work,
     )?;
 
     let rules = [
         (
-            &proposal.binding.first,
+            &binding.first,
             s.binding,
             SlotRole::Local,
             NEXT_SUBJECT,
@@ -1082,7 +1677,7 @@ fn validate(
             GenerationRule::FirstForSemanticIdentity,
         ),
         (
-            &proposal.binding.reused,
+            &binding.reused,
             s.binding,
             SlotRole::Local,
             NEXT_SUBJECT,
@@ -1107,6 +1702,7 @@ fn validate(
         ),
     ];
     for (facts, operation, role, subject, color, generation) in rules {
+        work(1)?;
         let [slot] = facts.slots.as_slice() else {
             return Err(rejected());
         };
@@ -1126,17 +1722,20 @@ fn validate(
     let limit = LifetimePath::ConfiguredLimit;
     let vacant = LifetimeExitKind::Vacant;
     let retained = LifetimeExitKind::RetainedAtTerminal;
-    require(proposal.binding.first.slots[0].exits == proposal.binding.reused.slots[0].exits)?;
-    let exits = &proposal.binding.first.slots[0].exits;
-    require(
-        exits.len() == 26
-            && exits[0] == exit(normal, s.binding, vacant)
-            && exits[1] == exit(normal, s.root_return, vacant)
-            && exits[2..]
-                .iter()
-                .zip((4..=8).chain(11..=29))
-                .all(|(row, operation)| *row == exit(limit, operation, retained)),
-    )?;
+    for facts in [&binding.first, &binding.reused] {
+        work(3)?;
+        let exits = &facts.slots[0].exits;
+        require(
+            exits.len() == 26
+                && exits[0] == exit(normal, s.binding, vacant)
+                && exits[1] == exit(normal, s.root_return, vacant),
+        )?;
+        for (row, operation) in exits[2..].iter().zip((4..=8).chain(11..=29)) {
+            work(1)?;
+            require(*row == exit(limit, operation, retained))?;
+        }
+    }
+    work(4)?;
     require(
         call_facts.slots[0].exits
             == [
@@ -1148,6 +1747,64 @@ fn validate(
                     exit(normal, s.callee, vacant),
                     exit(limit, s.callee, retained),
                 ],
+    )
+}
+
+/// Compare the installed rows on the existing source, without building an
+/// expected proposal or using any geometry from a detached plan.
+pub(super) fn check_accounted_facts(
+    plan: &NativePlanV1<'_>,
+    admitted: &super::super::admit::AdmittedAttempt<'_, '_>,
+    source: &super::super::compute_loop_colors::LoopSource,
+    budget: &super::super::compute_join_budget::Budget<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    budget.require_attempt(attempt)?;
+    let work = &|units| budget.work(units);
+    let original = admitted.contract();
+    attempt.require_executable(original.executable)?;
+    work(1)?;
+    require(plan.root == attempt.root() && std::ptr::eq(plan.fixture, attempt.fixture()))?;
+    let s = source_accounted(plan, original, source, work)?;
+    let colors = colors_accounted(&s, source, work)?;
+    work(1)?;
+    let qualified = plan.qualified_next_let.as_ref().ok_or_else(rejected)?;
+    require(
+        qualified.operation == s.binding
+            && plan
+                .operations
+                .get(s.binding)
+                .ok_or_else(rejected)?
+                .facts
+                .is_none(),
+    )?;
+    let installed = |id: usize| -> Result<(usize, &OperationFacts), ExecutionError> {
+        work(1)?;
+        let facts = plan
+            .operations
+            .get(id)
+            .and_then(|operation| operation.facts.as_ref())
+            .ok_or_else(rejected)?;
+        Ok((id, facts))
+    };
+    let mut suffixes = plan.limit_suffixes.iter();
+    validate_rows(
+        plan,
+        &s,
+        colors,
+        &qualified.templates,
+        [installed(s.call)?, installed(s.argument)?],
+        &mut || loop {
+            work(1)?;
+            let Some(suffix) = suffixes.next() else {
+                return Ok(None);
+            };
+            require(suffix.operation != s.binding)?;
+            if suffix.operation == s.call || suffix.operation == s.argument {
+                return Ok(Some(suffix));
+            }
+        },
+        work,
     )
 }
 
@@ -1267,24 +1924,7 @@ pub(in crate::execution::native) fn propose(
         argument: argument_color,
     };
     check_paths(plan, retained, &s)?;
-    let first = binding(&s, colors, false);
-    let reused = binding(&s, colors, true);
-    let call = initializer(&s, colors);
-    let arg = argument(&s, colors);
-    let first_limits = suffixes(s.binding, s.binding_reach, &first.template);
-    let reused_limits = suffixes(s.binding, s.binding_reach, &reused.template);
-    let mut common_limits = suffixes(s.call, s.call_reach, &call.template);
-    common_limits.extend(suffixes(s.argument, s.arg_reach, &arg.template));
-    let proposal = NextOperations {
-        binding: BindingTemplates {
-            first,
-            reused,
-            first_limits,
-            reused_limits,
-        },
-        common: [(s.call, call), (s.argument, arg)],
-        common_limits,
-    };
+    let proposal = build(&s, colors, &mut TemplateAssembly::Retained)?;
     validate(plan, &s, colors, &proposal)?;
     Ok(proposal)
 }
@@ -1295,11 +1935,21 @@ fn build_visits(
 ) -> Result<Vec<BindingVisit>, ExecutionError> {
     let recurrence =
         super::super::compute_plan::nominal_control_path(plan).map_err(|_| rejected())?;
-    let mut visits = Vec::new();
-    visits
-        .try_reserve_exact(recurrence.len())
-        .map_err(|_| rejected())?;
+    build_visits_from_recurrence(
+        &recurrence,
+        templates,
+        &mut super::TemplateAssembly::Retained,
+    )
+}
+
+fn build_visits_from_recurrence(
+    recurrence: &[super::super::compute_plan::ComputeIteration],
+    templates: &BindingTemplates,
+    assembly: &mut super::TemplateAssembly<'_, '_, '_>,
+) -> Result<Vec<BindingVisit>, ExecutionError> {
+    let mut visits = assembly.rows(recurrence.len())?;
     for step in recurrence {
+        assembly.work(1)?;
         let case = if step.prior_next_generation.is_some() {
             Fa8OccurrenceCase::Reused
         } else {
@@ -1344,8 +1994,17 @@ fn check_initializer_boundary(
     s: &Source,
     hold: super::super::validate::HoldStaticAssociation,
 ) -> Result<u16, ExecutionError> {
-    use super::super::validate;
-    validate::validate_hold_static_association(plan, hold)?;
+    super::super::validate::validate_hold_static_association(plan, hold)?;
+    check_initializer_bridge(plan, s, hold, &|_| Ok(()))
+}
+
+fn check_initializer_bridge(
+    plan: &NativePlanV1<'_>,
+    s: &Source,
+    hold: super::super::validate::HoldStaticAssociation,
+    work: super::super::validate::SourceWork<'_>,
+) -> Result<u16, ExecutionError> {
+    work(1)?;
     require(
         hold.caller == plan.root
             && hold.call as usize == s.call
@@ -1353,11 +2012,13 @@ fn check_initializer_boundary(
             && hold.continuation == hold.call
             && hold.arguments == 1,
     )?;
+    work(3)?;
     let initializer = plan.operation_facts_at(s.call, 1).ok_or_else(rejected)?;
     let entry = plan.operation_facts_at(s.callee, 1).ok_or_else(rejected)?;
     let returned = plan
         .operation_facts_at(hold.return_operation as usize, 1)
         .ok_or_else(rejected)?;
+    work(1)?;
     let [call_result] = initializer.slots.as_slice() else {
         return Err(rejected());
     };
@@ -1372,6 +2033,7 @@ fn check_initializer_boundary(
             && call_result.nominal_type == WORD
             && call_result.value_kind == SlotValueKind::Range,
     )?;
+    work(8)?;
     let [_, _, _, storage, enter, param, ..] = entry.template.as_slice() else {
         return Err(rejected());
     };
@@ -1387,6 +2049,7 @@ fn check_initializer_boundary(
             && lane3(&enter.payload1, constant(s.call), hold.arguments, color)
             && param.destination_slot != Some(color),
     )?;
+    work(8)?;
     let [_, _, _, publication, reserve, copy, retire, _, leave, completion] =
         returned.template.as_slice()
     else {
@@ -1399,17 +2062,22 @@ fn check_initializer_boundary(
     else {
         return Err(rejected());
     };
+    work(1)?;
     let source = plan.operation_facts_at(*operand, 1).ok_or_else(rejected)?;
     let [source] = source.slots.as_slice() else {
         return Err(rejected());
     };
+    work(12)?;
     require(
         publication.cut == Some(LogicalStorage)
             && publication.condition == OnSuccess
             && reserve.kind == SlotWrite
+            && reserve.condition == OnSuccess
             && reserve.activation == Operand::ParentActivationId
             && registration(reserve, color, 6, hold.call)
             && copy.kind == SlotTransfer
+            && copy.condition == OnCopy
+            && copy.activation == Operand::ActivationId
             && copy.destination_slot == Some(color)
             && copy.transfer == Some(Transfer::Copy)
             && source_color != color
@@ -1431,6 +2099,8 @@ fn check_initializer_boundary(
                 Operand::ParentActivationId,
                 Operand::Constant(1),
             )
+            && retire.condition == OnSuccess
+            && retire.activation == Operand::ActivationId
             && vacancy(retire, source_color)
             && leave.kind == ActivationLeave
             && leave.activation == Operand::ParentActivationId
@@ -1454,7 +2124,6 @@ fn check_qualification(
     qualified: &QualifiedNextLet,
 ) -> Result<(), ExecutionError> {
     use super::super::{compute_plan, validate};
-    use Fa8OccurrenceCase::{First, Reused};
     let shape = compute_plan::structure(plan).map_err(|_| rejected())?;
     let census = compute_plan::occurrence_proposal(plan).map_err(|_| rejected())?;
     let recurrence = compute_plan::nominal_control_path(plan).map_err(|_| rejected())?;
@@ -1475,8 +2144,32 @@ fn check_qualification(
                 .all(|operation| census.by_operation.get(operation) == Some(&source_count)),
     )?;
     let result_color = check_initializer_boundary(plan, s, qualified.hold)?;
+    check_qualified_visits(
+        plan,
+        s,
+        qualified,
+        &recurrence,
+        initialized_activations,
+        result_color,
+        &|_| Ok(()),
+    )
+}
+
+fn check_qualified_visits(
+    plan: &NativePlanV1<'_>,
+    s: &Source,
+    qualified: &QualifiedNextLet,
+    recurrence: &[super::super::compute_plan::ComputeIteration],
+    initialized_activations: u32,
+    result_color: u16,
+    work: super::super::validate::SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    use Fa8OccurrenceCase::{First, Reused};
+    work(1)?;
+    require(recurrence.len() == qualified.visits.len())?;
     let mut previous_local = None;
-    for (index, visit) in qualified.visits.iter().enumerate() {
+    for (index, (visit, expected_visit)) in qualified.visits.iter().zip(recurrence).enumerate() {
+        work(1)?;
         let occurrence = u32::try_from(index)
             .map_err(|_| rejected())?
             .checked_add(1)
@@ -1489,14 +2182,21 @@ fn check_qualification(
         // Parent-local and parent-call-result generation spaces are distinct.
         // Each materializes once per complete iteration. The callee's own
         // returned value still has its first generation in a fresh activation.
+        if visit.prior_local != previous_local {
+            return Err(ExecutionError::integrity(
+                "N1 compute caller prior generation",
+            ));
+        }
         require(
             visit.occurrence == occurrence
                 && visit.case == case
-                && visit.prior_local == previous_local
-                && visit.new_local == recurrence[index].proposed_next_generation
+                && expected_visit.prior_next_generation == previous_local
+                && visit.new_local == expected_visit.proposed_next_generation
+                && visit.new_local == occurrence
                 && visit.call_result == occurrence
                 && initialized_activations.checked_add(occurrence) == Some(visit.child_activation),
         )?;
+        work(1)?;
         let (facts, suffixes) = qualified.templates.select(case);
         let [slot] = facts.slots.as_slice() else {
             return Err(rejected());
@@ -1510,6 +2210,7 @@ fn check_qualification(
         };
         let local_color = slot.color;
         let publication_index = suspend_at + 1;
+        work(14)?;
         require(
             facts.template.len() == suspend_at + 6
                 && local_color != result_color
@@ -1518,6 +2219,8 @@ fn check_qualification(
                 && slot.subject == qualified.local
                 && slot.activation == ActivationSource::Current
                 && slot.generation == generation_rule
+                && slot.nominal_type == WORD
+                && slot.value_kind == SlotValueKind::Range
                 && slot.operation == s.binding
                 && facts.template[2].cut == Some(LogicalStorage)
                 && vacancy_index.map_or(true, |at| vacancy(&facts.template[at], local_color))
@@ -1556,10 +2259,12 @@ fn check_qualification(
                 Some(occurrence),
             ),
         ];
+        work(1)?;
         require(suffixes.len() == expected.len())?;
         for ((failed, suffix), (at, kind, ordinal, old, result)) in
             visit.failures.iter().zip(suffixes).zip(expected)
         {
+            work(1)?;
             require(
                 *failed
                     == FailedPrefix {
@@ -1575,26 +2280,42 @@ fn check_qualification(
                     ) == (at, kind, ordinal)
                     && facts.template[at].cut == Some(kind)
                     && std::ptr::eq(
-                        qualified.suffix_at(occurrence, at).ok_or_else(rejected)?,
+                        qualified
+                            .suffix_from_visit(visit, at, || work(1))?
+                            .ok_or_else(rejected)?,
                         suffix,
                     ),
             )?;
         }
-        check_suffixes(
-            suffixes,
-            &expected.map(|(at, kind, ordinal, _, _)| {
-                (
-                    s.binding,
-                    s.binding_reach.parent_operation as usize,
-                    at,
-                    kind,
-                    ordinal,
-                )
-            }),
+        // The other variant's publication coordinate must never select a suffix.
+        let other_publication = if publication_index == 4 { 5 } else { 4 };
+        require(
+            qualified
+                .suffix_from_visit(visit, other_publication, || work(1))?
+                .is_none(),
         )?;
+        // Each immutable variant descriptor set needs one structural pass.
+        // The loop above still checks the selected custody prefix on every visit.
+        if index < 2 {
+            work(expected.len())?;
+            check_suffixes_paid(
+                suffixes,
+                &expected.map(|(at, kind, ordinal, _, _)| {
+                    (
+                        s.binding,
+                        s.binding_reach.parent_operation as usize,
+                        at,
+                        kind,
+                        ordinal,
+                    )
+                }),
+                work,
+            )?;
+        }
         previous_local = Some(visit.new_local);
     }
-    require(previous_local == Some(source_count))
+    work(1)?;
+    require(previous_local == Some(u32::try_from(recurrence.len()).map_err(|_| rejected())?))
 }
 
 pub(in crate::execution::native) fn install(
@@ -1623,6 +2344,282 @@ pub(in crate::execution::native) fn install(
     check_qualification(plan, retained, &s, &qualified)?;
     plan.qualified_next_let = Some(qualified);
     Ok(())
+}
+
+/// Install the dedicated original Let owner in the shared plan. The two
+/// variants stay together with their occurrence ledger and cut descriptors.
+pub(super) fn install_accounted_qualification(
+    plan: &mut NativePlanV1<'_>,
+    source: &super::super::compute_loop_colors::LoopSource,
+    templates: BindingTemplates,
+    assembly: &mut super::TemplateAssembly<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    let super::TemplateAssembly::Accounted { attempt, cleanup } = &*assembly else {
+        return Err(rejected());
+    };
+    attempt.require_executable(plan.executable)?;
+    cleanup.require_attempt(attempt)?;
+    assembly.work(1)?;
+    require(std::ptr::eq(plan.fixture, attempt.fixture()) && plan.root == attempt.root())?;
+
+    let operation = source.shape.next_let;
+    assembly.work(1)?;
+    require(
+        plan.qualified_next_let.is_none()
+            && plan
+                .operations
+                .get(operation)
+                .ok_or_else(rejected)?
+                .facts
+                .is_none(),
+    )?;
+    for suffix in &plan.limit_suffixes {
+        assembly.work(1)?;
+        require(suffix.operation != operation)?;
+    }
+    let visits = build_visits_from_recurrence(&source.iterations, &templates, assembly)?;
+    assembly.work(1)?;
+    plan.qualified_next_let = Some(QualifiedNextLet {
+        operation,
+        parent_activation: 1,
+        local: NEXT_SUBJECT,
+        hold: source.step,
+        templates,
+        visits,
+    });
+    Ok(())
+}
+
+pub(super) fn second_prior_generation_mut<'a>(
+    plan: &'a mut NativePlanV1<'_>,
+) -> Result<&'a mut u32, ExecutionError> {
+    plan.qualified_next_let
+        .as_mut()
+        .and_then(|owner| owner.visits.get_mut(1))
+        .and_then(|visit| visit.prior_local.as_mut())
+        .ok_or_else(rejected)
+}
+
+/// Compare the original ordered occurrences with the installed qualified
+/// visits. The nominal ledger uses zero-based activations, while slot names
+/// in the qualified plan use one-based activations.
+fn check_ordered_visits(
+    plan: &NativePlanV1<'_>,
+    s: &Source,
+    source: &super::super::compute_loop_colors::LoopSource,
+    qualified: &QualifiedNextLet,
+    ordered: &super::super::accounted_occurrences::OrderedNominal,
+    work: super::super::validate::SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    let returned = source.step.return_operation as usize;
+    let operations = [s.binding, s.call, s.argument, s.callee, returned];
+    let mut counts = [0_usize; 5];
+    let mut last_header = None;
+    for (index, row) in ordered.rows.iter().enumerate() {
+        work(1)?;
+        if row.operation as usize == source.shape.branches[0] {
+            last_header = Some(row);
+        }
+        work(operations.len())?;
+        let Some(role) = operations
+            .iter()
+            .position(|&id| id == row.operation as usize)
+        else {
+            continue;
+        };
+        let visit_index = counts[role];
+        let visit = qualified.visits.get(visit_index).ok_or_else(rejected)?;
+        let iteration = u8::try_from(visit_index).map_err(|_| rejected())?;
+        let base = index.checked_sub(role).ok_or_else(rejected)?;
+        let occurrence = u32::try_from(index).map_err(|_| rejected())?;
+        let base_id = u32::try_from(base).map_err(|_| rejected())?;
+        let parent = match role {
+            0 => source.root_entry,
+            1 => base_id,
+            2 | 3 => base_id.checked_add(1).ok_or_else(rejected)?,
+            4 => base_id.checked_add(3).ok_or_else(rejected)?,
+            _ => return Err(rejected()),
+        };
+        let activation = if role < 3 {
+            qualified.parent_activation.checked_sub(1)
+        } else {
+            visit.child_activation.checked_sub(1)
+        }
+        .ok_or_else(rejected)?;
+        let site = plan.operations.get(operations[role]).ok_or_else(rejected)?;
+        work(1)?;
+        require(
+            (
+                row.request_id,
+                row.attempt_id,
+                row.root,
+                row.executable,
+                row.function,
+                row.block,
+                row.statement,
+                row.role,
+                row.contract_site,
+                row.origin,
+            ) == (
+                ordered.request_id,
+                ordered.attempt_id,
+                ordered.root,
+                ordered.executable,
+                site.function,
+                site.block,
+                site.statement,
+                site.role,
+                site.contract_site,
+                site.origin,
+            ) && row.ordinal == occurrence
+                && row.predecessor == occurrence.checked_sub(1)
+                && row.lexical_parent == Some(parent)
+                && row.activation == activation
+                && row.loop_iteration == Some(iteration)
+                && row.completed
+                && row.selected_successor.is_none(),
+        )?;
+        work(1)?;
+        require(ordered.rows.get(base).map(|owner| owner.operation as usize) == Some(s.binding))?;
+        if role == 0 {
+            work(1)?;
+            let header = last_header.ok_or_else(rejected)?;
+            require(
+                header.ordinal < occurrence
+                    && header.selected_successor == Some(source.body)
+                    && header.activation == activation
+                    && header.loop_iteration == Some(iteration)
+                    && header.completed,
+            )?;
+        }
+        counts[role] += 1;
+    }
+    for (operation, count) in operations.into_iter().zip(counts) {
+        work(1)?;
+        require(
+            count == qualified.visits.len()
+                && source
+                    .occurrences
+                    .get(operation)
+                    .copied()
+                    .map(|n| n as usize)
+                    == Some(count),
+        )?;
+    }
+    Ok(())
+}
+
+/// Check the transfer across the already installed callee Entry using the
+/// caller argument's own generation. The callee facts themselves stay owned
+/// by Checkpoint Step.
+fn check_argument_handoff(
+    plan: &NativePlanV1<'_>,
+    s: &Source,
+    work: super::super::validate::SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    work(4)?;
+    let argument = plan
+        .operation_facts_at(s.argument, 1)
+        .ok_or_else(rejected)?;
+    let entry = plan.operation_facts_at(s.callee, 1).ok_or_else(rejected)?;
+    let [argument] = argument.slots.as_slice() else {
+        return Err(rejected());
+    };
+    let [parameter] = entry.slots.as_slice() else {
+        return Err(rejected());
+    };
+    let [.., registration_row, copy, retire, _] = entry.template.as_slice() else {
+        return Err(rejected());
+    };
+    work(15)?;
+    require(
+        argument.role == SlotRole::CallArgument
+            && argument.subject as usize == s.argument
+            && argument.operation == s.argument
+            && argument.owner_function == plan.root
+            && argument.generation == GenerationRule::NextForSemanticIdentity
+            && argument.activation == ActivationSource::Current
+            && argument.nominal_type == WORD
+            && argument.value_kind == SlotValueKind::Range
+            && parameter.role == SlotRole::Parameter
+            && parameter.subject == 0
+            && parameter.operation == s.callee
+            && parameter.owner_function == FunctionId(1)
+            && parameter.generation == GenerationRule::FirstForSemanticIdentity
+            && parameter.activation == ActivationSource::Current
+            && parameter.nominal_type == WORD
+            && parameter.value_kind == SlotValueKind::Range
+            && argument.color != parameter.color
+            && registration_row.condition == OnSuccess
+            && registration_row.activation == Operand::ActivationId
+            && registration(registration_row, parameter.color, 1, 0)
+            && copy.kind == SlotTransfer
+            && copy.condition == OnCopy
+            && copy.transfer == Some(Transfer::Copy)
+            && copy.activation == Operand::ActivationId
+            && copy.source_slot == Some(argument.color)
+            && copy.destination_slot == Some(parameter.color)
+            && lane32(
+                &copy.payload0,
+                Operand::SlotGeneration(argument.color),
+                Operand::SlotGeneration(parameter.color),
+            )
+            && lane32(&copy.payload1, Operand::ActivationId, Operand::Constant(1))
+            && retire.condition == OnCopy
+            && retire.activation == Operand::ParentActivationId
+            && vacancy(retire, argument.color),
+    )
+}
+
+/// Check caller visits and transfers from the same admitted executable and
+/// original occurrence ledger, without building a second set of callee facts.
+pub(super) fn check_accounted_qualification(
+    plan: &NativePlanV1<'_>,
+    admitted: &super::super::admit::AdmittedAttempt<'_, '_>,
+    source: &super::super::compute_loop_colors::LoopSource,
+    ordered: &super::super::accounted_occurrences::OrderedNominal,
+    budget: &super::super::compute_join_budget::Budget<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    budget.require_attempt(attempt)?;
+    let work = &|units| budget.work(units);
+    work(1)?;
+    require(
+        (ordered.request_id, ordered.attempt_id, ordered.root)
+            == (
+                attempt.request_identity(),
+                attempt.identity(),
+                attempt.root(),
+            )
+            && std::ptr::eq(ordered.executable, admitted.contract().executable)
+            && std::ptr::eq(plan.fixture, attempt.fixture()),
+    )?;
+    let s = source_accounted(plan, admitted.contract(), source, work)?;
+    let qualified = plan.qualified_next_let.as_ref().ok_or_else(rejected)?;
+    work(4)?;
+    let initialized = source.occurrences[source.shape.root_entry]
+        .checked_add(source.occurrences[source.shape.seed_entry])
+        .ok_or_else(rejected)?;
+    require(
+        qualified.operation == s.binding
+            && qualified.local == NEXT_SUBJECT
+            && qualified.parent_activation == 1
+            && qualified.hold == source.step
+            && initialized == 2
+            && qualified.visits.len() == 64,
+    )?;
+    let result_color = check_initializer_bridge(plan, &s, source.step, work)?;
+    check_argument_handoff(plan, &s, work)?;
+    check_qualified_visits(
+        plan,
+        &s,
+        qualified,
+        &source.iterations,
+        initialized,
+        result_color,
+        work,
+    )?;
+    check_ordered_visits(plan, &s, source, qualified, ordered, work)
 }
 
 /// Encode every installed source visit and conditional custody state for

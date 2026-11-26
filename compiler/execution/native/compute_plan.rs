@@ -1487,6 +1487,8 @@ const SEED_BRANCH_ASSIGNMENT_ROWS: usize = SEED_AND_BRANCH_ROWS + LOOP_ASSIGNMEN
 pub(super) const STEP_GEOMETRY_ROWS: usize = 64 * 5;
 const SEED_BRANCH_ASSIGNMENT_STEP_ROWS: usize = SEED_BRANCH_ASSIGNMENT_ROWS + STEP_GEOMETRY_ROWS;
 pub(super) const EXIT_GEOMETRY_ROWS: usize = 3;
+const PRE_BINDING_GEOMETRY_ROWS: usize = SEED_BRANCH_ASSIGNMENT_STEP_ROWS + EXIT_GEOMETRY_ROWS;
+pub(super) const BINDING_GEOMETRY_ROWS: usize = 64 * 3;
 
 /// Construct the seed geometry directly into the caller's attempt-owned rows.
 /// The caller's cleanup scope must outlive the returned allocation owners.
@@ -1752,6 +1754,80 @@ pub(super) fn construct_exit_geometry_accounted(
     if (consumed_branch, consumed_assignment, consumed_step)
         != (branch.len(), assignment.len(), step_rows.len())
     {
+        return Err(bad());
+    }
+    Ok(geometry)
+}
+
+/// Own only the three recurring caller storage rows per turn. Recheck all
+/// predecessor geometry in place, including the terminal rows after the loop.
+pub(super) fn construct_binding_geometry_accounted(
+    plan: &NativePlanV1<'_>,
+    original: &crate::execution::contract::Contract<'_>,
+    source: &super::compute_loop_colors::LoopSource,
+    assignment_operations: &[usize; 10],
+    attempt: &Attempt<'_>,
+    cleanup: &mut CleanupScope<'_, '_>,
+) -> Result<Vec<GeometryCut>, ExecutionError> {
+    let bad = binding_geometry_mismatch;
+    cleanup.require_attempt(attempt)?;
+    attempt.require_executable(original.executable)?;
+    let work = |n| attempt.work(n);
+    work(2)?;
+    if plan.root != attempt.root() || plan.geometry.len() != PRE_BINDING_GEOMETRY_ROWS {
+        return Err(bad());
+    }
+    let binding = binding_cut_sources(plan, original, source, &work)?;
+    let step = step_cut_sources(plan, &source.shape, &work)?;
+    let exit = exit_cut_sources(plan, original, source, &work)?;
+    let branch_operations = branch_geometry_operations(plan, &source.shape, attempt)?;
+    let predecessor = [
+        branch_operations.as_slice(),
+        assignment_operations.as_slice(),
+        step.operations.as_slice(),
+        exit.operations.as_slice(),
+    ];
+    let counts = [
+        LOOP_BRANCH_GEOMETRY_ROWS,
+        LOOP_ASSIGNMENT_GEOMETRY_ROWS,
+        STEP_GEOMETRY_ROWS,
+        EXIT_GEOMETRY_ROWS,
+    ];
+    work(5)?;
+    let (seed, mut prior) = plan.geometry.split_at(SEED_GEOMETRY_ROWS);
+    let mut consumed = [0; 4];
+    let mut groups = [None, None, None, None];
+    for (((slot, consumed), operations), count) in groups
+        .iter_mut()
+        .zip(&mut consumed)
+        .zip(predecessor)
+        .zip(counts)
+    {
+        work(3 + operations.len() * binding.operations.len())?;
+        if binding.operations.iter().any(|id| operations.contains(id)) {
+            return Err(bad());
+        }
+        let (rows, remaining) = prior.split_at(count);
+        *slot = Some(ProjectionGroup {
+            rows,
+            operations,
+            consumed,
+        });
+        prior = remaining;
+    }
+    let geometry = construct_projected_geometry_accounted(
+        plan,
+        &source.shape,
+        &source.iterations,
+        ProjectionPrior::SeedAndGroups { seed, groups },
+        &binding.operations,
+        BINDING_GEOMETRY_ROWS,
+        true,
+        attempt,
+        cleanup,
+    )?;
+    work(4)?;
+    if consumed != counts {
         return Err(bad());
     }
     Ok(geometry)
@@ -2842,6 +2918,368 @@ fn check_exit_storage(
         &components[..]
     };
     if row.components.as_slice() != expected {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn binding_geometry_mismatch() -> ExecutionError {
+    ExecutionError::integrity("N1 compute caller binding cut geometry")
+}
+
+struct BindingCutSources {
+    operations: [usize; 3],
+    origin: crate::mir::Origin,
+    expressions: [Option<crate::lexer::Span>; 3],
+}
+
+fn binding_cut_sources(
+    plan: &NativePlanV1<'_>,
+    original: &crate::execution::contract::Contract<'_>,
+    source: &super::compute_loop_colors::LoopSource,
+    work: SourceWork<'_>,
+) -> Result<BindingCutSources, ExecutionError> {
+    use crate::{
+        hir::{ExprType, RangeTypeId},
+        mir::{Origin, OriginKind},
+    };
+    let bad = binding_geometry_mismatch;
+    work(3)?;
+    if plan.root != FunctionId(2)
+        || plan.root != original.entry()
+        || !std::ptr::eq(original.executable, plan.executable)
+    {
+        return Err(bad());
+    }
+    let root = validate::source_function(plan, plan.root, work)?;
+    let header = validate::source_block(root, source.header, work)?;
+    work(1)?;
+    if !matches!(header.terminator(), Terminator::Branch { then_target, .. } if *then_target == source.body)
+    {
+        return Err(bad());
+    }
+    let body = validate::source_block(root, source.body, work)?;
+    work(4)?;
+    let [Statement::Let {
+        local: LocalId(1),
+        initializer,
+        span,
+        ..
+    }] = body.statements()
+    else {
+        return Err(bad());
+    };
+    let ExprKind::Call {
+        function: FunctionId(1),
+        arguments,
+    } = &initializer.kind
+    else {
+        return Err(bad());
+    };
+    let [argument] = arguments.as_slice() else {
+        return Err(bad());
+    };
+    let word = ExprType::Range(RangeTypeId(0));
+    if initializer.ty != word
+        || argument.ty != word
+        || !matches!(
+            argument.kind,
+            ExprKind::CopyFieldRead {
+                owner: Place::Local(LocalId(0)),
+                record: RecordId(0),
+                field: FieldId(0),
+            }
+        )
+    {
+        return Err(bad());
+    }
+    let binding = validate::unique_source_operation(plan, work, |op| {
+        Ok((op.function, op.block, op.role, op.statement)
+            == (plan.root, source.body, PlanRole::Statement, 0))
+    })?;
+    work(5)?;
+    let [call] = plan.operations[binding].children.as_slice() else {
+        return Err(bad());
+    };
+    let [operand] = plan
+        .operations
+        .get(*call)
+        .ok_or_else(bad)?
+        .children
+        .as_slice()
+    else {
+        return Err(bad());
+    };
+    let operations = [binding, *call, *operand];
+    if operations != [8, 9, 10]
+        || (binding, *call) != (source.shape.next_let, source.shape.step_call)
+        || source.step.call as usize != *call
+    {
+        return Err(bad());
+    }
+    for (id, expected) in [(*call, initializer), (*operand, argument)] {
+        work(5)?;
+        let op = plan.operations.get(id).ok_or_else(bad)?;
+        if (op.function, op.block, op.role, op.statement)
+            != (plan.root, source.body, PlanRole::Expression, 0)
+            || !validate::expression_matches(
+                op.expression.as_ref().ok_or_else(bad)?,
+                expected,
+                work,
+            )?
+        {
+            return Err(bad());
+        }
+    }
+    work(3)?;
+    if operations.iter().any(|&id| source.occurrences[id] != 64) {
+        return Err(bad());
+    }
+    Ok(BindingCutSources {
+        operations,
+        origin: Origin {
+            span: *span,
+            kind: OriginKind::Statement,
+        },
+        expressions: [None, Some(initializer.span), Some(argument.span)],
+    })
+}
+
+/// Verify caller-owned cuts in each independently checked occurrence. The
+/// callee cut window is only read to connect the argument and publication.
+pub(super) fn check_binding_geometry_accounted(
+    plan: &NativePlanV1<'_>,
+    original: &crate::execution::contract::Contract<'_>,
+    source: &super::compute_loop_colors::LoopSource,
+    cuts: &[ComputeCut],
+    assembly: &TemplateAssembly<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    let bad = binding_geometry_mismatch;
+    let TemplateAssembly::Accounted { attempt, cleanup } = assembly else {
+        return Err(bad());
+    };
+    cleanup.require_attempt(attempt)?;
+    attempt.require_executable(original.executable)?;
+    let work = |n| assembly.work(n);
+    work(3)?;
+    if attempt.root() != original.entry()
+        || cuts.len() != CUTS
+        || plan.geometry.len() != PRE_BINDING_GEOMETRY_ROWS + BINDING_GEOMETRY_ROWS
+    {
+        return Err(bad());
+    }
+    let binding = binding_cut_sources(plan, original, source, &work)?;
+    let step = step_cut_sources(plan, &source.shape, &work)?;
+    let mut cuts = cuts.iter();
+    let mut maxima = [1; 4];
+    let mut next = || -> Result<Option<(&ComputeCut, bool)>, ExecutionError> {
+        work(1)?;
+        let Some(cut) = cuts.next() else {
+            return Ok(None);
+        };
+        let dimension = AssignmentGeometryEvidence::dimension(cut.kind);
+        let frontier = cut.prospective > maxima[dimension];
+        maxima[dimension] = maxima[dimension].max(cut.prospective);
+        Ok(Some((cut, frontier)))
+    };
+    use CutSite::{Charge, Depth, LocalLookup, LocalPublication, ValuePublication};
+    use NextGate::{ExpressionDepth, Fuel, Storage};
+    let before_step = [
+        (0, Fuel, Charge),
+        (0, Storage, LocalLookup),
+        (1, Fuel, Charge),
+        (1, ExpressionDepth, Depth),
+        (2, Fuel, Charge),
+        (2, ExpressionDepth, Depth),
+        (2, Storage, ValuePublication),
+    ];
+    let mut rows = plan.geometry[PRE_BINDING_GEOMETRY_ROWS..].iter();
+    for occurrence in 1..=source.iterations.len() as u32 {
+        work(1)?;
+        let first = loop {
+            let row = next()?.ok_or_else(bad)?;
+            work(binding.operations.len())?;
+            if binding.operations.contains(&(row.0.operation as usize)) {
+                break row;
+            }
+        };
+        let base = first.0.occurrence;
+        for (index, (owner, kind, site)) in before_step.into_iter().enumerate() {
+            work(1)?;
+            let cut = if index == 0 {
+                first
+            } else {
+                next()?.ok_or_else(bad)?
+            };
+            check_binding_cut(
+                &binding, owner, kind, site, base, occurrence, cut, &mut rows, &work,
+            )?;
+        }
+        for (owner, kind, site) in STEP_CUTS {
+            work(4)?;
+            let (cut, _) = next()?.ok_or_else(bad)?;
+            let ordinal = base.checked_add(3 + owner as u32).ok_or_else(bad)?;
+            if (cut.operation as usize, cut.occurrence, cut.kind, cut.site)
+                != (step.operations[owner], ordinal, kind, site)
+            {
+                return Err(bad());
+            }
+        }
+        let publication = next()?.ok_or_else(bad)?;
+        check_binding_cut(
+            &binding,
+            0,
+            Storage,
+            LocalPublication,
+            base,
+            occurrence,
+            publication,
+            &mut rows,
+            &work,
+        )?;
+    }
+    while let Some((cut, _)) = next()? {
+        work(binding.operations.len())?;
+        if binding.operations.contains(&(cut.operation as usize)) {
+            return Err(bad());
+        }
+    }
+    work(1)?;
+    if rows.next().is_some() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn check_binding_cut(
+    binding: &BindingCutSources,
+    owner: usize,
+    kind: NextGate,
+    site: CutSite,
+    base: u32,
+    visit: u32,
+    (cut, frontier): (&ComputeCut, bool),
+    rows: &mut std::slice::Iter<'_, GeometryCut>,
+    work: SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    let bad = binding_geometry_mismatch;
+    work(9)?;
+    let ordinal = base.checked_add(owner as u32).ok_or_else(bad)?;
+    let grows = visit == 1 && site == CutSite::LocalLookup;
+    let meter = match kind {
+        NextGate::Fuel => (u64::from(ordinal), u64::from(ordinal) + 1),
+        NextGate::ExpressionDepth if owner == 1 => (0, 1),
+        NextGate::ExpressionDepth => (1, 2),
+        NextGate::Storage if grows => (1_200, 1_264),
+        NextGate::Storage => (1_264, 1_264),
+        NextGate::CallDepth => return Err(bad()),
+    };
+    if (
+        cut.operation as usize,
+        cut.occurrence,
+        cut.kind,
+        cut.site,
+        cut.origin,
+        cut.expression,
+        cut.before,
+        cut.prospective,
+        frontier,
+    ) != (
+        binding.operations[owner],
+        ordinal,
+        kind,
+        site,
+        binding.origin,
+        binding.expressions[owner],
+        meter.0,
+        meter.1,
+        grows || kind == NextGate::Fuel,
+    ) {
+        return Err(bad());
+    }
+    if kind == NextGate::Storage {
+        work(1)?;
+        check_binding_storage(rows.next().ok_or_else(bad)?, cut, visit, grows, work)?;
+    }
+    Ok(())
+}
+
+fn check_binding_storage(
+    row: &GeometryCut,
+    cut: &ComputeCut,
+    visit: u32,
+    grows: bool,
+    work: SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    use super::plan::ReserveComponent;
+    let bad = binding_geometry_mismatch;
+    work(12)?;
+    let (publication, ordinal, tasks) = match cut.site {
+        CutSite::LocalLookup => (Publication::FrameSlot, 0, 1),
+        CutSite::ValuePublication => (Publication::Value, 0, 3),
+        CutSite::LocalPublication => (Publication::FrameSlot, 1, 1),
+        _ => return Err(bad()),
+    };
+    if (
+        row.operation,
+        row.occurrence,
+        row.cut_ordinal,
+        row.publication,
+        row.limit,
+        row.current_bytes,
+        row.prospective_bytes,
+        row.live_frames_before,
+        row.live_tasks_before,
+        row.live_values_before,
+    ) != (
+        cut.operation as usize,
+        visit,
+        ordinal,
+        publication,
+        1_328,
+        cut.before,
+        cut.prospective,
+        1,
+        tasks,
+        0,
+    ) || !row.retained
+        || !row.succeeded
+    {
+        return Err(bad());
+    }
+    let component = if grows {
+        Some(ReserveComponent {
+            vector: GeometryVector::FrameSlots,
+            instance: 1,
+            before: VectorState {
+                length: 1,
+                capacity: 1,
+            },
+            after: VectorState {
+                length: 1,
+                capacity: 2,
+            },
+            unit_bytes: super::geometry::unit(GeometryVector::FrameSlots),
+            grows: true,
+        })
+    } else if publication == Publication::Value {
+        let state = VectorState {
+            length: 0,
+            capacity: 2,
+        };
+        Some(ReserveComponent {
+            vector: GeometryVector::Values,
+            instance: 0,
+            before: state,
+            after: state,
+            unit_bytes: super::geometry::unit(GeometryVector::Values),
+            grows: false,
+        })
+    } else {
+        None
+    };
+    work(1 + 7 * row.components.len())?;
+    if row.components.as_slice() != component.as_slice() {
         return Err(bad());
     }
     Ok(())
