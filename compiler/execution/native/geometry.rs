@@ -69,6 +69,17 @@ pub(super) enum ProjectionPrior<'a> {
         branch_operations: &'a [usize; 6],
         consumed_branch: &'a mut usize,
     },
+    SeedBranchAndAssignment {
+        seed: &'a [GeometryCut],
+        branch: ProjectionGroup<'a>,
+        assignment: ProjectionGroup<'a>,
+    },
+}
+
+pub(super) struct ProjectionGroup<'a> {
+    pub(super) rows: &'a [GeometryCut],
+    pub(super) operations: &'a [usize],
+    pub(super) consumed: &'a mut usize,
 }
 
 pub(super) trait GeometryDebit {
@@ -440,7 +451,37 @@ impl<'a> ProjectionPrior<'a> {
                 }
                 Ok(None)
             }
+            Self::SeedBranchAndAssignment {
+                seed,
+                branch,
+                assignment,
+            } => {
+                budget.debit(1)?;
+                if let Some(row) = seed.get(index) {
+                    return Ok(Some(row));
+                }
+                if let Some(row) = branch.row(owner, budget)? {
+                    return Ok(Some(row));
+                }
+                assignment.row(owner, budget)
+            }
         }
+    }
+}
+
+impl<'a> ProjectionGroup<'a> {
+    fn row(
+        &mut self,
+        owner: usize,
+        budget: &dyn GeometryDebit,
+    ) -> Result<Option<&'a GeometryCut>, ()> {
+        if !metered_contains(self.operations, owner, budget)? {
+            return Ok(None);
+        }
+        budget.debit(1)?;
+        let row = self.rows.get(*self.consumed).ok_or(())?;
+        *self.consumed += 1;
+        Ok(Some(row))
     }
 }
 

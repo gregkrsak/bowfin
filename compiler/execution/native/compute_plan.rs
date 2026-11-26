@@ -10,7 +10,7 @@ use super::{
     accounted_machine_next::NextGate,
     compute_join_budget::Budget,
     fixture::{Attempt, CleanupScope},
-    geometry::{GeometryCursor, GeometryRun, ProjectionPrior},
+    geometry::{GeometryCursor, GeometryRun, ProjectionGroup, ProjectionPrior},
     plan::{
         GeometryCut, GeometryVector, NativePlanV1, PlanRole, Publication, TemplateAssembly,
         VectorState,
@@ -1483,6 +1483,8 @@ const COMPLETE_GEOMETRY_ROWS: usize = 1_425;
 pub(super) const LOOP_BRANCH_GEOMETRY_ROWS: usize = 3 * (65 + 64);
 pub(super) const LOOP_ASSIGNMENT_GEOMETRY_ROWS: usize = 2 * 2 + 4 * (62 + 64);
 const SEED_AND_BRANCH_ROWS: usize = SEED_GEOMETRY_ROWS + LOOP_BRANCH_GEOMETRY_ROWS;
+const SEED_BRANCH_ASSIGNMENT_ROWS: usize = SEED_AND_BRANCH_ROWS + LOOP_ASSIGNMENT_GEOMETRY_ROWS;
+pub(super) const STEP_GEOMETRY_ROWS: usize = 64 * 5;
 
 /// Construct the seed geometry directly into the caller's attempt-owned rows.
 /// The caller's cleanup scope must outlive the returned allocation owners.
@@ -1611,6 +1613,68 @@ pub(super) fn construct_assignment_geometry_accounted(
     attempt.work(1)?;
     if consumed_branch != branch.len() {
         return Err(geometry_mismatch());
+    }
+    Ok(geometry)
+}
+
+/// Check the already owned projection in place and collect just the callee
+/// Entry, expression, and Return storage requests. Source-only caller
+/// transitions are traversed by the same cursor without acquiring rows.
+pub(super) fn construct_step_geometry_accounted(
+    plan: &NativePlanV1<'_>,
+    shape: &ComputeStructure,
+    iterations: &[ComputeIteration; 64],
+    assignment_operations: &[usize; 10],
+    attempt: &Attempt<'_>,
+    cleanup: &mut CleanupScope<'_, '_>,
+) -> Result<Vec<GeometryCut>, ExecutionError> {
+    let work = |units| attempt.work(units);
+    cleanup.require_attempt(attempt)?;
+    attempt.require_executable(plan.executable)?;
+    work(1)?;
+    if plan.root != FunctionId(2)
+        || plan.root != attempt.root()
+        || plan.geometry.len() != SEED_BRANCH_ASSIGNMENT_ROWS
+    {
+        return Err(step_geometry_mismatch());
+    }
+    let step = step_cut_sources(plan, shape, &work)?;
+    let branch_operations = branch_geometry_operations(plan, shape, attempt)?;
+    for operation in step.operations {
+        work(1 + branch_operations.len() + assignment_operations.len())?;
+        if branch_operations.contains(&operation) || assignment_operations.contains(&operation) {
+            return Err(step_geometry_mismatch());
+        }
+    }
+    let (seed, prior) = plan.geometry.split_at(SEED_GEOMETRY_ROWS);
+    let (branch, assignment) = prior.split_at(LOOP_BRANCH_GEOMETRY_ROWS);
+    let mut consumed_branch = 0;
+    let mut consumed_assignment = 0;
+    let geometry = construct_projected_geometry_accounted(
+        plan,
+        shape,
+        iterations,
+        ProjectionPrior::SeedBranchAndAssignment {
+            seed,
+            branch: ProjectionGroup {
+                rows: branch,
+                operations: &branch_operations,
+                consumed: &mut consumed_branch,
+            },
+            assignment: ProjectionGroup {
+                rows: assignment,
+                operations: assignment_operations,
+                consumed: &mut consumed_assignment,
+            },
+        },
+        &step.operations,
+        STEP_GEOMETRY_ROWS,
+        attempt,
+        cleanup,
+    )?;
+    work(1)?;
+    if consumed_branch != branch.len() || consumed_assignment != assignment.len() {
+        return Err(step_geometry_mismatch());
     }
     Ok(geometry)
 }
@@ -2022,6 +2086,350 @@ pub(super) fn check_assignment_geometry_accounted(
         || arm_visits != [2, 62]
         || check.checked != [508, 380, LOOP_ASSIGNMENT_GEOMETRY_ROWS, 0]
     {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn step_geometry_mismatch() -> ExecutionError {
+    ExecutionError::integrity("N1 compute step cut geometry")
+}
+
+struct StepCutSources {
+    // Entry, Return, Binary, written left operand, written right operand.
+    operations: [usize; 5],
+    function_origin: crate::mir::Origin,
+    return_origin: crate::mir::Origin,
+    expressions: [Option<crate::lexer::Span>; 5],
+}
+
+fn step_cut_sources(
+    plan: &NativePlanV1<'_>,
+    shape: &ComputeStructure,
+    work: SourceWork<'_>,
+) -> Result<StepCutSources, ExecutionError> {
+    use crate::{
+        hir::{ExprType, ParameterId, RangeTypeId},
+        mir::{Origin, OriginKind},
+    };
+    let bad = step_geometry_mismatch;
+    let function = FunctionId(1);
+    let callee = validate::source_function(plan, function, work)?;
+    let block = validate::source_block(callee, callee.entry(), work)?;
+    work(3)?;
+    let Terminator::Return { value } = block.terminator() else {
+        return Err(bad());
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::Subtract,
+        left,
+        right,
+    } = &value.kind
+    else {
+        return Err(bad());
+    };
+    let word = ExprType::Range(RangeTypeId(0));
+    work(7)?;
+    if callee.blocks().len() != 1
+        || !block.statements().is_empty()
+        || value.ty != word
+        || left.ty != word
+        || right.ty != ExprType::IntegerLiteral
+        || !matches!(left.kind, ExprKind::Parameter(ParameterId(0)))
+        || !matches!(right.kind, ExprKind::IntegerLiteral(-3))
+    {
+        return Err(bad());
+    }
+    let entry = validate::unique_source_operation(plan, work, |op| {
+        Ok(op.function == function && op.block == callee.entry() && op.role == PlanRole::Entry)
+    })?;
+    let ret = validate::unique_source_operation(plan, work, |op| {
+        Ok(op.function == function
+            && op.block == callee.entry()
+            && op.role == PlanRole::Terminator
+            && op.statement == 0)
+    })?;
+    work(4)?;
+    let [binary] = plan.operations[ret].children.as_slice() else {
+        return Err(bad());
+    };
+    let proposed = plan.operations.get(*binary).ok_or_else(bad)?;
+    let [lhs, rhs] = proposed.children.as_slice() else {
+        return Err(bad());
+    };
+    if (entry, *binary) != (shape.step_entry, shape.step_subtract) {
+        return Err(bad());
+    }
+    for (id, expression) in [
+        (*binary, value),
+        (*lhs, left.as_ref()),
+        (*rhs, right.as_ref()),
+    ] {
+        work(4)?;
+        let op = plan.operations.get(id).ok_or_else(bad)?;
+        if (op.function, op.block, op.role, op.statement)
+            != (function, callee.entry(), PlanRole::Expression, 0)
+            || !validate::expression_matches(
+                op.expression.as_ref().ok_or_else(bad)?,
+                expression,
+                work,
+            )?
+        {
+            return Err(bad());
+        }
+    }
+    work(5)?;
+    let result = StepCutSources {
+        operations: [entry, ret, *binary, *lhs, *rhs],
+        function_origin: Origin {
+            span: plan.executable.program.function(function).span(),
+            kind: OriginKind::FunctionBoundary,
+        },
+        return_origin: plan
+            .executable
+            .origin_with_work(function, callee.entry(), || work(1))?,
+        expressions: [
+            None,
+            None,
+            Some(value.span),
+            Some(left.span),
+            Some(right.span),
+        ],
+    };
+    if result.operations != [35, 36, 37, 38, 39] {
+        return Err(bad());
+    }
+    Ok(result)
+}
+
+// Written order of the callee machine window. Offsets identify the selected
+// work within one activation, including later cuts owned by earlier work.
+const STEP_CUTS: [(usize, NextGate, CutSite); 14] = [
+    (0, NextGate::Fuel, CutSite::Charge),
+    (0, NextGate::CallDepth, CutSite::Depth),
+    (0, NextGate::Storage, CutSite::Frame),
+    (1, NextGate::Fuel, CutSite::Charge),
+    (2, NextGate::Fuel, CutSite::Charge),
+    (2, NextGate::ExpressionDepth, CutSite::Depth),
+    (3, NextGate::Fuel, CutSite::Charge),
+    (3, NextGate::ExpressionDepth, CutSite::Depth),
+    (3, NextGate::Storage, CutSite::ValuePublication),
+    (4, NextGate::Fuel, CutSite::Charge),
+    (4, NextGate::ExpressionDepth, CutSite::Depth),
+    (4, NextGate::Storage, CutSite::ValuePublication),
+    (2, NextGate::Storage, CutSite::ValuePublication),
+    (1, NextGate::Storage, CutSite::ReturnPublication),
+];
+
+struct StepGeometryEvidence<'a> {
+    cuts: std::slice::Iter<'a, ComputeCut>,
+    rows: std::slice::Iter<'a, GeometryCut>,
+    work: SourceWork<'a>,
+    maxima: [u64; 4],
+}
+
+impl<'a> StepGeometryEvidence<'a> {
+    fn next(&mut self) -> Result<Option<(&'a ComputeCut, bool)>, ExecutionError> {
+        (self.work)(1)?;
+        let Some(cut) = self.cuts.next() else {
+            return Ok(None);
+        };
+        let dimension = AssignmentGeometryEvidence::dimension(cut.kind);
+        let frontier = cut.prospective > self.maxima[dimension];
+        self.maxima[dimension] = self.maxima[dimension].max(cut.prospective);
+        Ok(Some((cut, frontier)))
+    }
+
+    fn find_step(
+        &mut self,
+        source: &StepCutSources,
+    ) -> Result<Option<(&'a ComputeCut, bool)>, ExecutionError> {
+        while let Some(row) = self.next()? {
+            (self.work)(source.operations.len())?;
+            if source.operations.contains(&(row.0.operation as usize)) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    fn visit(
+        &mut self,
+        source: &StepCutSources,
+        occurrence: u32,
+        first: (&ComputeCut, bool),
+    ) -> Result<(), ExecutionError> {
+        let bad = step_geometry_mismatch;
+        (self.work)(1)?;
+        let base = first.0.occurrence;
+        for (index, &(owner, kind, site)) in STEP_CUTS.iter().enumerate() {
+            (self.work)(8)?;
+            let (cut, frontier) = if index == 0 {
+                first
+            } else {
+                self.next()?.ok_or_else(bad)?
+            };
+            let ordinal = base.checked_add(owner as u32).ok_or_else(bad)?;
+            let origin = if owner == 0 {
+                source.function_origin
+            } else {
+                source.return_origin
+            };
+            let is_frontier = kind == NextGate::Fuel || (occurrence == 1 && site == CutSite::Frame);
+            if (
+                cut.operation as usize,
+                cut.occurrence,
+                cut.kind,
+                cut.site,
+                cut.origin,
+                cut.expression,
+                frontier,
+            ) != (
+                source.operations[owner],
+                ordinal,
+                kind,
+                site,
+                origin,
+                source.expressions[owner],
+                is_frontier,
+            ) {
+                return Err(bad());
+            }
+            let meter = match kind {
+                NextGate::Fuel => (u64::from(ordinal), u64::from(ordinal) + 1),
+                NextGate::CallDepth => (1, 2),
+                NextGate::ExpressionDepth if owner == 2 => (0, 1),
+                NextGate::ExpressionDepth => (1, 2),
+                NextGate::Storage => self.storage(cut, occurrence, owner)?,
+            };
+            (self.work)(2)?;
+            if (cut.before, cut.prospective) != meter {
+                return Err(bad());
+            }
+        }
+        Ok(())
+    }
+
+    fn storage(
+        &mut self,
+        cut: &ComputeCut,
+        occurrence: u32,
+        owner: usize,
+    ) -> Result<(u64, u64), ExecutionError> {
+        use super::plan::ReserveComponent;
+        let bad = step_geometry_mismatch;
+        (self.work)(3)?;
+        let row = self.rows.next().ok_or_else(bad)?;
+        let (publication, frames, tasks, values, before) = match owner {
+            0 => (Publication::Frame, 1, 2, 1, 1_264),
+            1 => (Publication::Value, 2, 2, 0, 1_328),
+            2 => (Publication::Value, 2, 3, 0, 1_328),
+            3 => (Publication::Value, 2, 5, 0, 1_328),
+            4 => (Publication::Value, 2, 4, 1, 1_328),
+            _ => return Err(bad()),
+        };
+        (self.work)(12)?;
+        if (
+            row.operation,
+            row.occurrence,
+            row.cut_ordinal,
+            row.publication,
+            row.limit,
+        ) != (cut.operation as usize, occurrence, 0, publication, 1_328)
+            || !row.retained
+            || !row.succeeded
+            || (row.current_bytes, row.prospective_bytes) != (before, 1_328)
+            || (
+                row.live_frames_before,
+                row.live_tasks_before,
+                row.live_values_before,
+            ) != (frames, tasks, values)
+        {
+            return Err(bad());
+        }
+        let component =
+            |vector, instance, length, before_capacity, after_capacity| ReserveComponent {
+                vector,
+                instance,
+                before: VectorState {
+                    length,
+                    capacity: before_capacity,
+                },
+                after: VectorState {
+                    length,
+                    capacity: after_capacity,
+                },
+                unit_bytes: super::geometry::unit(vector),
+                grows: before_capacity != after_capacity,
+            };
+        (self.work)(1 + 7 * row.components.len())?;
+        if owner == 0 {
+            if row.components.as_slice()
+                != [
+                    component(GeometryVector::Frames, 0, 1, 2, 2),
+                    component(GeometryVector::FrameSlots, occurrence + 2, 0, 0, 1),
+                ]
+            {
+                return Err(bad());
+            }
+        } else if row.components.as_slice() != [component(GeometryVector::Values, 0, values, 2, 2)]
+        {
+            return Err(bad());
+        }
+        Ok((before, 1_328))
+    }
+}
+
+/// Validate the installed Step geometry independently of the shared geometry
+/// cursor. All cuts come from the admitted, already checked compute history.
+pub(super) fn check_step_geometry_accounted(
+    plan: &NativePlanV1<'_>,
+    original: &crate::execution::contract::Contract<'_>,
+    source: &super::compute_loop_colors::LoopSource,
+    cuts: &[ComputeCut],
+    assembly: &TemplateAssembly<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    let bad = step_geometry_mismatch;
+    let TemplateAssembly::Accounted { attempt, cleanup } = assembly else {
+        return Err(bad());
+    };
+    cleanup.require_attempt(attempt)?;
+    attempt.require_executable(original.executable)?;
+    let work = |n| assembly.work(n);
+    work(6 + original.functions().len())?;
+    if !std::ptr::eq(plan.executable, original.executable)
+        || original.entry() != plan.root
+        || attempt.root() != plan.root
+        || !original.functions().contains(&FunctionId(1))
+        || cuts.len() != CUTS
+        || plan.geometry.len() != SEED_BRANCH_ASSIGNMENT_ROWS + STEP_GEOMETRY_ROWS
+    {
+        return Err(bad());
+    }
+    let step = step_cut_sources(plan, &source.shape, &work)?;
+    work(step.operations.len() + 2)?;
+    if step
+        .operations
+        .iter()
+        .any(|&operation| source.occurrences.get(operation) != Some(&64))
+        || source.step.entry as usize != step.operations[0]
+        || source.step.return_operation as usize != step.operations[1]
+    {
+        return Err(bad());
+    }
+    let mut check = StepGeometryEvidence {
+        cuts: cuts.iter(),
+        rows: plan.geometry[SEED_BRANCH_ASSIGNMENT_ROWS..].iter(),
+        work: &work,
+        maxima: [1; 4],
+    };
+    for occurrence in 1..=source.iterations.len() as u32 {
+        work(1)?;
+        let first = check.find_step(&step)?.ok_or_else(bad)?;
+        check.visit(&step, occurrence, first)?;
+    }
+    work(2)?;
+    if check.find_step(&step)?.is_some() || check.rows.next().is_some() {
         return Err(bad());
     }
     Ok(())

@@ -1,11 +1,17 @@
 //! Original `compute`'s bounded `step` closure, before emission or replay.
 
+use super::super::{
+    carrier::SLOT_CAPACITY,
+    compute_loop_colors::LoopSource,
+    validate::{self, HoldStaticAssociation, SourceWork},
+};
 use super::{
-    finish_template, pack32, scalar_leaf_template, template_base, ActivationSource, Completion,
+    finish_template, scalar_leaf_rows, template_base, ActivationSource, Completion,
     CompletionDisposition, CompletionTarget, CutKind, EventCondition, EventKind, EventOperand,
     ExitTarget, GenerationRule, LifetimeExit, LifetimeExitKind, LifetimePath, LimitSuffix,
-    NativePlanV1, OperationFacts, PlanRole, Publication, Responsibility, SlotAction, SlotRole,
-    SlotSite, SlotValueKind, SuspensionReason, TemplateStep, Transfer, NO_OPERAND, NO_OPERATION,
+    NativePlanV1, OperationFacts, PlanRole, Publication, ReachRelationship, Responsibility,
+    SlotAction, SlotRole, SlotSite, SlotValueKind, SuspensionReason, TemplateAssembly,
+    TemplateStep, Transfer, NO_OPERAND, NO_OPERATION,
 };
 use crate::{
     execution::{
@@ -55,44 +61,51 @@ fn id(value: usize) -> O {
     O::Constant(value as u64)
 }
 
-fn triple(a: O, b: O, d: O) -> O {
-    O::Pack32_16_16(Box::new(a), Box::new(b), Box::new(d))
+struct StepSource {
+    raw: i64,
+    operands: [ReachRelationship; 2],
 }
 
-fn check_source(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<i64, ExecutionError> {
-    use super::super::validate::{
-        derive_hold_static_association, edges, relationships, structural_approval,
-    };
-    structural_approval(plan, retained, COMPUTE)?;
-    relationships(plan)?;
-    edges(plan)?;
-    let hold = derive_hold_static_association(plan, CALL)?;
-    if (
-        hold.caller,
-        hold.callee,
-        hold.call,
-        hold.entry,
-        hold.return_operation,
-        hold.continuation,
-        hold.arguments,
-    ) != (
-        COMPUTE,
-        STEP,
-        CALL as u32,
-        ENTRY as u32,
-        RET as u32,
-        CALL as u32,
-        1,
-    ) {
+fn step_source(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    hold: HoldStaticAssociation,
+    work: SourceWork<'_>,
+) -> Result<StepSource, ExecutionError> {
+    work(1)?;
+    if plan.root != COMPUTE
+        || retained.entry() != COMPUTE
+        || !std::ptr::eq(plan.executable, retained.executable)
+        || (
+            hold.caller,
+            hold.callee,
+            hold.call,
+            hold.entry,
+            hold.return_operation,
+            hold.continuation,
+            hold.arguments,
+        ) != (
+            COMPUTE,
+            STEP,
+            CALL as u32,
+            ENTRY as u32,
+            RET as u32,
+            CALL as u32,
+            1,
+        )
+    {
         return Err(invalid());
     }
-    let caller = retained.executable.function(COMPUTE)?;
+    let caller = validate::source_function(plan, hold.caller, work)?;
+    work(1)?;
     let call_site = &plan.operations[CALL];
+    let call_block = validate::source_block(caller, call_site.block, work)?;
+    work(1)?;
     let [Statement::Let {
         local: LocalId(1),
         initializer,
         ..
-    }] = caller.block(call_site.block).statements()
+    }] = call_block.statements()
     else {
         return Err(invalid());
     };
@@ -116,22 +129,35 @@ fn check_source(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<i64,
                 field: FieldId(0)
             }
         )
-        || call_site.expression.as_ref() != Some(initializer)
-        || call_site.children != [ARG]
-        || plan.operations[ARG].expression.as_ref() != Some(argument)
+        || call_site.children.as_slice() != [ARG]
+        || !validate::expression_matches(
+            call_site.expression.as_ref().ok_or_else(invalid)?,
+            initializer,
+            work,
+        )?
+        || !validate::expression_matches(
+            plan.operations[ARG]
+                .expression
+                .as_ref()
+                .ok_or_else(invalid)?,
+            argument,
+            work,
+        )?
     {
         return Err(invalid());
     }
-    let step = retained.executable.function(STEP)?;
+    let step = validate::source_function(plan, hold.callee, work)?;
+    work(1)?;
     let function = retained
         .executable
         .program
-        .function(STEP)
+        .function(hold.callee)
         .as_ordinary()
         .ok_or_else(invalid)?;
     let [parameter @ ParameterId(0)] = function.parameters.as_slice() else {
         return Err(invalid());
     };
+    work(2)?;
     let mut blocks = step.blocks();
     let (block, body) = blocks.next().ok_or_else(invalid)?;
     if blocks.next().is_some()
@@ -166,6 +192,7 @@ fn check_source(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<i64,
     {
         return Err(invalid());
     }
+    work(1)?;
     let entry = &plan.operations[ENTRY];
     if (
         entry.function,
@@ -173,30 +200,99 @@ fn check_source(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<i64,
         entry.statement,
         entry.role,
         entry.contract_site,
-    ) != (STEP, block, usize::MAX, PlanRole::Entry, None)
-    {
+        entry.origin,
+    ) != (
+        hold.callee,
+        block,
+        usize::MAX,
+        PlanRole::Entry,
+        None,
+        retained.executable.program.function(hold.callee).span(),
+    ) {
         return Err(invalid());
     }
-    let origin = retained.executable.origin(STEP, block)?.span;
+    let origin = retained
+        .executable
+        .origin_with_work(hold.callee, block, || work(1))?
+        .span;
     for (number, role, span, expression) in [
         (RET, Role::Terminator, origin, None),
         (BINARY, Role::Expression, value.span, Some(value)),
         (LEFT, Role::Expression, left.span, Some(left.as_ref())),
         (RIGHT, Role::Expression, right.span, Some(right.as_ref())),
     ] {
-        let mut sites = retained.sites().iter().filter(|s| {
-            (s.function, s.block, s.statement, s.role, s.origin) == (STEP, block, 0, role, span)
-        });
-        let site = sites.next().ok_or_else(invalid)?;
+        let mut ordinal = None;
+        for site in retained.sites() {
+            work(1)?;
+            if (
+                site.function,
+                site.block,
+                site.statement,
+                site.role,
+                site.origin,
+            ) == (hold.callee, block, 0, role, span)
+                && ordinal.replace(site.ordinal).is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        let contract_site = ordinal.ok_or_else(invalid)?;
+        work(1)?;
         let op = &plan.operations[number];
-        if sites.next().is_some()
-            || op.contract_site != Some(site.ordinal)
-            || op.expression.as_ref() != expression
-        {
+        let intended_role = if expression.is_some() {
+            PlanRole::Expression
+        } else {
+            PlanRole::Terminator
+        };
+        if (
+            op.function,
+            op.block,
+            op.statement,
+            op.role,
+            op.origin,
+            op.contract_site,
+        ) != (
+            hold.callee,
+            block,
+            0,
+            intended_role,
+            span,
+            Some(contract_site),
+        ) || match (op.expression.as_ref(), expression) {
+            (Some(proposed), Some(source)) => {
+                !validate::expression_matches(proposed, source, work)?
+            }
+            (None, None) => false,
+            _ => true,
+        } {
             return Err(invalid());
         }
     }
-    Ok(*raw)
+    // Left/right operand relationships are checked in written MIR order.
+    work(2)?;
+    let operands = [LEFT as u32, RIGHT as u32].map(|operation| ReachRelationship {
+        operation,
+        parent_operation: BINARY as u32,
+        operand_ordinal: if operation == LEFT as u32 { 0 } else { 1 },
+        parent_operand_arity: 2,
+        continuation_operation: BINARY as u32,
+        producer_operation: BINARY as u32,
+        selected_target: None,
+    });
+    let mut found = [0; 2];
+    for row in &plan.relationships {
+        work(2)?;
+        for (count, expected) in found.iter_mut().zip(operands) {
+            *count += usize::from(*row == expected);
+        }
+    }
+    if found != [1, 1] {
+        return Err(invalid());
+    }
+    Ok(StepSource {
+        raw: *raw,
+        operands,
+    })
 }
 
 fn check_scope(
@@ -329,36 +425,48 @@ fn cut(kind: CutKind, condition: EventCondition) -> TemplateStep {
     row
 }
 
-fn reached(ordinal: u16, arity: u16) -> TemplateStep {
-    template_base(
+fn reached(
+    ordinal: u16,
+    arity: u16,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
+    Ok(template_base(
         OpReached,
         Always,
         O::WorkId,
-        triple(O::ParentWorkId, c(ordinal), c(arity)),
-        pack32(O::ContinuationOperation, O::ProducerOperation),
-    )
+        assembly.triple(O::ParentWorkId, c(ordinal), c(arity))?,
+        assembly.pair(O::ContinuationOperation, O::ProducerOperation)?,
+    ))
 }
 
-fn suspend(parent: usize, child: usize) -> TemplateStep {
+fn suspend(
+    parent: usize,
+    child: usize,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
     let mut row = template_base(
         OpSuspend,
         OnSuccess,
         O::WorkId,
-        pack32(O::ChildWorkId, id(child)),
-        pack32(id(parent), c(1_u32)),
+        assembly.pair(O::ChildWorkId, id(child))?,
+        assembly.pair(id(parent), c(1_u32))?,
     );
     row.child = Some(child);
     row.suspension_reason = Some(SuspensionReason::Child);
-    row
+    Ok(row)
 }
 
-fn complete(color: u16, parent: usize) -> TemplateStep {
+fn complete(
+    color: u16,
+    parent: usize,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
     let mut row = template_base(
         OpComplete,
         OnSuccess,
         O::WorkId,
-        pack32(c(1_u32), c(color)),
-        pack32(O::ParentWorkId, id(parent)),
+        assembly.pair(c(1_u32), c(color))?,
+        assembly.pair(O::ParentWorkId, id(parent))?,
     );
     row.completion = Some(Completion {
         disposition: CompletionDisposition::Value,
@@ -367,39 +475,50 @@ fn complete(color: u16, parent: usize) -> TemplateStep {
             parent_operation: parent as u32,
         },
     });
-    row
+    Ok(row)
 }
 
 fn slot_subject(color: u16, action: u32) -> O {
     c(u32::from(color) | (action << 16))
 }
 
-fn reserve(color: u16, role: u32, subject: usize, activation: O) -> TemplateStep {
+fn reserve(
+    color: u16,
+    role: u32,
+    subject: usize,
+    activation: O,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
     let mut row = template_base(
         SlotWrite,
         OnSuccess,
         slot_subject(color, 1),
-        triple(O::NextSlotGeneration(color), c(role), c(1_u32)),
-        pack32(id(subject), c(0_u32)),
+        assembly.triple(O::NextSlotGeneration(color), c(role), c(1_u32))?,
+        assembly.pair(id(subject), c(0_u32))?,
     );
     row.activation = activation;
     row.destination_slot = Some(color);
     row.slot_action = Some(SlotAction::Reserve);
-    row
+    Ok(row)
 }
 
-fn copy(source: u16, destination: u16, destination_activation: O) -> TemplateStep {
+fn copy(
+    source: u16,
+    destination: u16,
+    destination_activation: O,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
     let mut row = template_base(
         SlotTransfer,
         OnCopy,
         c(u32::from(source) | (u32::from(destination) << 16)),
-        pack32(O::SlotGeneration(source), O::SlotGeneration(destination)),
-        pack32(destination_activation, c(1_u32)),
+        assembly.pair(O::SlotGeneration(source), O::SlotGeneration(destination))?,
+        assembly.pair(destination_activation, c(1_u32))?,
     );
     row.source_slot = Some(source);
     row.destination_slot = Some(destination);
     row.transfer = Some(Transfer::Copy);
-    row
+    Ok(row)
 }
 
 fn vacate(color: u16, activation: O, condition: EventCondition) -> TemplateStep {
@@ -432,19 +551,25 @@ fn retained_at(operation: usize) -> LifetimeExit {
     )
 }
 
-fn site(
+fn slots(
     operation: usize,
     role: SlotRole,
     subject: u32,
     color: u16,
-    mut exits: Vec<LifetimeExit>,
+    retained: &[usize],
     retire: usize,
-) -> SlotSite {
-    exits.insert(
-        0,
-        exit(LifetimePath::Normal, retire, LifetimeExitKind::Vacant),
-    );
-    SlotSite {
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<Vec<SlotSite>, ExecutionError> {
+    let mut exits = assembly.rows(1 + retained.len())?;
+    assembly.work(1)?;
+    exits.push(exit(LifetimePath::Normal, retire, LifetimeExitKind::Vacant));
+    for &operation in retained {
+        assembly.work(1)?;
+        exits.push(retained_at(operation));
+    }
+    let mut slots = assembly.rows(1)?;
+    assembly.work(1)?;
+    slots.push(SlotSite {
         operation,
         role,
         subject,
@@ -455,7 +580,8 @@ fn site(
         generation: GenerationRule::FirstForSemanticIdentity,
         color,
         exits,
-    }
+    });
+    Ok(slots)
 }
 
 fn fact(
@@ -463,63 +589,72 @@ fn fact(
     parent: usize,
     slots: Vec<SlotSite>,
     mut template: Vec<TemplateStep>,
-) -> OperationFacts {
+    assembly: &TemplateAssembly<'_, '_, '_>,
+) -> Result<OperationFacts, ExecutionError> {
+    assembly.work(template.len() + 1)?;
     finish_template(&mut template);
-    OperationFacts {
+    Ok(OperationFacts {
         fuel_charge: 1,
         structural_depth: depth,
         continuation: Some(parent),
         slots,
         template,
         responsibility: Responsibility::Generated,
-    }
+    })
 }
 
 fn build(
-    plan: &NativePlanV1<'_>,
+    source: StepSource,
     [hold, argument, parameter, result, left, right]: [u16; 6],
-    raw: i64,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
 ) -> Result<[(usize, OperationFacts); 5], ExecutionError> {
-    let mut entry = vec![
+    let mut entry = assembly.rows(9)?;
+    assembly.work(9)?;
+    entry.extend([
         cut(Fuel, Always),
-        reached(NO_OPERAND, 0),
+        reached(NO_OPERAND, 0, assembly)?,
         cut(CallDepth, Always),
         cut(LogicalStorage, Always),
         template_base(
             ActivationEnter,
             OnSuccess,
             O::ActivationId,
-            pack32(id(STEP.0), id(CALL)),
-            triple(id(CALL), c(1_u32), c(hold)),
+            assembly.pair(id(STEP.0), id(CALL))?,
+            assembly.triple(id(CALL), c(1_u32), c(hold))?,
         ),
-        reserve(parameter, 1, 0, O::ActivationId),
-        copy(argument, parameter, O::ActivationId),
+        reserve(parameter, 1, 0, O::ActivationId, assembly)?,
+        copy(argument, parameter, O::ActivationId, assembly)?,
         vacate(argument, O::ParentActivationId, OnCopy),
-        complete(hold, CALL),
-    ];
+        complete(hold, CALL, assembly)?,
+    ]);
+    assembly.work(5)?;
     for row in &mut entry[..5] {
         row.activation = O::ParentActivationId;
     }
+    let mut returned = assembly.rows(10)?;
+    assembly.work(10)?;
     let mut leave = template_base(
         ActivationLeave,
         OnSuccess,
         O::ActivationId,
-        pack32(id(RET), id(CALL)),
-        pack32(c(hold), c(1_u32)),
+        assembly.pair(id(RET), id(CALL))?,
+        assembly.pair(c(hold), c(1_u32))?,
     );
     leave.activation = O::ParentActivationId;
-    let returned = vec![
+    returned.extend([
         cut(Fuel, Always),
-        reached(NO_OPERAND, 0),
-        suspend(RET, BINARY),
+        reached(NO_OPERAND, 0, assembly)?,
+        suspend(RET, BINARY, assembly)?,
         cut(LogicalStorage, OnSuccess),
-        reserve(hold, 6, CALL, O::ParentActivationId),
-        copy(result, hold, O::ParentActivationId),
+        reserve(hold, 6, CALL, O::ParentActivationId, assembly)?,
+        copy(result, hold, O::ParentActivationId, assembly)?,
         vacate(result, O::ActivationId, OnSuccess),
         vacate(parameter, O::ActivationId, OnSuccess),
         leave,
-        complete(hold, ENTRY),
-    ];
+        complete(hold, ENTRY, assembly)?,
+    ]);
+    let mut binary = assembly.rows(11)?;
+    assembly.work(11)?;
     let mut available = template_base(
         SlotWrite,
         OnSuccess,
@@ -529,74 +664,108 @@ fn build(
     );
     available.destination_slot = Some(result);
     available.slot_action = Some(SlotAction::Available);
-    let binary = vec![
+    binary.extend([
         cut(Fuel, Always),
-        reached(0, 1),
+        reached(0, 1, assembly)?,
         cut(ExpressionDepth, Always),
-        suspend(BINARY, LEFT),
-        suspend(BINARY, RIGHT),
+        suspend(BINARY, LEFT, assembly)?,
+        suspend(BINARY, RIGHT, assembly)?,
         vacate(right, O::ActivationId, OnSuccess),
         vacate(left, O::ActivationId, OnSuccess),
         cut(LogicalStorage, OnSuccess),
-        reserve(result, 3, BINARY, O::ActivationId),
+        reserve(result, 3, BINARY, O::ActivationId, assembly)?,
         available,
-        complete(result, RET),
-    ];
-    let mut left = scalar_leaf_template(
-        plan,
-        LEFT,
+        complete(result, RET, assembly)?,
+    ]);
+    let [left_incoming, right_incoming] = source.operands;
+    let left = scalar_leaf_rows(
+        STEP,
+        left_incoming,
         SlotRole::Expression,
         left,
         0,
         2,
         BINARY,
-        BINARY,
         LifetimePath::Normal,
         None,
         Some(parameter),
+        Some(RIGHT),
+        assembly,
     )?;
-    left.slots[0].exits.push(retained_at(RIGHT));
-    let right = scalar_leaf_template(
-        plan,
-        RIGHT,
+    let right = scalar_leaf_rows(
+        STEP,
+        right_incoming,
         SlotRole::Expression,
         right,
         RAW,
         2,
         BINARY,
-        BINARY,
         LifetimePath::Normal,
-        Some(raw),
+        Some(source.raw),
         None,
+        None,
+        assembly,
     )?;
-    let parameter = site(
+    let parameter = slots(
         ENTRY,
         SlotRole::Parameter,
         0,
         parameter,
-        [RET, BINARY, LEFT, RIGHT].map(retained_at).into(),
+        &[RET, BINARY, LEFT, RIGHT],
         RET,
-    );
-    let result = site(
+        assembly,
+    )?;
+    let result = slots(
         BINARY,
         SlotRole::Expression,
         BINARY as u32,
         result,
-        vec![retained_at(RET)],
+        &[RET],
         RET,
-    );
+        assembly,
+    )?;
     Ok([
-        (ENTRY, fact(0, CALL, vec![parameter], entry)),
-        (RET, fact(0, ENTRY, vec![], returned)),
-        (BINARY, fact(1, RET, vec![result], binary)),
+        (ENTRY, fact(0, CALL, parameter, entry, assembly)?),
+        (RET, fact(0, ENTRY, Vec::new(), returned, assembly)?),
+        (BINARY, fact(1, RET, result, binary, assembly)?),
         (LEFT, left),
         (RIGHT, right),
     ])
 }
 
+fn pair_is(row: &O, low: O, high: O, work: SourceWork<'_>) -> Result<bool, ExecutionError> {
+    work(3)?;
+    Ok(matches!(row, O::Pack32(a, b) if **a == low && **b == high))
+}
+
+fn triple_is(
+    row: &O,
+    low: O,
+    middle: O,
+    high: O,
+    work: SourceWork<'_>,
+) -> Result<bool, ExecutionError> {
+    work(4)?;
+    Ok(matches!(row, O::Pack32_16_16(a, b, c) if **a == low && **b == middle && **c == high))
+}
+
 fn check_facts(
     facts: &[(usize, OperationFacts); 5],
     colors: [u16; 6],
+) -> Result<(), ExecutionError> {
+    check_fact_rows(
+        facts.each_ref().map(|(id, fact)| (*id, fact)),
+        colors,
+        -3,
+        &|_| Ok(()),
+    )
+}
+
+fn check_fact_rows(
+    facts: [(usize, &OperationFacts); 5],
+    colors: [u16; 6],
+    raw: i64,
+    work: SourceWork<'_>,
 ) -> Result<(), ExecutionError> {
     let [hold, argument, parameter, result, left, right] = colors;
     let cut = |kind, condition| (Cut, condition, Some(kind));
@@ -664,203 +833,248 @@ fn check_facts(
         (LEFT, BINARY, 2, left),
         (RIGHT, BINARY, 2, right),
     ];
-    for (((operation, f), &(expected, parent, depth, result)), signature) in
-        facts.iter().zip(&ancestry).zip(signatures)
+    for (((operation, facts), (expected, parent, depth, result)), signature) in
+        facts.into_iter().zip(ancestry).zip(signatures)
     {
+        work(1)?;
         if (
-            *operation,
-            f.continuation,
-            f.fuel_charge,
-            f.structural_depth,
-            f.responsibility,
-        ) != (expected, Some(parent), 1, depth, Responsibility::Generated)
-            || f.template
-                .iter()
-                .map(|r| (r.kind, r.condition, r.cut))
-                .ne(signature.iter().copied())
-        {
+            operation,
+            facts.continuation,
+            facts.fuel_charge,
+            facts.structural_depth,
+            facts.responsibility,
+            facts.template.len(),
+        ) != (
+            expected,
+            Some(parent),
+            1,
+            depth,
+            Responsibility::Generated,
+            signature.len(),
+        ) {
             return Err(invalid());
         }
-        for (i, r) in f.template.iter().enumerate() {
-            let next = if i + 1 < f.template.len() {
-                ExitTarget::Continue(i + 1)
+        for (index, (row, expected)) in facts.template.iter().zip(signature).enumerate() {
+            work(1)?;
+            let next = if index + 1 < signature.len() {
+                ExitTarget::Continue(index + 1)
             } else {
                 ExitTarget::Return
             };
-            let failed = if i == 1 || (i > 1 && r.cut.is_some()) {
+            let failed = if index == 1 || (index > 1 && row.cut.is_some()) {
                 ExitTarget::LimitUnwind
             } else {
                 next
             };
-            let expected_activation = if (*operation == ENTRY && (i < 5 || i == 7))
-                || (*operation == RET && (i == 4 || i == 8))
+            let activation = if (operation == ENTRY && (index < 5 || index == 7))
+                || (operation == RET && (index == 4 || index == 8))
             {
                 O::ParentActivationId
             } else {
                 O::ActivationId
             };
-            if (
-                r.success_target,
-                r.failure_target,
-                &r.activation,
-                r.growth_component,
-                r.mask_before,
-                r.mask_after,
-                r.detail,
-            ) != (next, failed, &expected_activation, None, 0, 0, 0)
+            if (row.kind, row.condition, row.cut) != *expected
+                || (
+                    row.success_target,
+                    row.failure_target,
+                    &row.activation,
+                    row.growth_component,
+                    row.mask_before,
+                    row.mask_after,
+                    row.detail,
+                ) != (next, failed, &activation, None, 0, 0, 0)
+                || (row.kind != OpSuspend
+                    && (row.child.is_some() || row.suspension_reason.is_some()))
+                || (row.kind != OpComplete && row.completion.is_some())
+                || (!matches!(row.kind, SlotWrite | SlotTransfer)
+                    && (row.source_slot.is_some()
+                        || row.destination_slot.is_some()
+                        || row.slot_action.is_some()
+                        || row.transfer.is_some()))
             {
                 return Err(invalid());
             }
-            if let Some(cut) = r.cut {
+            if let Some(cut) = row.cut {
+                work(3)?;
                 let (tag, _, before, after) = cut_lanes(cut);
-                if (&r.subject, &r.payload0, &r.payload1) != (&c(tag), &before, &after) {
+                if (&row.subject, &row.payload0, &row.payload1) != (&c(tag), &before, &after) {
                     return Err(invalid());
                 }
             }
         }
-        let ordinal = match *operation {
-            ENTRY | RET => NO_OPERAND,
-            RIGHT => 1,
-            _ => 0,
+        let (ordinal, arity) = match operation {
+            ENTRY | RET => (NO_OPERAND, 0_u16),
+            BINARY => (0, 1),
+            LEFT => (0, 2),
+            RIGHT => (1, 2),
+            _ => return Err(invalid()),
         };
-        let arity: u16 = match *operation {
-            ENTRY | RET => 0,
-            BINARY => 1,
-            _ => 2,
-        };
-        let reach = &f.template[1];
-        if (&reach.subject, &reach.payload0, &reach.payload1)
-            != (
-                &O::WorkId,
-                &triple(O::ParentWorkId, c(ordinal), c(arity)),
-                &pack32(O::ContinuationOperation, O::ProducerOperation),
-            )
-            || f.template.last() != Some(&complete_row(result, parent))
+        work(2)?;
+        let reach = &facts.template[1];
+        let completion = facts.template.last().ok_or_else(invalid)?;
+        if reach.subject != O::WorkId
+            || !triple_is(&reach.payload0, O::ParentWorkId, c(ordinal), c(arity), work)?
+            || !pair_is(
+                &reach.payload1,
+                O::ContinuationOperation,
+                O::ProducerOperation,
+                work,
+            )?
+            || completion.subject != O::WorkId
+            || !pair_is(&completion.payload0, c(1_u32), c(result), work)?
+            || !pair_is(&completion.payload1, O::ParentWorkId, id(parent), work)?
+            || completion.completion
+                != Some(Completion {
+                    disposition: CompletionDisposition::Value,
+                    result_slot: Some(result),
+                    target: CompletionTarget::ResumeParent {
+                        parent_operation: parent as u32,
+                    },
+                })
         {
             return Err(invalid());
         }
     }
-    let [entry, ret, binary, lhs, rhs] = facts.each_ref().map(|(_, f)| f);
-    let event_lanes = |r: &TemplateStep, subject, payload0, payload1| {
-        r.subject == subject && r.payload0 == payload0 && r.payload1 == payload1
-    };
-    if !event_lanes(
-        rows(entry, 4),
-        O::ActivationId,
-        pack32(id(STEP.0), id(CALL)),
-        triple(id(CALL), c(1_u32), c(hold)),
-    ) || !event_lanes(
-        rows(ret, 8),
-        O::ActivationId,
-        pack32(id(RET), id(CALL)),
-        pack32(c(hold), c(1_u32)),
-    ) {
+
+    work(2)?;
+    let [(_, entry), (_, ret), (_, binary), (_, lhs), (_, rhs)] = facts;
+    let (enter, leave) = (&entry.template[4], &ret.template[8]);
+    if enter.subject != O::ActivationId
+        || !pair_is(&enter.payload0, id(STEP.0), id(CALL), work)?
+        || !triple_is(&enter.payload1, id(CALL), c(1_u32), c(hold), work)?
+        || leave.subject != O::ActivationId
+        || !pair_is(&leave.payload0, id(RET), id(CALL), work)?
+        || !pair_is(&leave.payload1, c(hold), c(1_u32), work)?
+    {
         return Err(invalid());
     }
     for (row, owner, child) in [
-        (rows(ret, 2), RET, BINARY),
-        (rows(binary, 3), BINARY, LEFT),
-        (rows(binary, 4), BINARY, RIGHT),
+        (&ret.template[2], RET, BINARY),
+        (&binary.template[3], BINARY, LEFT),
+        (&binary.template[4], BINARY, RIGHT),
     ] {
+        work(1)?;
         if row.child != Some(child)
             || row.suspension_reason != Some(SuspensionReason::Child)
-            || !event_lanes(
-                row,
-                O::WorkId,
-                pack32(O::ChildWorkId, id(child)),
-                pack32(id(owner), c(1_u32)),
-            )
+            || row.subject != O::WorkId
+            || !pair_is(&row.payload0, O::ChildWorkId, id(child), work)?
+            || !pair_is(&row.payload1, id(owner), c(1_u32), work)?
         {
             return Err(invalid());
         }
     }
+
+    // The Return publishes into its caller's held result index. The callee
+    // still owns the transfer event and the copied scalar at this boundary.
+    if !pair_is(
+        &ret.template[5].payload1,
+        O::ParentActivationId,
+        c(1_u32),
+        work,
+    )? {
+        return Err(ExecutionError::integrity(
+            "N1 compute step Return destination activation",
+        ));
+    }
     for (row, src, dst, who) in [
-        (rows(entry, 6), argument, parameter, O::ActivationId),
-        (rows(ret, 5), result, hold, O::ParentActivationId),
-        (rows(lhs, 5), parameter, left, O::ActivationId),
+        (&entry.template[6], argument, parameter, O::ActivationId),
+        (&ret.template[5], result, hold, O::ParentActivationId),
+        (&lhs.template[5], parameter, left, O::ActivationId),
     ] {
+        work(1)?;
         if (
             row.source_slot,
             row.destination_slot,
             row.slot_action,
             row.transfer,
         ) != (Some(src), Some(dst), None, Some(Transfer::Copy))
-            || !event_lanes(
-                row,
-                c(u32::from(src) | (u32::from(dst) << 16)),
-                pack32(O::SlotGeneration(src), O::SlotGeneration(dst)),
-                pack32(who, c(1_u32)),
-            )
+            || row.subject != c(u32::from(src) | (u32::from(dst) << 16))
+            || !pair_is(
+                &row.payload0,
+                O::SlotGeneration(src),
+                O::SlotGeneration(dst),
+                work,
+            )?
+            || !pair_is(&row.payload1, who, c(1_u32), work)?
         {
             return Err(invalid());
         }
     }
     for (row, color) in [
-        (rows(entry, 7), argument),
-        (rows(ret, 6), result),
-        (rows(ret, 7), parameter),
-        (rows(binary, 5), right),
-        (rows(binary, 6), left),
+        (&entry.template[7], argument),
+        (&ret.template[6], result),
+        (&ret.template[7], parameter),
+        (&binary.template[5], right),
+        (&binary.template[6], left),
     ] {
+        work(3)?;
         if (
             row.source_slot,
             row.destination_slot,
             row.slot_action,
             row.transfer,
         ) != (Some(color), None, Some(SlotAction::Vacate), None)
-            || !event_lanes(row, slot_subject(color, 4), c(0_u32), c(0_u32))
+            || (&row.subject, &row.payload0, &row.payload1)
+                != (&slot_subject(color, 4), &c(0_u32), &c(0_u32))
         {
             return Err(invalid());
         }
     }
     for (row, color, role, subject, nominal) in [
-        (rows(entry, 5), parameter, 1_u32, 0, 0),
-        (rows(ret, 4), hold, 6, CALL, 0),
-        (rows(binary, 8), result, 3, BINARY, 0),
-        (rows(lhs, 4), left, 3, LEFT, 0),
-        (rows(rhs, 4), right, 3, RIGHT, RAW),
+        (&entry.template[5], parameter, 1_u32, 0, WORD.0 as u32),
+        (&ret.template[4], hold, 6, CALL, WORD.0 as u32),
+        (&binary.template[8], result, 3, BINARY, WORD.0 as u32),
+        (&lhs.template[4], left, 3, LEFT, WORD.0 as u32),
+        (&rhs.template[4], right, 3, RIGHT, RAW),
     ] {
+        work(1)?;
         if (
             row.source_slot,
             row.destination_slot,
             row.slot_action,
             row.transfer,
         ) != (None, Some(color), Some(SlotAction::Reserve), None)
-            || !event_lanes(
-                row,
-                slot_subject(color, 1),
-                triple(O::NextSlotGeneration(color), c(role), c(1_u32)),
-                pack32(id(subject), c(nominal)),
-            )
+            || row.subject != slot_subject(color, 1)
+            || !triple_is(
+                &row.payload0,
+                O::NextSlotGeneration(color),
+                c(role),
+                c(1_u32),
+                work,
+            )?
+            || !pair_is(&row.payload1, id(subject), c(nominal), work)?
         {
             return Err(invalid());
         }
     }
     for (row, color, low) in [
-        (rows(binary, 9), result, O::ComputedLow),
-        (rows(rhs, 5), right, c((-3_i64) as u64)),
+        (&binary.template[9], result, O::ComputedLow),
+        (&rhs.template[5], right, c(raw as u64)),
     ] {
+        work(3)?;
         if (
             row.source_slot,
             row.destination_slot,
             row.slot_action,
             row.transfer,
         ) != (None, Some(color), Some(SlotAction::Available), None)
-            || !event_lanes(row, slot_subject(color, 3), low, c(0_u32))
+            || (&row.subject, &row.payload0, &row.payload1)
+                != (&slot_subject(color, 3), &low, &c(0_u32))
         {
             return Err(invalid());
         }
     }
+    work(1)?;
     if !ret.slots.is_empty() {
         return Err(invalid());
     }
-    for (f, operation, role, subject, nominal, color, retire, held_at) in [
+    for (facts, operation, role, subject, nominal, color, retire, held_at) in [
         (
             entry,
             ENTRY,
             SlotRole::Parameter,
             0,
-            0,
+            WORD.0 as u32,
             parameter,
             RET,
             &[RET, BINARY, LEFT, RIGHT][..],
@@ -870,7 +1084,7 @@ fn check_facts(
             BINARY,
             SlotRole::Expression,
             BINARY,
-            0,
+            WORD.0 as u32,
             result,
             RET,
             &[RET][..],
@@ -880,7 +1094,7 @@ fn check_facts(
             LEFT,
             SlotRole::Expression,
             LEFT,
-            0,
+            WORD.0 as u32,
             left,
             BINARY,
             &[RIGHT][..],
@@ -896,7 +1110,8 @@ fn check_facts(
             &[][..],
         ),
     ] {
-        let [slot] = f.slots.as_slice() else {
+        work(1)?;
+        let [slot] = facts.slots.as_slice() else {
             return Err(invalid());
         };
         if (
@@ -909,6 +1124,7 @@ fn check_facts(
             slot.activation,
             slot.generation,
             slot.color,
+            slot.exits.len(),
         ) != (
             operation,
             role,
@@ -919,62 +1135,72 @@ fn check_facts(
             ActivationSource::Current,
             GenerationRule::FirstForSemanticIdentity,
             color,
-        ) || slot.exits.iter().copied().ne(std::iter::once(exit(
-            LifetimePath::Normal,
-            retire,
-            LifetimeExitKind::Vacant,
-        ))
-        .chain(held_at.iter().copied().map(retained_at)))
-        {
+            held_at.len() + 1,
+        ) {
             return Err(invalid());
+        }
+        for (actual, expected) in slot.exits.iter().zip(
+            std::iter::once(exit(LifetimePath::Normal, retire, LifetimeExitKind::Vacant))
+                .chain(held_at.iter().copied().map(retained_at)),
+        ) {
+            work(1)?;
+            if *actual != expected {
+                return Err(invalid());
+            }
         }
     }
     Ok(())
 }
 
-fn rows(facts: &OperationFacts, index: usize) -> &TemplateStep {
-    &facts.template[index]
-}
-
-fn complete_row(result: u16, parent: usize) -> TemplateStep {
-    complete(result, parent)
-}
-
-fn leave_failure(operation: usize, ancestor: usize, subject: O, activation: O) -> TemplateStep {
+fn leave_failure(
+    operation: usize,
+    ancestor: usize,
+    subject: O,
+    activation: O,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<TemplateStep, ExecutionError> {
     let mut row = template_base(
         ActivationLeave,
         OnFailure,
         subject,
-        pack32(id(operation), id(ancestor)),
-        pack32(c(NO_OPERATION), c(3_u32)),
+        assembly.pair(id(operation), id(ancestor))?,
+        assembly.pair(c(NO_OPERATION), c(3_u32))?,
     );
     row.activation = activation;
-    row
+    Ok(row)
 }
 
-fn build_suffixes(facts: &[(usize, OperationFacts); 5]) -> Vec<LimitSuffix> {
-    let mut suffixes = Vec::with_capacity(14);
+fn build_suffixes(
+    facts: &[(usize, OperationFacts); 5],
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<Vec<LimitSuffix>, ExecutionError> {
+    const SUFFIXES: usize = 14;
+    let mut suffixes = assembly.rows(SUFFIXES)?;
     for ((operation, facts), ancestor) in
         facts
             .iter()
             .zip([None, Some(ENTRY), Some(RET), Some(BINARY), Some(BINARY)])
     {
-        let activation = if ancestor.is_some() {
-            O::ActivationId
-        } else {
-            O::ParentActivationId
+        assembly.work(1)?;
+        let activation = || {
+            if ancestor.is_some() {
+                O::ActivationId
+            } else {
+                O::ParentActivationId
+            }
         };
-        for (index, row) in facts
-            .template
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.cut.is_some())
-        {
-            let kind = row.cut.unwrap();
+        for (index, row) in facts.template.iter().enumerate() {
+            assembly.work(1)?;
+            let Some(kind) = row.cut else { continue };
+            if suffixes.len() == SUFFIXES {
+                return Err(invalid());
+            }
+            let mut steps = assembly.rows(3 + usize::from(ancestor.is_some()))?;
+            assembly.work(steps.capacity() + 1)?;
             let (tag, primary, before, after) = cut_lanes(kind);
             let mut stop = template_base(LimitStop, OnFailure, c(tag), before, after);
             stop.cut = Some(kind);
-            stop.activation = activation.clone();
+            stop.activation = activation();
             let mut terminal = template_base(
                 Terminal,
                 OnFailure,
@@ -982,24 +1208,27 @@ fn build_suffixes(facts: &[(usize, OperationFacts); 5]) -> Vec<LimitSuffix> {
                 O::CurrentFuel,
                 O::StorageHighWater,
             );
-            terminal.activation = activation.clone();
-            let mut steps = vec![stop];
+            terminal.activation = activation();
+            steps.push(stop);
             if let Some(ancestor) = ancestor {
                 steps.push(leave_failure(
                     *operation,
                     ancestor,
                     O::ActivationId,
                     O::ParentActivationId,
-                ));
+                    assembly,
+                )?);
             }
             steps.push(leave_failure(
                 *operation,
                 CALL,
                 O::ParentActivationId,
                 c(0_u32),
-            ));
+                assembly,
+            )?);
             steps.push(terminal);
             let len = steps.len();
+            assembly.work(len)?;
             for (i, row) in steps.iter_mut().enumerate() {
                 row.success_target = if i + 1 < len {
                     ExitTarget::Continue(i + 1)
@@ -1018,50 +1247,84 @@ fn build_suffixes(facts: &[(usize, OperationFacts); 5]) -> Vec<LimitSuffix> {
             });
         }
     }
-    suffixes
+    if suffixes.len() != SUFFIXES {
+        return Err(invalid());
+    }
+    Ok(suffixes)
 }
 
 fn check_suffixes(plan: &NativePlanV1<'_>, suffixes: &[LimitSuffix]) -> Result<(), ExecutionError> {
-    let keys = [
-        (ENTRY, 0, Fuel),
-        (ENTRY, 2, CallDepth),
-        (ENTRY, 3, LogicalStorage),
-        (RET, 0, Fuel),
-        (RET, 3, LogicalStorage),
-        (BINARY, 0, Fuel),
-        (BINARY, 2, ExpressionDepth),
-        (BINARY, 7, LogicalStorage),
-        (LEFT, 0, Fuel),
-        (LEFT, 2, ExpressionDepth),
-        (LEFT, 3, LogicalStorage),
-        (RIGHT, 0, Fuel),
-        (RIGHT, 2, ExpressionDepth),
-        (RIGHT, 3, LogicalStorage),
-    ];
-    if suffixes
-        .iter()
-        .map(|s| (s.operation, s.cut_template_index, s.cut))
-        .ne(keys)
-    {
-        return Err(invalid());
+    for (operation, parent) in [
+        (ENTRY, CALL),
+        (RET, ENTRY),
+        (BINARY, RET),
+        (LEFT, BINARY),
+        (RIGHT, BINARY),
+    ] {
+        let mut incoming = plan
+            .relationships
+            .iter()
+            .filter(|row| row.operation as usize == operation);
+        if incoming.next().map(|row| row.parent_operation as usize) != Some(parent)
+            || incoming.next().is_some()
+        {
+            return Err(invalid());
+        }
     }
-    for suffix in suffixes {
-        let (tag, primary, before, after) = cut_lanes(suffix.cut);
-        let has_child = suffix.operation != ENTRY;
-        let stop_activation = if has_child {
+    let mut rows = suffixes.iter();
+    check_suffix_rows(&mut || Ok(rows.next()), &|_| Ok(()))
+}
+
+fn check_suffix_rows<'a>(
+    next: &mut impl FnMut() -> Result<Option<&'a LimitSuffix>, ExecutionError>,
+    work: SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    let keys = [
+        (ENTRY, 0, Fuel, None),
+        (ENTRY, 2, CallDepth, None),
+        (ENTRY, 3, LogicalStorage, None),
+        (RET, 0, Fuel, Some(ENTRY)),
+        (RET, 3, LogicalStorage, Some(ENTRY)),
+        (BINARY, 0, Fuel, Some(RET)),
+        (BINARY, 2, ExpressionDepth, Some(RET)),
+        (BINARY, 7, LogicalStorage, Some(RET)),
+        (LEFT, 0, Fuel, Some(BINARY)),
+        (LEFT, 2, ExpressionDepth, Some(BINARY)),
+        (LEFT, 3, LogicalStorage, Some(BINARY)),
+        (RIGHT, 0, Fuel, Some(BINARY)),
+        (RIGHT, 2, ExpressionDepth, Some(BINARY)),
+        (RIGHT, 3, LogicalStorage, Some(BINARY)),
+    ];
+    for (operation, index, kind, child_ancestor) in keys {
+        work(1)?;
+        let suffix = next()?.ok_or_else(invalid)?;
+        let (tag, primary, before, after) = cut_lanes(kind);
+        let stop_activation = if child_ancestor.is_some() {
             O::ActivationId
         } else {
             O::ParentActivationId
         };
-        if suffix.primary != primary
-            || suffix.storage_ordinal != (suffix.cut == LogicalStorage).then_some(0)
-            || suffix.steps.len() != if has_child { 4 } else { 3 }
-        {
+        if (
+            suffix.operation,
+            suffix.cut_template_index,
+            suffix.cut,
+            suffix.primary,
+            suffix.storage_ordinal,
+            suffix.steps.len(),
+        ) != (
+            operation,
+            index,
+            kind,
+            primary,
+            (kind == LogicalStorage).then_some(0),
+            3 + usize::from(child_ancestor.is_some()),
+        ) {
             return Err(invalid());
         }
         let [stop, leaves @ .., terminal] = suffix.steps.as_slice() else {
             return Err(invalid());
         };
+        work(6)?;
         if (
             stop.kind,
             stop.cut,
@@ -1071,7 +1334,7 @@ fn check_suffixes(plan: &NativePlanV1<'_>, suffixes: &[LimitSuffix]) -> Result<(
             &stop.payload1,
         ) != (
             LimitStop,
-            Some(suffix.cut),
+            Some(kind),
             &stop_activation,
             &c(tag),
             &before,
@@ -1094,64 +1357,234 @@ fn check_suffixes(plan: &NativePlanV1<'_>, suffixes: &[LimitSuffix]) -> Result<(
             return Err(invalid());
         }
         for (i, row) in suffix.steps.iter().enumerate() {
-            let next = if i + 1 == suffix.steps.len() {
+            work(1)?;
+            let target = if i + 1 == suffix.steps.len() {
                 ExitTarget::LimitUnwind
             } else {
                 ExitTarget::Continue(i + 1)
             };
             if (row.condition, row.success_target, row.failure_target)
-                != (OnFailure, next, ExitTarget::LimitUnwind)
+                != (OnFailure, target, ExitTarget::LimitUnwind)
                 || row.completion.is_some()
                 || row.child.is_some()
+                || row.suspension_reason.is_some()
                 || row.slot_action.is_some()
                 || row.transfer.is_some()
                 || row.source_slot.is_some()
                 || row.destination_slot.is_some()
+                || row.growth_component.is_some()
+                || row.mask_before != 0
+                || row.mask_after != 0
+                || row.detail != 0
             {
                 return Err(invalid());
             }
         }
-        let mut ancestry = Vec::with_capacity(2);
-        if has_child {
-            let mut incoming = plan
-                .relationships
-                .iter()
-                .filter(|row| row.operation as usize == suffix.operation);
-            let ancestor = incoming.next().ok_or_else(invalid)?.parent_operation;
-            if incoming.next().is_some() {
-                return Err(invalid());
-            }
-            ancestry.push((ancestor, O::ActivationId, O::ParentActivationId));
-        }
-        let mut entry = plan
-            .relationships
-            .iter()
-            .filter(|row| row.operation as usize == ENTRY);
-        let root_ancestor = entry.next().ok_or_else(invalid)?.parent_operation;
-        if entry.next().is_some() {
-            return Err(invalid());
-        }
-        ancestry.push((root_ancestor, O::ParentActivationId, c(0_u32)));
-        for (row, (ancestor, subject, activation)) in leaves.iter().zip(ancestry) {
-            if (
-                row.kind,
-                row.cut,
-                &row.subject,
-                &row.activation,
-                &row.payload0,
-                &row.payload1,
-            ) != (
-                ActivationLeave,
-                None,
-                &subject,
-                &activation,
-                &pack32(id(suffix.operation), c(ancestor)),
-                &pack32(c(NO_OPERATION), c(3_u32)),
-            ) {
+        let expected = child_ancestor
+            .map(|parent| (parent, O::ActivationId, O::ParentActivationId))
+            .into_iter()
+            .chain(std::iter::once((CALL, O::ParentActivationId, c(0_u32))));
+        for (row, (ancestor, subject, activation)) in leaves.iter().zip(expected) {
+            work(1)?;
+            if (row.kind, row.cut, &row.subject, &row.activation)
+                != (ActivationLeave, None, &subject, &activation)
+                || !pair_is(&row.payload0, id(operation), id(ancestor), work)?
+                || !pair_is(&row.payload1, c(NO_OPERATION), c(3_u32), work)?
+            {
                 return Err(invalid());
             }
         }
     }
+    work(1)?;
+    if next()?.is_some() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Check the 64 source-owned visits against the already validated ordered
+/// occurrence ledger. The ledger numbers the root activation zero and uses
+/// a new activation for every call. Each checked parameter and expression
+/// site therefore has generation one under its own activation, independently
+/// of the rolling generation of the caller's next LOCAL.
+fn check_activations(
+    plan: &NativePlanV1<'_>,
+    source: &super::super::compute_loop_colors::LoopSource,
+    ordered: &super::super::accounted_occurrences::OrderedNominal,
+    identity: (u64, u64),
+    raw: i64,
+    work: SourceWork<'_>,
+) -> Result<(), ExecutionError> {
+    let ids = [ENTRY, RET, BINARY, LEFT, RIGHT];
+    let word = plan.executable.program.range(WORD);
+    let (mut visits, mut offset, mut entry_ordinal) = (0_u32, 0_usize, 0_u32);
+    for row in &ordered.rows {
+        work(1)?;
+        if row.function != STEP && !(ENTRY..=RIGHT).contains(&(row.operation as usize)) {
+            continue;
+        }
+        work(1)?;
+        let operation = ids[offset];
+        let site = &plan.operations[operation];
+        let iteration = u8::try_from(visits).map_err(|_| invalid())?;
+        if (
+            row.operation as usize,
+            row.function,
+            row.block,
+            row.statement,
+            row.role,
+            row.contract_site,
+            row.origin,
+            row.root,
+            row.executable,
+            row.request_id,
+            row.attempt_id,
+        ) != (
+            operation,
+            STEP,
+            site.block,
+            site.statement,
+            site.role,
+            site.contract_site,
+            site.origin,
+            COMPUTE,
+            plan.executable as *const _,
+            identity.0,
+            identity.1,
+        ) || row.activation != visits + 2
+            || row.loop_iteration != Some(iteration)
+            || !row.completed
+            || row.selected_successor.is_some()
+        {
+            return Err(invalid());
+        }
+        if operation == ENTRY {
+            work(2)?;
+            entry_ordinal = row.ordinal;
+            let caller = row
+                .lexical_parent
+                .and_then(|parent| ordered.rows.get(parent as usize))
+                .ok_or_else(invalid)?;
+            if caller.ordinal != row.lexical_parent.ok_or_else(invalid)?
+                || caller.ordinal >= entry_ordinal
+                || caller.operation != source.step.call
+                || caller.function != COMPUTE
+                || caller.activation != 0
+                || caller.loop_iteration != Some(iteration)
+                || !caller.completed
+            {
+                return Err(invalid());
+            }
+            let turn = source.iterations.get(visits as usize).ok_or_else(invalid)?;
+            let input = i128::from(turn.before_x);
+            let result = input - i128::from(raw);
+            let in_word = i128::from(word.min)..=i128::from(word.max);
+            if !in_word.contains(&input)
+                || !in_word.contains(&result)
+                || result != i128::from(turn.next)
+                || turn.proposed_next_generation != visits + 1
+                || turn.prior_next_generation != Some(visits).filter(|&generation| generation != 0)
+            {
+                return Err(invalid());
+            }
+        } else {
+            work(1)?;
+            // Entry contains Return; Return owns the Binary; Binary owns
+            // both child reaches in the expression's written order.
+            let parent_offset = [0, 0, 1, 2, 2][offset];
+            if row.ordinal != entry_ordinal + offset as u32
+                || row.predecessor != row.ordinal.checked_sub(1)
+                || row.lexical_parent != Some(entry_ordinal + parent_offset)
+            {
+                return Err(invalid());
+            }
+        }
+        offset += 1;
+        if offset == ids.len() {
+            visits += 1;
+            offset = 0;
+        }
+    }
+    work(1)?;
+    if offset != 0 || visits as usize != source.iterations.len() || visits != 64 {
+        return Err(invalid());
+    }
+    for operation in ids {
+        work(1)?;
+        if source.occurrences[operation] != visits {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// Independently verify the installed step family on the original account.
+/// Borrow the original source, ordered occurrences and construction results.
+/// No caller facts, extra generations or carrier observations are created.
+pub(super) fn check_accounted(
+    plan: &NativePlanV1<'_>,
+    admitted: &super::super::admit::AdmittedAttempt<'_, '_>,
+    source: &super::super::compute_loop_colors::LoopSource,
+    ordered: &super::super::accounted_occurrences::OrderedNominal,
+    budget: &super::super::compute_join_budget::Budget<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    budget.require_attempt(attempt)?;
+    let work = &|units| budget.work(units);
+    work(1)?;
+    let identity = (attempt.request_identity(), attempt.identity());
+    let retained = admitted.contract();
+    if (ordered.request_id, ordered.attempt_id) != identity
+        || ordered.root != attempt.root()
+        || !std::ptr::eq(ordered.executable, retained.executable)
+    {
+        return Err(invalid());
+    }
+    let checked = step_source(plan, retained, source.step, work)?;
+    check_activations(plan, source, ordered, identity, checked.raw, work)?;
+
+    let [hold, arg, param, result, left, right] = selected_colors(&source.colors, work)?;
+    for color in [arg, param, result, left, right] {
+        work(1)?;
+        if color == hold {
+            return Err(invalid());
+        }
+    }
+    let installed = |operation: usize| -> Result<_, ExecutionError> {
+        work(1)?;
+        Ok((
+            operation,
+            plan.operations
+                .get(operation)
+                .and_then(|row| row.facts.as_ref())
+                .ok_or_else(invalid)?,
+        ))
+    };
+    check_fact_rows(
+        [
+            installed(ENTRY)?,
+            installed(RET)?,
+            installed(BINARY)?,
+            installed(LEFT)?,
+            installed(RIGHT)?,
+        ],
+        [hold, arg, param, result, left, right],
+        checked.raw,
+        work,
+    )?;
+    let mut rows = plan.limit_suffixes.iter();
+    check_suffix_rows(
+        &mut || loop {
+            work(1)?;
+            let Some(suffix) = rows.next() else {
+                return Ok(None);
+            };
+            if (ENTRY..=RIGHT).contains(&suffix.operation) {
+                return Ok(Some(suffix));
+            }
+        },
+        work,
+    )?;
     Ok(())
 }
 
@@ -1160,27 +1593,67 @@ pub(in crate::execution::native) fn propose(
     retained: &Contract<'_>,
     colors: &[Option<u16>; 40],
 ) -> Result<StepOperations, ExecutionError> {
-    let raw = check_source(plan, retained)?;
-    check_scope(plan, retained, raw)?;
+    validate::structural_approval(plan, retained, COMPUTE)?;
+    validate::relationships(plan)?;
+    validate::edges(plan)?;
+    let hold = validate::derive_hold_static_association(plan, CALL)?;
+    let source = step_source(plan, retained, hold, &|_| Ok(()))?;
+    check_scope(plan, retained, source.raw)?;
     if *colors != super::super::compute_loop_colors::colors(plan, retained)? {
         return Err(invalid());
     }
-    let [Some(hold), Some(arg), Some(param), Some(result), Some(left), Some(right)] =
-        [CALL, ARG, ENTRY, BINARY, LEFT, RIGHT].map(|number| colors[number])
-    else {
-        return Err(invalid());
-    };
-    let selected = [hold, arg, param, result, left, right];
-    let facts = build(plan, selected, raw)?;
-    let suffixes = build_suffixes(&facts);
+    let selected = selected_colors(colors, &|_| Ok(()))?;
+    let assembly = &mut TemplateAssembly::Retained;
+    let facts = build(source, selected, assembly)?;
+    let suffixes = build_suffixes(&facts, assembly)?;
     check_facts(&facts, selected)?;
     check_suffixes(plan, &suffixes)?;
     Ok(StepOperations { facts, suffixes })
 }
 
+/// Construct the five step-owned facts from the original approved Contract.
+/// The caller supplies the retained source and cleanup for this same attempt.
+pub(super) fn propose_accounted(
+    plan: &NativePlanV1<'_>,
+    retained: &Contract<'_>,
+    source: &LoopSource,
+    assembly: &mut TemplateAssembly<'_, '_, '_>,
+) -> Result<StepOperations, ExecutionError> {
+    let TemplateAssembly::Accounted { attempt, cleanup } = &*assembly else {
+        return Err(invalid());
+    };
+    attempt.require_executable(retained.executable)?;
+    cleanup.require_attempt(attempt)?;
+    let work = |units| assembly.work(units);
+    work(1)?;
+    if source.shape.step_call != source.step.call as usize {
+        return Err(invalid());
+    }
+    let step = step_source(plan, retained, source.step, &work)?;
+    let selected = selected_colors(&source.colors, &work)?;
+    let facts = build(step, selected, assembly)?;
+    let suffixes = build_suffixes(&facts, assembly)?;
+    Ok(StepOperations { facts, suffixes })
+}
+
+fn selected_colors(
+    colors: &[Option<u16>; 40],
+    work: SourceWork<'_>,
+) -> Result<[u16; 6], ExecutionError> {
+    work(6)?;
+    let [Some(hold), Some(arg), Some(param), Some(result), Some(left), Some(right)] =
+        [CALL, ARG, ENTRY, BINARY, LEFT, RIGHT]
+            .map(|number| colors[number].filter(|&color| usize::from(color) < SLOT_CAPACITY))
+    else {
+        return Err(invalid());
+    };
+    Ok([hold, arg, param, result, left, right])
+}
+
 #[test]
 fn compute_step_closure_rejects_formed_literal_stale_transfer_and_failed_entry_leave() {
     use super::super::{admit, compute_loop_colors, fixture::Fixture};
+    use super::pack32;
     let fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
     let retained = admit::admit(&fixture, COMPUTE).unwrap();
     let plan = super::lower(&fixture, &retained).unwrap();
