@@ -106,6 +106,37 @@ impl QualifiedNextLet {
         Some(self.templates.select(self.visit(occurrence)?.case).0)
     }
 
+    pub(super) fn schedule_variant(
+        &self,
+        occurrence: u32,
+    ) -> Option<(Fa8OccurrenceCase, &OperationFacts, &[LimitSuffix])> {
+        let case = self.visit(occurrence)?.case;
+        let (facts, suffixes) = self.templates.select(case);
+        Some((case, facts, suffixes))
+    }
+
+    pub(super) fn corrupt_schedule(
+        &mut self,
+        fault: super::compute_schedule::QualificationFault,
+    ) -> Result<(), ExecutionError> {
+        use super::compute_schedule::QualificationFault::*;
+        let reuse = self.visits.get_mut(1).ok_or_else(rejected)?;
+        match fault {
+            OmitVariant => reuse.occurrence = 0,
+            DuplicateVariant => reuse.case = Fa8OccurrenceCase::First,
+            ReuseCutIndex => {
+                self.templates
+                    .reused_limits
+                    .get_mut(2)
+                    .ok_or_else(rejected)?
+                    .cut_template_index = 4;
+            }
+            OccurrenceLink => reuse.child_activation = self.parent_activation,
+            DualOwnership => return Err(rejected()),
+        }
+        Ok(())
+    }
+
     pub(super) fn suffix_at(&self, occurrence: u32, index: usize) -> Option<&LimitSuffix> {
         let visit = self.visit(occurrence)?;
         self.suffix_from_visit(visit, index, || Ok(()))

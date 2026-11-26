@@ -673,7 +673,7 @@ fn check_local_coverage<'a>(
     Ok(())
 }
 
-fn check_suffix(
+pub(super) fn check_suffix(
     plan: &NativePlanV1<'_>,
     root: usize,
     template: &[TemplateStep],

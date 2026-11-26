@@ -9,8 +9,12 @@ use super::{
     accounted_compute_cut_ledger::{ComputeCut, CutSite, CUTS},
     accounted_machine_next::NextGate,
     compute_join_budget::Budget,
+    compute_loop_colors::LoopSource,
     fixture::{Attempt, CleanupScope},
-    geometry::{GeometryCursor, GeometryRun, ProjectionGroup, ProjectionPrior},
+    geometry::{
+        compute_geometry_key, GeometryCursor, GeometryRun, ProjectionGroup, ProjectionPrior,
+        COMPUTE_GEOMETRY_INDEX_LEN,
+    },
     plan::{
         GeometryCut, GeometryVector, NativePlanV1, PlanRole, Publication, TemplateAssembly,
         VectorState,
@@ -1387,6 +1391,86 @@ pub(super) fn check_accounted_geometry(
     checked.map(|_| ()).map_err(|()| geometry_mismatch())
 }
 
+#[track_caller]
+fn check_canonical_geometry_extent(
+    plan: &NativePlanV1<'_>,
+    budget: &Budget<'_, '_, '_>,
+    len: usize,
+) -> Result<(), ExecutionError> {
+    budget.work(3)?;
+    if plan.root != FunctionId(2)
+        || plan.geometry.len() != COMPLETE_GEOMETRY_ROWS
+        || len != COMPLETE_GEOMETRY_ROWS
+    {
+        return Err(canonical_geometry_mismatch());
+    }
+    Ok(())
+}
+
+fn canonical_geometry_mismatch() -> ExecutionError {
+    ExecutionError::integrity("N1 compute canonical geometry order")
+}
+
+/// Derive chronological indexes into the same accounted owner. The local
+/// fact builders retain geometry by family. Only the original reserve walk
+/// selects the next cut, and it checks the complete row before exposing it.
+pub(super) fn derive_canonical_geometry_order(
+    plan: &NativePlanV1<'_>,
+    source: &LoopSource,
+    budget: &Budget<'_, '_, '_>,
+    order: &mut [usize],
+) -> Result<(), ExecutionError> {
+    check_canonical_geometry_extent(plan, budget, order.len())?;
+    let mut by_identity = budget.buffer::<u16>(COMPUTE_GEOMETRY_INDEX_LEN)?;
+    for _ in 0..COMPUTE_GEOMETRY_INDEX_LEN {
+        by_identity.push(0)?;
+    }
+    let index_rows = by_identity.as_mut_slice();
+    for (index, row) in plan.geometry.iter().enumerate() {
+        budget.work(4)?;
+        let key = compute_geometry_key(row.operation, row.occurrence, row.cut_ordinal)
+            .ok_or_else(canonical_geometry_mismatch)?;
+        if row.occurrence > source.occurrences[row.operation] || index_rows[key] != 0 {
+            return Err(canonical_geometry_mismatch());
+        }
+        index_rows[key] = u16::try_from(index + 1).map_err(|_| canonical_geometry_mismatch())?;
+    }
+    let mut cursor = budget.boxed(GeometryCursor::prepare(|units| budget.work(units))?)?;
+    let book =
+        GeometryRun::ordering_by_source(&plan.geometry, index_rows, order, budget, &mut cursor);
+    check_canonical_geometry_walk(plan, source, budget, book)
+}
+
+/// Check the proposed order directly against the source again. An omission,
+/// duplication or permutation change cannot pass even if all family counts
+/// and the retained row payloads are unchanged.
+pub(super) fn check_canonical_geometry_order(
+    plan: &NativePlanV1<'_>,
+    source: &LoopSource,
+    budget: &Budget<'_, '_, '_>,
+    order: &[usize],
+) -> Result<(), ExecutionError> {
+    check_canonical_geometry_extent(plan, budget, order.len())?;
+    let mut cursor = budget.boxed(GeometryCursor::prepare(|units| budget.work(units))?)?;
+    let book = GeometryRun::checking_source_order(&plan.geometry, order, budget, &mut cursor);
+    check_canonical_geometry_walk(plan, source, budget, book)
+}
+
+fn check_canonical_geometry_walk(
+    plan: &NativePlanV1<'_>,
+    source: &LoopSource,
+    budget: &Budget<'_, '_, '_>,
+    book: GeometryRun<'_>,
+) -> Result<(), ExecutionError> {
+    let checked = nominal_loop_from_source(plan, &source.shape, &source.iterations, book)
+        .and_then(|book| nominal_exit_into(plan, &source.shape, book));
+    // Keep the original construction denial if a debit stopped the walk.
+    budget.work(0)?;
+    checked
+        .map(drop)
+        .map_err(|()| canonical_geometry_mismatch())
+}
+
 fn nominal_exit_into<'b>(plan: &NativePlanV1<'_>, shape: &ComputeStructure,
     book: GeometryRun<'b>) -> Result<GeometryRun<'b>, ()> {
     use crate::hir::ExprType;
@@ -1479,7 +1563,7 @@ pub(super) fn seed_initialization_geometry(plan: &NativePlanV1<'_>) -> Result<su
 }
 
 const SEED_GEOMETRY_ROWS: usize = 15;
-const COMPLETE_GEOMETRY_ROWS: usize = 1_425;
+pub(super) const COMPLETE_GEOMETRY_ROWS: usize = 1_425;
 pub(super) const LOOP_BRANCH_GEOMETRY_ROWS: usize = 3 * (65 + 64);
 pub(super) const LOOP_ASSIGNMENT_GEOMETRY_ROWS: usize = 2 * 2 + 4 * (62 + 64);
 const SEED_AND_BRANCH_ROWS: usize = SEED_GEOMETRY_ROWS + LOOP_BRANCH_GEOMETRY_ROWS;

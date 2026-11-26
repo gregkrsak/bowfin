@@ -18,6 +18,8 @@ pub(super) mod compute_loop_next;
 #[path = "compute_operation_facts.rs"]
 mod compute_operation_facts;
 pub(super) use self::compute_operation_facts::populate_compute_gotos;
+#[path = "compute_schedule.rs"]
+mod compute_schedule;
 #[path = "compute_seed_operations.rs"]
 pub(super) mod compute_seed_operations;
 #[path = "compute_step_operations.rs"]
@@ -7836,6 +7838,12 @@ enum CandidateFault<'c> {
     ComputeCallerAssembly(ComputeCallerAssembly),
     ComputeCallerGeometryStorage(&'c mut bool),
     ComputeCallerPriorGeneration(&'c mut u32),
+    ComputeScheduleAssembly(ComputeScheduleAssembly),
+    ComputeScheduleQualification(&'c mut Option<compute_schedule::QualificationFault>),
+    ComputeScheduleReverseInput(&'c mut bool),
+    ComputeScheduleGeometryOwner(&'c mut usize),
+    ComputeScheduleGeometryOrder(&'c mut [usize]),
+    ComputeSchedulePublished(&'c [usize]),
     TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
     TrapCutLedger(FaultRows<'c, super::accounted_trap_cut_ledger::TrapCut>),
     TrapLiveCuts(FaultRows<'c, super::accounted_trap_live_cuts::TrapLiveCut>),
@@ -9014,6 +9022,223 @@ fn compute_construction_caller_shares_limits_and_destroys_partial_owners() {
 }
 
 #[test]
+fn compute_construction_canonical_schedule_checks_order_and_destroys_rejections() {
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
+    use compute_schedule::QualificationFault;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Control {
+        Nominal,
+        ReverseInput,
+        GeometryOwner,
+        SwapOrder,
+        Qualification(QualificationFault),
+    }
+
+    #[derive(Default)]
+    struct Observation {
+        caller_complete: bool,
+        phase: Option<ComputeScheduleAssembly>,
+        publication: Option<(usize, usize, usize)>,
+        callbacks: usize,
+    }
+
+    const WORK: usize = 5_000_000;
+    const STORAGE: usize = 20_000_000;
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
+    let run = |attempt: &super::fixture::Attempt<'_>, seen: &mut Observation, control: Control| {
+        let admitted = admit_accounted(attempt)?;
+        lower_accounted_with_compute_facts(
+            &admitted,
+            ComputeEnd::RootReturn,
+            Some(ComputeFactsEnd::Schedule),
+            |view| {
+                seen.callbacks += 1;
+                match view {
+                    CandidateFault::ComputeCallerAssembly(ComputeCallerAssembly::Complete) => {
+                        seen.caller_complete = true;
+                    }
+                    CandidateFault::ComputeScheduleAssembly(phase) => {
+                        assert!(seen.caller_complete);
+                        seen.phase = Some(phase);
+                    }
+                    CandidateFault::ComputeScheduleQualification(change) => {
+                        if let Control::Qualification(fault) = control {
+                            *change = Some(fault);
+                        }
+                    }
+                    CandidateFault::ComputeScheduleReverseInput(reverse) => {
+                        *reverse = control == Control::ReverseInput;
+                    }
+                    CandidateFault::ComputeScheduleGeometryOwner(owner) => {
+                        if control == Control::GeometryOwner {
+                            assert_eq!(*owner, 0);
+                            *owner = 1;
+                        }
+                    }
+                    CandidateFault::ComputeScheduleGeometryOrder(order) => {
+                        if control == Control::SwapOrder {
+                            order.swap(0, 1);
+                        }
+                    }
+                    CandidateFault::ComputeSchedulePublished(order) => {
+                        assert!(seen
+                            .publication
+                            .replace((order.len(), order[0], order[order.len() - 1]))
+                            .is_none());
+                    }
+                    _ => {}
+                }
+            },
+        )
+    };
+
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let mut nominal = Observation::default();
+    run(&attempt, &mut nominal, Control::Nominal).unwrap();
+    assert_eq!(nominal.phase, Some(ComputeScheduleAssembly::Complete));
+    let (rows, first, last) = nominal.publication.unwrap();
+    assert_eq!((rows, first), (1_425, 0));
+    let work = WORK - attempt.remaining().0;
+    let (live, peak, available, disposed) = request.attempt_storage_snapshot();
+    assert_eq!((live, available), (0, STORAGE));
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted schedule prefix: {work} work, {peak} peak bytes, {disposed} disposals, final live {live}; 40 positions, 117 suffixes, 1425 geometry rows, 64 qualified visits, 0 encoded bytes");
+
+    let attempt = request.begin_attempt(work, peak).unwrap();
+    let mut repeat = Observation::default();
+    run(&attempt, &mut repeat, Control::Nominal).unwrap();
+    assert_eq!(repeat.phase, nominal.phase);
+    assert_eq!(repeat.publication, nominal.publication);
+    assert_eq!(repeat.callbacks, nominal.callbacks);
+    assert_eq!(attempt.remaining(), (0, peak, 1));
+    assert_eq!(
+        request.attempt_storage_snapshot(),
+        (0, peak, peak, disposed)
+    );
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted schedule exact repetition: caps {work}/{peak}, zero work remaining, final live 0, {disposed} disposals");
+
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let mut reversed = Observation::default();
+    run(&attempt, &mut reversed, Control::ReverseInput).unwrap();
+    assert_eq!(reversed.phase, nominal.phase);
+    assert_eq!(
+        reversed.publication,
+        Some((rows, rows - 1 - first, rows - 1 - last))
+    );
+    assert_eq!(request.attempt_storage_snapshot().0, 0);
+    attempt.finish_closed().unwrap();
+    eprintln!("accounted schedule reverse insertion: canonical source endpoints at {first}/{last} or {}/{} after reversal", rows - 1 - first, rows - 1 - last);
+
+    use ComputeScheduleAssembly::{Facts, Geometry, InstalledEvidence};
+    use QualificationFault::{
+        DualOwnership, DuplicateVariant, OccurrenceLink, OmitVariant, ReuseCutIndex,
+    };
+    for (cap_work, cap_storage, control, stop) in [
+        (work - 1, peak, Control::Nominal, Some(InstalledEvidence)),
+        (work, peak - 1, Control::Nominal, None),
+        (work, peak, Control::GeometryOwner, Some(Geometry)),
+        (work, peak, Control::SwapOrder, Some(InstalledEvidence)),
+        (work, peak, Control::Qualification(OmitVariant), Some(Facts)),
+        (
+            work,
+            peak,
+            Control::Qualification(DuplicateVariant),
+            Some(Facts),
+        ),
+        (
+            work,
+            peak,
+            Control::Qualification(DualOwnership),
+            Some(Facts),
+        ),
+        (
+            work,
+            peak,
+            Control::Qualification(ReuseCutIndex),
+            Some(Facts),
+        ),
+        (
+            work,
+            peak,
+            Control::Qualification(OccurrenceLink),
+            Some(Facts),
+        ),
+    ] {
+        let attempt = request.begin_attempt(cap_work, cap_storage).unwrap();
+        let mut seen = Observation::default();
+        let first_error = run(&attempt, &mut seen, control).unwrap_err();
+        assert_eq!((seen.phase, seen.publication), (stop, None));
+        assert_eq!(seen.caller_complete, stop.is_some());
+        let denied = attempt.construction_denial();
+        if control == Control::Nominal {
+            let denied = denied.unwrap();
+            if cap_work < work {
+                assert_eq!(
+                    first_error.kind,
+                    ErrorKind::ConfiguredLimit("N1 attempt work")
+                );
+                assert_eq!(
+                    (denied.resource, denied.requested, denied.available),
+                    ("work", 40, 39)
+                );
+            } else {
+                assert_eq!(
+                    first_error.kind,
+                    ErrorKind::ConfiguredLimit("N1 attempt storage")
+                );
+                assert_eq!(
+                    (denied.resource, denied.requested, denied.available),
+                    ("storage", 6_720, 6_719)
+                );
+            }
+        } else {
+            let detail = match control {
+                Control::GeometryOwner | Control::SwapOrder => {
+                    "N1 compute canonical geometry order"
+                }
+                Control::Qualification(OccurrenceLink) => {
+                    "N1 compute recurrent next Let, step Call and field argument"
+                }
+                Control::Qualification(_) => "N1 compute canonical fact/suffix schedule",
+                _ => unreachable!(),
+            };
+            assert_eq!(first_error.kind, ErrorKind::Integrity(detail));
+            assert_eq!(denied, None);
+        }
+        let (live, rejected_peak, available, released) = request.attempt_storage_snapshot();
+        assert_eq!((live, available), (0, cap_storage));
+        assert!(released > 0);
+        let remaining = attempt.remaining();
+        eprintln!("accounted schedule rejection: caps {cap_work}/{cap_storage}, control {control:?}, phase {:?}, {first_error:?}, denied {denied:?}, remaining {remaining:?}, peak {rejected_peak}, disposals {released}, final live {live}", seen.phase);
+        let mut retry = Observation::default();
+        assert_eq!(
+            run(&attempt, &mut retry, Control::Nominal),
+            Err(first_error.clone())
+        );
+        assert_eq!(
+            (retry.phase, retry.callbacks, retry.publication),
+            (None, 0, None)
+        );
+        assert_eq!(attempt.remaining(), remaining);
+        assert_eq!(attempt.construction_denial(), denied);
+        assert_eq!(
+            request.attempt_storage_snapshot(),
+            (0, rejected_peak, cap_storage, released)
+        );
+        assert_eq!(attempt.finish_closed(), Err(first_error));
+    }
+}
+
+#[test]
 fn compute_loop_ordinary_configured_stops_preserve_source_custody() {
     use super::{
         admit::admit_accounted,
@@ -9217,6 +9442,7 @@ enum ComputeFactsEnd {
     Step,
     Exit,
     Caller,
+    Schedule,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9274,6 +9500,14 @@ enum ComputeCallerAssembly {
     Geometry,
     Facts,
     Install,
+    InstalledEvidence,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComputeScheduleAssembly {
+    Facts,
+    Geometry,
     InstalledEvidence,
     Complete,
 }
@@ -10293,6 +10527,7 @@ fn lower_accounted_with_compute_facts(
                                             | ComputeFactsEnd::Step
                                             | ComputeFactsEnd::Exit
                                             | ComputeFactsEnd::Caller
+                                            | ComputeFactsEnd::Schedule
                                     ) {
                                         construct_compute_loop_accounted(
                                             &mut shape,
@@ -13653,26 +13888,32 @@ fn construct_compute_loop_accounted<'a, 's>(
                     | ComputeFactsEnd::Step
                     | ComputeFactsEnd::Exit
                     | ComputeFactsEnd::Caller
+                    | ComputeFactsEnd::Schedule
             ) {
                 let assignments = construct_compute_assignments_accounted(
                     plan, admitted, cleanup, cuts, &source, budget, fault,
                 )?;
                 if matches!(
                     end,
-                    ComputeFactsEnd::Step | ComputeFactsEnd::Exit | ComputeFactsEnd::Caller
+                    ComputeFactsEnd::Step | ComputeFactsEnd::Exit | ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule
                 ) {
                     construct_compute_step_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
                     )?;
                 }
-                if matches!(end, ComputeFactsEnd::Exit | ComputeFactsEnd::Caller) {
+                if matches!(end, ComputeFactsEnd::Exit | ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule) {
                     construct_compute_exit_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
                     )?;
                 }
-                if end == ComputeFactsEnd::Caller {
+                if matches!(end, ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule) {
                     construct_compute_caller_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
+                    )?;
+                }
+                if end == ComputeFactsEnd::Schedule {
+                    construct_compute_schedule_accounted(
+                        plan, admitted, cleanup, &source, evidence.1, budget, fault,
                     )?;
                 }
             }
@@ -14134,6 +14375,101 @@ fn construct_compute_caller_accounted<'a, 's>(
     }
     fault(CandidateFault::ComputeCallerAssembly(
         ComputeCallerAssembly::Complete,
+    ));
+    Ok(())
+}
+
+/// Derive the ordered canonical input while the original local owner and
+/// its construction attempt remain live. The callback borrows the checked
+/// order and cannot take ownership of an allocation.
+fn construct_compute_schedule_accounted<'a, 's>(
+    plan: &mut NativePlanV1<'_>,
+    admitted: &super::admit::AdmittedAttempt<'a, 's>,
+    cleanup: &mut super::CleanupScope<'s, 'a>,
+    source: &super::compute_loop_colors::LoopSource,
+    ordered: &super::accounted_occurrences::OrderedNominal,
+    budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+    fault: &mut impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    use super::compute_plan;
+
+    let attempt = admitted.attempt();
+    budget.require_attempt(attempt)?;
+    cleanup.require_attempt(attempt)?;
+
+    fault(CandidateFault::ComputeScheduleAssembly(
+        ComputeScheduleAssembly::Facts,
+    ));
+    let mut qualification = None;
+    fault(CandidateFault::ComputeScheduleQualification(
+        &mut qualification,
+    ));
+    if let Some(change) = qualification {
+        compute_schedule::corrupt_qualification(plan, change, budget)?;
+    }
+    let mut reverse_input = false;
+    fault(CandidateFault::ComputeScheduleReverseInput(
+        &mut reverse_input,
+    ));
+    if reverse_input {
+        budget.work(plan.geometry.len())?;
+        plan.geometry.reverse();
+    }
+    budget.work(1)?;
+    let first_owner = &mut plan
+        .geometry
+        .first_mut()
+        .ok_or_else(relation_error)?
+        .operation;
+    fault(CandidateFault::ComputeScheduleGeometryOwner(first_owner));
+    let facts =
+        compute_schedule::check_facts_and_suffixes(plan, admitted, source, ordered, budget)?;
+
+    fault(CandidateFault::ComputeScheduleAssembly(
+        ComputeScheduleAssembly::Geometry,
+    ));
+    let mut geometry_order = budget.buffer::<usize>(plan.geometry.len())?;
+    for _ in 0..plan.geometry.len() {
+        geometry_order.push(usize::MAX)?;
+    }
+    compute_plan::derive_canonical_geometry_order(
+        facts.plan(),
+        source,
+        budget,
+        geometry_order.as_mut_slice(),
+    )?;
+    fault(CandidateFault::ComputeScheduleGeometryOrder(
+        geometry_order.as_mut_slice(),
+    ));
+
+    fault(CandidateFault::ComputeScheduleAssembly(
+        ComputeScheduleAssembly::InstalledEvidence,
+    ));
+    compute_plan::check_canonical_geometry_order(
+        facts.plan(),
+        source,
+        budget,
+        geometry_order.as_slice(),
+    )?;
+    budget.work(facts.operations().len())?;
+    if facts.census() != (40, 39, 2, 64, 117)
+        || !(0..facts.operations().len())
+            .all(|operation| facts.plan().has_operation_facts(operation))
+        || facts.qualified() != 8
+        || facts.variants() != [1, 2]
+        || facts.fixed_suffixes().len() != 111
+        || facts.plan().next_let_qualification() != Some((8, 64, [9, 10], 6))
+        || geometry_order.len() != 1_425
+    {
+        return Err(ExecutionError::integrity(
+            "N1 compute canonical schedule census",
+        ));
+    }
+    fault(CandidateFault::ComputeSchedulePublished(
+        geometry_order.as_slice(),
+    ));
+    fault(CandidateFault::ComputeScheduleAssembly(
+        ComputeScheduleAssembly::Complete,
     ));
     Ok(())
 }

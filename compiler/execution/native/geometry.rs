@@ -49,6 +49,15 @@ pub(super) enum GeometryRun<'a> {
 
 pub(super) enum GeometryDestination<'a> {
     Expected(&'a [GeometryCut]),
+    OrderBySource {
+        rows: &'a [GeometryCut],
+        by_identity: &'a [u16],
+        order: &'a mut [usize],
+    },
+    ExpectedOrder {
+        rows: &'a [GeometryCut],
+        order: &'a [usize],
+    },
     Constructed {
         rows: &'a mut Vec<GeometryCut>,
         allocate_components: &'a mut dyn FnMut(usize) -> Result<Vec<ReserveComponent>, ExecutionError>,
@@ -59,6 +68,32 @@ pub(super) enum GeometryDestination<'a> {
         rows: &'a mut Vec<GeometryCut>,
         allocate_components: &'a mut dyn FnMut(usize) -> Result<Vec<ReserveComponent>, ExecutionError>,
     },
+}
+
+// Dense scratch indexing for the original compute closure: at most 65
+// occurrences (including the final header), with at most four storage cuts
+// per occurrence (the initial Let and seed constructor). The source cursor
+// still checks every indexed row; this index cannot supply source authority.
+const COMPUTE_GEOMETRY_OCCURRENCES: usize = 65;
+const COMPUTE_GEOMETRY_ORDINALS: usize = 4;
+pub(super) const COMPUTE_GEOMETRY_INDEX_LEN: usize = super::compute_loop_colors::OPERATIONS
+    * COMPUTE_GEOMETRY_OCCURRENCES
+    * COMPUTE_GEOMETRY_ORDINALS;
+
+pub(super) fn compute_geometry_key(
+    operation: usize,
+    occurrence: u32,
+    ordinal: u16,
+) -> Option<usize> {
+    let visit = (occurrence as usize).checked_sub(1)?;
+    let cut = usize::from(ordinal);
+    if operation >= super::compute_loop_colors::OPERATIONS
+        || visit >= COMPUTE_GEOMETRY_OCCURRENCES
+        || cut >= COMPUTE_GEOMETRY_ORDINALS
+    {
+        return None;
+    }
+    Some((operation * COMPUTE_GEOMETRY_OCCURRENCES + visit) * COMPUTE_GEOMETRY_ORDINALS + cut)
 }
 
 pub(super) enum ProjectionPrior<'a> {
@@ -149,6 +184,37 @@ impl<'a> GeometryRun<'a> {
         cursor: &'a mut GeometryCursor,
     ) -> Self {
         Self::Metered { destination: GeometryDestination::Expected(expected), budget, cursor }
+    }
+
+    pub(super) fn ordering_by_source(
+        rows: &'a [GeometryCut],
+        by_identity: &'a [u16],
+        order: &'a mut [usize],
+        budget: &'a Budget<'_, '_, '_>,
+        cursor: &'a mut GeometryCursor,
+    ) -> Self {
+        Self::Metered {
+            destination: GeometryDestination::OrderBySource {
+                rows,
+                by_identity,
+                order,
+            },
+            budget,
+            cursor,
+        }
+    }
+
+    pub(super) fn checking_source_order(
+        rows: &'a [GeometryCut],
+        order: &'a [usize],
+        budget: &'a Budget<'_, '_, '_>,
+        cursor: &'a mut GeometryCursor,
+    ) -> Self {
+        Self::Metered {
+            destination: GeometryDestination::ExpectedOrder { rows, order },
+            budget,
+            cursor,
+        }
     }
 
     pub(super) fn constructing(
@@ -316,9 +382,24 @@ impl<'a> GeometryRun<'a> {
         if occurrence == 0 || requests.len() > 2 {
             return Err(());
         }
+        let mut ordered_index = None;
         let (expected, selected) = match &mut *destination {
             GeometryDestination::Expected(rows) => {
                 (Some(rows.get(cursor.rows).ok_or(())?), false)
+            }
+            GeometryDestination::OrderBySource { rows, by_identity, .. } => {
+                budget.debit(3)?;
+                let key = compute_geometry_key(operation, occurrence, ordinal).ok_or(())?;
+                let index = usize::from(*by_identity.get(key).ok_or(())?)
+                    .checked_sub(1)
+                    .ok_or(())?;
+                ordered_index = Some(index);
+                (Some(rows.get(index).ok_or(())?), false)
+            }
+            GeometryDestination::ExpectedOrder { rows, order } => {
+                budget.debit(2)?;
+                let index = *order.get(cursor.rows).ok_or(())?;
+                (Some(rows.get(index).ok_or(())?), false)
             }
             GeometryDestination::Constructed { rows, .. } => {
                 if rows.len() != cursor.rows || rows.len() == rows.capacity() {
@@ -398,7 +479,7 @@ impl<'a> GeometryRun<'a> {
             let (rows, allocate_components) = match destination {
                 GeometryDestination::Constructed { rows, allocate_components }
                 | GeometryDestination::Projected { rows, allocate_components, .. } => (rows, allocate_components),
-                GeometryDestination::Expected(_) => return Err(()),
+                _ => return Err(()),
             };
             let mut owned = allocate_components(requests.len()).map_err(|_| ())?;
             for component in components.into_iter().take(requests.len()) {
@@ -421,6 +502,9 @@ impl<'a> GeometryRun<'a> {
                 retained,
                 publication,
             });
+        } else if let GeometryDestination::OrderBySource { order, .. } = destination {
+            budget.debit(1)?;
+            *order.get_mut(cursor.rows).ok_or(())? = ordered_index.ok_or(())?;
         }
         cursor.maximum = cursor.maximum.max(prospective);
         cursor.rows += 1;
