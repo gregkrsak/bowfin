@@ -126,8 +126,6 @@ mod compute_join_transcript;
 #[cfg(test)]
 mod compute_joined_evidence;
 #[cfg(test)]
-mod joined_characterization;
-#[cfg(test)]
 mod compute_limit_frontier;
 #[cfg(test)]
 mod compute_loop_colors;
@@ -148,6 +146,14 @@ mod compute_storage_frontiers;
 #[cfg(test)]
 mod compute_work_evidence;
 #[cfg(test)]
+mod dictionary_plan_controls;
+#[cfg(test)]
+mod dictionary_plan_decode;
+#[cfg(test)]
+mod dictionary_plan_encode;
+#[cfg(test)]
+mod dictionary_plan_maxima;
+#[cfg(test)]
 pub(super) mod events;
 #[cfg(test)]
 mod fixture_test;
@@ -161,6 +167,8 @@ mod interpreter_next_custody;
 mod interpreter_ordered_cuts;
 #[cfg(test)]
 mod interpreter_short_cuts;
+#[cfg(test)]
+mod joined_characterization;
 #[cfg(test)]
 mod liveness;
 #[cfg(test)]

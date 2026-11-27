@@ -7847,6 +7847,8 @@ enum CandidateFault<'c> {
     ComputeEncoding(super::compute_candidate_binding::EncodingProbe<'c>),
     ComputeJoinControl(&'c mut super::compute_joined_evidence::Control),
     ComputeJoinChecked(&'c super::compute_joined_evidence::JoinedBindings),
+    ComputeDictionaryCap(&'c mut usize),
+    ComputeDictionaryObject(&'c [u8], [u8; 32]),
     TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
     TrapCutLedger(FaultRows<'c, super::accounted_trap_cut_ledger::TrapCut>),
     TrapLiveCuts(FaultRows<'c, super::accounted_trap_live_cuts::TrapLiveCut>),
@@ -9541,6 +9543,8 @@ fn compute_construction_canonical_encoding_borrows_only_complete_checked_bytes()
 
 #[cfg(test)]
 include!("joined_characterization_test.rs");
+#[cfg(test)]
+include!("dictionary_plan_route_test.rs");
 
 #[test]
 fn compute_construction_live_join_accounts_and_closes() {
@@ -9920,6 +9924,7 @@ enum ComputeFactsEnd {
     Schedule,
     Encoding,
     Joined,
+    Dictionary,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11007,6 +11012,7 @@ fn lower_accounted_with_compute_facts(
                                             | ComputeFactsEnd::Schedule
                                             | ComputeFactsEnd::Encoding
                                             | ComputeFactsEnd::Joined
+                                            | ComputeFactsEnd::Dictionary
                                     ) {
                                         construct_compute_loop_accounted(
                                             &mut shape,
@@ -14370,6 +14376,7 @@ fn construct_compute_loop_accounted<'a, 's>(
                     | ComputeFactsEnd::Schedule
                     | ComputeFactsEnd::Encoding
                     | ComputeFactsEnd::Joined
+                    | ComputeFactsEnd::Dictionary
             ) {
                 let assignments = construct_compute_assignments_accounted(
                     plan, admitted, cleanup, cuts, &source, budget, fault,
@@ -14382,6 +14389,7 @@ fn construct_compute_loop_accounted<'a, 's>(
                         | ComputeFactsEnd::Schedule
                         | ComputeFactsEnd::Encoding
                         | ComputeFactsEnd::Joined
+                        | ComputeFactsEnd::Dictionary
                 ) {
                     construct_compute_step_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
@@ -14389,20 +14397,44 @@ fn construct_compute_loop_accounted<'a, 's>(
                 }
                 if matches!(
                     end,
-                    ComputeFactsEnd::Exit | ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding | ComputeFactsEnd::Joined
+                    ComputeFactsEnd::Exit
+                        | ComputeFactsEnd::Caller
+                        | ComputeFactsEnd::Schedule
+                        | ComputeFactsEnd::Encoding
+                        | ComputeFactsEnd::Joined
+                        | ComputeFactsEnd::Dictionary
                 ) {
                     construct_compute_exit_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
                     )?;
                 }
-                if matches!(end, ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding | ComputeFactsEnd::Joined) {
+                if matches!(
+                    end,
+                    ComputeFactsEnd::Caller
+                        | ComputeFactsEnd::Schedule
+                        | ComputeFactsEnd::Encoding
+                        | ComputeFactsEnd::Joined
+                        | ComputeFactsEnd::Dictionary
+                ) {
                     construct_compute_caller_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
                     )?;
                 }
-                if matches!(end, ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding | ComputeFactsEnd::Joined) {
+                if matches!(
+                    end,
+                    ComputeFactsEnd::Schedule
+                        | ComputeFactsEnd::Encoding
+                        | ComputeFactsEnd::Joined
+                        | ComputeFactsEnd::Dictionary
+                ) {
                     construct_compute_schedule_accounted(
-                        plan, admitted, cleanup, (&source, evidence), budget, end, fault,
+                        plan,
+                        admitted,
+                        cleanup,
+                        (&source, evidence),
+                        budget,
+                        end,
+                        fault,
                     )?;
                 }
             }
@@ -14966,6 +14998,33 @@ fn construct_compute_schedule_accounted<'a, 's>(
     fault(CandidateFault::ComputeScheduleAssembly(
         ComputeScheduleAssembly::Complete,
     ));
+    if end == ComputeFactsEnd::Dictionary {
+        use super::{dictionary_plan_decode, dictionary_plan_encode, dictionary_plan_maxima};
+
+        let mut cap = dictionary_plan_encode::CAP;
+        fault(CandidateFault::ComputeDictionaryCap(&mut cap));
+        let maxima = dictionary_plan_maxima::derive(admitted, facts.plan(), source, cuts, budget)?;
+        let encoded = dictionary_plan_encode::encode(
+            admitted,
+            facts.plan(),
+            geometry_order.as_slice(),
+            maxima,
+            dictionary_plan_encode::Profile::RESTRICTED_COMPUTE,
+            cap,
+            budget,
+        )?;
+        let decoded = dictionary_plan_decode::decode(encoded.bytes(), cap, budget)?;
+        // The structural view is local to this isolated investigator. The
+        // observer cannot retain any accounted bytes or confer admission.
+        if decoded.geometry().len() != geometry_order.len() {
+            return Err(relation_error());
+        }
+        fault(CandidateFault::ComputeDictionaryObject(
+            encoded.bytes(),
+            encoded.digest(),
+        ));
+        return Ok(());
+    }
     if matches!(end, ComputeFactsEnd::Encoding | ComputeFactsEnd::Joined) {
         super::compute_candidate_binding::encode_scheduled_accounted(
             facts.plan(),
