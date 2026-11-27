@@ -1556,6 +1556,35 @@ fn prepare_from_source<'p>(
     original: &Contract<'_>,
     work: super::validate::SourceWork<'_>,
 ) -> Result<PreparedWork<'p>, ExecutionError> {
+    let source = super::compute_loop_colors::prepare_from_source(plan, original, work)?;
+    Ok(bind_source(plan, original, source))
+}
+
+/// Bind the original source metadata already constructed and checked on the
+/// current admitted attempt. No source walk or candidate table is retained a
+/// second time for authority. Charge the fixed replay-state copy first.
+pub(super) fn bind_joined_source<'p>(
+    plan: &'p NativePlanV1<'p>,
+    original: &Contract<'_>,
+    source: &super::compute_loop_colors::LoopSource,
+    budget: &super::compute_join_budget::Budget<'_, '_, '_>,
+) -> Result<PreparedWork<'p>, ExecutionError> {
+    budget.work(3)?;
+    if !std::ptr::eq(plan.executable, original.executable)
+        || plan.root != original.entry()
+        || source.root_entry as usize != source.shape.root_entry
+    {
+        return Err(mismatch());
+    }
+    budget.work(source.iterations.len() + 2 * OPERATIONS + source.sites.len() + 8)?;
+    Ok(bind_source(plan, original, *source))
+}
+
+fn bind_source<'p>(
+    plan: &'p NativePlanV1<'p>,
+    original: &Contract<'_>,
+    source: super::compute_loop_colors::LoopSource,
+) -> PreparedWork<'p> {
     let super::compute_loop_colors::LoopSource {
         root_entry,
         header,
@@ -1567,8 +1596,8 @@ fn prepare_from_source<'p>(
         sites,
         seed,
         step,
-    } = super::compute_loop_colors::prepare_from_source(plan, original, work)?;
-    Ok(PreparedWork {
+    } = source;
+    PreparedWork {
         plan,
         original: std::ptr::from_ref(original).cast(),
         root_entry,
@@ -1581,7 +1610,7 @@ fn prepare_from_source<'p>(
         sites,
         seed,
         step,
-    })
+    }
 }
 
 fn walk<'p>(

@@ -481,6 +481,7 @@ fn bind_cuts(plan: &NativePlanV1<'_>, cuts: &[ComputeCut]) -> Result<(), Executi
     bind_retained_cuts(
         plan,
         cuts,
+        None,
         &mut [Visit::default(); REACHES],
         &|_| Ok(()),
         &|operation, occurrence, index| {
@@ -492,15 +493,21 @@ fn bind_cuts(plan: &NativePlanV1<'_>, cuts: &[ComputeCut]) -> Result<(), Executi
 fn bind_retained_cuts<'a>(
     plan: &'a NativePlanV1<'_>,
     cuts: &[ComputeCut],
+    order: Option<&[usize]>,
     visits: &mut [Visit; REACHES],
     work: SourceWork<'_>,
     suffix_at: &SuffixLookup<'a>,
 ) -> Result<(), ExecutionError> {
     work(2 * OPERATIONS + 4)?;
-    let mut storage = plan.geometry.iter();
+    let geometry_at = |index| match order {
+        Some(order) => plan.geometry.get(*order.get(index)?),
+        None => plan.geometry.get(index),
+    };
+    let mut storage = 0;
     let mut growth_by_operation = [0u16; OPERATIONS];
-    for row in &plan.geometry {
+    for index in 0..plan.geometry.len() {
         work(1)?;
+        let row = geometry_at(index).ok_or_else(rejected)?;
         if row.publication != Publication::Task {
             continue;
         }
@@ -586,7 +593,8 @@ fn bind_retained_cuts<'a>(
             return Err(rejected());
         }
         if kind == CutKind::LogicalStorage {
-            let source = storage.next().ok_or_else(rejected)?;
+            work(1)?;
+            let source = geometry_at(storage).ok_or_else(rejected)?;
             if (
                 source.operation,
                 source.occurrence,
@@ -605,6 +613,7 @@ fn bind_retained_cuts<'a>(
             {
                 return Err(rejected());
             }
+            storage += 1;
             visit.storage_ordinal += 1;
         }
         if cut.prospective > maxima[dimension] {
@@ -612,7 +621,7 @@ fn bind_retained_cuts<'a>(
             reachable += 1;
         }
     }
-    if reaches != REACHES || reachable != WINDOWS || storage.next().is_some() {
+    if reaches != REACHES || reachable != WINDOWS || storage != plan.geometry.len() {
         return Err(rejected());
     }
     for mut visit in visits.iter().copied() {
@@ -834,7 +843,6 @@ pub(super) fn check_accounted(
     cuts: &[ComputeCut],
     budget: &Budget<'_, '_, '_>,
 ) -> Result<(), ExecutionError> {
-    let work = |units| budget.work(units);
     budget.work(1)?;
     if plan.geometry.len() != 1_425 {
         return Err(rejected());
@@ -846,15 +854,44 @@ pub(super) fn check_accounted(
             return Err(rejected());
         }
     }
+    check_frontier(plan, Some(shape), cuts, None, budget)
+}
+
+/// The still-live canonical schedule already established exact local
+/// suffix coverage and ordering. Bind those same descriptors and source
+/// geometry indexes to every chronological cut without a second proposal.
+pub(super) fn check_scheduled_accounted(
+    plan: &NativePlanV1<'_>,
+    cuts: &[ComputeCut],
+    order: &[usize],
+    budget: &Budget<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    budget.work(1)?;
+    if order.len() != plan.geometry.len() || order.len() != 1_425 {
+        return Err(rejected());
+    }
+    check_frontier(plan, None, cuts, Some(order), budget)
+}
+
+fn check_frontier(
+    plan: &NativePlanV1<'_>,
+    unchecked_shape: Option<&ComputeStructure>,
+    cuts: &[ComputeCut],
+    order: Option<&[usize]>,
+    budget: &Budget<'_, '_, '_>,
+) -> Result<(), ExecutionError> {
+    let work = |units| budget.work(units);
     let mut windows = budget.buffer(WINDOWS)?;
     derive_into(cuts, &work, |row| windows.push(row))?;
     check_windows(windows.as_slice(), &work)?;
     let suffix_at =
         |operation, occurrence, index| select_suffix_at(plan, operation, occurrence, index, budget);
-    check_local_coverage(plan, shape, &work, &suffix_at)?;
+    if let Some(shape) = unchecked_shape {
+        check_local_coverage(plan, shape, &work, &suffix_at)?;
+    }
     budget.work(REACHES)?;
     let mut visits = budget.boxed([Visit::default(); REACHES])?;
-    bind_retained_cuts(plan, cuts, &mut visits, &work, &suffix_at)
+    bind_retained_cuts(plan, cuts, order, &mut visits, &work, &suffix_at)
 }
 
 pub(super) fn check(

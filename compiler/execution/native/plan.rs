@@ -7845,6 +7845,8 @@ enum CandidateFault<'c> {
     ComputeScheduleGeometryOrder(&'c mut [usize]),
     ComputeSchedulePublished(&'c [usize]),
     ComputeEncoding(super::compute_candidate_binding::EncodingProbe<'c>),
+    ComputeJoinControl(&'c mut super::compute_joined_evidence::Control),
+    ComputeJoinChecked(&'c super::compute_joined_evidence::JoinedBindings),
     TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
     TrapCutLedger(FaultRows<'c, super::accounted_trap_cut_ledger::TrapCut>),
     TrapLiveCuts(FaultRows<'c, super::accounted_trap_live_cuts::TrapLiveCut>),
@@ -9538,6 +9540,177 @@ fn compute_construction_canonical_encoding_borrows_only_complete_checked_bytes()
 }
 
 #[test]
+fn compute_construction_live_join_accounts_and_closes() {
+    use super::{
+        admit::admit_accounted,
+        compute_candidate_binding::EncodingProbe,
+        compute_joined_evidence::{Control, JoinedBindings},
+        fixture::{Fixture, Request},
+    };
+
+    #[derive(Default)]
+    struct Observation {
+        callbacks: usize,
+        reached_join: bool,
+        joined: Option<JoinedBindings>,
+        encoding_published: bool,
+    }
+
+    const WORK: usize = 5_000_000;
+    const STORAGE: usize = 20_000_000;
+    const OBSERVED_PEAK: usize = 4_996_688;
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
+    let run = |attempt: &super::fixture::Attempt<'_>, seen: &mut Observation, injected| {
+        let admitted = admit_accounted(attempt)?;
+        lower_accounted_with_compute_facts(
+            &admitted,
+            ComputeEnd::RootReturn,
+            Some(ComputeFactsEnd::Joined),
+            |view| {
+                seen.callbacks += 1;
+                match view {
+                    CandidateFault::ComputeJoinControl(control) => {
+                        seen.reached_join = true;
+                        *control = injected;
+                    }
+                    CandidateFault::ComputeJoinChecked(joined) => {
+                        assert!(seen.reached_join);
+                        seen.joined = Some(JoinedBindings {
+                            timeline: joined.timeline,
+                            candidate: joined.candidate,
+                        });
+                    }
+                    CandidateFault::ComputeEncoding(EncodingProbe::Published(_)) => {
+                        assert!(seen.joined.is_some());
+                        seen.encoding_published = true;
+                    }
+                    _ => {}
+                }
+            },
+        )
+    };
+
+    let work_denial = ErrorKind::ConfiguredLimit("N1 attempt work");
+    let storage_denial = ErrorKind::ConfiguredLimit("N1 attempt storage");
+    let mut original_failure = None;
+    for (label, control, work, storage, expected, reached_join) in [
+        (
+            "configured",
+            Control::None,
+            WORK,
+            STORAGE,
+            work_denial.clone(),
+            true,
+        ),
+        (
+            "repeat-at-observed-peak",
+            Control::None,
+            WORK,
+            OBSERVED_PEAK,
+            work_denial.clone(),
+            true,
+        ),
+        (
+            "one-work-below-configured-cap",
+            Control::None,
+            WORK - 1,
+            OBSERVED_PEAK,
+            work_denial,
+            true,
+        ),
+        (
+            "one-byte-below-observed-peak",
+            Control::None,
+            WORK,
+            OBSERVED_PEAK - 1,
+            storage_denial.clone(),
+            false,
+        ),
+        (
+            "nested-replay-allocation",
+            Control::DenyReplayAllocation,
+            WORK,
+            OBSERVED_PEAK,
+            storage_denial,
+            true,
+        ),
+        (
+            "slot-interleaving",
+            Control::ShiftAcrossBoundary,
+            WORK,
+            OBSERVED_PEAK,
+            ErrorKind::Integrity("N1 compute joined slot phase"),
+            true,
+        ),
+        (
+            "vacancy-payload",
+            Control::NonzeroVacancy,
+            WORK,
+            OBSERVED_PEAK,
+            ErrorKind::Integrity("N1 compute joined slot payload and generation"),
+            true,
+        ),
+    ] {
+        let attempt = request.begin_attempt(work, storage).unwrap();
+        let mut observation = Observation::default();
+        let error = run(&attempt, &mut observation, control).unwrap_err();
+        assert_eq!(error.kind, expected, "{label}");
+        assert_eq!(observation.reached_join, reached_join, "{label}");
+        assert!(observation.joined.is_none() && !observation.encoding_published);
+
+        let balances = attempt.remaining();
+        let denial = attempt.construction_denial();
+        let (live, measured_peak, available, disposals) = request.attempt_storage_snapshot();
+        assert_eq!((live, available), (0, storage));
+        assert!(disposals > 0);
+        match expected {
+            ErrorKind::ConfiguredLimit(_) => {
+                let denied = denial.unwrap();
+                assert!(denied.requested > denied.available);
+                if control == Control::DenyReplayAllocation {
+                    assert_eq!(
+                        (denied.resource, denied.requested - denied.available),
+                        ("storage", 1)
+                    );
+                }
+            }
+            _ => assert!(denial.is_none()),
+        }
+        if label == "configured" {
+            let denied = denial.unwrap();
+            assert_eq!(
+                (denied.resource, denied.requested, denied.available),
+                ("work", 1, 0)
+            );
+            assert!(denied.site.file().ends_with("compute_join_transcript.rs"));
+            assert_eq!(balances.0, 0);
+            assert_eq!(measured_peak, OBSERVED_PEAK);
+            original_failure = Some((error.clone(), denial, disposals));
+        }
+        if label == "repeat-at-observed-peak" {
+            assert_eq!(Some((error.clone(), denial, disposals)), original_failure);
+            assert_eq!(measured_peak, OBSERVED_PEAK);
+        }
+        eprintln!("same-owner joined {label}: caps {work}/{storage}, used {}, peak {measured_peak}, disposals {disposals}, final live {live}, balances {balances:?}, error {error:?}, denial {denial:?}, reached join {reached_join}, published false", work - balances.0);
+
+        let mut retry = Observation::default();
+        assert_eq!(run(&attempt, &mut retry, Control::None), Err(error.clone()));
+        assert_eq!(retry.callbacks, 0);
+        assert_eq!(attempt.remaining(), balances);
+        assert_eq!(attempt.construction_denial(), denial);
+        assert_eq!(
+            request.attempt_storage_snapshot(),
+            (0, measured_peak, storage, disposals)
+        );
+        assert_eq!(attempt.finish_closed(), Err(error));
+    }
+}
+
+#[test]
 fn compute_loop_ordinary_configured_stops_preserve_source_custody() {
     use super::{
         admit::admit_accounted,
@@ -9743,6 +9916,7 @@ enum ComputeFactsEnd {
     Caller,
     Schedule,
     Encoding,
+    Joined,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10829,6 +11003,7 @@ fn lower_accounted_with_compute_facts(
                                             | ComputeFactsEnd::Caller
                                             | ComputeFactsEnd::Schedule
                                             | ComputeFactsEnd::Encoding
+                                            | ComputeFactsEnd::Joined
                                     ) {
                                         construct_compute_loop_accounted(
                                             &mut shape,
@@ -14191,6 +14366,7 @@ fn construct_compute_loop_accounted<'a, 's>(
                     | ComputeFactsEnd::Caller
                     | ComputeFactsEnd::Schedule
                     | ComputeFactsEnd::Encoding
+                    | ComputeFactsEnd::Joined
             ) {
                 let assignments = construct_compute_assignments_accounted(
                     plan, admitted, cleanup, cuts, &source, budget, fault,
@@ -14202,6 +14378,7 @@ fn construct_compute_loop_accounted<'a, 's>(
                         | ComputeFactsEnd::Caller
                         | ComputeFactsEnd::Schedule
                         | ComputeFactsEnd::Encoding
+                        | ComputeFactsEnd::Joined
                 ) {
                     construct_compute_step_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
@@ -14209,20 +14386,20 @@ fn construct_compute_loop_accounted<'a, 's>(
                 }
                 if matches!(
                     end,
-                    ComputeFactsEnd::Exit | ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding
+                    ComputeFactsEnd::Exit | ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding | ComputeFactsEnd::Joined
                 ) {
                     construct_compute_exit_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
                     )?;
                 }
-                if matches!(end, ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding) {
+                if matches!(end, ComputeFactsEnd::Caller | ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding | ComputeFactsEnd::Joined) {
                     construct_compute_caller_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
                     )?;
                 }
-                if matches!(end, ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding) {
+                if matches!(end, ComputeFactsEnd::Schedule | ComputeFactsEnd::Encoding | ComputeFactsEnd::Joined) {
                     construct_compute_schedule_accounted(
-                        plan, admitted, cleanup, (&source, evidence.1), budget, end, fault,
+                        plan, admitted, cleanup, (&source, evidence), budget, end, fault,
                     )?;
                 }
             }
@@ -14695,9 +14872,12 @@ fn construct_compute_schedule_accounted<'a, 's>(
     plan: &mut NativePlanV1<'_>,
     admitted: &super::admit::AdmittedAttempt<'a, 's>,
     cleanup: &mut super::CleanupScope<'s, 'a>,
-    (source, ordered): (
+    (source, (cuts, ordered)): (
         &super::compute_loop_colors::LoopSource,
-        &super::accounted_occurrences::OrderedNominal,
+        (
+            &[super::accounted_compute_cut_ledger::ComputeCut],
+            &super::accounted_occurrences::OrderedNominal,
+        ),
     ),
     budget: &super::compute_join_budget::Budget<'_, '_, '_>,
     end: ComputeFactsEnd,
@@ -14783,13 +14963,36 @@ fn construct_compute_schedule_accounted<'a, 's>(
     fault(CandidateFault::ComputeScheduleAssembly(
         ComputeScheduleAssembly::Complete,
     ));
-    if end == ComputeFactsEnd::Encoding {
+    if matches!(end, ComputeFactsEnd::Encoding | ComputeFactsEnd::Joined) {
         super::compute_candidate_binding::encode_scheduled_accounted(
             facts.plan(),
             admitted,
             geometry_order.as_slice(),
             budget,
-            &mut |probe| fault(CandidateFault::ComputeEncoding(probe)),
+            &mut |probe| {
+                use super::{
+                    compute_candidate_binding::EncodingProbe,
+                    compute_joined_evidence::{self, Control},
+                };
+
+                if let (ComputeFactsEnd::Joined, EncodingProbe::Published(encoded)) = (end, &probe)
+                {
+                    let mut control = Control::None;
+                    fault(CandidateFault::ComputeJoinControl(&mut control));
+                    let joined = compute_joined_evidence::check_live(
+                        admitted,
+                        facts.plan(),
+                        cuts,
+                        source,
+                        (geometry_order.as_slice(), encoded),
+                        budget,
+                        (control, false),
+                    )?;
+                    fault(CandidateFault::ComputeJoinChecked(&joined));
+                }
+                fault(CandidateFault::ComputeEncoding(probe));
+                Ok(())
+            },
         )?;
     }
     Ok(())

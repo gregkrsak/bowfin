@@ -69,7 +69,7 @@ pub(super) fn encode_scheduled_accounted(
     admitted: &AdmittedAttempt<'_, '_>,
     geometry_order: &[usize],
     budget: &Budget<'_, '_, '_>,
-    probe: &mut impl FnMut(EncodingProbe<'_>),
+    probe: &mut impl FnMut(EncodingProbe<'_>) -> Result<(), ExecutionError>,
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
     budget.require_attempt(attempt)?;
@@ -84,7 +84,7 @@ pub(super) fn encode_scheduled_accounted(
     }
     let qualified = qualification(candidate)?;
 
-    probe(EncodingProbe::Stage(EncodingStage::Fixture));
+    probe(EncodingProbe::Stage(EncodingStage::Fixture))?;
     budget.work(Hash::INITIAL_WORK + 64)?;
     let mut hash = budget.boxed(Hash {
         stream: Stream::new(),
@@ -93,7 +93,7 @@ pub(super) fn encode_scheduled_accounted(
     })?;
     let fixture_digest = hash.encode(budget, |writer| writer.bytes(Fixture::frozen_bytes()))?;
 
-    probe(EncodingProbe::Stage(EncodingStage::Approval));
+    probe(EncodingProbe::Stage(EncodingStage::Approval))?;
     let approval = encode_section(
         budget,
         &mut hash,
@@ -103,13 +103,13 @@ pub(super) fn encode_scheduled_accounted(
         },
     )?;
 
-    probe(EncodingProbe::Stage(EncodingStage::Facts));
+    probe(EncodingProbe::Stage(EncodingStage::Facts))?;
     let facts = encode_section(
         budget,
         &mut hash,
         |length| {
             let mut constrain = false;
-            probe(EncodingProbe::ConstrainFacts(&mut constrain));
+            probe(EncodingProbe::ConstrainFacts(&mut constrain))?;
             constrain_allocation(attempt, budget, length, constrain)
         },
         |writer| {
@@ -122,7 +122,7 @@ pub(super) fn encode_scheduled_accounted(
         },
     )?;
 
-    probe(EncodingProbe::Stage(EncodingStage::Geometry));
+    probe(EncodingProbe::Stage(EncodingStage::Geometry))?;
     let geometry = encode_section(
         budget,
         &mut hash,
@@ -137,7 +137,7 @@ pub(super) fn encode_scheduled_accounted(
         },
     )?;
 
-    probe(EncodingProbe::Stage(EncodingStage::Suffixes));
+    probe(EncodingProbe::Stage(EncodingStage::Suffixes))?;
     let suffixes = encode_section(
         budget,
         &mut hash,
@@ -150,7 +150,7 @@ pub(super) fn encode_scheduled_accounted(
         },
     )?;
 
-    probe(EncodingProbe::Stage(EncodingStage::Record));
+    probe(EncodingProbe::Stage(EncodingStage::Record))?;
     budget.work(4 * 32)?;
     let digests = budget.boxed([
         approval.digest,
@@ -165,15 +165,15 @@ pub(super) fn encode_scheduled_accounted(
         |length| {
             budget.work(1)?;
             declared = length;
-            probe(EncodingProbe::DeclaredRecordLength(&mut declared));
+            probe(EncodingProbe::DeclaredRecordLength(&mut declared))?;
             let mut constrain = false;
-            probe(EncodingProbe::ConstrainRecord(&mut constrain));
+            probe(EncodingProbe::ConstrainRecord(&mut constrain))?;
             constrain_allocation(attempt, budget, length, constrain)
         },
         |writer| write_record(writer, original.entry().0, &digests),
     )?;
 
-    probe(EncodingProbe::Stage(EncodingStage::Publication));
+    probe(EncodingProbe::Stage(EncodingStage::Publication))?;
     budget.work(1)?;
     if record.bytes.len() != declared {
         return Err(encoding_boundary());
@@ -200,7 +200,7 @@ pub(super) fn encode_scheduled_accounted(
         },
     };
     budget.work(1)?;
-    probe(EncodingProbe::Published(output));
+    probe(EncodingProbe::Published(output))?;
     Ok(())
 }
 
