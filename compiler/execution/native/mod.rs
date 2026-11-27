@@ -126,6 +126,8 @@ mod compute_join_transcript;
 #[cfg(test)]
 mod compute_joined_evidence;
 #[cfg(test)]
+mod joined_characterization;
+#[cfg(test)]
 mod compute_limit_frontier;
 #[cfg(test)]
 mod compute_loop_colors;

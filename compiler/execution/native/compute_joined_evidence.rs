@@ -18,6 +18,10 @@ use super::{
 };
 use crate::execution::{contract::Contract, ExecutionError};
 
+#[cfg(test)]
+use super::joined_characterization as characterization;
+
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct JoinedBindings {
     pub(super) timeline: [u8; 32],
@@ -96,9 +100,13 @@ pub(super) fn check_live<'p>(
     let attempt = admitted.attempt();
     budget.require_attempt(attempt)?;
     attempt.require_executable(plan.executable)?;
+    #[cfg(test)]
+    characterization::phase("join/source", attempt);
     let prepared = budget.boxed(compute_work_evidence::bind_joined_source(
         plan, original, source, budget,
     )?)?;
+    #[cfg(test)]
+    characterization::phase("join/frontier", attempt);
     compute_limit_frontier::check_scheduled_accounted(plan, cuts, geometry_order, budget)?;
     let timeline = replay_history(
         &prepared,
@@ -111,6 +119,8 @@ pub(super) fn check_live<'p>(
     )?;
     // The reviewed diagnostic buffers remain borrowed through the full join.
     // The digest identifies this input without re-encoding it.
+    #[cfg(test)]
+    characterization::phase("join/candidate-digest", attempt);
     budget.work(encoded.digest.len())?;
     Ok(JoinedBindings {
         timeline,
@@ -129,6 +139,8 @@ fn replay_history<'p>(
 ) -> Result<[u8; 32], ExecutionError> {
     let plan = prepared.plan;
     let mut changed = false;
+    #[cfg(test)]
+    characterization::phase("join/replay-owners", attempt);
     let oracle = Oracle::build(plan, original, budget)?;
     let vacancy = if matches!(control, Control::NonzeroVacancy) {
         let facts = plan.operation_facts_at(4, 1).ok_or_else(control_error)?;
@@ -175,10 +187,16 @@ fn replay_history<'p>(
     let mut transcript = budget.boxed(Transcript::new(budget)?)?;
     let mut deferred = budget.buffer(5)?;
     transcript.start(budget)?;
+    #[cfg(test)]
+    characterization::phase("join/walk", attempt);
     let mut accept = |event| {
         replay.accept(event, |units| budget.work(units))?;
         stops.observe(plan, &event, replay.inventory(), budget, stopped_control)?;
         let result = transcript.observe(budget, event);
+        #[cfg(test)]
+        if result.is_ok() {
+            characterization::event(event);
+        }
         #[cfg(test)]
         if result.is_err() {
             let position = match event {
@@ -253,9 +271,13 @@ fn replay_history<'p>(
     if !matches!(control, Control::None) {
         return Err(control_error());
     }
+    #[cfg(test)]
+    characterization::phase("join/inventory-and-stops", attempt);
     budget.work(super::compute_loop_colors::OPERATIONS + super::carrier::SLOT_CAPACITY + 1)?;
     replay.finish()?;
     stops.finish(budget, stopped_control)?;
+    #[cfg(test)]
+    characterization::phase("join/transcript-finish", attempt);
     transcript.finish(budget)
 }
 

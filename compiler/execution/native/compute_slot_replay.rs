@@ -462,6 +462,13 @@ impl<'a, 'p, 'f, 'o> Replay<'a, 'p, 'f, 'o> {
         {
             return Err(payload());
         }
+        #[cfg(test)]
+        super::joined_characterization::slot_payload(
+            hit.position,
+            u64::from(expected.activation),
+            expected.subject,
+            expected.data,
+        );
         if expected.kind == EventKind::SlotTransfer {
             self.transfers += 1;
         } else {

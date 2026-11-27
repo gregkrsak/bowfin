@@ -9539,6 +9539,9 @@ fn compute_construction_canonical_encoding_borrows_only_complete_checked_bytes()
     }
 }
 
+#[cfg(test)]
+include!("joined_characterization_test.rs");
+
 #[test]
 fn compute_construction_live_join_accounts_and_closes() {
     use super::{
