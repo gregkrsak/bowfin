@@ -170,6 +170,8 @@ pub(super) fn select_suffix_at<'a>(
 }
 
 impl StopVerifier {
+    /// A cut returns the exact row count of its checked, separately stored
+    /// suffix. The failed cut and fuel-selected reach belong to its prefix.
     pub(super) fn observe(
         &mut self,
         plan: &NativePlanV1<'_>,
@@ -177,15 +179,15 @@ impl StopVerifier {
         before: &Inventory,
         budget: &Budget<'_, '_, '_>,
         controls: bool,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<Option<usize>, ExecutionError> {
         budget.work(1)?;
         let TimelineEvent::Boundary {
             position, row, cut, ..
         } = event
         else {
-            return Ok(());
+            return Ok(None);
         };
-        let Some(row) = row else { return Ok(()) };
+        let Some(row) = row else { return Ok(None) };
         let point = position.point;
         match row.kind {
             EventKind::OpReached => {
@@ -232,7 +234,7 @@ impl StopVerifier {
                 }
             }
             EventKind::Cut => {
-                self.cut(
+                let suffix_rows = self.cut(
                     plan,
                     cut.ok_or_else(mismatch)?,
                     point,
@@ -240,10 +242,15 @@ impl StopVerifier {
                     budget,
                     controls,
                 )?;
+                return Ok(Some(suffix_rows));
             }
             _ => (),
         }
-        Ok(())
+        Ok(None)
+    }
+
+    pub(super) fn depth_maxima(&self) -> [u64; 2] {
+        [self.maxima[1], self.maxima[2]]
     }
 
     fn cut(
@@ -254,7 +261,7 @@ impl StopVerifier {
         before: &Inventory,
         budget: &Budget<'_, '_, '_>,
         controls: bool,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<usize, ExecutionError> {
         budget.work(4)?;
         if visit.diagnostic != self.cuts || visit.work != selected.work {
             return Err(mismatch());
@@ -327,8 +334,9 @@ impl StopVerifier {
         }
 
         self.expected = Some(Self::source_disposition(visit, selected, before, budget)?);
-        self.actual =
-            Some(self.replay_suffix(plan, visit, selected, before, candidate_work, budget)?);
+        let (actual, suffix_rows) =
+            self.replay_suffix(plan, visit, selected, before, candidate_work, budget)?;
+        self.actual = Some(actual);
         let expected = self.expected.as_ref().ok_or_else(mismatch)?;
         let actual = self.actual.as_mut().ok_or_else(mismatch)?;
         check_disposition(expected, actual, budget)?;
@@ -368,7 +376,7 @@ impl StopVerifier {
                 break;
             }
         }
-        Ok(())
+        Ok(suffix_rows)
     }
 
     fn source_disposition(
@@ -454,7 +462,7 @@ impl StopVerifier {
         before: &Inventory,
         mut open: OpenWork,
         budget: &Budget<'_, '_, '_>,
-    ) -> Result<Disposition, ExecutionError> {
+    ) -> Result<(Disposition, usize), ExecutionError> {
         let suffix = select_suffix_at(
             plan,
             visit.cut.operation as usize,
@@ -526,7 +534,7 @@ impl StopVerifier {
         if open.len != 0 || result.retained.hold.is_some() {
             return Err(mismatch());
         }
-        Ok(result)
+        Ok((result, suffix.steps.len()))
     }
 
     pub(super) fn finish(

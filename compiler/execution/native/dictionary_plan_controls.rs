@@ -36,7 +36,7 @@ fn count(bytes: &[u8], width: usize) -> usize {
     }
 }
 
-fn frame_ranges(bytes: &[u8]) -> [Range<usize>; FRAME_COUNT] {
+pub(super) fn frame_ranges(bytes: &[u8]) -> [Range<usize>; FRAME_COUNT] {
     let mut cursor = PREFIX;
     let ranges = std::array::from_fn(|index| {
         assert_eq!(usize::from(bytes[cursor]), index + 1);

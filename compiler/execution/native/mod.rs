@@ -146,6 +146,8 @@ mod compute_storage_frontiers;
 #[cfg(test)]
 mod compute_work_evidence;
 #[cfg(test)]
+mod dictionary_plan_compare;
+#[cfg(test)]
 mod dictionary_plan_controls;
 #[cfg(test)]
 mod dictionary_plan_decode;
@@ -153,6 +155,10 @@ mod dictionary_plan_decode;
 mod dictionary_plan_encode;
 #[cfg(test)]
 mod dictionary_plan_maxima;
+#[cfg(test)]
+mod dictionary_plan_validate;
+#[cfg(test)]
+mod dictionary_plan_validation_controls;
 #[cfg(test)]
 pub(super) mod events;
 #[cfg(test)]

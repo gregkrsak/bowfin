@@ -19,7 +19,7 @@ pub(super) mod compute_loop_next;
 mod compute_operation_facts;
 pub(super) use self::compute_operation_facts::populate_compute_gotos;
 #[path = "compute_schedule.rs"]
-mod compute_schedule;
+pub(super) mod compute_schedule;
 #[path = "compute_seed_operations.rs"]
 pub(super) mod compute_seed_operations;
 #[path = "compute_step_operations.rs"]
@@ -7849,6 +7849,8 @@ enum CandidateFault<'c> {
     ComputeJoinChecked(&'c super::compute_joined_evidence::JoinedBindings),
     ComputeDictionaryCap(&'c mut usize),
     ComputeDictionaryObject(&'c [u8], [u8; 32]),
+    ComputeDictionaryControl(&'c mut super::dictionary_plan_validation_controls::Control),
+    ComputeDictionaryValidated([u8; 32], [u8; 32]),
     TrapTail(FaultRows<'c, super::accounted_machine_trap::TrapRow>),
     TrapCutLedger(FaultRows<'c, super::accounted_trap_cut_ledger::TrapCut>),
     TrapLiveCuts(FaultRows<'c, super::accounted_trap_live_cuts::TrapLiveCut>),
@@ -9545,6 +9547,8 @@ fn compute_construction_canonical_encoding_borrows_only_complete_checked_bytes()
 include!("joined_characterization_test.rs");
 #[cfg(test)]
 include!("dictionary_plan_route_test.rs");
+#[cfg(test)]
+include!("dictionary_plan_p2_test.rs");
 
 #[test]
 fn compute_construction_live_join_accounts_and_closes() {
@@ -9925,6 +9929,7 @@ enum ComputeFactsEnd {
     Encoding,
     Joined,
     Dictionary,
+    DictionaryValidated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11013,6 +11018,7 @@ fn lower_accounted_with_compute_facts(
                                             | ComputeFactsEnd::Encoding
                                             | ComputeFactsEnd::Joined
                                             | ComputeFactsEnd::Dictionary
+                                            | ComputeFactsEnd::DictionaryValidated
                                     ) {
                                         construct_compute_loop_accounted(
                                             &mut shape,
@@ -14377,6 +14383,7 @@ fn construct_compute_loop_accounted<'a, 's>(
                     | ComputeFactsEnd::Encoding
                     | ComputeFactsEnd::Joined
                     | ComputeFactsEnd::Dictionary
+                    | ComputeFactsEnd::DictionaryValidated
             ) {
                 let assignments = construct_compute_assignments_accounted(
                     plan, admitted, cleanup, cuts, &source, budget, fault,
@@ -14390,6 +14397,7 @@ fn construct_compute_loop_accounted<'a, 's>(
                         | ComputeFactsEnd::Encoding
                         | ComputeFactsEnd::Joined
                         | ComputeFactsEnd::Dictionary
+                        | ComputeFactsEnd::DictionaryValidated
                 ) {
                     construct_compute_step_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
@@ -14403,6 +14411,7 @@ fn construct_compute_loop_accounted<'a, 's>(
                         | ComputeFactsEnd::Encoding
                         | ComputeFactsEnd::Joined
                         | ComputeFactsEnd::Dictionary
+                        | ComputeFactsEnd::DictionaryValidated
                 ) {
                     construct_compute_exit_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
@@ -14415,6 +14424,7 @@ fn construct_compute_loop_accounted<'a, 's>(
                         | ComputeFactsEnd::Encoding
                         | ComputeFactsEnd::Joined
                         | ComputeFactsEnd::Dictionary
+                        | ComputeFactsEnd::DictionaryValidated
                 ) {
                     construct_compute_caller_accounted(
                         plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
@@ -14426,6 +14436,7 @@ fn construct_compute_loop_accounted<'a, 's>(
                         | ComputeFactsEnd::Encoding
                         | ComputeFactsEnd::Joined
                         | ComputeFactsEnd::Dictionary
+                        | ComputeFactsEnd::DictionaryValidated
                 ) {
                     construct_compute_schedule_accounted(
                         plan,
@@ -14998,12 +15009,30 @@ fn construct_compute_schedule_accounted<'a, 's>(
     fault(CandidateFault::ComputeScheduleAssembly(
         ComputeScheduleAssembly::Complete,
     ));
-    if end == ComputeFactsEnd::Dictionary {
-        use super::{dictionary_plan_decode, dictionary_plan_encode, dictionary_plan_maxima};
+    if matches!(
+        end,
+        ComputeFactsEnd::Dictionary | ComputeFactsEnd::DictionaryValidated
+    ) {
+        use super::{
+            dictionary_plan_decode, dictionary_plan_encode, dictionary_plan_maxima,
+            dictionary_plan_validate::Original,
+            dictionary_plan_validation_controls::{self as validation_controls, Control},
+            joined_characterization::phase,
+        };
 
+        let integrated = end == ComputeFactsEnd::DictionaryValidated;
+        let mut control = Control::Nominal;
+        let origin = integrated.then(|| Original::retain(admitted));
+        if integrated {
+            fault(CandidateFault::ComputeDictionaryControl(&mut control));
+            phase("p2/maxima-proposal", attempt);
+        }
         let mut cap = dictionary_plan_encode::CAP;
         fault(CandidateFault::ComputeDictionaryCap(&mut cap));
         let maxima = dictionary_plan_maxima::derive(admitted, facts.plan(), source, cuts, budget)?;
+        if integrated {
+            phase("p2/serialize", attempt);
+        }
         let encoded = dictionary_plan_encode::encode(
             admitted,
             facts.plan(),
@@ -15013,6 +15042,35 @@ fn construct_compute_schedule_accounted<'a, 's>(
             cap,
             budget,
         )?;
+        if let Some(origin) = origin {
+            let changed = validation_controls::altered(control, encoded.bytes(), budget)?;
+            let bytes = changed.as_ref().map_or(encoded.bytes(), |bytes| bytes.as_slice());
+
+            phase("p2/parse", attempt);
+            let _parser_constraint = (control == Control::ParserAllocation)
+                .then(|| budget.buffer::<u8>(attempt.remaining().1))
+                .transpose()?;
+            let decoded = dictionary_plan_decode::decode(bytes, cap, budget)?;
+
+            let _validator_constraint = (control == Control::ValidatorAllocation)
+                .then(|| budget.buffer::<u8>(attempt.remaining().1))
+                .transpose()?;
+            let timeline = validation_controls::check(
+                control,
+                origin,
+                admitted,
+                &decoded,
+                facts.plan(),
+                (cuts, ordered, geometry_order.as_slice()),
+                budget,
+            )?;
+            phase("p2/release", attempt);
+            fault(CandidateFault::ComputeDictionaryValidated(
+                encoded.digest(),
+                timeline,
+            ));
+            return Ok(());
+        }
         let decoded = dictionary_plan_decode::decode(encoded.bytes(), cap, budget)?;
         // The structural view is local to this isolated investigator. The
         // observer cannot retain any accounted bytes or confer admission.

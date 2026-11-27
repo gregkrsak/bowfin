@@ -15,7 +15,7 @@ const VARIANTS: [u32; 2] = [1, 2];
 /// A borrow of the checked owner in source operation order. The fixed suffix
 /// slice has been matched to that order and each operation's written cuts.
 /// The two occurrence representatives dispatch first-use and reuse in order.
-pub(super) struct FactSchedule<'p, 'a> {
+pub(in crate::execution::native) struct FactSchedule<'p, 'a> {
     candidate: &'p NativePlanV1<'a>,
     binding: usize,
     visits: usize,
@@ -59,7 +59,7 @@ fn rejected() -> ExecutionError {
     ExecutionError::integrity("N1 compute canonical fact/suffix schedule")
 }
 
-pub(super) fn check_facts_and_suffixes<'p, 'a>(
+pub(in crate::execution::native) fn check_facts_and_suffixes<'p, 'a>(
     plan: &'p NativePlanV1<'a>,
     admitted: &AdmittedAttempt<'_, '_>,
     source: &LoopSource,

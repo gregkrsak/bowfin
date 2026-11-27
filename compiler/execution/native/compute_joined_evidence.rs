@@ -2,25 +2,28 @@
 
 use super::{
     accounted_compute_cut_ledger::ComputeCut,
+    accounted_machine_next::NextGate,
+    accounted_occurrences::OrderedNominal,
     admit::AdmittedAttempt,
     compute_candidate_binding::{self, EncodedCompute},
     compute_join_budget::{with_budget, Budget},
     compute_join_stops::StopVerifier,
     compute_join_transcript::Transcript,
     compute_limit_frontier,
-    compute_loop_colors::LoopSource,
+    compute_loop_colors::{self, LoopSource},
     compute_plan,
     compute_slot_payloads::Oracle,
     compute_slot_replay::Replay,
     compute_work_evidence::{self, PreparedWork, TimelineBoundary, TimelineEvent},
     fixture::Attempt,
-    plan::{EventOperand, NativePlanV1, SlotAction},
+    plan::{
+        compute_schedule, EventOperand, GeometryVector, NativePlanV1, SlotAction, StaticMaxima,
+    },
 };
 use crate::execution::{contract::Contract, ExecutionError};
 
 #[cfg(test)]
 use super::joined_characterization as characterization;
-
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct JoinedBindings {
@@ -71,8 +74,8 @@ pub(super) fn check(
                 cuts,
                 attempt,
                 budget,
-                control,
-                stopped_control,
+                (control, stopped_control),
+                None,
             )?;
             digest = Some(JoinedBindings {
                 timeline,
@@ -114,8 +117,8 @@ pub(super) fn check_live<'p>(
         cuts,
         attempt,
         budget,
-        control,
-        stopped_control,
+        (control, stopped_control),
+        None,
     )?;
     // The reviewed diagnostic buffers remain borrowed through the full join.
     // The digest identifies this input without re-encoding it.
@@ -128,14 +131,151 @@ pub(super) fn check_live<'p>(
     })
 }
 
+/// Independently rebuild the checked representation's nominal source
+/// authority under its original opaque approval. Neither the wire object nor
+/// any constructor-derived maxima enter this pass.
+pub(super) fn check_dictionary_source<'p>(
+    admitted: &AdmittedAttempt<'_, '_>,
+    plan: &'p NativePlanV1<'p>,
+    cuts: &'p [ComputeCut],
+    ordered: &OrderedNominal,
+    geometry_order: &[usize],
+    budget: &Budget<'_, '_, '_>,
+) -> Result<(StaticMaxima, [u8; 32]), ExecutionError> {
+    let original = admitted.contract();
+    let attempt = admitted.attempt();
+    budget.require_attempt(attempt)?;
+    attempt.require_executable(plan.executable)?;
+    #[cfg(test)]
+    characterization::phase("p2/source-ownership", attempt);
+    let (source, peak_slots) =
+        compute_loop_colors::prepare_accounted_with_peak(plan, original, budget)?;
+    let source = budget.boxed(source)?;
+    source.check_installed_colors(plan, budget)?;
+
+    #[cfg(test)]
+    characterization::phase("p2/independent-geometry", attempt);
+    compute_plan::check_canonical_geometry_order(plan, &source, budget, geometry_order)?;
+    // The exact chronological walk above checked every body against original
+    // geometry before it could contribute a retained capacity.
+    budget.work(3)?;
+    let mut capacities = [0; 3];
+    for row in &plan.geometry {
+        budget.work(1)?;
+        if !row.retained {
+            continue;
+        }
+        for component in &row.components {
+            budget.work(1)?;
+            let index = match component.vector {
+                GeometryVector::Frames => 0,
+                GeometryVector::Tasks => 1,
+                GeometryVector::Values => 2,
+                _ => continue,
+            };
+            capacities[index] = capacities[index].max(component.after.capacity);
+        }
+    }
+
+    #[cfg(test)]
+    characterization::phase("p2/independent-schedule", attempt);
+    compute_schedule::check_facts_and_suffixes(plan, admitted, &source, ordered, budget)?;
+    compute_limit_frontier::check_scheduled_accounted(plan, cuts, geometry_order, budget)?;
+    let prepared = budget.boxed(compute_work_evidence::bind_joined_source(
+        plan, original, &source, budget,
+    )?)?;
+
+    #[cfg(test)]
+    characterization::phase("p2/stopped-histories", attempt);
+    budget.work(4)?;
+    let mut stats = HistoryMaxima::default();
+    let timeline = replay_history(
+        &prepared,
+        original,
+        cuts,
+        attempt,
+        budget,
+        (Control::None, false),
+        Some(&mut stats),
+    )?;
+    budget.work(11)?;
+    let events = u32::try_from(stats.nominal.max(stats.stopped)).map_err(|_| maxima_error())?;
+    if events > 16_384 || peak_slots > super::carrier::SLOT_CAPACITY as u32 {
+        return Err(maxima_error());
+    }
+    let [frames, tasks, values] = capacities;
+    let [call_depth, expression_depth] = stats.depths;
+    let maxima = StaticMaxima {
+        frames,
+        tasks,
+        values,
+        slots: peak_slots,
+        events,
+        call_depth: u32::try_from(call_depth).map_err(|_| maxima_error())?,
+        expression_depth: u32::try_from(expression_depth).map_err(|_| maxima_error())?,
+        loop_iterations: *source
+            .occurrences
+            .get(source.shape.next_let)
+            .ok_or_else(maxima_error)?,
+    };
+    Ok((maxima, timeline))
+}
+
+fn maxima_error() -> ExecutionError {
+    ExecutionError::integrity("N1 independently checked dictionary maxima")
+}
+
+#[derive(Default)]
+struct HistoryMaxima {
+    nominal: usize,
+    stopped: usize,
+    depths: [u64; 2],
+}
+
+impl HistoryMaxima {
+    fn observe(
+        &mut self,
+        event: &TimelineEvent<'_>,
+        stopped_suffix: Option<usize>,
+        budget: &Budget<'_, '_, '_>,
+    ) -> Result<(), ExecutionError> {
+        budget.work(1)?;
+        let (position, emitted) = match *event {
+            TimelineEvent::Slot { position, .. } => (position, true),
+            TimelineEvent::Boundary { position, row, .. } => (position, row.is_some()),
+        };
+        if position.ordinal != self.nominal {
+            return Err(maxima_error());
+        }
+        self.nominal = self
+            .nominal
+            .checked_add(usize::from(emitted))
+            .ok_or_else(maxima_error)?;
+        if let Some(suffix_rows) = stopped_suffix {
+            budget.work(4)?;
+            let TimelineEvent::Boundary { cut: Some(cut), .. } = *event else {
+                return Err(maxima_error());
+            };
+            let fuel_reach = usize::from(cut.cut.kind == NextGate::Fuel);
+            let events = self
+                .nominal
+                .checked_add(fuel_reach)
+                .and_then(|prefix| prefix.checked_add(suffix_rows))
+                .ok_or_else(maxima_error)?;
+            self.stopped = self.stopped.max(events);
+        }
+        Ok(())
+    }
+}
+
 fn replay_history<'p>(
     prepared: &PreparedWork<'p>,
     original: &Contract<'_>,
     cuts: &'p [ComputeCut],
     attempt: &Attempt<'_>,
     budget: &Budget<'_, '_, '_>,
-    control: Control,
-    stopped_control: bool,
+    (control, stopped_control): (Control, bool),
+    mut maxima: Option<&mut HistoryMaxima>,
 ) -> Result<[u8; 32], ExecutionError> {
     let plan = prepared.plan;
     let mut changed = false;
@@ -191,7 +331,11 @@ fn replay_history<'p>(
     characterization::phase("join/walk", attempt);
     let mut accept = |event| {
         replay.accept(event, |units| budget.work(units))?;
-        stops.observe(plan, &event, replay.inventory(), budget, stopped_control)?;
+        let suffix_rows =
+            stops.observe(plan, &event, replay.inventory(), budget, stopped_control)?;
+        if let Some(maxima) = maxima.as_deref_mut() {
+            maxima.observe(&event, suffix_rows, budget)?;
+        }
         let result = transcript.observe(budget, event);
         #[cfg(test)]
         if result.is_ok() {
@@ -276,6 +420,10 @@ fn replay_history<'p>(
     budget.work(super::compute_loop_colors::OPERATIONS + super::carrier::SLOT_CAPACITY + 1)?;
     replay.finish()?;
     stops.finish(budget, stopped_control)?;
+    if let Some(maxima) = maxima {
+        budget.work(2)?;
+        maxima.depths = stops.depth_maxima();
+    }
     #[cfg(test)]
     characterization::phase("join/transcript-finish", attempt);
     transcript.finish(budget)

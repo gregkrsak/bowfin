@@ -49,10 +49,21 @@ pub(super) fn prepare_accounted(
     original: &Contract<'_>,
     budget: &Budget<'_, '_, '_>,
 ) -> Result<LoopSource, ExecutionError> {
+    let (source, _) = prepare_accounted_with_peak(plan, original, budget)?;
+    Ok(source)
+}
+
+/// Rebuild the source recurrence and the simultaneous live-plus-held peak
+/// under the original approved Contract, retaining the same source layout.
+pub(super) fn prepare_accounted_with_peak(
+    plan: &NativePlanV1<'_>,
+    original: &Contract<'_>,
+    budget: &Budget<'_, '_, '_>,
+) -> Result<(LoopSource, u32), ExecutionError> {
     validate::structural_approval_accounted(plan, original, budget)?;
     validate::edges_accounted(plan, original, budget)?;
     validate::relationships_accounted(plan, budget)?;
-    prepare_from_source(plan, original, &|units| budget.work(units))
+    prepare_from_source_with_peak(plan, original, &|units| budget.work(units))
 }
 
 pub(super) fn prepare_from_source(
@@ -60,6 +71,15 @@ pub(super) fn prepare_from_source(
     original: &Contract<'_>,
     work: SourceWork<'_>,
 ) -> Result<LoopSource, ExecutionError> {
+    let (source, _) = prepare_from_source_with_peak(plan, original, work)?;
+    Ok(source)
+}
+
+fn prepare_from_source_with_peak(
+    plan: &NativePlanV1<'_>,
+    original: &Contract<'_>,
+    work: SourceWork<'_>,
+) -> Result<(LoopSource, u32), ExecutionError> {
     let shape = compute_plan::structure_from_source(plan, work)?;
     let root = validate::source_function(plan, original.entry(), work)?;
     let Terminator::Goto { target: header } =
@@ -90,21 +110,24 @@ pub(super) fn prepare_from_source(
     validate::validate_compute_recurrence_from_source(original, &iterations, work)?;
     let occurrences = compute_plan::occurrences_from_source(plan, &shape, work)?.by_operation;
     let sites = compute_plan::value_sites_from_source(plan, &shape, work)?;
-    let colors = colors_from_source(plan, &shape, &iterations, &sites, &occurrences, work)?;
+    let proof = derive_from_source(plan, &shape, &iterations, &sites, &occurrences, work)?;
     let seed = validate::hold_static_association_from_source(plan, shape.seed_call, work)?;
     let step = validate::hold_static_association_from_source(plan, shape.step_call, work)?;
-    Ok(LoopSource {
-        root_entry: u32::try_from(shape.root_entry).map_err(|_| invalid())?,
-        header: *header,
-        body: *body,
-        shape,
-        iterations,
-        occurrences,
-        colors,
-        sites,
-        seed,
-        step,
-    })
+    Ok((
+        LoopSource {
+            root_entry: u32::try_from(shape.root_entry).map_err(|_| invalid())?,
+            header: *header,
+            body: *body,
+            shape,
+            iterations,
+            occurrences,
+            colors: proof.colors,
+            sites,
+            seed,
+            step,
+        },
+        proof.peak,
+    ))
 }
 
 impl LoopSource {
@@ -259,6 +282,7 @@ fn children<const N: usize>(
 struct Proof {
     edges: [u64; OPERATIONS],
     colors: [Option<u16>; OPERATIONS],
+    peak: u32,
 }
 
 fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Proof, ExecutionError> {
@@ -280,17 +304,6 @@ fn derive(plan: &NativePlanV1<'_>, retained: &Contract<'_>) -> Result<Proof, Exe
         &occurrences.by_operation,
         &|_| Ok(()),
     )
-}
-
-pub(super) fn colors_from_source(
-    plan: &NativePlanV1<'_>,
-    shape: &compute_plan::ComputeStructure,
-    recurrence: &[compute_plan::ComputeIteration],
-    sites: &[liveness::Site],
-    occurrences: &[u32],
-    work: SourceWork<'_>,
-) -> Result<[Option<u16>; OPERATIONS], ExecutionError> {
-    Ok(derive_from_source(plan, shape, recurrence, sites, occurrences, work)?.colors)
 }
 
 fn derive_from_source(
@@ -479,6 +492,7 @@ fn derive_from_source(
     Ok(Proof {
         edges: graph.edges,
         colors,
+        peak: graph.peak,
     })
 }
 
