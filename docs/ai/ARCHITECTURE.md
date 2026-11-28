@@ -163,6 +163,38 @@ unsafe
 
 Exact syntax remains open.
 
+### Named dangerous-capability boundary
+
+BD-045 is narrower than general `unsafe`. Ordinary Bowfin-produced native code
+receives qualified memory-signaling resistance automatically. A deliberate
+exception requires both a matching declared effect on the enclosing function and
+a lexically exact `dangerous` block naming the same capability. The semantic
+pipeline must retain the capability identity, source origin, enclosing declaration,
+and affected operation; no backend consumes unstructured source spelling as
+authority. No other check is disabled.
+
+Backend-independent native planning records whether an operation requires a
+dangerous capability. A target module owns its qualified instruction and pattern
+classification; a backend owns how it realizes an authorized operation without
+changing that classification. Backend × target × profile eligibility binds the
+applicable policy and evidence version. A tuple without a qualified policy must
+fail closed rather than silently omit the guarantee.
+
+Validation continues after code generation. The final object or executable must
+be inspected for unexpected prohibited instructions and signaling patterns,
+including behavior introduced during optimization, assembly, or linking. The
+audit product relates final-artifact findings back to canonical operations and
+source origins, and separately lists every deliberately admitted capability.
+An unexplained prohibited finding is a compiler failure; matching source text or
+an earlier approved plan cannot repair it.
+
+This boundary constrains Bowfin-produced code and the selected native toolchain.
+It does not establish a physical-emissions proof, authorize memory-bus jamming,
+or claim control over foreign binaries, the kernel, the hypervisor, or hostile
+code outside Bowfin's authority. Exact syntax, capability identities, target
+classifications, binary-analysis mechanics, dependency treatment, and evidence
+schemas remain under OQ-028.
+
 ## 12. Realtime / embedded profiles
 
 Initial support should focus on structural restrictions such as:
