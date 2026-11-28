@@ -138,6 +138,15 @@ impl Record {
             last_terminal: None,
         }
     }
+    #[cfg(test)]
+    fn storage_snapshot(&self) -> (usize, usize, usize, usize) {
+        (
+            self.storage_live,
+            self.storage_peak,
+            self.storage_left,
+            self.cleanup_spent,
+        )
+    }
     fn fail(&mut self, error: ExecutionError) -> ExecutionError {
         if self.first.is_none() {
             self.first = Some(FirstFailure::from_error(error));
@@ -168,11 +177,31 @@ pub(in crate::execution::native) struct Request {
     attempt: RefCell<Record>,
 }
 
-/// The request retains its terminal record after the borrowed attempt ends.
-/// A later attempt requires the same request and a reconciled prior lifecycle.
-pub(in crate::execution) struct Attempt<'a> {
-    request: &'a Request,
+/// One trap-only issuer borrowing the original fixture.
+#[cfg(test)]
+pub(in crate::execution::native) struct TrapRequest<'a> {
+    fixture: &'a Fixture,
+    profile: super::super::trap_plan_static::Profile,
     id: u64,
+    attempt: RefCell<Record>,
+}
+
+struct RequestBinding<'a> {
+    fixture: &'a Fixture,
+    record: &'a RefCell<Record>,
+    root: FunctionId,
+    request_id: u64,
+}
+
+/// The request retains its terminal record after the borrowed attempt ends.
+/// Only an owned request can issue again after a reconciled prior lifecycle.
+pub(in crate::execution) struct Attempt<'a> {
+    binding: RequestBinding<'a>,
+    id: u64,
+    #[cfg(test)]
+    generation: u64,
+    #[cfg(test)]
+    storage_initial: usize,
 }
 
 /// Must be declared before the temporary allocations it covers, so those
@@ -338,7 +367,112 @@ impl Request {
         storage: usize,
         cleanup_limit: usize,
     ) -> Result<Attempt<'_>, ExecutionError> {
-        let mut record = self.attempt.borrow_mut();
+        Attempt::begin(
+            RequestBinding {
+                fixture: &self.fixture,
+                record: &self.attempt,
+                root: self.root,
+                request_id: self.id,
+            },
+            work,
+            storage,
+            cleanup_limit,
+        )
+    }
+    #[cfg(test)]
+    pub(in crate::execution::native) fn attempt_snapshot(&self) -> (usize, usize, bool, bool) {
+        let record = self.attempt.borrow();
+        (
+            record.work_left,
+            record.storage_left,
+            record.first.is_some(),
+            record.phase == Phase::Closed,
+        )
+    }
+    #[cfg(test)]
+    pub(in crate::execution::native) fn attempt_storage_snapshot(
+        &self,
+    ) -> (usize, usize, usize, usize) {
+        self.attempt.borrow().storage_snapshot()
+    }
+}
+
+#[cfg(test)]
+impl<'a> TrapRequest<'a> {
+    pub(in crate::execution::native) fn new(
+        fixture: &'a Fixture,
+        profile: super::super::trap_plan_static::Profile,
+    ) -> Result<Self, ExecutionError> {
+        if profile != super::super::trap_plan_static::PROFILE {
+            return Err(ExecutionError::integrity(
+                "N1 trap custody selected profile",
+            ));
+        }
+        Ok(Self {
+            fixture,
+            profile,
+            id: issue_identity("N1 request identity overflow")?,
+            attempt: RefCell::new(Record::new()),
+        })
+    }
+
+    pub(in crate::execution::native) fn profile(&self) -> super::super::trap_plan_static::Profile {
+        self.profile
+    }
+
+    pub(in crate::execution::native) fn begin_attempt(
+        &self,
+        work: usize,
+        storage: usize,
+    ) -> Result<Attempt<'_>, ExecutionError> {
+        if self.attempt.borrow().phase != Phase::Unissued {
+            return Err(ExecutionError::integrity("N1 trap request already issued"));
+        }
+        Attempt::begin(
+            RequestBinding {
+                fixture: self.fixture,
+                record: &self.attempt,
+                root: FunctionId(3),
+                request_id: self.id,
+            },
+            work,
+            storage,
+            work,
+        )
+    }
+
+    /// The caller prepays this identity comparison. A crossed attempt leaves
+    /// both issuer records untouched.
+    pub(in crate::execution::native) fn require_attempt(
+        &self,
+        attempt: &Attempt<'_>,
+    ) -> Result<(), ExecutionError> {
+        if !std::ptr::eq(attempt.record(), &self.attempt)
+            || !std::ptr::eq(attempt.binding.fixture, self.fixture)
+            || attempt.request_identity() != self.id
+            || attempt.root() != FunctionId(3)
+            || attempt.generation != self.attempt.borrow().generation
+        {
+            return Err(ExecutionError::integrity("N1 foreign trap attempt"));
+        }
+        attempt.ready()
+    }
+
+    pub(in crate::execution::native) fn attempt_storage_snapshot(
+        &self,
+    ) -> (usize, usize, usize, usize) {
+        self.attempt.borrow().storage_snapshot()
+    }
+}
+
+impl<'a> Attempt<'a> {
+    fn begin(
+        binding: RequestBinding<'a>,
+        work: usize,
+        storage: usize,
+        cleanup_limit: usize,
+    ) -> Result<Self, ExecutionError> {
+        let mut record = binding.record.borrow_mut();
         if record.phase == Phase::Active {
             return Err(ExecutionError::integrity("N1 attempt still active"));
         }
@@ -380,29 +514,14 @@ impl Request {
         }
         record.work_left -= 1;
         record.cleanup_reserved = 1;
-        Ok(Attempt { request: self, id })
-    }
-    #[cfg(test)]
-    pub(in crate::execution::native) fn attempt_snapshot(&self) -> (usize, usize, bool, bool) {
-        let record = self.attempt.borrow();
-        (
-            record.work_left,
-            record.storage_left,
-            record.first.is_some(),
-            record.phase == Phase::Closed,
-        )
-    }
-    #[cfg(test)]
-    pub(in crate::execution::native) fn attempt_storage_snapshot(
-        &self,
-    ) -> (usize, usize, usize, usize) {
-        let record = self.attempt.borrow();
-        (
-            record.storage_live,
-            record.storage_peak,
-            record.storage_left,
-            record.cleanup_spent,
-        )
+        Ok(Self {
+            binding,
+            id,
+            #[cfg(test)]
+            generation,
+            #[cfg(test)]
+            storage_initial: storage,
+        })
     }
 }
 
@@ -499,21 +618,21 @@ impl<'a> Attempt<'a> {
         }
     }
     fn record(&self) -> &RefCell<Record> {
-        &self.request.attempt
+        self.binding.record
     }
     pub(in crate::execution) fn root(&self) -> FunctionId {
-        self.request.root
+        self.binding.root
     }
     #[cfg(test)]
     pub(in crate::execution::native) fn fixture(&self) -> &'a Fixture {
-        self.request.fixture()
+        self.binding.fixture
     }
     /// A foreign executable is rejected before either account is touched.
     pub(in crate::execution) fn require_executable(
         &self,
         executable: &CheckedExecutable,
     ) -> Result<(), ExecutionError> {
-        if !std::ptr::eq(self.request.fixture().executable(), executable) {
+        if !std::ptr::eq(self.binding.fixture.executable(), executable) {
             return Err(ExecutionError::integrity("N1 foreign executable"));
         }
         self.ready()
@@ -522,7 +641,7 @@ impl<'a> Attempt<'a> {
         self.id
     }
     pub(in crate::execution::native) fn request_identity(&self) -> u64 {
-        self.request.identity()
+        self.binding.request_id
     }
     /// Foreign association is rejected before touching either account.
     #[cfg(test)]
@@ -780,6 +899,59 @@ impl<'a> Attempt<'a> {
         };
         Ok(())
     }
+
+    /// Verify the three remaining destruction ledgers while failure is still
+    /// allowed. This debit bounds the fixed checks and three ledger visits.
+    #[cfg(test)]
+    pub(in crate::execution::native) fn preflight_trap_retirement(
+        &self,
+        scopes: [&CleanupScope<'_, '_>; 3],
+    ) -> Result<(), ExecutionError> {
+        self.work(96)?;
+        let fail = || self.fail(ExecutionError::integrity("N1 trap retirement ledger"));
+        if self.root() != FunctionId(3)
+            || std::ptr::eq(scopes[0], scopes[1])
+            || std::ptr::eq(scopes[0], scopes[2])
+            || std::ptr::eq(scopes[1], scopes[2])
+        {
+            return Err(fail());
+        }
+        let mut bytes = 0_usize;
+        let mut allocations = 0_usize;
+        // The attempt itself retains one prepaid terminal transition.
+        let mut reserved = 1_usize;
+        for scope in scopes {
+            if !std::ptr::eq(self, scope.attempt)
+                || scope.destroyed
+                || scope.allocations > scope.reserved
+            {
+                return Err(fail());
+            }
+            bytes = bytes.checked_add(scope.bytes).ok_or_else(fail)?;
+            allocations = allocations
+                .checked_add(scope.allocations)
+                .ok_or_else(fail)?;
+            reserved = reserved.checked_add(scope.reserved).ok_or_else(fail)?;
+        }
+        let paid = {
+            let record = self.record().borrow();
+            record.generation == self.generation
+                && record.work_left <= record.work_initial
+                && record.storage_live == bytes
+                && record.storage_left.checked_add(bytes) == Some(self.storage_initial)
+                && record.cleanup_reserved == reserved
+                && allocations <= record.cleanup_left
+                && record.cleanup_spent.checked_add(allocations).is_some()
+        };
+        if !paid {
+            return Err(fail());
+        }
+        // Any prefix of the three releases stays within these checked totals.
+        // The last release restores the initial storage and leaves only close's
+        // own reservation. The caller must finish destruction without new work.
+        Ok(())
+    }
+
     /// A successfully accounted local slice reaches only a closed boundary.
     /// This operation creates no plan, replay, product, or invocation token.
     pub(in crate::execution) fn finish_closed(self) -> Result<(), ExecutionError> {
@@ -1103,6 +1275,7 @@ mod tests {
         let retained = request(root);
         let first = retained.begin_attempt(2, 100).unwrap();
         let old_id = first.identity();
+        let old_generation = first.generation;
         let failure = first.work(2).unwrap_err();
         drop(first);
         let new = retained.begin_attempt(20, 100).unwrap();
@@ -1122,8 +1295,15 @@ mod tests {
         // Only this private component test can construct a stale handle.
         // Production-shaped code has no constructor or caller-supplied ID.
         let stale = Attempt {
-            request: &retained,
+            binding: RequestBinding {
+                fixture: retained.fixture(),
+                record: &retained.attempt,
+                root,
+                request_id: retained.identity(),
+            },
             id: old_id,
+            generation: old_generation,
+            storage_initial: 100,
         };
         assert_eq!(
             stale.work(0).unwrap_err().kind,

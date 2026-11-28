@@ -10014,6 +10014,11 @@ type TrapPlanCheck<'callback> = dyn FnMut(
     ) -> Result<(), ExecutionError>
     + 'callback;
 
+enum TrapLowering<'scope, 'fixture, 'admission, 'attempt> {
+    Characterize(&'scope mut TrapPlanCheck<'scope>),
+    Custody(&'scope mut super::trap_plan::TrapCustody<'admission, 'fixture, 'attempt>),
+}
+
 /// Enter only the root-3 representation route. The candidate remains inside
 /// the existing accounted lowering scope. Neither readiness gate calls this.
 pub(super) fn lower_accounted_trap_plan(
@@ -10025,14 +10030,40 @@ pub(super) fn lower_accounted_trap_plan(
             .attempt()
             .fail(ExecutionError::integrity("N1 trap plan selected root")));
     }
-    lower_accounted_selected(admitted, ComputeEnd::RootReturn, None, Some(check), |_| {})
+    lower_accounted_selected(
+        admitted,
+        ComputeEnd::RootReturn,
+        None,
+        Some(TrapLowering::Characterize(check)),
+        |_| {},
+    )
 }
 
-fn lower_accounted_selected(
-    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+/// The T2 continuation receives the same local owned plan as the T1 observer.
+/// Its only output is written into the private, lexical test receipt.
+pub(super) fn lower_accounted_trap_custody<'fixture, 'attempt>(
+    admitted: &super::admit::AdmittedAttempt<'fixture, 'attempt>,
+    custody: &mut super::trap_plan::TrapCustody<'_, 'fixture, 'attempt>,
+) -> Result<(), ExecutionError> {
+    if admitted.attempt().root() != FunctionId(3) {
+        return Err(admitted
+            .attempt()
+            .fail(ExecutionError::integrity("N1 trap custody selected root")));
+    }
+    lower_accounted_selected(
+        admitted,
+        ComputeEnd::RootReturn,
+        None,
+        Some(TrapLowering::Custody(custody)),
+        |_| {},
+    )
+}
+
+fn lower_accounted_selected<'fixture, 'attempt>(
+    admitted: &super::admit::AdmittedAttempt<'fixture, 'attempt>,
     compute_end: ComputeEnd,
     facts_end: Option<ComputeFactsEnd>,
-    trap_plan: Option<&mut TrapPlanCheck<'_>>,
+    trap_plan: Option<TrapLowering<'_, 'fixture, '_, 'attempt>>,
     mut fault: impl FnMut(CandidateFault<'_>),
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
@@ -10664,9 +10695,15 @@ fn lower_accounted_selected(
                                 maxima: None,
                                 association: None,
                             };
-                            // These allocations are already owned by local_cleanup.
-                            // No borrowed view or semantic authority leaves the scope.
-                            return check(&plan, &ledger).map_err(|error| attempt.fail(error));
+                            // local_cleanup still owns the accounting for the moved Vecs.
+                            // Both continuations destroy their owners before it reconciles.
+                            let result = match check {
+                                TrapLowering::Characterize(observe) => observe(&plan, &ledger),
+                                TrapLowering::Custody(custody) => {
+                                    custody.accept_validated_plan(admitted, plan, &ledger, local_cleanup)
+                                }
+                            };
+                            return result.map_err(|error| attempt.fail(error));
                         }
                     }
                     if let Some(first) = candidate.first_next.as_ref() {

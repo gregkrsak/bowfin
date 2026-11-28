@@ -54,6 +54,16 @@ impl Budget<'_, '_, '_> {
         self.attempt.work(units)
     }
 
+    pub(super) fn preflight_trap_retirement(
+        &self,
+        contract: &CleanupScope<'_, '_>,
+        lowering: &CleanupScope<'_, '_>,
+    ) -> Result<(), ExecutionError> {
+        let representation = self.cleanup.borrow();
+        self.attempt
+            .preflight_trap_retirement([contract, lowering, &**representation])
+    }
+
     /// Allocate exactly one bounded flat buffer. Copy elements cannot own
     /// additional allocations hidden from this scope.
     pub(super) fn buffer<T: Copy>(&self, capacity: usize) -> Result<Buffer<'_, T>, ExecutionError> {

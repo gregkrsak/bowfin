@@ -3,7 +3,7 @@
 use super::super::{prepare_execution, AdmissionLimits, CheckedExecutable, ExecutionError};
 mod attempt;
 #[cfg(test)]
-pub(super) use attempt::run_accounted_slice;
+pub(super) use attempt::{run_accounted_slice, TrapRequest};
 #[cfg_attr(not(test), allow(unused_imports))] // The request ingress remains dormant.
 pub(super) use attempt::Request;
 #[cfg(test)]

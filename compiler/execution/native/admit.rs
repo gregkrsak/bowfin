@@ -108,6 +108,9 @@ impl<'a, 's> AdmittedAttempt<'a, 's> {
     pub(super) fn attempt(&self) -> &'s super::Attempt<'a> {
         self.attempt
     }
+    pub(super) fn custody_cleanup(&self) -> &super::CleanupScope<'s, 'a> {
+        self.cleanup.as_ref().expect("live admitted contract scope")
+    }
 }
 impl Drop for AdmittedAttempt<'_, '_> {
     fn drop(&mut self) {

@@ -1,18 +1,23 @@
 //! Accounted root-3 representation and original-source validation.
 
-use std::{cell::Cell, fs, io::Write};
+use std::{
+    cell::Cell,
+    fs,
+    io::{Read, Write},
+    ptr,
+};
 
 use super::{
     accounted_trap_cut_ledger::TrapCutLedger,
     admit::{admit_accounted, AdmittedAttempt},
     compute_join_budget::{with_budget, Budget, Buffer},
-    fixture::{Attempt, Fixture, Request},
-    plan::{lower_accounted_trap_plan, NativePlanV1},
+    fixture::{Attempt, CleanupScope, Fixture, Request, TrapRequest},
+    plan::{lower_accounted_trap_custody, lower_accounted_trap_plan, NativePlanV1},
     trap_plan_codec::{self as codec, Token},
     trap_plan_lifecycle, trap_plan_paths,
-    trap_plan_static::{StaticFrames, PROFILE, ROOT},
+    trap_plan_static::{Profile, StaticFrames, PROFILE, ROOT},
 };
-use crate::execution::ExecutionError;
+use crate::execution::{contract::Contract, ExecutionError};
 
 const ORACLE_LEN: usize = 28_920;
 const ORACLE_DIGEST: &str = "b36d92fca336ea476b1326454667285d9d8ac08a6ed30582da0372fd531584aa";
@@ -110,6 +115,60 @@ fn path_frames<'b>(
     Ok((paths, maxima))
 }
 
+// Both traps use the same existing temporary-account owner. Only two
+// private continuations enter it, and both destroy all budget-owned objects
+// before returning. In particular no authority is an argument or a result.
+fn in_validation_budget(
+    attempt: &Attempt<'_>,
+    work: impl FnOnce(&Budget<'_, '_, '_>) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    // SAFETY: all budget-owned objects are local to the respective
+    // continuation and only unit (or an error) leaves this scope.
+    unsafe { with_budget(attempt, work) }
+}
+
+fn validate_trap_object<'budget>(
+    admitted: &AdmittedAttempt<'_, '_>,
+    plan: &NativePlanV1<'_>,
+    ledger: &TrapCutLedger,
+    budget: &'budget Budget<'_, '_, '_>,
+    profile: Profile,
+) -> Result<codec::Encoded<'budget>, ExecutionError> {
+    let attempt = admitted.attempt();
+    phase("authority-and-static-source", attempt);
+    let latch = |error| attempt.fail(error);
+    let source = StaticFrames::new(admitted, plan, profile, budget).map_err(latch)?;
+    phase("source-path-construction", attempt);
+    let proof = trap_plan_paths::derive(budget, plan, ledger).map_err(latch)?;
+    phase("canonical-path-and-case-projection", attempt);
+    let (paths, maxima) = path_frames(plan, &proof, budget).map_err(latch)?;
+    phase("canonical-size-encode-and-hash", attempt);
+    let encoded = codec::encode(
+        budget,
+        codec::CAP,
+        paths.as_slice(),
+        maxima.as_slice(),
+        |tag, writer| source.write(tag, writer),
+    )
+    .map_err(latch)?;
+    phase("bounded-structural-decode", attempt);
+    let decoded = codec::decode(budget, encoded.bytes(), codec::CAP).map_err(latch)?;
+    phase("independent-source-validation", attempt);
+    super::trap_plan_compare::validate(budget, plan, ledger, &proof).map_err(latch)?;
+    for tag in 1..=6 {
+        let frame = decoded
+            .frame(tag)
+            .ok_or_else(|| latch(ExecutionError::integrity("N1 trap plan static frame")))?;
+        source.compare(tag, frame, budget).map_err(latch)?;
+    }
+    decoded
+        .compare_dynamic(budget, paths.as_slice(), maxima.as_slice())
+        .map_err(latch)?;
+    // The decoded view, path owners and comparison scratch are local to
+    // validation. Only the single encoded owner continues within its Budget.
+    Ok(encoded)
+}
+
 fn with_validated_object(
     admitted: &AdmittedAttempt<'_, '_>,
     plan: &NativePlanV1<'_>,
@@ -117,47 +176,196 @@ fn with_validated_object(
     compare_oracle: impl FnOnce(&[u8], [u8; 32], &Budget<'_, '_, '_>) -> Result<(), ExecutionError>,
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
-    // SAFETY: all budget-owned data is declared inside this closure. The
-    // receipt callback can copy bytes, but cannot retain an object or borrow.
-    unsafe {
-        with_budget(attempt, |budget| {
-            (|| {
-                phase("authority-and-static-source", attempt);
-                let latch = |error| attempt.fail(error);
-                let source = StaticFrames::new(admitted, plan, PROFILE, budget).map_err(latch)?;
-                phase("source-path-construction", attempt);
-                let proof = trap_plan_paths::derive(budget, plan, ledger).map_err(latch)?;
-                phase("canonical-path-and-case-projection", attempt);
-                let (paths, maxima) = path_frames(plan, &proof, budget).map_err(latch)?;
-                phase("canonical-size-encode-and-hash", attempt);
-                let encoded = codec::encode(
-                    budget,
-                    codec::CAP,
-                    paths.as_slice(),
-                    maxima.as_slice(),
-                    |tag, writer| source.write(tag, writer),
-                )
-                .map_err(latch)?;
-                phase("bounded-structural-decode", attempt);
-                let decoded = codec::decode(budget, encoded.bytes(), codec::CAP).map_err(latch)?;
-                phase("independent-source-validation", attempt);
-                super::trap_plan_compare::validate(budget, plan, ledger, &proof).map_err(latch)?;
-                for tag in 1..=6 {
-                    let frame = decoded
-                        .frame(tag)
-                        .ok_or_else(|| ExecutionError::integrity("N1 trap plan static frame"))?;
-                    source.compare(tag, frame, budget)?;
-                }
-                decoded
-                    .compare_dynamic(budget, paths.as_slice(), maxima.as_slice())
-                    .map_err(latch)?;
-                phase("receipt-oracle-comparison", attempt);
-                compare_oracle(encoded.bytes(), encoded.digest(), budget).map_err(latch)?;
-                phase("representation-cleanup", attempt);
-                Ok(())
-            })()
-            .map_err(|error| attempt.fail(error))
+    in_validation_budget(attempt, |budget| {
+        let encoded = validate_trap_object(admitted, plan, ledger, budget, PROFILE)?;
+        phase("receipt-oracle-comparison", attempt);
+        compare_oracle(encoded.bytes(), encoded.digest(), budget)
+            .map_err(|error| attempt.fail(error))?;
+        phase("representation-cleanup", attempt);
+        Ok(())
+    })
+}
+
+// A single fixed allowance covers each bounded sequence, independent of
+// source-object size. The oracle scan has its own per-byte debit below.
+const T2_ISSUER_WORK: usize = 32;
+const T2_ORIGIN_WORK: usize = 64;
+// Covers the preseal meter samples, bounded receipt and postclose
+// diagnostic fields. There is no retained wire copy in the test receipt.
+const T2_RECEIPT_WORK: usize = 256;
+const T2_RETAINED_WORK: usize = 669_281;
+const T2_WORK: usize = 727_185;
+const T2_STORAGE: usize = 3_145_728;
+
+struct TrapCustodyReceipt {
+    bytes: usize,
+    digest: [u8; 32],
+}
+
+// This owner never leaves the trap module. Fields drop in order: encoded
+// bytes, then the immutable plan. The original admission is borrowed.
+struct TrapSeal<'budget, 'fixture, 'scope, 'attempt> {
+    encoded: codec::Encoded<'budget>,
+    _plan: NativePlanV1<'fixture>,
+    _original: &'scope AdmittedAttempt<'fixture, 'attempt>,
+    _profile: Profile,
+}
+
+impl TrapSeal<'_, '_, '_, '_> {
+    // Deliberately infallible and private. No caller callback runs here.
+    fn consume(self) -> TrapCustodyReceipt {
+        TrapCustodyReceipt {
+            bytes: self.encoded.bytes().len(),
+            digest: self.encoded.digest(),
+        }
+    }
+}
+
+pub(super) struct TrapCustody<'scope, 'fixture, 'attempt> {
+    issuer: &'scope TrapRequest<'fixture>,
+    original: &'scope AdmittedAttempt<'fixture, 'attempt>,
+    original_contract: &'scope Contract<'fixture>,
+    oracle: &'scope [u8; ORACLE_LEN],
+    observed: Option<TrapCustodyReceipt>,
+}
+
+impl<'fixture, 'attempt> TrapCustody<'_, 'fixture, 'attempt> {
+    pub(super) fn accept_validated_plan(
+        &mut self,
+        admitted: &AdmittedAttempt<'fixture, 'attempt>,
+        plan: NativePlanV1<'fixture>,
+        ledger: &TrapCutLedger,
+        lowering: &CleanupScope<'_, '_>,
+    ) -> Result<(), ExecutionError> {
+        let attempt = self.original.attempt();
+        attempt.work(T2_ORIGIN_WORK)?;
+        self.issuer
+            .require_attempt(attempt)
+            .map_err(|error| attempt.fail(error))?;
+        let contract = admitted.contract();
+        if self.observed.is_some()
+            || !ptr::eq(self.original, admitted)
+            || !ptr::eq(attempt, admitted.attempt())
+            || !ptr::eq(self.original_contract, contract)
+            || !self.original_contract.same_approval(contract)
+            || !ptr::eq(attempt.fixture(), plan.fixture)
+            || !ptr::eq(contract.executable, plan.executable)
+            || plan.root != ROOT
+        {
+            return Err(attempt.fail(ExecutionError::integrity("N1 trap custody original owner")));
+        }
+
+        in_validation_budget(attempt, |budget| {
+            let encoded =
+                validate_trap_object(admitted, &plan, ledger, budget, self.issuer.profile())?;
+            budget.work(T2_RECEIPT_WORK)?;
+            let retained_limit =
+                T2_RETAINED_WORK + T2_ISSUER_WORK + T2_ORIGIN_WORK + T2_RECEIPT_WORK;
+            if attempt.remaining().0 < T2_WORK - retained_limit {
+                return Err(
+                    attempt.fail(ExecutionError::integrity("N1 trap custody retained work"))
+                );
+            }
+            phase("t2-oracle-and-finalization", attempt);
+            budget.work(ORACLE_LEN + 64)?;
+            if encoded.bytes() != self.oracle || hex(encoded.digest()) != ORACLE_DIGEST.as_bytes() {
+                return Err(
+                    attempt.fail(ExecutionError::integrity("N1 trap custody object mismatch"))
+                );
+            }
+            budget.preflight_trap_retirement(admitted.custody_cleanup(), lowering)?;
+
+            // Every fallible check is above this boundary. The exact three
+            // preflighted scopes outlive their physical owners. Only the
+            // bounded receipt remains, and the caller reads it after close.
+            let seal = TrapSeal {
+                encoded,
+                _plan: plan,
+                _original: self.original,
+                _profile: self.issuer.profile(),
+            };
+            self.observed = Some(seal.consume());
+            Ok(())
         })
+    }
+}
+
+fn run_trap_custody(
+    issuer: &TrapRequest<'_>,
+    attempt: &Attempt<'_>,
+    oracle: &[u8; ORACLE_LEN],
+) -> Result<Option<TrapCustodyReceipt>, ExecutionError> {
+    attempt.work(T2_ISSUER_WORK)?;
+    issuer
+        .require_attempt(attempt)
+        .map_err(|error| attempt.fail(error))?;
+    let admitted = admit_accounted(attempt)?;
+    let mut custody = TrapCustody {
+        issuer,
+        original: &admitted,
+        original_contract: admitted.contract(),
+        oracle,
+        observed: None,
+    };
+    lower_accounted_trap_custody(&admitted, &mut custody).map_err(|error| attempt.fail(error))?;
+    Ok(custody.observed)
+}
+
+#[test]
+#[ignore = "BED-038 owner-authorized single positive trap T2 custody diagnostic"]
+fn trap_plan_t2_positive_custody() {
+    let claim = std::env::var_os("BOWFIN_T2_RUN_CLAIM").expect("one-shot authority claim");
+    let oracle_path = std::env::var_os("BOWFIN_T2_TRAP_ORACLE").expect("reviewed T1 object file");
+    let mut oracle = [0; ORACLE_LEN];
+    let mut file = fs::File::open(oracle_path).expect("open immutable T1 oracle");
+    file.read_exact(&mut oracle).expect("read exact T1 oracle");
+    assert_eq!(file.read(&mut [0]).expect("end of T1 oracle"), 0);
+    drop(file);
+    let fixture = Fixture::prepare(Fixture::frozen_bytes()).expect("original fixture");
+    let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(claim)
+        .expect("consume unique T2 diagnostic permission");
+    eprintln!("T2_BEGIN root=3 work={T2_WORK} storage={T2_STORAGE}");
+    assert!(PHASE.replace(Some("t2-original-admission")).is_none());
+    let attempt = issuer
+        .begin_attempt(T2_WORK, T2_STORAGE)
+        .expect("one T2 attempt");
+    let result = run_trap_custody(&issuer, &attempt, &oracle);
+    let phase = PHASE.replace(None);
+    let balances = attempt.remaining();
+    let denial = attempt.construction_denial();
+    let snapshot = issuer.attempt_storage_snapshot();
+    let close = attempt.finish_closed();
+    let closure = issuer.attempt_storage_snapshot();
+
+    // Reporting runs after the lexical receipt and all counted owners retire.
+    let (live, peak, available, disposals) = closure;
+    eprintln!(
+        "T2_RESULT phase={phase:?} used={} peak={peak} disposals={disposals} live={live} available={available} balances={balances:?} preclose={snapshot:?} denial={denial:?} close={close:?}",
+        T2_WORK - balances.0,
+    );
+    match result {
+        Ok(receipt) => {
+            assert_eq!(close, Ok(()));
+            assert_eq!((live, available, balances.2), (0, T2_STORAGE, 1));
+            assert!(denial.is_none());
+            let receipt = receipt.expect("private seal consumed exactly once");
+            assert_eq!(receipt.bytes, ORACLE_LEN);
+            assert_eq!(hex(receipt.digest), ORACLE_DIGEST.as_bytes());
+            eprintln!(
+                "T2_COMPLETE bytes={} sha256={ORACLE_DIGEST} seals_consumed=1 publication=false",
+                receipt.bytes
+            );
+        }
+        Err(first) => {
+            eprintln!("T2_STOP first={first:?} seal_receipt_returned=false publication=false");
+            assert_eq!(close, Err(first));
+            assert_eq!(live, 0);
+            panic!("T2 stopped at its first failure");
+        }
     }
 }
 
