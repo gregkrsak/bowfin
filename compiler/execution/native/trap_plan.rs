@@ -1,0 +1,259 @@
+//! Accounted root-3 representation and original-source validation.
+
+use std::{cell::Cell, fs, io::Write};
+
+use super::{
+    accounted_trap_cut_ledger::TrapCutLedger,
+    admit::{admit_accounted, AdmittedAttempt},
+    compute_join_budget::{with_budget, Budget, Buffer},
+    fixture::{Attempt, Fixture, Request},
+    plan::{lower_accounted_trap_plan, NativePlanV1},
+    trap_plan_codec::{self as codec, Token},
+    trap_plan_lifecycle, trap_plan_paths,
+    trap_plan_static::{StaticFrames, PROFILE, ROOT},
+};
+use crate::execution::ExecutionError;
+
+const ORACLE_LEN: usize = 28_920;
+const ORACLE_DIGEST: &str = "b36d92fca336ea476b1326454667285d9d8ac08a6ed30582da0372fd531584aa";
+const WORK: usize = 4_000_000;
+const STORAGE: usize = 20_000_000;
+
+thread_local! {
+    static PHASE: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+fn phase(name: &'static str, attempt: &Attempt<'_>) {
+    if PHASE.replace(Some(name)).is_some() {
+        eprintln!("T1_PHASE {name} remaining={:?}", attempt.remaining());
+    }
+}
+
+pub(super) fn denied(
+    live: usize,
+    peak: usize,
+    disposed: usize,
+    working: usize,
+    stored: usize,
+    escrow: usize,
+) {
+    if let Some(name) = PHASE.get() {
+        eprintln!(
+            "T1_DENIED_IN_PLACE phase={name} live={live} peak={peak} disposed={disposed} remaining={working}/{stored}/{escrow}",
+        );
+    }
+}
+
+fn append(
+    output: &mut Buffer<'_, Token>,
+    name: &'static str,
+    source: &[Token],
+) -> Result<(), ExecutionError> {
+    output.push(Token::Key(name))?;
+    output.extend_from_slice(source)
+}
+
+fn append_maxima(
+    output: &mut Buffer<'_, Token>,
+    name: &'static str,
+    data: &[usize; 8],
+) -> Result<(), ExecutionError> {
+    output.push(Token::Key(name))?;
+    output.push(Token::List(8))?;
+    for &count in data {
+        output.push(Token::Int(count as i128))?;
+    }
+    Ok(())
+}
+
+fn path_frames<'b>(
+    plan: &NativePlanV1<'_>,
+    proof: &trap_plan_paths::PathProof<'_>,
+    budget: &'b Budget<'_, '_, '_>,
+) -> Result<(Buffer<'b, Token>, Buffer<'b, Token>), ExecutionError> {
+    let mut paths = budget.buffer(12_000)?;
+    paths.push(Token::Map(9))?;
+    append(
+        &mut paths,
+        "conditional_success",
+        proof.conditional_success.as_slice(),
+    )?;
+    append(&mut paths, "interference", proof.interference.as_slice())?;
+    trap_plan_lifecycle::append_supplement(
+        plan,
+        budget,
+        proof.rows.as_slice(),
+        proof.stops.as_slice(),
+        proof.sites.as_slice(),
+        &mut paths,
+    )?;
+    append(&mut paths, "paths", proof.paths.as_slice())?;
+    paths.push(Token::Key("root"))?;
+    paths.push(Token::Int(plan.root.0 as i128))?;
+    append(&mut paths, "sites", proof.sites.as_slice())?;
+    append(
+        &mut paths,
+        "structural_only_interference",
+        proof.structural_only_interference.as_slice(),
+    )?;
+
+    let capacity = proof
+        .depth_sites
+        .len()
+        .checked_add(22)
+        .ok_or_else(|| ExecutionError::integrity("N1 trap plan bounds extent"))?;
+    let mut maxima = budget.buffer(capacity)?;
+    maxima.push(Token::Map(3))?;
+    append(&mut maxima, "depth_sites", proof.depth_sites.as_slice())?;
+    append_maxima(&mut maxima, "lawful_maxima", &proof.maxima)?;
+    append_maxima(&mut maxima, "maxima", &proof.maxima)?;
+    Ok((paths, maxima))
+}
+
+fn with_validated_object(
+    admitted: &AdmittedAttempt<'_, '_>,
+    plan: &NativePlanV1<'_>,
+    ledger: &TrapCutLedger,
+    compare_oracle: impl FnOnce(&[u8], [u8; 32], &Budget<'_, '_, '_>) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    let attempt = admitted.attempt();
+    // SAFETY: all budget-owned data is declared inside this closure. The
+    // receipt callback can copy bytes, but cannot retain an object or borrow.
+    unsafe {
+        with_budget(attempt, |budget| {
+            (|| {
+                phase("authority-and-static-source", attempt);
+                let latch = |error| attempt.fail(error);
+                let source = StaticFrames::new(admitted, plan, PROFILE, budget).map_err(latch)?;
+                phase("source-path-construction", attempt);
+                let proof = trap_plan_paths::derive(budget, plan, ledger).map_err(latch)?;
+                phase("canonical-path-and-case-projection", attempt);
+                let (paths, maxima) = path_frames(plan, &proof, budget).map_err(latch)?;
+                phase("canonical-size-encode-and-hash", attempt);
+                let encoded = codec::encode(
+                    budget,
+                    codec::CAP,
+                    paths.as_slice(),
+                    maxima.as_slice(),
+                    |tag, writer| source.write(tag, writer),
+                )
+                .map_err(latch)?;
+                phase("bounded-structural-decode", attempt);
+                let decoded = codec::decode(budget, encoded.bytes(), codec::CAP).map_err(latch)?;
+                phase("independent-source-validation", attempt);
+                super::trap_plan_compare::validate(budget, plan, ledger, &proof).map_err(latch)?;
+                for tag in 1..=6 {
+                    let frame = decoded
+                        .frame(tag)
+                        .ok_or_else(|| ExecutionError::integrity("N1 trap plan static frame"))?;
+                    source.compare(tag, frame, budget)?;
+                }
+                decoded
+                    .compare_dynamic(budget, paths.as_slice(), maxima.as_slice())
+                    .map_err(latch)?;
+                phase("receipt-oracle-comparison", attempt);
+                compare_oracle(encoded.bytes(), encoded.digest(), budget).map_err(latch)?;
+                phase("representation-cleanup", attempt);
+                Ok(())
+            })()
+            .map_err(|error| attempt.fail(error))
+        })
+    }
+}
+
+fn hex(bytes: [u8; 32]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = [0; 64];
+    for (index, byte) in bytes.into_iter().enumerate() {
+        text[index * 2] = HEX[usize::from(byte >> 4)];
+        text[index * 2 + 1] = HEX[usize::from(byte & 15)];
+    }
+    text
+}
+
+#[test]
+#[ignore = "BED-038 owner-authorized single complete T1 characterization"]
+fn trap_plan_t1_nominal_complete() {
+    let claim = std::env::var_os("BOWFIN_T1_RUN_CLAIM").expect("owner run claim");
+    let output = std::env::var_os("BOWFIN_T1_TRAP_OUTPUT").expect("receipt path");
+    let oracle = std::env::var_os("BOWFIN_T1_TRAP_ORACLE").expect("reviewed test oracle");
+    let oracle = fs::read(oracle).expect("read reviewed test oracle");
+    assert_eq!(oracle.len(), ORACLE_LEN);
+    assert_eq!(
+        hex(super::sha256::digest(&oracle).unwrap()),
+        ORACLE_DIGEST.as_bytes()
+    );
+    assert!(!std::path::Path::new(&output).exists());
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(claim)
+        .expect("consume unique authorized complete route");
+    eprintln!(
+        "T1_BEGIN root=3 work={WORK} storage={STORAGE} byte_cap={}",
+        codec::CAP
+    );
+    let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), ROOT).unwrap();
+    let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
+    let mut candidate_checked = false;
+    let mut receipt = [0_u8; ORACLE_LEN];
+    let mut copied = false;
+    assert!(PHASE.replace(Some("begin")).is_none());
+    let result = (|| {
+        phase("original-approval-admission", &attempt);
+        let admitted = admit_accounted(&attempt)?;
+        phase("approved-core-and-trap-ledger", &attempt);
+        lower_accounted_trap_plan(&admitted, &mut |plan, ledger| {
+            candidate_checked = true;
+            with_validated_object(&admitted, plan, ledger, |bytes, digest, budget| {
+                budget.work(ORACLE_LEN + 64)?;
+                if bytes != oracle || hex(digest) != ORACLE_DIGEST.as_bytes() {
+                    return Err(ExecutionError::integrity(
+                        "N1 trap T1 reviewed object mismatch",
+                    ));
+                }
+                budget.work(ORACLE_LEN)?;
+                receipt.copy_from_slice(bytes);
+                copied = true;
+                Ok(())
+            })
+        })
+    })()
+    .map_err(|error| attempt.fail(error));
+    let last_phase = PHASE.replace(None);
+    let balances = attempt.remaining();
+    let snapshot = request.attempt_storage_snapshot();
+    let denial = attempt.construction_denial();
+    let (live, peak, available, disposals) = snapshot;
+    eprintln!(
+        "T1_RESULT phase={last_phase:?} used={} peak={peak} disposals={disposals} live={live} available={available} balances={balances:?} source_candidate_seen={candidate_checked} comparison_complete={copied} publication=false result={result:?} denial={denial:?}",
+        WORK - balances.0,
+    );
+    assert_eq!((live, available, balances.2), (0, STORAGE, 1));
+    match result {
+        Ok(()) => {
+            assert!(copied && denial.is_none());
+            attempt.finish_closed().unwrap();
+            assert_eq!(request.attempt_storage_snapshot().0, 0);
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(output)
+                .expect("create external T1 byte receipt");
+            file.write_all(&receipt)
+                .expect("write external T1 byte receipt");
+            eprintln!("T1_COMPLETE bytes={ORACLE_LEN} sha256={ORACLE_DIGEST} closure_live=0");
+        }
+        Err(first) => {
+            let retry = attempt.work(0);
+            assert_eq!(retry, Err(first.clone()));
+            assert_eq!(attempt.remaining(), balances);
+            assert_eq!(attempt.construction_denial(), denial);
+            assert_eq!(request.attempt_storage_snapshot(), snapshot);
+            assert_eq!(attempt.finish_closed(), Err(first.clone()));
+            assert_eq!(request.attempt_storage_snapshot().0, 0);
+            eprintln!("T1_STOP first={first:?} retry_callbacks=0 closure_live=0 publication=false");
+            panic!("T1 stopped at first error");
+        }
+    }
+}

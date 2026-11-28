@@ -188,6 +188,18 @@ mod short;
 #[cfg(test)]
 pub(crate) mod test_gate;
 #[cfg(test)]
+mod trap_plan;
+#[cfg(test)]
+mod trap_plan_codec;
+#[cfg(test)]
+mod trap_plan_compare;
+#[cfg(test)]
+mod trap_plan_lifecycle;
+#[cfg(test)]
+mod trap_plan_paths;
+#[cfg(test)]
+mod trap_plan_static;
+#[cfg(test)]
 mod validate;
 #[cfg(test)]
 pub(super) mod view;

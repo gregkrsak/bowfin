@@ -556,8 +556,17 @@ impl<'a> Attempt<'a> {
         record.work_left = match record.work_left.checked_sub(units) {
             Some(left) => left,
             None => {
+                let error = record.fail(limit("N1 attempt work"));
                 #[cfg(test)]
                 {
+                    crate::execution::native::trap_plan::denied(
+                        record.storage_live,
+                        record.storage_peak,
+                        record.cleanup_spent,
+                        record.work_left,
+                        record.storage_left,
+                        record.cleanup_reserved,
+                    );
                     record.construction_denial = Some(ConstructionDenial {
                         resource: "work",
                         requested: units,
@@ -565,7 +574,7 @@ impl<'a> Attempt<'a> {
                         site: std::panic::Location::caller(),
                     });
                 }
-                return Err(record.fail(limit("N1 attempt work")));
+                return Err(error);
             }
         };
         Ok(())
@@ -588,8 +597,17 @@ impl<'a> Attempt<'a> {
         self.ready()?;
         let mut record = self.record().borrow_mut();
         if bytes > record.storage_left {
+            let error = record.fail(limit("N1 attempt storage"));
             #[cfg(test)]
             {
+                crate::execution::native::trap_plan::denied(
+                    record.storage_live,
+                    record.storage_peak,
+                    record.cleanup_spent,
+                    record.work_left,
+                    record.storage_left,
+                    record.cleanup_reserved,
+                );
                 record.construction_denial = Some(ConstructionDenial {
                     resource: "storage",
                     requested: bytes,
@@ -597,7 +615,7 @@ impl<'a> Attempt<'a> {
                     site: std::panic::Location::caller(),
                 });
             }
-            return Err(record.fail(limit("N1 attempt storage")));
+            return Err(error);
         }
         Ok(())
     }

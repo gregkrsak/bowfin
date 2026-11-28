@@ -10003,6 +10003,36 @@ fn lower_accounted_with_compute_facts(
     admitted: &super::admit::AdmittedAttempt<'_, '_>,
     compute_end: ComputeEnd,
     facts_end: Option<ComputeFactsEnd>,
+    fault: impl FnMut(CandidateFault<'_>),
+) -> Result<(), ExecutionError> {
+    lower_accounted_selected(admitted, compute_end, facts_end, None, fault)
+}
+
+type TrapPlanCheck<'callback> = dyn FnMut(
+        &NativePlanV1<'_>,
+        &super::accounted_trap_cut_ledger::TrapCutLedger,
+    ) -> Result<(), ExecutionError>
+    + 'callback;
+
+/// Enter only the root-3 representation route. The candidate remains inside
+/// the existing accounted lowering scope. Neither readiness gate calls this.
+pub(super) fn lower_accounted_trap_plan(
+    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    check: &mut TrapPlanCheck<'_>,
+) -> Result<(), ExecutionError> {
+    if admitted.attempt().root() != FunctionId(3) {
+        return Err(admitted
+            .attempt()
+            .fail(ExecutionError::integrity("N1 trap plan selected root")));
+    }
+    lower_accounted_selected(admitted, ComputeEnd::RootReturn, None, Some(check), |_| {})
+}
+
+fn lower_accounted_selected(
+    admitted: &super::admit::AdmittedAttempt<'_, '_>,
+    compute_end: ComputeEnd,
+    facts_end: Option<ComputeFactsEnd>,
+    trap_plan: Option<&mut TrapPlanCheck<'_>>,
     mut fault: impl FnMut(CandidateFault<'_>),
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
@@ -10618,6 +10648,26 @@ fn lower_accounted_with_compute_facts(
                             &graph,
                         )?;
                         fault(CandidateFault::CheckedTrapCuts(&ledger));
+                        if let Some(check) = trap_plan {
+                            candidate.require(admitted)?;
+                            let plan = NativePlanV1 {
+                                fixture: attempt.fixture(),
+                                executable,
+                                root: candidate.root,
+                                functions: candidate.functions,
+                                edges: candidate.edges,
+                                operations: candidate.operations,
+                                relationships: candidate.relationships,
+                                geometry: Vec::new(),
+                                limit_suffixes: Vec::new(),
+                                qualified_next_let: None,
+                                maxima: None,
+                                association: None,
+                            };
+                            // These allocations are already owned by local_cleanup.
+                            // No borrowed view or semantic authority leaves the scope.
+                            return check(&plan, &ledger).map_err(|error| attempt.fail(error));
+                        }
                     }
                     if let Some(first) = candidate.first_next.as_ref() {
                         candidate.step_entry = Some(super::accounted_machine_step_entry::build(
