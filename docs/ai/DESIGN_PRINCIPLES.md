@@ -248,3 +248,23 @@ matching source produces an accepted product without tuple-specific evidence.
 Supported combinations must be explicit, reproducible, and independently
 qualified. Exact adapter interfaces and the supported-host matrix require focused
 engineering decisions; this principle forbids solving them through compiler forks.
+
+## DP-021 — Protection by default, exceptions by named capability
+
+When Bowfin can provide a material safety or security property without requiring
+application-specific facts, ordinary code receives that protection by default.
+The programmer must not need to discover and select a special profile merely to
+avoid compiler-generated behavior that Bowfin already knows how to constrain.
+
+Relaxing one such property must name exactly which guarantee is being relaxed,
+appear both in the enclosing interface contract and at the precise source
+operation, and remain visible in diagnostics and audit evidence. A general
+suppression switch, wildcard capability, or bare escape block is not an acceptable
+substitute. The exception grants no unrelated authority and weakens no unrelated
+typing, ownership, effect, contract, target, or resource rule.
+
+Source authorization alone is insufficient when a backend, optimizer, assembler,
+or linker can reintroduce the prohibited behavior. The final emitted artifact must
+be checked against the selected target's qualified policy, and an unexpected
+violation must fail closed. This is the security-specific application of DP-019:
+dangerous intent must be deliberate, narrow, and independently auditable.

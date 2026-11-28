@@ -1450,6 +1450,70 @@ rollback, retry, arbitrary destructor, public resource API, ownership inference 
 second ownership checker is added. See the BED-029 implementation ledger and
 accepted exact-head review for evidence. OQ-022/OQ-023/OQ-025/OQ-026 retain their broader questions.
 
+## BD-045 — Default memory-signaling resistance and named dangerous capabilities
+
+**Status:** Direction Accepted
+
+Bowfin-produced native code is resistant by default to deliberate high-bandwidth
+memory-access signaling patterns of the class used by memory-bus radio covert
+channels. [RAMBO](https://arxiv.org/abs/2409.02292) is one motivating example,
+not the name or complete boundary of the language feature. Ordinary users provide
+no profile, external contract,
+shielding claim, or opt-in to receive this compiler-side protection.
+
+Bowfin adopts `dangerous` as the source-level introducer for a deliberate,
+narrow relaxation of one named compiler guarantee. A relaxation requires two
+independent, agreeing source authorities:
+
+1. the enclosing function's declared effects include the exact dangerous
+   capability; and
+2. the exact operation appears inside a block naming that same capability.
+
+There is no bare `dangerous` block, wildcard capability, project-wide source
+suppression, or command-line bypass. Libraries cannot conceal or launder the
+capability: it propagates through ordinary effect checking and must remain visible
+to callers. The block relaxes only the named guarantee. Ownership, borrowing,
+range and type checks, contracts, unrelated effects, target eligibility, bounded
+resource rules, and every other applicable Bowfin rule remain authoritative.
+
+The following shape is illustrative; OQ-018 remains authoritative for exact
+grammar and OQ-028 retains the unsettled details:
+
+```bowfin
+fn specialized_copy(...) effects non_temporal_memory {
+    dangerous(non_temporal_memory) {
+        ...
+    }
+}
+```
+
+The complete native path must preserve this authority through Bowfin-owned
+semantic artifacts and validate the final emitted artifact. A backend, optimizer,
+assembler, linker, or other selected component may not silently introduce a
+forbidden instruction or signaling pattern. Unexpected prohibited output is a
+compiler failure, not an implicit capability grant. Audit evidence must report
+every admitted dangerous capability and its source location, and must distinguish
+source authorization from final-artifact conformance. Backend and target remain
+separate selections; each supported backend × target × profile tuple requires a
+qualified, fail-closed policy for the behavior it claims to constrain.
+
+Bowfin does not implement transparent memory-bus jamming as part of this direction.
+Jamming would add timing, energy, bandwidth, predictability, and verification
+costs while making a stronger security claim difficult to justify. This decision
+also makes no claim against hostile foreign code, a compromised kernel or
+hypervisor, arbitrary malware already executing outside Bowfin's authority, or
+physical emanations that remain after the qualified emitted-code policy is
+satisfied. It constrains Bowfin-produced code and Bowfin's native toolchain; it
+does not claim to make a system physically emission-free.
+
+This decision selects the default-on policy, the `dangerous` introducer, the
+two-key authorization model, transitive visibility, narrow authority, final-
+artifact validation, and automatic audit evidence. OQ-028 retains the exact
+grammar, capability vocabulary, target instruction/pattern classifications,
+qualification method, diagnostics, dependency/FFI treatment, and evidence schema.
+No final grammar, compiler behavior, backend policy, BED-038 contract, or
+implementation transition is authorized merely by recording this direction.
+
 ## Frozen BED-031 — Typed recoverable failure and explicit handling
 
 **Status:** Frozen Draft 4, implementation authorized in [Issue #72](https://github.com/gregkrsak/klyxr/issues/72).

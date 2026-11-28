@@ -320,6 +320,21 @@ Bowfin currently includes or intends to include:
 - explicit data representation for hardware/protocol work;
 - a Cargo-like unified toolchain.
 
+Bowfin also accepts the direction that resistance to deliberate compiler-generated
+memory-signaling patterns is a default property of qualified native output, not a
+profile ordinary users must request. A deliberate exception uses the named
+`dangerous` boundary from BD-045: the enclosing function declares the same
+capability and the exact operation names it locally. The exception is transitive,
+auditable, and narrow; it disables no unrelated guarantee. Final emitted artifacts
+must satisfy the selected target's qualified policy because an optimizer or other
+native component can introduce behavior absent from source.
+
+This is an accepted design direction, not current implementation status or a
+physical-emissions guarantee. Exact grammar, capability names, target pattern
+classifications, dependency treatment, and evidence format remain open under
+OQ-028. Bowfin does not claim control over foreign code, compromised system
+software, or physical leakage outside its qualified emitted-code boundary.
+
 ## Public trust model
 
 Bowfin must be precise about what a guarantee means.
