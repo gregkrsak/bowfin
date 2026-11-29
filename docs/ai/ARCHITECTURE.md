@@ -235,10 +235,23 @@ semantic authority even when its internal components are separate libraries,
 processes, implementation languages or qualified tools. This is not a requirement
 for one executable or a monolithic compiler.
 
+- The supported ordinary entry point is `bowfin` (`bowfin.exe` on Windows).
+  Project, package, dependency, target, toolchain, build, test, verification,
+  audit, formatting, documentation, execution and publication workflows remain
+  in that command family even when their implementations are separate.
 - Bowfin's supported CLI, project model and compatibility policy select and
   orchestrate the components required for `build`, `test`, `verify`, `audit` and
   execution. Development and expert workflows may expose lower-level entry points,
   but ordinary use does not require a chain of separately operated products.
+- Command authority is capability-bounded. Network use, dependency or lock-state
+  mutation, component installation, credential use, publication and executable
+  build-time behavior require an explicit documented command, option or project
+  policy and produce auditable results. Offline and locked operation are hard
+  constraints, not hints.
+- Missing or unqualified targets, backends, toolchains and providers fail closed
+  with a precise user-facing remedy. The orchestrator may not silently download,
+  substitute, downgrade, emulate or broaden authority merely because an internal
+  component is available.
 - Component boundaries consume and produce versioned Bowfin-owned semantic,
   obligation or evidence artifacts. A verifier, solver, backend or adapter may not
   independently reinterpret source semantics or promote its private result into a
@@ -260,9 +273,10 @@ for one executable or a monolithic compiler.
   trust boundaries requires the corresponding explicit project decision and
   review; a common `bowfin` command name cannot hide that change.
 
-Exact packaging, process boundaries, component protocols and evidence schemas
-remain subject to their focused decisions. Whatever forms they take, they must
-preserve this singular toolchain boundary.
+Exact package and manifest formats, dependency resolution, build-time extension
+policy, process boundaries, component protocols and evidence schemas remain
+subject to their focused decisions. Whatever forms they take, they must preserve
+this singular toolchain boundary.
 
 ### Portable compiler-host boundary
 
