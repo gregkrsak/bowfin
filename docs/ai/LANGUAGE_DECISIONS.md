@@ -188,6 +188,14 @@ It should ultimately expose trusted assumptions, unsafe regions, transitive trus
 
 **Status:** Accepted
 
+The canonical ordinary user entry point is `bowfin` (`bowfin.exe` on Windows).
+Bowfin-owned project creation, compilation, execution, testing, verification,
+audit, formatting, linting, documentation, package and dependency operations,
+target management, toolchain management and publication are presented through
+that command family. Internally separate executables, libraries, services and
+qualified third-party components may be used, but ordinary users are not required
+to coordinate a separately branded Bowfin tool suite.
+
 Canonical command family:
 
 ```bash
@@ -203,7 +211,24 @@ bowfin format
 bowfin lint
 ```
 
-Exact subcommand details may evolve.
+Package, target and toolchain commands belong under the same front door; their
+exact names and behavior remain subject to the focused package, manifest,
+standard-library, target and compatibility decisions. The examples above do not
+freeze the complete subcommand set.
+
+The selected command and explicit options bound the authority of an invocation.
+Network access, dependency or lock-state mutation, component installation,
+credential use, publication and executable build-time behavior must be visible,
+documented and auditable. Offline operation performs no network access. Locked
+operation preserves the selected dependency state. An unavailable or unqualified
+target, backend, toolchain component or provider fails closed and reports the
+explicit remedy; Bowfin does not silently install, substitute, downgrade, emulate
+or widen authority to make a command succeed.
+
+This decision establishes one user-facing Bowfin control surface. It does not
+require a monolithic executable, select manifest syntax or package format, settle
+dependency resolution or build-script policy, or authorize any implementation
+transition.
 
 ---
 

@@ -331,7 +331,9 @@ Bowfin currently includes or intends to include:
 - auditable `safe`, `trusted`, and `unsafe` boundaries;
 - embedded and realtime profiles;
 - explicit data representation for hardware/protocol work;
-- a Cargo-like unified toolchain.
+- one user-facing `bowfin` toolchain for project, package, target, compilation,
+  verification, audit, execution and publication workflows, with internally
+  modular components and explicit bounded authority.
 
 Bowfin also accepts the direction that resistance to deliberate compiler-generated
 memory-signaling patterns is a default property of qualified native output, not a
@@ -1211,7 +1213,15 @@ semantics or retroactively rename established authority.
 
 ## DP-018 — One toolchain, one assurance story
 
-Bowfin presents one coherent language and toolchain. Internal compilers,
+Bowfin presents one coherent language and toolchain through one ordinary
+user-facing point of contact: `bowfin` on platforms that use that executable
+name, including `bowfin.exe` on Windows. If an operation concerns a Bowfin
+project, package, dependency, target, toolchain, build, test, verification,
+audit, format, documentation, execution, publication, cache, or diagnostic, the
+supported ordinary workflow begins with `bowfin`.
+
+This is a product and authority boundary, not a demand for one physically
+monolithic executable. Internal compilers,
 verifiers, solvers, analyzers, backends, runtimes and qualified components may be
 independently implemented and written in any suitable language, but they remain
 subordinate to Bowfin's semantic authority, compatibility model, commands,
@@ -1220,7 +1230,19 @@ diagnostics and evidence format.
 Ordinary users should not need to translate Bowfin into a component-specific
 dialect, coordinate separately versioned tools or reconcile incompatible
 assurance claims. Bowfin owns the supported workflow from source through build,
-test, verification, audit and execution.
+test, verification, audit and execution. First-party package, target and
+toolchain management belong within the `bowfin` command family rather than a
+constellation of separately branded user-facing tools.
+
+One front door does not grant every invocation every power. Network access,
+dependency or lock-state mutation, target or toolchain installation, credential
+use, publication and executable build-time authority must remain explicit,
+bounded and auditable. A documented offline mode must perform no network access;
+a documented locked mode must preserve the selected dependency state. Missing or
+unqualified components must fail closed with a precise remedy rather than being
+silently downloaded, substituted, downgraded or emulated. Exact commands,
+manifest syntax, package format and internal process boundaries remain subject
+to focused decisions.
 
 Integration may not conceal trust. Assurance-relevant output and audit must expose
 material component identity, versions, assumptions, provenance, unproved or
@@ -1505,6 +1527,14 @@ It should ultimately expose trusted assumptions, unsafe regions, transitive trus
 
 **Status:** Accepted
 
+The canonical ordinary user entry point is `bowfin` (`bowfin.exe` on Windows).
+Bowfin-owned project creation, compilation, execution, testing, verification,
+audit, formatting, linting, documentation, package and dependency operations,
+target management, toolchain management and publication are presented through
+that command family. Internally separate executables, libraries, services and
+qualified third-party components may be used, but ordinary users are not required
+to coordinate a separately branded Bowfin tool suite.
+
 Canonical command family:
 
 ```bash
@@ -1520,7 +1550,24 @@ bowfin format
 bowfin lint
 ```
 
-Exact subcommand details may evolve.
+Package, target and toolchain commands belong under the same front door; their
+exact names and behavior remain subject to the focused package, manifest,
+standard-library, target and compatibility decisions. The examples above do not
+freeze the complete subcommand set.
+
+The selected command and explicit options bound the authority of an invocation.
+Network access, dependency or lock-state mutation, component installation,
+credential use, publication and executable build-time behavior must be visible,
+documented and auditable. Offline operation performs no network access. Locked
+operation preserves the selected dependency state. An unavailable or unqualified
+target, backend, toolchain component or provider fails closed and reports the
+explicit remedy; Bowfin does not silently install, substitute, downgrade, emulate
+or widen authority to make a command succeed.
+
+This decision establishes one user-facing Bowfin control surface. It does not
+require a monolithic executable, select manifest syntax or package format, settle
+dependency resolution or build-script policy, or authorize any implementation
+transition.
 
 ---
 
@@ -3261,10 +3308,23 @@ semantic authority even when its internal components are separate libraries,
 processes, implementation languages or qualified tools. This is not a requirement
 for one executable or a monolithic compiler.
 
+- The supported ordinary entry point is `bowfin` (`bowfin.exe` on Windows).
+  Project, package, dependency, target, toolchain, build, test, verification,
+  audit, formatting, documentation, execution and publication workflows remain
+  in that command family even when their implementations are separate.
 - Bowfin's supported CLI, project model and compatibility policy select and
   orchestrate the components required for `build`, `test`, `verify`, `audit` and
   execution. Development and expert workflows may expose lower-level entry points,
   but ordinary use does not require a chain of separately operated products.
+- Command authority is capability-bounded. Network use, dependency or lock-state
+  mutation, component installation, credential use, publication and executable
+  build-time behavior require an explicit documented command, option or project
+  policy and produce auditable results. Offline and locked operation are hard
+  constraints, not hints.
+- Missing or unqualified targets, backends, toolchains and providers fail closed
+  with a precise user-facing remedy. The orchestrator may not silently download,
+  substitute, downgrade, emulate or broaden authority merely because an internal
+  component is available.
 - Component boundaries consume and produce versioned Bowfin-owned semantic,
   obligation or evidence artifacts. A verifier, solver, backend or adapter may not
   independently reinterpret source semantics or promote its private result into a
@@ -3286,9 +3346,10 @@ for one executable or a monolithic compiler.
   trust boundaries requires the corresponding explicit project decision and
   review; a common `bowfin` command name cannot hide that change.
 
-Exact packaging, process boundaries, component protocols and evidence schemas
-remain subject to their focused decisions. Whatever forms they take, they must
-preserve this singular toolchain boundary.
+Exact package and manifest formats, dependency resolution, build-time extension
+policy, process boundaries, component protocols and evidence schemas remain
+subject to their focused decisions. Whatever forms they take, they must preserve
+this singular toolchain boundary.
 
 ### Portable compiler-host boundary
 

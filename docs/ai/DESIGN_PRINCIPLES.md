@@ -171,7 +171,15 @@ semantics or retroactively rename established authority.
 
 ## DP-018 — One toolchain, one assurance story
 
-Bowfin presents one coherent language and toolchain. Internal compilers,
+Bowfin presents one coherent language and toolchain through one ordinary
+user-facing point of contact: `bowfin` on platforms that use that executable
+name, including `bowfin.exe` on Windows. If an operation concerns a Bowfin
+project, package, dependency, target, toolchain, build, test, verification,
+audit, format, documentation, execution, publication, cache, or diagnostic, the
+supported ordinary workflow begins with `bowfin`.
+
+This is a product and authority boundary, not a demand for one physically
+monolithic executable. Internal compilers,
 verifiers, solvers, analyzers, backends, runtimes and qualified components may be
 independently implemented and written in any suitable language, but they remain
 subordinate to Bowfin's semantic authority, compatibility model, commands,
@@ -180,7 +188,19 @@ diagnostics and evidence format.
 Ordinary users should not need to translate Bowfin into a component-specific
 dialect, coordinate separately versioned tools or reconcile incompatible
 assurance claims. Bowfin owns the supported workflow from source through build,
-test, verification, audit and execution.
+test, verification, audit and execution. First-party package, target and
+toolchain management belong within the `bowfin` command family rather than a
+constellation of separately branded user-facing tools.
+
+One front door does not grant every invocation every power. Network access,
+dependency or lock-state mutation, target or toolchain installation, credential
+use, publication and executable build-time authority must remain explicit,
+bounded and auditable. A documented offline mode must perform no network access;
+a documented locked mode must preserve the selected dependency state. Missing or
+unqualified components must fail closed with a precise remedy rather than being
+silently downloaded, substituted, downgraded or emulated. Exact commands,
+manifest syntax, package format and internal process boundaries remain subject
+to focused decisions.
 
 Integration may not conceal trust. Assurance-relevant output and audit must expose
 material component identity, versions, assumptions, provenance, unproved or

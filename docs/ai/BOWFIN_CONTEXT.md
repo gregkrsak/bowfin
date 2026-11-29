@@ -318,7 +318,9 @@ Bowfin currently includes or intends to include:
 - auditable `safe`, `trusted`, and `unsafe` boundaries;
 - embedded and realtime profiles;
 - explicit data representation for hardware/protocol work;
-- a Cargo-like unified toolchain.
+- one user-facing `bowfin` toolchain for project, package, target, compilation,
+  verification, audit, execution and publication workflows, with internally
+  modular components and explicit bounded authority.
 
 Bowfin also accepts the direction that resistance to deliberate compiler-generated
 memory-signaling patterns is a default property of qualified native output, not a
