@@ -561,6 +561,11 @@ fn run_accounted_slice_with_cleanup(
     }
 }
 
+#[cfg(test)]
+fn checked_work_spent(work_initial: usize, work_left: usize) -> Option<usize> {
+    work_initial.checked_sub(work_left)
+}
+
 // Accounting operations are dormant in the ordinary library until an admitted caller exists.
 #[cfg_attr(not(test), allow(dead_code))]
 impl<'a> Attempt<'a> {
@@ -977,6 +982,12 @@ impl<'a> Attempt<'a> {
     }
 
     #[cfg(test)]
+    pub(in crate::execution::native) fn work_spent(&self) -> Option<usize> {
+        let record = self.record().borrow();
+        checked_work_spent(record.work_initial, record.work_left)
+    }
+
+    #[cfg(test)]
     pub(in crate::execution::native) fn construction_denial(&self) -> Option<ConstructionDenial> {
         self.record().borrow().construction_denial
     }
@@ -1005,6 +1016,30 @@ mod tests {
 
     fn request(root: FunctionId) -> Request {
         Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap()
+    }
+
+    #[test]
+    fn trap_t2_retained_prefix_accepts_exact_limit() {
+        let limit = 669_633;
+        let spent = checked_work_spent(727_185, 57_552);
+        assert_eq!(spent, Some(669_633));
+        assert!(matches!(spent, Some(value) if value <= limit));
+    }
+
+    #[test]
+    fn trap_t2_retained_prefix_rejects_limit_plus_one() {
+        let limit = 669_633;
+        let spent = checked_work_spent(727_185, 57_551);
+        assert_eq!(spent, Some(669_634));
+        assert!(!matches!(spent, Some(value) if value <= limit));
+    }
+
+    #[test]
+    fn trap_t2_retained_prefix_rejects_remaining_above_initial() {
+        let limit = 669_633;
+        let spent = checked_work_spent(727_185, 727_186);
+        assert_eq!(spent, None);
+        assert!(!matches!(spent, Some(value) if value <= limit));
     }
 
     #[test]

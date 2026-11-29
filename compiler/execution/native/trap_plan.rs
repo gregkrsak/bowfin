@@ -261,7 +261,9 @@ impl<'fixture, 'attempt> TrapCustody<'_, 'fixture, 'attempt> {
             budget.work(T2_RECEIPT_WORK)?;
             let retained_limit =
                 T2_RETAINED_WORK + T2_ISSUER_WORK + T2_ORIGIN_WORK + T2_RECEIPT_WORK;
-            if attempt.remaining().0 < T2_WORK - retained_limit {
+            let retained_prefix_ok =
+                matches!(attempt.work_spent(), Some(spent) if spent <= retained_limit);
+            if !retained_prefix_ok {
                 return Err(
                     attempt.fail(ExecutionError::integrity("N1 trap custody retained work"))
                 );
