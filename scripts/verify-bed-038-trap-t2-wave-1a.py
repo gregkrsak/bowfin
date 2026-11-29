@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Attribute BED-038 Wave 1A Rust rejections in disposable metadata-only builds."""
+"""Attribute BED-038 Wave 1A and AUTH-005 rejections in metadata-only builds."""
 
 import argparse
 import concurrent.futures
@@ -16,7 +16,11 @@ import tarfile
 import tempfile
 import threading
 
-BASELINE = "0f9acc39d60079bf078141a0a2874c5ce964803d"
+BASELINES = {
+    "1a": "0f9acc39d60079bf078141a0a2874c5ce964803d",
+    "1b": "481962d24e1548aa964cc168419a8bf14ac77021",
+}
+AUTH_005_CASE_SHA256 = "56e0eb1dbbcf48736405e12ddc78b67b354e0ecd3fe1028835f6dff7dee42cde"
 COMMIT = "051478957371ee0084a7c0913941d2a8c4757bb9"
 TARGET = "x86_64-unknown-linux-gnu"
 SITES = {
@@ -54,9 +58,9 @@ def run(command, directory, environment, receipt):
     return result.returncode
 
 
-def unchanged(repo, inventory):
+def unchanged(repo, inventory, baseline):
     if (
-        git(repo, "rev-parse", "HEAD").decode().strip() != BASELINE
+        git(repo, "rev-parse", "HEAD").decode().strip() != baseline
         or git(repo, "ls-files", "--stage", "-z") != inventory
         or git(repo, "diff", "--name-only", "-z")
         or git(repo, "ls-files", "--others", "--exclude-standard", "-z")
@@ -149,7 +153,7 @@ def verify_case(case, args, snapshot, inventory, rust_paths, ordinary, environme
             write_json(receipt / "source.json", {
                 "original_sha256": digest(original), "compiled_sha256": digest(source_bytes),
                 "probe_sha256": digest(body.encode()), "tree": args.tree,
-                "baseline": BASELINE, "toolchain_commit": COMMIT, "target": TARGET,
+                "baseline": args.baseline, "toolchain_commit": COMMIT, "target": TARGET,
             })
             scan = receipt / "tc001"
             scan.mkdir()
@@ -185,7 +189,7 @@ def verify_case(case, args, snapshot, inventory, rust_paths, ordinary, environme
                     raise RuntimeError(f"Expected rejection without metadata; exit {status}")
                 failure = attributed_failure(receipt / "stderr", overlay, source, span, case)
                 write_json(receipt / "attribution.json", failure)
-    unchanged(args.repo, inventory)
+    unchanged(args.repo, inventory, args.baseline)
     (case_dir / "overlay-discarded.log").write_text(
         f"Overlay discarded. Baseline and staged tree {args.tree} remain intact.\n",
         encoding="utf-8",
@@ -198,8 +202,10 @@ def main():
     for arg in ("repo", "cases", "work", "receipts", "rustc", "scanner", "allowlist"):
         parser.add_argument(f"--{arg}", type=Path, required=True)
     parser.add_argument("--tree", required=True)
+    parser.add_argument("--wave", choices=BASELINES, default="1a")
     parser.add_argument("--jobs", type=int, choices=(1, 2, 3), default=1)
     args = parser.parse_args()
+    args.baseline = BASELINES[args.wave]
     for attr in ("repo", "cases", "work", "receipts", "scanner", "allowlist"):
         setattr(args, attr, getattr(args, attr).resolve())
     if (
@@ -210,8 +216,12 @@ def main():
     ):
         parser.error("Exact pinned inputs are required")
     environment = {key: os.environ[key] for key in (
-        "PATH", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR", "CARGO_TARGET_DIR", "CARGO_NET_OFFLINE",
+        "PATH", "CARGO_HOME", "TMPDIR", "CARGO_TARGET_DIR", "CARGO_NET_OFFLINE",
     )}
+    if args.wave == "1a":
+        environment["RUSTUP_HOME"] = os.environ["RUSTUP_HOME"]
+    elif "LD_LIBRARY_PATH" in os.environ:
+        environment["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
     environment.update(CARGO_PKG_VERSION="0.0.1", PYTHONDONTWRITEBYTECODE="1")
     tmp = Path(environment["TMPDIR"]).resolve(strict=True)
     target = Path(environment["CARGO_TARGET_DIR"]).resolve(strict=True)
@@ -231,18 +241,22 @@ def main():
     ):
         parser.error("Rust 1.80.0 compiler identity does not match")
     inventory = git(args.repo, "ls-files", "--stage", "-z")
-    unchanged(args.repo, inventory)
+    unchanged(args.repo, inventory, args.baseline)
     if git(args.repo, "write-tree").decode().strip() != args.tree:
         parser.error("Candidate tree differs from the stage index")
     (args.receipts / "candidate.inventory.stage.z").write_bytes(inventory)
-    cases = json.loads(args.cases.read_text(encoding="utf-8"))
-    identifiers = [case["id"] for case in cases]
-    if len(set(identifiers)) != len(identifiers) or any(
-        not (CASE_ID.fullmatch(case["id"]) or case["id"] == "SELECT-001-profile-typed")
-        or case["site"] not in {*SITES, "external"} for case in cases
-    ):
-        parser.error("Probe list is outside Wave 1A or uses duplicate IDs")
-    (args.receipts / "case-input.json").write_bytes(args.cases.read_bytes())
+    case_input = args.cases.read_bytes()
+    if args.wave == "1b" and digest(case_input) != AUTH_005_CASE_SHA256:
+        parser.error("Wave 1B requires the exact AUTH-005-use-after-close case input")
+    cases = json.loads(case_input.decode("utf-8"))
+    if args.wave == "1a":
+        identifiers = [case["id"] for case in cases]
+        if len(set(identifiers)) != len(identifiers) or any(
+            not (CASE_ID.fullmatch(case["id"]) or case["id"] == "SELECT-001-profile-typed")
+            or case["site"] not in {*SITES, "external"} for case in cases
+        ):
+            parser.error("Probe list is outside Wave 1A or uses duplicate IDs")
+    (args.receipts / "case-input.json").write_bytes(case_input)
     # Exact scanner exclusions are retained for intentionally invalid TC-001
     # fixtures. The selected overlays are compiled only after their own scan.
     rust_paths = [
@@ -288,7 +302,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
             for future in concurrent.futures.as_completed([pool.submit(check, case) for case in cases]):
                 future.result()
-    unchanged(args.repo, inventory)
+    unchanged(args.repo, inventory, args.baseline)
     print(f"Completed {len(cases)} independent metadata-only cases on tree {args.tree}.")
 
 

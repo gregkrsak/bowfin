@@ -467,3 +467,206 @@ fn trap_plan_t1_nominal_complete() {
         }
     }
 }
+
+#[cfg(test)]
+mod wave_one_b {
+    use super::*;
+    use crate::execution::native::{plan::Backend, sha256};
+
+    const FOREIGN: &str = "N1 foreign trap attempt";
+    const ISSUED: &str = "N1 trap request already issued";
+
+    fn prepare_fixture() -> Fixture {
+        Fixture::prepare(Fixture::frozen_bytes()).expect("authenticated frozen source")
+    }
+
+    fn retained_oracle() -> [u8; ORACLE_LEN] {
+        let path = std::env::var_os("BOWFIN_WAVE_ONE_B_ORACLE").expect("authenticated trap oracle");
+        let oracle: [u8; ORACLE_LEN] = fs::read(path)
+            .expect("read trap oracle")
+            .try_into()
+            .expect("exact trap oracle length");
+        let digest = sha256::digest(&oracle).expect("trap oracle digest");
+        assert_eq!(hex(digest), ORACLE_DIGEST.as_bytes());
+        eprintln!("oracle bytes={ORACLE_LEN} sha256={ORACLE_DIGEST}");
+        oracle
+    }
+
+    fn assert_active(issuer: &TrapRequest<'_>, attempt: &Attempt<'_>, issued: usize) {
+        let observed = issuer.entry_observation();
+        assert_eq!(observed.phase, "active");
+        assert_eq!(observed.generation, 1);
+        assert_eq!(observed.terminal_through, 0);
+        assert_eq!(observed.request_id, attempt.request_identity());
+        assert_eq!(observed.attempt_id, attempt.identity());
+        assert_eq!(observed.work_initial, issued);
+        assert_eq!(observed.cleanup_left, issued);
+        assert_eq!(observed.storage, (0, 0, 0, 0));
+        assert!(observed.first.is_none());
+        assert!(!observed.has_denial);
+        assert!(observed.first_terminal.is_none());
+        assert!(observed.last_terminal.is_none());
+        assert_eq!(observed.compute_step_body_started, 0);
+        assert_eq!(attempt.remaining(), (issued - 1, 0, 1));
+        assert_eq!(attempt.root(), ROOT);
+    }
+
+    fn close(
+        case: &str,
+        label: &str,
+        issuer: &TrapRequest<'_>,
+        attempt: Attempt<'_>,
+        failure: Option<ExecutionError>,
+    ) {
+        let mut expected = issuer.entry_observation();
+        eprintln!("{case} {label} pre_close={expected:?}");
+        let result = attempt.finish_closed();
+        eprintln!("{case} {label} close={result:?}");
+        assert_eq!(result, failure.clone().map_or(Ok(()), Err));
+
+        let observed = issuer.entry_observation();
+        let terminal = observed.last_terminal.as_ref().expect("terminal record");
+        assert_eq!(terminal.id, expected.attempt_id);
+        assert_eq!(terminal.failure, failure);
+        assert_eq!(
+            terminal.work_spent,
+            expected.work_initial - expected.work_left
+        );
+        assert_eq!(terminal.cleanup_spent, 0);
+        assert_eq!(terminal.storage_peak, 0);
+        expected.phase = "closed";
+        expected.terminal_through = expected.generation;
+        expected.cleanup_reserved = 0;
+        expected.first_terminal = Some(terminal.clone());
+        expected.last_terminal = Some(terminal.clone());
+        assert_eq!(observed, expected);
+        eprintln!("{case} {label} post_drop={observed:?}");
+    }
+
+    fn check_entry_rejection(
+        case: &str,
+        issuer_a: &TrapRequest<'_>,
+        issuer_b: &TrapRequest<'_>,
+        attempt_b: Attempt<'_>,
+        oracle: &[u8; ORACLE_LEN],
+    ) {
+        assert_eq!(T2_ISSUER_WORK, 32);
+        assert_active(issuer_b, &attempt_b, 33);
+        let a = issuer_a.entry_observation();
+        let b = issuer_b.entry_observation();
+        assert_ne!(a.request_id, b.request_id);
+        assert_ne!(a.attempt_id, b.attempt_id);
+        eprintln!("{case} pre_entry A={a:?} B={b:?}");
+        let foreign = ExecutionError::integrity(FOREIGN);
+        let pure = issuer_a.require_attempt(&attempt_b);
+        eprintln!("{case} pure={pure:?}");
+        assert_eq!(pure, Err(foreign.clone()));
+        assert_eq!(issuer_a.entry_observation(), a);
+        assert_eq!(issuer_b.entry_observation(), b);
+
+        let first = run_trap_custody(issuer_a, &attempt_b, oracle)
+            .err()
+            .expect("real entry must reject");
+        assert_eq!(first, foreign);
+        let mut failed = b;
+        failed.work_left = 0;
+        failed.first = Some(first.clone());
+        assert_eq!(issuer_a.entry_observation(), a);
+        assert_eq!(issuer_b.entry_observation(), failed);
+        eprintln!("{case} first={first:?} post_failure A={a:?} B={failed:?}");
+
+        let retry = run_trap_custody(issuer_a, &attempt_b, oracle)
+            .err()
+            .expect("sticky entry failure");
+        assert_eq!(retry, first);
+        assert_eq!(issuer_a.entry_observation(), a);
+        assert_eq!(issuer_b.entry_observation(), failed);
+        eprintln!("{case} retry={retry:?} post_retry A={a:?} B={failed:?}");
+
+        let issuance = issuer_b.begin_attempt(33, 0).err().expect("active reissue");
+        assert_eq!(issuance, ExecutionError::integrity(ISSUED));
+        assert_eq!(issuer_b.entry_observation(), failed);
+        eprintln!("{case} active_reissue={issuance:?}");
+
+        close(case, "B", issuer_b, attempt_b, Some(first));
+        let closed = issuer_b.entry_observation();
+        let issuance = issuer_b.begin_attempt(33, 0).err().expect("closed reissue");
+        assert_eq!(issuance, ExecutionError::integrity(ISSUED));
+        assert_eq!(issuer_b.entry_observation(), closed);
+        assert_eq!(issuer_a.entry_observation(), a);
+        eprintln!("{case} closed_reissue={issuance:?} final_A={a:?} final_B={closed:?}");
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 1B profile witness"]
+    fn select_001_wrong_profile() {
+        let fixture = prepare_fixture();
+        let wrong = Profile {
+            backend: Backend::DirectLlvm,
+            ..PROFILE
+        };
+        assert!(wrong.target == PROFILE.target && wrong.mode == PROFILE.mode);
+        assert!(PROFILE.backend == Backend::RestrictedC && wrong.backend != PROFILE.backend);
+        let error = TrapRequest::new(&fixture, wrong)
+            .err()
+            .expect("profile gate");
+        assert_eq!(
+            error,
+            ExecutionError::integrity("N1 trap custody selected profile")
+        );
+        eprintln!("SELECT-001 actual_error={error:?} accounts_opened=0");
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 1B entry witness"]
+    fn auth_001_distinct_fixtures() {
+        let oracle = retained_oracle();
+        let fixture_a = prepare_fixture();
+        let fixture_b = prepare_fixture();
+        assert!(!ptr::eq(&fixture_a, &fixture_b));
+        assert!(!ptr::eq(fixture_a.executable(), fixture_b.executable()));
+        let a = TrapRequest::new(&fixture_a, PROFILE).expect("issuer A");
+        let b = TrapRequest::new(&fixture_b, PROFILE).expect("issuer B");
+        assert!(a.profile() == PROFILE && b.profile() == PROFILE);
+        let unopened_a = a.entry_observation();
+        assert_eq!(unopened_a.phase, "unissued");
+        assert_eq!(unopened_a.attempt_id, 0);
+        assert_eq!(unopened_a.generation, 0);
+        eprintln!(
+            "AUTH-001 same_fixture=false before_issue A={unopened_a:?} B={:?}",
+            b.entry_observation()
+        );
+        let attempt_b = b.begin_attempt(33, 0).expect("B exact account");
+        assert!(ptr::eq(attempt_b.fixture(), &fixture_b));
+        check_entry_rejection("AUTH-001", &a, &b, attempt_b, &oracle);
+        assert_eq!(a.entry_observation(), unopened_a);
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 1B entry witness"]
+    fn auth_004_same_fixture() {
+        let oracle = retained_oracle();
+        let fixture = prepare_fixture();
+        let a = TrapRequest::new(&fixture, PROFILE).expect("issuer A");
+        let b = TrapRequest::new(&fixture, PROFILE).expect("issuer B");
+        assert!(a.profile() == PROFILE && b.profile() == PROFILE);
+        eprintln!(
+            "AUTH-004 before_issue A={:?} B={:?}",
+            a.entry_observation(),
+            b.entry_observation()
+        );
+        let attempt_a = a.begin_attempt(1, 0).expect("A escrow only");
+        let attempt_b = b.begin_attempt(33, 0).expect("B exact account");
+        assert_active(&a, &attempt_a, 1);
+        assert!(ptr::eq(attempt_a.fixture(), attempt_b.fixture()));
+        assert!(ptr::eq(attempt_b.fixture(), &fixture));
+        assert_eq!(attempt_a.root(), attempt_b.root());
+        assert_ne!(attempt_a.identity(), attempt_b.identity());
+        assert_ne!(attempt_a.request_identity(), attempt_b.request_identity());
+        eprintln!("AUTH-004 same_fixture=true same_profile=true root={ROOT:?}");
+        let active_a = a.entry_observation();
+        check_entry_rejection("AUTH-004", &a, &b, attempt_b, &oracle);
+        assert_eq!(a.entry_observation(), active_a);
+        close("AUTH-004", "A", &a, attempt_a, None);
+    }
+}

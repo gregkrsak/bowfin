@@ -397,6 +397,78 @@ impl Request {
     }
 }
 
+// Read-only receipts for the entry-only trap tests. They carry no live owners.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::execution::native) struct TrapEntryObservation {
+    pub request_id: u64,
+    pub attempt_id: u64,
+    pub generation: u64,
+    pub terminal_through: u64,
+    pub phase: &'static str,
+    pub work_initial: usize,
+    pub work_left: usize,
+    pub storage: (usize, usize, usize, usize),
+    pub cleanup_reserved: usize,
+    pub cleanup_left: usize,
+    pub first: Option<ExecutionError>,
+    pub has_denial: bool,
+    pub compute_step_body_started: u8,
+    pub first_terminal: Option<TrapEntryTerminal>,
+    pub last_terminal: Option<TrapEntryTerminal>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::execution::native) struct TrapEntryTerminal {
+    pub id: u64,
+    pub failure: Option<ExecutionError>,
+    pub work_spent: usize,
+    pub cleanup_spent: usize,
+    pub storage_peak: usize,
+}
+
+#[cfg(test)]
+impl TrapEntryTerminal {
+    fn observe(summary: TerminalSummary) -> Self {
+        Self {
+            id: summary.id,
+            failure: summary.failure.map(FirstFailure::error),
+            work_spent: summary.work_spent,
+            cleanup_spent: summary.cleanup_spent,
+            storage_peak: summary.storage_peak,
+        }
+    }
+}
+
+#[cfg(test)]
+impl TrapRequest<'_> {
+    pub(in crate::execution::native) fn entry_observation(&self) -> TrapEntryObservation {
+        let record = self.attempt.borrow();
+        TrapEntryObservation {
+            request_id: self.id,
+            attempt_id: record.id,
+            generation: record.generation,
+            terminal_through: record.terminal_through,
+            phase: match record.phase {
+                Phase::Unissued => "unissued",
+                Phase::Active => "active",
+                Phase::Closed => "closed",
+            },
+            work_initial: record.work_initial,
+            work_left: record.work_left,
+            storage: record.storage_snapshot(),
+            cleanup_reserved: record.cleanup_reserved,
+            cleanup_left: record.cleanup_left,
+            first: record.first.map(FirstFailure::error),
+            has_denial: record.construction_denial.is_some(),
+            compute_step_body_started: record.compute_step_body_started,
+            first_terminal: record.first_terminal.map(TrapEntryTerminal::observe),
+            last_terminal: record.last_terminal.map(TrapEntryTerminal::observe),
+        }
+    }
+}
+
 #[cfg(test)]
 impl<'a> TrapRequest<'a> {
     pub(in crate::execution::native) fn new(
