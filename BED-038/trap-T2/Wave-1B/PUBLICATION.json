@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "checkpoint": "BED-038 Stage N1 trap T2 Wave 1B",
+  "publication_kind": "backfill",
+  "publication_date": "2026-11-29",
+  "status": "owner accepted",
+  "producer": {
+    "role": "Arnold",
+    "environment": "Hinoki"
+  },
+  "candidate": {
+    "branch": "bed-038-n1-implementation",
+    "commit": "ade59fcb1d823887373ea23b90c45033ec284183",
+    "tree": "1a9362b5c57367598fd8b333c1f842eb824b33ec",
+    "sole_parent": "481962d24e1548aa964cc168419a8bf14ac77021",
+    "indexed_paths": 571
+  },
+  "artifacts": [
+    {
+      "canonical_name": "BED-038-N1-trap-T2-Wave-1B.zip",
+      "bytes": 14180222,
+      "sha256": "70925beed38878257ff81949b12df30db528c5aa6e77d88b4d44c6b9007d992f",
+      "zip_test": true,
+      "parts": [
+        {"path": "package/BED-038-N1-trap-T2-Wave-1B.zip.part-000", "bytes": 8388608, "sha256": "12ab7aaf07409864f2140e530a12e69b632119e7fd44205dadbe73033e9c77ee"},
+        {"path": "package/BED-038-N1-trap-T2-Wave-1B.zip.part-001", "bytes": 5791614, "sha256": "174f0d3308eecb41c1c20f0f9fabf49ac410f00367be24028c28a99d258bfcf2"}
+      ]
+    }
+  ],
+  "files": [
+    {"path": "ENGINEERING-REPORT.md", "bytes": 19819, "sha256": "85c88624303277ddc5eab34051e71b44283cf41793793f448eae0694502290ed"},
+    {"path": "review/Sarah-BED038-N1-Trap-T2-Wave-1B-Review.md", "bytes": 40313, "sha256": "c79682da523943d8b316b8c8cdd64c153d4d37f2b4f4d848eea0dca2c977b56f"},
+    {"path": "review/Sarah-BED038-N1-Trap-T2-Wave-1B-Evidence.zip", "bytes": 1062092, "sha256": "e182aba47e227e6349dccb4362ee2968ca1c1cb895ac16a3474a32fb10c2d0ca"},
+    {"path": "review/Sarah-BED038-N1-Trap-T2-Wave-1B-Review.integrity.json", "bytes": 588, "sha256": "10d5ac36c71463cc6ccb1bc688ccc8c572061dda4739a5bed3f9c5c71ac66692"}
+  ],
+  "review": {
+    "disposition": "NO BLOCKING FINDINGS IDENTIFIED",
+    "owner_disposition": "https://github.com/gregkrsak/bowfin/issues/117#issuecomment-7260147912",
+    "clarification": "The cached diff is empty against HEAD / the committed candidate, not against the parent."
+  },
+  "authority": "Publication only; no expanded engineering, review, push, PR, merge, continuation, or admission authority."
+}
