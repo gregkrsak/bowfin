@@ -102,6 +102,10 @@ struct Record {
     compute_step_body_started: u8,
     #[cfg(test)]
     construction_denial: Option<ConstructionDenial>,
+    #[cfg(test)]
+    cleanup_events: [Option<CleanupEvent>; 24],
+    #[cfg(test)]
+    cleanup_events_len: usize,
     first_terminal: Option<TerminalSummary>,
     last_terminal: Option<TerminalSummary>,
 }
@@ -112,7 +116,21 @@ pub(in crate::execution::native) struct ConstructionDenial {
     pub(in crate::execution::native) resource: &'static str,
     pub(in crate::execution::native) requested: usize,
     pub(in crate::execution::native) available: usize,
+    pub(in crate::execution::native) live: usize,
+    pub(in crate::execution::native) peak: usize,
+    pub(in crate::execution::native) reserved: usize,
     pub(in crate::execution::native) site: &'static std::panic::Location<'static>,
+}
+
+/// One scope's actual drop order and accounting. Recorded only in the test
+/// build, and only as plain scalars: it stores no owner and charges no work.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::execution::native) struct CleanupEvent {
+    pub(in crate::execution::native) reserved: usize,
+    pub(in crate::execution::native) allocations: usize,
+    pub(in crate::execution::native) bytes: usize,
+    pub(in crate::execution::native) destroyed: bool,
 }
 impl Record {
     fn new() -> Self {
@@ -134,6 +152,10 @@ impl Record {
             compute_step_body_started: 0,
             #[cfg(test)]
             construction_denial: None,
+            #[cfg(test)]
+            cleanup_events: [None; 24],
+            #[cfg(test)]
+            cleanup_events_len: 0,
             first_terminal: None,
             last_terminal: None,
         }
@@ -275,6 +297,13 @@ impl<'b, 'a> CleanupScope<'b, 'a> {
 }
 impl Drop for CleanupScope<'_, '_> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        self.attempt.note_cleanup(CleanupEvent {
+            reserved: self.reserved,
+            allocations: self.allocations,
+            bytes: self.bytes,
+            destroyed: self.destroyed,
+        });
         let actually_destroyed = if self.destroyed { self.allocations } else { 0 };
         if let Err(error) = self.attempt.cleanup(self.reserved, actually_destroyed) {
             // Drop cannot return an error, but the first failure is stored in
@@ -466,6 +495,15 @@ impl TrapRequest<'_> {
             first_terminal: record.first_terminal.map(TrapEntryTerminal::observe),
             last_terminal: record.last_terminal.map(TrapEntryTerminal::observe),
         }
+    }
+
+    /// Ordered record of every scope drop, innermost first. Host-side copy only.
+    pub(in crate::execution::native) fn cleanup_events(&self) -> Vec<CleanupEvent> {
+        let record = self.attempt.borrow();
+        record.cleanup_events[..record.cleanup_events_len]
+            .iter()
+            .map(|event| event.expect("recorded cleanup event"))
+            .collect()
     }
 }
 
@@ -767,6 +805,9 @@ impl<'a> Attempt<'a> {
                         resource: "work",
                         requested: units,
                         available: record.work_left,
+                        live: record.storage_live,
+                        peak: record.storage_peak,
+                        reserved: record.cleanup_reserved,
                         site: std::panic::Location::caller(),
                     });
                 }
@@ -808,6 +849,9 @@ impl<'a> Attempt<'a> {
                     resource: "storage",
                     requested: bytes,
                     available: record.storage_left,
+                    live: record.storage_live,
+                    peak: record.storage_peak,
+                    reserved: record.cleanup_reserved,
                     site: std::panic::Location::caller(),
                 });
             }
@@ -1062,6 +1106,18 @@ impl<'a> Attempt<'a> {
     #[cfg(test)]
     pub(in crate::execution::native) fn construction_denial(&self) -> Option<ConstructionDenial> {
         self.record().borrow().construction_denial
+    }
+
+    /// Record one scope's actual drop position and accounting. Infallible and
+    /// allocation-free: it charges no work and creates no owner.
+    #[cfg(test)]
+    fn note_cleanup(&self, event: CleanupEvent) {
+        let mut record = self.record().borrow_mut();
+        let index = record.cleanup_events_len;
+        if index < record.cleanup_events.len() {
+            record.cleanup_events[index] = Some(event);
+            record.cleanup_events_len = index + 1;
+        }
     }
 }
 impl Drop for Attempt<'_> {

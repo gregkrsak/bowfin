@@ -670,3 +670,345 @@ mod wave_one_b {
         close("AUTH-004", "A", &a, attempt_a, None);
     }
 }
+
+/// BED-038 Stage N1 `trap` T2 Wave 1C: the deterministic resource-denial
+/// ladder. Every arrangement issues its own one-shot account, reaches one real
+/// production-shaped debit or reserve, and then observes the poisoned
+/// lifecycle on that same Attempt. No selector, failpoint or synthetic debit is
+/// introduced: the caps below are the tests' own lawful `begin_attempt` values.
+#[cfg(test)]
+mod wave_one_c {
+    use super::*;
+    use crate::execution::native::sha256;
+    use crate::execution::{ErrorKind, START};
+
+    const ISSUED: &str = "N1 trap request already issued";
+
+    /// One authorized arrangement. `disposed` is the total registered
+    /// allocation count retired by structured closure; `first_scope` is the
+    /// expected temporary Contract extraction scope, which must be the first
+    /// scope to retire.
+    struct Case {
+        id: &'static str,
+        work: usize,
+        storage: usize,
+        resource: &'static str,
+        requested: usize,
+        available: usize,
+        live: usize,
+        peak: usize,
+        reserved: usize,
+        disposed: usize,
+        terminal_peak: usize,
+        first_scope: (usize, usize, usize),
+        site_file: &'static str,
+        site_line: u32,
+    }
+
+    fn oracle() -> [u8; ORACLE_LEN] {
+        let path = std::env::var_os("BOWFIN_WAVE_ONE_C_ORACLE").expect("authenticated trap oracle");
+        let oracle: [u8; ORACLE_LEN] = fs::read(path)
+            .expect("read trap oracle")
+            .try_into()
+            .expect("exact trap oracle length");
+        let digest = sha256::digest(&oracle).expect("trap oracle digest");
+        assert_eq!(hex(digest), ORACLE_DIGEST.as_bytes());
+        eprintln!("oracle bytes={ORACLE_LEN} sha256={ORACLE_DIGEST}");
+        oracle
+    }
+
+    fn expected_error(resource: &'static str) -> ExecutionError {
+        let label = match resource {
+            "work" => "N1 attempt work",
+            "storage" => "N1 attempt storage",
+            other => panic!("unknown resource {other}"),
+        };
+        ExecutionError::new(ErrorKind::ConfiguredLimit(label), START)
+    }
+
+    fn run(case: Case) {
+        let oracle = oracle();
+        let fixture =
+            Fixture::prepare(Fixture::frozen_bytes()).expect("authenticated frozen source");
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(case.work, case.storage)
+            .expect("exact authorized account");
+
+        let initial = issuer.entry_observation();
+        assert_eq!(initial.phase, "active");
+        assert_eq!(initial.generation, 1);
+        assert_eq!(initial.terminal_through, 0);
+        assert_eq!(initial.work_initial, case.work);
+        assert_eq!(initial.work_left, case.work - 1);
+        assert_eq!(initial.storage, (0, 0, case.storage, 0));
+        assert_eq!(initial.cleanup_reserved, 1);
+        assert_eq!(initial.cleanup_left, case.work);
+        assert!(initial.first.is_none() && !initial.has_denial);
+        assert_eq!(initial.compute_step_body_started, 0);
+        assert!(initial.first_terminal.is_none() && initial.last_terminal.is_none());
+        assert_eq!(attempt.remaining(), (case.work - 1, case.storage, 1));
+        assert_eq!(attempt.root(), ROOT);
+        eprintln!("{} initial={initial:?}", case.id);
+
+        let first = run_trap_custody(&issuer, &attempt, &oracle)
+            .err()
+            .expect("the real custody entry must deny");
+        let denial = attempt.construction_denial().expect("real denial record");
+        eprintln!("{} denial={denial:?}", case.id);
+        assert_eq!(denial.resource, case.resource);
+        assert_eq!(denial.requested, case.requested);
+        assert_eq!(denial.available, case.available);
+        assert_eq!(denial.live, case.live);
+        assert_eq!(denial.peak, case.peak);
+        assert_eq!(denial.reserved, case.reserved);
+        assert!(
+            denial.site.file().ends_with(case.site_file),
+            "{} site {:?}",
+            case.id,
+            denial.site
+        );
+        assert_eq!(denial.site.line(), case.site_line);
+        assert_eq!(first, expected_error(case.resource));
+        assert!(matches!(&first.kind, ErrorKind::ConfiguredLimit(_)));
+
+        let post_failure = issuer.entry_observation();
+        // A failed debit consumes nothing, so the remaining work is exactly the
+        // availability the real operation reported. The storage denial spends
+        // all issued work before its reserve.
+        let expected_left = if case.resource == "work" {
+            case.available
+        } else {
+            0
+        };
+        assert_eq!(post_failure.work_left, expected_left);
+        assert_eq!(post_failure.work_initial, case.work);
+        assert_eq!(post_failure.storage.0, 0);
+        assert_eq!(post_failure.storage.2, case.storage);
+        assert_eq!(post_failure.cleanup_reserved, 1);
+        assert_eq!(post_failure.first.as_ref(), Some(&first));
+        assert!(post_failure.has_denial);
+        assert_eq!(post_failure.compute_step_body_started, 0);
+        assert!(post_failure.first_terminal.is_none() && post_failure.last_terminal.is_none());
+        assert_eq!(post_failure.terminal_through, 0);
+        eprintln!("{} post_failure={post_failure:?}", case.id);
+
+        let events = issuer.cleanup_events();
+        eprintln!("{} cleanup_events={events:?}", case.id);
+        assert_eq!(
+            events.iter().map(|event| event.allocations).sum::<usize>(),
+            case.disposed
+        );
+        assert!(events.iter().all(|event| event.destroyed));
+        let first_event = events.first().expect("at least one scope retired");
+        assert_eq!(
+            (
+                first_event.reserved,
+                first_event.allocations,
+                first_event.bytes
+            ),
+            case.first_scope
+        );
+        let last_event = events.last().expect("contract scope retires last");
+        assert_eq!((last_event.reserved, last_event.allocations), (3, 3));
+
+        let retry = run_trap_custody(&issuer, &attempt, &oracle)
+            .err()
+            .expect("sticky entry failure");
+        assert_eq!(retry, first);
+        assert_eq!(issuer.entry_observation(), post_failure);
+        assert_eq!(issuer.cleanup_events(), events);
+        eprintln!(
+            "{} retry={retry:?} post_retry={:?}",
+            case.id,
+            issuer.entry_observation()
+        );
+
+        let active_reissue = issuer
+            .begin_attempt(case.work, case.storage)
+            .err()
+            .expect("active reissue");
+        assert_eq!(active_reissue, ExecutionError::integrity(ISSUED));
+        assert_eq!(issuer.entry_observation(), post_failure);
+        eprintln!("{} active_reissue={active_reissue:?}", case.id);
+
+        let pre_close = issuer.entry_observation();
+        assert_eq!(pre_close.cleanup_reserved, 1);
+        assert_eq!(pre_close.storage.0, 0);
+        assert_eq!(pre_close.storage.2, case.storage);
+        let close = attempt.finish_closed();
+        eprintln!("{} close={close:?}", case.id);
+        assert_eq!(close, Err(first.clone()));
+
+        let closed = issuer.entry_observation();
+        let terminal = closed.last_terminal.as_ref().expect("terminal record");
+        assert_eq!(terminal.id, pre_close.attempt_id);
+        assert_eq!(terminal.failure.as_ref(), Some(&first));
+        assert_eq!(terminal.work_spent, case.work - expected_left);
+        assert_eq!(terminal.cleanup_spent, case.disposed);
+        assert_eq!(terminal.storage_peak, case.terminal_peak);
+        assert_eq!(closed.phase, "closed");
+        assert_eq!(closed.terminal_through, pre_close.generation);
+        assert_eq!(closed.cleanup_reserved, 0);
+        assert_eq!(closed.storage.0, 0);
+        assert_eq!(closed.storage.2, case.storage);
+        assert_eq!(closed.first.as_ref(), Some(&first));
+        assert_eq!(closed.first_terminal.as_ref(), Some(terminal));
+        eprintln!("{} post_drop={closed:?}", case.id);
+
+        let closed_reissue = issuer
+            .begin_attempt(case.work, case.storage)
+            .err()
+            .expect("closed reissue");
+        assert_eq!(closed_reissue, ExecutionError::integrity(ISSUED));
+        assert_eq!(issuer.entry_observation(), closed);
+        eprintln!("{} closed_reissue={closed_reissue:?}", case.id);
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 1C resource denial"]
+    fn resource_001_contract_expression_storage() {
+        run(Case {
+            id: "RESOURCE-001",
+            work: 193,
+            storage: 3_145_727,
+            resource: "storage",
+            requested: 262_144,
+            available: 262_143,
+            live: 2_883_584,
+            peak: 2_883_584,
+            reserved: 7,
+            disposed: 5,
+            terminal_peak: 2_883_584,
+            first_scope: (3, 2, 1_310_720),
+            site_file: "compiler/execution/contract.rs",
+            site_line: 212,
+        });
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 1C resource denial"]
+    fn resource_002_first_lowering_work() {
+        run(Case {
+            id: "RESOURCE-002",
+            work: 425,
+            storage: 3_145_728,
+            resource: "work",
+            requested: 1,
+            available: 0,
+            live: 1_572_864,
+            peak: 3_145_728,
+            reserved: 4,
+            disposed: 6,
+            terminal_peak: 3_145_728,
+            first_scope: (3, 3, 1_572_864),
+            site_file: "compiler/execution/native/plan.rs",
+            site_line: 10088,
+        });
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 1C resource denial"]
+    fn resource_004_decoder_framing_work() {
+        run(Case {
+            id: "RESOURCE-004-decode",
+            work: 472_018,
+            storage: 3_145_728,
+            resource: "work",
+            requested: 1,
+            available: 0,
+            live: 3_061_904,
+            peak: 3_145_728,
+            reserved: 132,
+            disposed: 81,
+            terminal_peak: 3_145_728,
+            first_scope: (3, 3, 1_572_864),
+            site_file: "compiler/execution/native/trap_plan_codec.rs",
+            site_line: 868,
+        });
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 1C resource denial"]
+    fn resource_004_comparator_work() {
+        run(Case {
+            id: "RESOURCE-004-comparator",
+            work: 549_322,
+            storage: 3_145_728,
+            resource: "work",
+            requested: 1,
+            available: 0,
+            live: 3_064_165,
+            peak: 3_145_728,
+            reserved: 134,
+            disposed: 83,
+            terminal_peak: 3_145_728,
+            first_scope: (3, 3, 1_572_864),
+            site_file: "compiler/execution/native/trap_plan_compare.rs",
+            site_line: 1134,
+        });
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 1C resource denial"]
+    fn resource_005_receipt_work() {
+        run(Case {
+            id: "RESOURCE-005-receipt",
+            work: 669_632,
+            storage: 3_145_728,
+            resource: "work",
+            requested: 256,
+            available: 255,
+            live: 3_072_565,
+            peak: 3_145_728,
+            reserved: 135,
+            disposed: 84,
+            terminal_peak: 3_145_728,
+            first_scope: (3, 3, 1_572_864),
+            site_file: "compiler/execution/native/trap_plan.rs",
+            site_line: 261,
+        });
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 1C resource denial"]
+    fn resource_005_oracle_work() {
+        run(Case {
+            id: "RESOURCE-005-oracle",
+            work: 698_616,
+            storage: 3_145_728,
+            resource: "work",
+            requested: 28_984,
+            available: 28_983,
+            live: 3_072_565,
+            peak: 3_145_728,
+            reserved: 135,
+            disposed: 84,
+            terminal_peak: 3_145_728,
+            first_scope: (3, 3, 1_572_864),
+            site_file: "compiler/execution/native/trap_plan.rs",
+            site_line: 272,
+        });
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 1C resource denial"]
+    fn resource_006_retirement_preflight_work() {
+        run(Case {
+            id: "RESOURCE-006",
+            work: 698_712,
+            storage: 3_145_728,
+            resource: "work",
+            requested: 96,
+            available: 95,
+            live: 3_072_565,
+            peak: 3_145_728,
+            reserved: 135,
+            disposed: 84,
+            terminal_peak: 3_145_728,
+            first_scope: (3, 3, 1_572_864),
+            site_file: "compiler/execution/native/fixture/attempt.rs",
+            site_line: 1031,
+        });
+    }
+}
