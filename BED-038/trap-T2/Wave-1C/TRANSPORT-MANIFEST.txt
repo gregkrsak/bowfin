@@ -1,0 +1,50 @@
+BED-038 Stage N1 trap T2 Wave 1C -- transport manifest
+======================================================
+
+Canonical unsplit recovery artifact
+-----------------------------------
+filename      BED-038-N1-trap-T2-Wave-1C.zip
+byte length   38130083
+sha256        71a638f2017f1c9ea7b61055aa7ee4c1fda2bfc4f90b42f7401fd121cd819f6a
+
+The canonical artifact exceeds 25,000,000 bytes, so a standard split Info-ZIP
+transport set is provided. Every volume is at or below 25,000,000 bytes.
+
+Transport volumes, in order
+---------------------------
+1  BED-038-N1-trap-T2-Wave-1C-multipart.z01
+   byte length  24117248
+   sha256       9d3d5bd1d7e38b897bb5105ab4ddbb17c8f949b3b4cc3a9de7a3803c483df9b2
+2  BED-038-N1-trap-T2-Wave-1C-multipart.zip
+   byte length  14012839
+   sha256       28c14545b2a267ae4690b99dea3e4fb4bb77986f86a46d1ab2701c9751a00254
+
+Expected rejoined artifact
+--------------------------
+byte length   38130083
+sha256        71a638f2017f1c9ea7b61055aa7ee4c1fda2bfc4f90b42f7401fd121cd819f6a
+The rejoined artifact is byte-identical to the canonical unsplit ZIP.
+
+Exact split command
+-------------------
+cd <directory holding BED-038-N1-trap-T2-Wave-1C.zip>
+zip -s 23m BED-038-N1-trap-T2-Wave-1C.zip --out BED-038-N1-trap-T2-Wave-1C-multipart.zip
+
+(23m in Info-ZIP is 23 * 1024 * 1024 = 24,117,248 bytes. The resulting volume
+lengths were measured, not assumed: 24,117,248 and 14,012,839.)
+
+Exact reassembly command
+------------------------
+cd <directory holding all transport volumes>
+zip -s 0 BED-038-N1-trap-T2-Wave-1C-multipart.zip --out BED-038-N1-trap-T2-Wave-1C-rejoined.zip
+
+Verification performed on the rejoined artifact
+-----------------------------------------------
+cmp            rejoined artifact is byte-identical to the canonical ZIP
+sha256sum      71a638f2017f1c9ea7b61055aa7ee4c1fda2bfc4f90b42f7401fd121cd819f6a
+unzip -t       No errors detected in compressed data
+bundled        receipts/verify-wave-one-c-package.sh run against the rejoined
+verifier       artifact in a fresh destination; all routes and identities pass
+
+The multipart volumes are transport only. The canonical unsplit ZIP is the
+artifact of record and is preserved unchanged.

@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "checkpoint": "BED-038 Stage N1 trap T2 Wave 1C",
+  "publication_kind": "initial GitHub publication",
+  "publication_date": "2026-11-29",
+  "status": "engineering complete; independent review pending",
+  "producer": {
+    "role": "Arnold",
+    "environment": "Hinoki"
+  },
+  "candidate": {
+    "branch": "bed-038-n1-implementation",
+    "commit": "4f9b2256834e7c3c5c0b657dac776790a3c5bb7b",
+    "tree": "8ca28786030a07c3e82329c6e2dfbfe55dd43a98",
+    "sole_parent": "ade59fcb1d823887373ea23b90c45033ec284183",
+    "indexed_paths": 571
+  },
+  "artifacts": [
+    {
+      "canonical_name": "BED-038-N1-trap-T2-Wave-1C.zip",
+      "bytes": 38130083,
+      "sha256": "71a638f2017f1c9ea7b61055aa7ee4c1fda2bfc4f90b42f7401fd121cd819f6a",
+      "zip_test": true,
+      "parts": [
+        {"path": "package/BED-038-N1-trap-T2-Wave-1C.zip.part-000", "bytes": 8388608, "sha256": "d035e1bafd6bf9581eb0ad2de30760a0dfaaa2c71286cb66c0001015a5ef3302"},
+        {"path": "package/BED-038-N1-trap-T2-Wave-1C.zip.part-001", "bytes": 8388608, "sha256": "960ff2f5d34c16ab32fc523248fa698fa69ef94746663a820acefdaf50e1895b"},
+        {"path": "package/BED-038-N1-trap-T2-Wave-1C.zip.part-002", "bytes": 8388608, "sha256": "18a8aac186f1f059feabac225c0baf6dc6102d4bed757750c0a19bbd1535b243"},
+        {"path": "package/BED-038-N1-trap-T2-Wave-1C.zip.part-003", "bytes": 8388608, "sha256": "5d3f39376ca68ef6ca9557ac2bbcf60af6bebdc9d18f3fe7cc6c5b7c6bbf83b0"},
+        {"path": "package/BED-038-N1-trap-T2-Wave-1C.zip.part-004", "bytes": 4575651, "sha256": "0a7bc4121ff07b5dd806015d46d5432ebd9ce9e0020c21499fb53fe5a31b15a3"}
+      ]
+    }
+  ],
+  "files": [
+    {"path": "WAVE-ONE-C-REPORT.md", "bytes": 16327, "sha256": "b0ca06d952a068aec0d63ca6b3d54ed82a70e74bd85da158928ec25e51680dc3"},
+    {"path": "TRANSPORT-MANIFEST.txt", "bytes": 2167, "sha256": "1de09237654685862390a8cb6c5b4bd3b3988aa6aaf80dec92badbe4072ac005"}
+  ],
+  "review": {
+    "disposition": "PENDING",
+    "credit": "No independent technical or owner acceptance is implied by publication."
+  },
+  "authority": "Publication only; no expanded engineering, review, push, PR, merge, continuation, or admission authority."
+}
