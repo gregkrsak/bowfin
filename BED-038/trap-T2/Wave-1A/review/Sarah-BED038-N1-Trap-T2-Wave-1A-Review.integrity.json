@@ -1,0 +1,19 @@
+{
+  "reviewed_commit": "481962d24e1548aa964cc168419a8bf14ac77021",
+  "reviewed_tree": "438af41ce524c019d73b2fc5e669796ffba91487",
+  "package_sha256": "a5b9bcd54b09d4bb2901946cc8e78a870e5218b8ae949326e724cbb33bdaaebf",
+  "disposition": "CONFIRMED WITH NON-BLOCKING OBSERVATIONS",
+  "artifacts": [
+    {
+      "filename": "Sarah-BED038-N1-Trap-T2-Wave-1A-Review.md",
+      "bytes": 42061,
+      "sha256": "6b9cba664e53bb62d21a6cc0dba1a61977db3b37099f06f844a754aaf4bb3811"
+    },
+    {
+      "filename": "Sarah-BED038-N1-Trap-T2-Wave-1A-Evidence.zip",
+      "bytes": 13002667,
+      "sha256": "92d53f1981d70829246c7e2663b7d1a524b849f3745dfad802d3336d4bf5469e"
+    }
+  ],
+  "evidence_manifest_covered_files": 1011
+}

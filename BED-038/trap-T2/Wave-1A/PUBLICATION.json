@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "checkpoint": "BED-038 Stage N1 trap T2 Wave 1A",
+  "publication_kind": "backfill",
+  "publication_date": "2026-11-29",
+  "status": "owner accepted",
+  "producer": {
+    "role": "Arnold",
+    "environment": "pre-Hinoki"
+  },
+  "candidate": {
+    "branch": "bed-038-n1-implementation",
+    "commit": "481962d24e1548aa964cc168419a8bf14ac77021",
+    "tree": "438af41ce524c019d73b2fc5e669796ffba91487",
+    "sole_parent": "0f9acc39d60079bf078141a0a2874c5ce964803d",
+    "indexed_paths": 571
+  },
+  "artifacts": [
+    {
+      "canonical_name": "BED-038-N1-trap-T2-Wave-1A.zip",
+      "bytes": 26601966,
+      "sha256": "a5b9bcd54b09d4bb2901946cc8e78a870e5218b8ae949326e724cbb33bdaaebf",
+      "zip_test": true,
+      "parts": [
+        {"path": "package/BED-038-N1-trap-T2-Wave-1A.zip.part-000", "bytes": 8388608, "sha256": "10614a1142dd49c801ec1f9b02dfcba7dfeae07740289acd4cd569cfe868b453"},
+        {"path": "package/BED-038-N1-trap-T2-Wave-1A.zip.part-001", "bytes": 8388608, "sha256": "287d7563a5219eb13003d6066589484fc329b95f024878937512df380fd0c7b0"},
+        {"path": "package/BED-038-N1-trap-T2-Wave-1A.zip.part-002", "bytes": 8388608, "sha256": "1bf413939e92b4c99d6fa7d692978688370c441f3d876f9b7f1e19fe99b08d02"},
+        {"path": "package/BED-038-N1-trap-T2-Wave-1A.zip.part-003", "bytes": 1436142, "sha256": "830f718a7ab395b34864956ac5c339f6b397b1feed6e16013ad3ca4ae964defa"}
+      ]
+    },
+    {
+      "canonical_name": "Sarah-BED038-N1-Trap-T2-Wave-1A-Evidence.zip",
+      "bytes": 13002667,
+      "sha256": "92d53f1981d70829246c7e2663b7d1a524b849f3745dfad802d3336d4bf5469e",
+      "zip_test": true,
+      "parts": [
+        {"path": "review/Sarah-BED038-N1-Trap-T2-Wave-1A-Evidence.zip.part-000", "bytes": 8388608, "sha256": "6cf14e48299bea97b7386c422ff4c9299f4990103257b6509760c89fec1b6f87"},
+        {"path": "review/Sarah-BED038-N1-Trap-T2-Wave-1A-Evidence.zip.part-001", "bytes": 4614059, "sha256": "8f3e1912bc952e51b3f5d190b381b6d30c312738b0255cffc2c779d9365249d1"}
+      ]
+    }
+  ],
+  "files": [
+    {"path": "ENGINEERING-REPORT.md", "bytes": 4905, "sha256": "5713510299ce8c5b6eb060a377db2be46f11873faba751720e453d0367e99ed5"},
+    {"path": "review/Sarah-BED038-N1-Trap-T2-Wave-1A-Review.md", "bytes": 42061, "sha256": "6b9cba664e53bb62d21a6cc0dba1a61977db3b37099f06f844a754aaf4bb3811"},
+    {"path": "review/Sarah-BED038-N1-Trap-T2-Wave-1A-Review.integrity.json", "bytes": 712, "sha256": "ebe4098b4a15337dc5d9a8f90a20bd4d2689bada45305042db2d193468aa0e68"}
+  ],
+  "review": {
+    "disposition": "CONFIRMED WITH NON-BLOCKING OBSERVATIONS",
+    "owner_disposition": "https://github.com/gregkrsak/bowfin/issues/117#issuecomment-7252363384"
+  },
+  "authority": "Publication only; no expanded engineering, review, push, PR, merge, continuation, or admission authority."
+}
