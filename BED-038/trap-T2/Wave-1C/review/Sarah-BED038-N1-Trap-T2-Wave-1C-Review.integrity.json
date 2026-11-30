@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "disposition": "INCOMPLETE",
+  "reviewer": "Sarah",
+  "evidence_commit": "1e77c456584dac1b74ec3073ea8ad01257fdca8e",
+  "candidate_commit_expected_not_recovered": "4f9b2256834e7c3c5c0b657dac776790a3c5bb7b",
+  "artifacts": [
+    {
+      "filename": "Sarah-BED038-N1-Trap-T2-Wave-1C-Review.md",
+      "bytes": 15866,
+      "sha256": "b3f7afb9c131e2e9baee5c7c995099c0e491fef94d96a387c7347e5a1dd9f2b0"
+    },
+    {
+      "filename": "Sarah-BED038-N1-Trap-T2-Wave-1C-Evidence.zip",
+      "bytes": 3145,
+      "sha256": "76e220cc4755e50b032a374d7f31329ab83edfae0fa14787136c506000a44396"
+    }
+  ]
+}

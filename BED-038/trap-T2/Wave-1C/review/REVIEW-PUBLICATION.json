@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "checkpoint": "BED-038 Stage N1 trap T2 Wave 1C",
+  "kind": "independent review publication",
+  "reviewer": "Sarah",
+  "disposition": "INCOMPLETE",
+  "reason": "Original binary evidence inaccessible to review runtime; candidate not recovered.",
+  "expected_parent_commit": "1e77c456584dac1b74ec3073ea8ad01257fdca8e",
+  "expected_parent_tree": "15204820bb2d66ed1ff20cc2104358428d96ac37",
+  "publication_directory": "BED-038/trap-T2/Wave-1C/review",
+  "commit_subject": "chore: publish BED-038 trap T2 Wave 1C review [skip ci]",
+  "artifacts": [
+    {
+      "filename": "Sarah-BED038-N1-Trap-T2-Wave-1C-Review.md",
+      "bytes": 15866,
+      "sha256": "b3f7afb9c131e2e9baee5c7c995099c0e491fef94d96a387c7347e5a1dd9f2b0",
+      "parts": [
+        {
+          "path": "Sarah-BED038-N1-Trap-T2-Wave-1C-Review.md",
+          "bytes": 15866,
+          "sha256": "b3f7afb9c131e2e9baee5c7c995099c0e491fef94d96a387c7347e5a1dd9f2b0"
+        }
+      ]
+    },
+    {
+      "filename": "Sarah-BED038-N1-Trap-T2-Wave-1C-Evidence.zip",
+      "bytes": 3145,
+      "sha256": "76e220cc4755e50b032a374d7f31329ab83edfae0fa14787136c506000a44396",
+      "parts": [
+        {
+          "path": "Sarah-BED038-N1-Trap-T2-Wave-1C-Evidence.zip",
+          "bytes": 3145,
+          "sha256": "76e220cc4755e50b032a374d7f31329ab83edfae0fa14787136c506000a44396"
+        }
+      ]
+    },
+    {
+      "filename": "Sarah-BED038-N1-Trap-T2-Wave-1C-Review.integrity.json",
+      "bytes": 611,
+      "sha256": "71a1f9a908e9011206a0c8d08374bc7b1b11fda000e07ec233ea77d91653f24a",
+      "parts": [
+        {
+          "path": "Sarah-BED038-N1-Trap-T2-Wave-1C-Review.integrity.json",
+          "bytes": 611,
+          "sha256": "71a1f9a908e9011206a0c8d08374bc7b1b11fda000e07ec233ea77d91653f24a"
+        }
+      ]
+    }
+  ],
+  "authority": "Review recordkeeping only. No candidate change, acceptance, continuation, gate or merge authority."
+}
