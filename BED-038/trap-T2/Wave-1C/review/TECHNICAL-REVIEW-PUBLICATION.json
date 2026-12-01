@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "checkpoint": "BED-038 Stage N1 trap T2 Wave 1C",
+  "publication_kind": "independent adversarial technical review",
+  "publication_date": "2026-12-01",
+  "publication_status": "local_only_no_github_write_credentials",
+  "target_branch": "cybersecurity-evidence",
+  "expected_parent": "60107d8ee765f0fddc4827c4d1059395b33ab987",
+  "target_directory": "BED-038/trap-T2/Wave-1C/review",
+  "commit_subject": "chore: publish BED-038 trap T2 Wave 1C technical review [skip ci]",
+  "reviewer": {
+    "role": "Sarah",
+    "platform": "Gemini 4 Neon",
+    "charter_commit": "4ec4c42dceab2379621af08069bb7d22bbd6e2e1",
+    "charter_blob": "e1494ce14c4c8804729af97bd4faa7f30b8de47b"
+  },
+  "candidate": {
+    "branch": "bed-038-n1-implementation",
+    "commit": "4f9b2256834e7c3c5c0b657dac776790a3c5bb7b",
+    "tree": "8ca28786030a07c3e82329c6e2dfbfe55dd43a98",
+    "sole_parent": "ade59fcb1d823887373ea23b90c45033ec284183"
+  },
+  "review": {
+    "disposition": "NO BLOCKING FINDINGS IDENTIFIED.",
+    "findings_census": {
+      "blocker": 0,
+      "major": 0,
+      "minor": 1,
+      "observation": 4
+    },
+    "merge_authorization": "NOT GRANTED BY THIS REVIEW.",
+    "owner_acceptance_required": true
+  },
+  "files": [
+    {
+      "path": "Sarah-BED038-N1-Trap-T2-Wave-1C-Technical-Review.md",
+      "bytes": 25408,
+      "sha256": "52faf11d1087990b011128614e9f441fa562d780ed7e07797eb7ebe295f1b659"
+    },
+    {
+      "path": "Sarah-BED038-N1-Trap-T2-Wave-1C-Technical-Evidence.zip",
+      "bytes": 37094,
+      "sha256": "21cc026bd38e0abc01f1d3295b104ebb08d3f8cf49fcc860281823d1cb098ae6"
+    },
+    {
+      "path": "Sarah-BED038-N1-Trap-T2-Wave-1C-Technical-Review.integrity.json",
+      "bytes": 2070,
+      "sha256": "fae8b05083c80ee4091f77afef4fe12300d55e00939efdee65e9c59b32505d92"
+    }
+  ]
+}
