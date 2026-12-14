@@ -1648,4 +1648,173 @@ mod tests {
         other.work(1).unwrap();
         other.finish_closed().unwrap();
     }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A ABA identity-reuse component probe"]
+    fn aba_001_component_probe() {
+        let profile = crate::execution::native::trap_plan_static::PROFILE;
+        let root = FunctionId(3);
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).expect("authentic frozen fixture");
+        let issuer = TrapRequest::new(&fixture, profile).expect("trap issuer");
+        let live = issuer.begin_attempt(2, 64).expect("live one-shot attempt");
+        assert_eq!((live.generation, live.root()), (1, root));
+        let before = issuer.entry_observation();
+
+        // Subprobe A: exact real borrows and reused live numeric attempt_id,
+        // paired with stale (0) and future (2) generation numbers.
+        for bad_generation in [0_u64, 2_u64] {
+            let aba_generation = Attempt {
+                binding: RequestBinding {
+                    fixture: &fixture,
+                    record: &issuer.attempt,
+                    root,
+                    request_id: issuer.id,
+                },
+                id: live.identity(),
+                generation: bad_generation,
+                storage_initial: 64,
+            };
+            assert!(std::ptr::eq(aba_generation.record(), live.record()));
+            assert!(std::ptr::eq(aba_generation.fixture(), live.fixture()));
+            assert_eq!(aba_generation.request_identity(), live.request_identity());
+            assert_eq!(aba_generation.identity(), live.identity());
+            assert_eq!(aba_generation.root(), root);
+            let err = issuer
+                .require_attempt(&aba_generation)
+                .expect_err("wrong generation must reject");
+            assert_eq!(err, ExecutionError::integrity("N1 foreign trap attempt"));
+            // `live` remains the sole Drop owner for `live.identity()`.
+            std::mem::forget(aba_generation);
+            assert_eq!(issuer.entry_observation(), before);
+        }
+
+        // Subprobe B: exact real borrows and matching live generation (1),
+        // paired with a stale numeric attempt_id.
+        let stale_id = Attempt {
+            binding: RequestBinding {
+                fixture: &fixture,
+                record: &issuer.attempt,
+                root,
+                request_id: issuer.id,
+            },
+            id: live.identity() - 1,
+            generation: live.generation,
+            storage_initial: 64,
+        };
+        assert_eq!(
+            issuer.require_attempt(&stale_id),
+            Err(ExecutionError::integrity("N1 terminal attempt"))
+        );
+        assert_eq!(
+            stale_id.work(0),
+            Err(ExecutionError::integrity("N1 terminal attempt"))
+        );
+        assert_eq!(
+            stale_id.fail(ExecutionError::integrity("aba-crossed")),
+            ExecutionError::integrity("N1 terminal attempt")
+        );
+        assert_eq!(
+            stale_id.cleanup(1, 0),
+            Err(ExecutionError::integrity("N1 terminal cleanup attempt"))
+        );
+        assert_eq!(
+            stale_id.release_destroyed(0),
+            Err(ExecutionError::integrity("N1 foreign storage release"))
+        );
+        drop(stale_id);
+        assert_eq!(issuer.entry_observation(), before);
+        live.work(1).expect("live attempt remains healthy");
+        assert_eq!(live.finish_closed(), Ok(()));
+        let closed = issuer.entry_observation();
+        assert_eq!(closed.phase, "closed");
+        assert!(closed.first.is_none());
+        assert_eq!(
+            issuer.begin_attempt(2, 64).err(),
+            Some(ExecutionError::integrity("N1 trap request already issued"))
+        );
+
+        // Subprobe C: retirement preflight generation check on its own dedicated
+        // one-shot trap account (1 escrow + 96 retirement preflight = 97 work).
+        let retire_issuer = TrapRequest::new(&fixture, profile).expect("retirement trap issuer");
+        let retire_live = retire_issuer
+            .begin_attempt(97, 0)
+            .expect("exact retirement probe account");
+        let s0 = retire_live.cleanup_scope();
+        let s1 = retire_live.cleanup_scope();
+        let s2 = retire_live.cleanup_scope();
+        let aba_retire = Attempt {
+            binding: RequestBinding {
+                fixture: &fixture,
+                record: &retire_issuer.attempt,
+                root,
+                request_id: retire_issuer.id,
+            },
+            id: retire_live.identity(),
+            generation: 0,
+            storage_initial: 0,
+        };
+        let retire_err = aba_retire
+            .preflight_trap_retirement([&s0, &s1, &s2])
+            .expect_err("retirement preflight must reject mismatched generation");
+        assert_eq!(
+            retire_err,
+            ExecutionError::integrity("N1 trap retirement ledger")
+        );
+        std::mem::forget(aba_retire);
+        s2.destroyed();
+        s1.destroyed();
+        s0.destroyed();
+        assert_eq!(retire_live.remaining(), (0, 0, 1));
+        assert_eq!(retire_live.finish_closed(), Err(retire_err.clone()));
+        let retire_closed = retire_issuer.entry_observation();
+        assert_eq!(retire_closed.phase, "closed");
+        assert_eq!(retire_closed.first, Some(retire_err));
+        assert_eq!(
+            retire_closed.last_terminal.as_ref().map(|t| t.work_spent),
+            Some(97)
+        );
+
+        // Subprobe D: multi-generation Request(FunctionId(3)) reusing the exact
+        // same &RefCell<Record> address across generation 1 -> generation 2.
+        let multi = request(root);
+        let gen1 = multi.begin_attempt(2, 64).expect("generation 1");
+        let (id1, g1) = (gen1.identity(), gen1.generation);
+        assert_eq!(g1, 1);
+        gen1.work(1).unwrap();
+        gen1.finish_closed().unwrap();
+        let gen2 = multi.begin_attempt(2, 64).expect("generation 2");
+        let (id2, g2) = (gen2.identity(), gen2.generation);
+        assert_eq!(g2, 2);
+        assert!(id2 > id1);
+        let gen2_before = gen2.remaining();
+        for candidate_gen in [g1, g2] {
+            let stale = Attempt {
+                binding: RequestBinding {
+                    fixture: multi.fixture(),
+                    record: &multi.attempt,
+                    root,
+                    request_id: multi.identity(),
+                },
+                id: id1,
+                generation: candidate_gen,
+                storage_initial: 64,
+            };
+            assert_eq!(
+                stale.work(0),
+                Err(ExecutionError::integrity("N1 terminal attempt"))
+            );
+            assert_eq!(
+                stale.fail(ExecutionError::integrity("aba-gen2")),
+                ExecutionError::integrity("N1 terminal attempt")
+            );
+            drop(stale);
+            assert_eq!(gen2.remaining(), gen2_before);
+        }
+        gen2.work(1).unwrap();
+        assert_eq!(gen2.finish_closed(), Ok(()));
+        eprintln!(
+            "ABA-001 trap_id={} retire_id={} multi_ids=({id1},{id2}) generations=({g1},{g2}) status=PASS",
+            closed.attempt_id, retire_closed.attempt_id
+        );
+    }
 }

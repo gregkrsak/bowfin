@@ -133,10 +133,14 @@ fn validate_trap_object<'budget>(
     ledger: &TrapCutLedger,
     budget: &'budget Budget<'_, '_, '_>,
     profile: Profile,
+    mut probe_wire: Option<(&mut TrapControl, Option<&[u8]>)>,
 ) -> Result<codec::Encoded<'budget>, ExecutionError> {
     let attempt = admitted.attempt();
     phase("authority-and-static-source", attempt);
     let latch = |error| attempt.fail(error);
+    if let Some((control, _)) = probe_wire.as_mut() {
+        control.mark(REACHED_STATIC_SOURCE_ENTERED);
+    }
     let source = StaticFrames::new(admitted, plan, profile, budget).map_err(latch)?;
     phase("source-path-construction", attempt);
     let proof = trap_plan_paths::derive(budget, plan, ledger).map_err(latch)?;
@@ -151,9 +155,25 @@ fn validate_trap_object<'budget>(
         |tag, writer| source.write(tag, writer),
     )
     .map_err(latch)?;
+    if let Some((control, _)) = probe_wire.as_mut() {
+        control.mark(REACHED_ENCODED);
+    }
     phase("bounded-structural-decode", attempt);
-    let decoded = codec::decode(budget, encoded.bytes(), codec::CAP).map_err(latch)?;
+    if let Some((control, _)) = probe_wire.as_mut() {
+        control.mark(REACHED_DECODE_ENTERED);
+    }
+    let wire = probe_wire
+        .as_ref()
+        .and_then(|(_, override_wire)| *override_wire)
+        .unwrap_or_else(|| encoded.bytes());
+    let decoded = codec::decode(budget, wire, codec::CAP).map_err(latch)?;
+    if let Some((control, _)) = probe_wire.as_mut() {
+        control.mark(REACHED_DECODE_PASSED);
+    }
     phase("independent-source-validation", attempt);
+    if let Some((control, _)) = probe_wire.as_mut() {
+        control.mark(REACHED_SOURCE_VALIDATION_ENTERED);
+    }
     super::trap_plan_compare::validate(budget, plan, ledger, &proof).map_err(latch)?;
     for tag in 1..=6 {
         let frame = decoded
@@ -164,6 +184,9 @@ fn validate_trap_object<'budget>(
     decoded
         .compare_dynamic(budget, paths.as_slice(), maxima.as_slice())
         .map_err(latch)?;
+    if let Some((control, _)) = probe_wire.as_mut() {
+        control.mark(REACHED_SOURCE_VALIDATION_PASSED);
+    }
     // The decoded view, path owners and comparison scratch are local to
     // validation. Only the single encoded owner continues within its Budget.
     Ok(encoded)
@@ -177,7 +200,7 @@ fn with_validated_object(
 ) -> Result<(), ExecutionError> {
     let attempt = admitted.attempt();
     in_validation_budget(attempt, |budget| {
-        let encoded = validate_trap_object(admitted, plan, ledger, budget, PROFILE)?;
+        let encoded = validate_trap_object(admitted, plan, ledger, budget, PROFILE, None)?;
         phase("receipt-oracle-comparison", attempt);
         compare_oracle(encoded.bytes(), encoded.digest(), budget)
             .map_err(|error| attempt.fail(error))?;
@@ -227,9 +250,22 @@ pub(super) struct TrapCustody<'scope, 'fixture, 'attempt> {
     original_contract: &'scope Contract<'fixture>,
     oracle: &'scope [u8; ORACLE_LEN],
     observed: Option<TrapCustodyReceipt>,
+    control: Option<&'scope mut TrapControl>,
+    test_wire: Option<&'scope [u8]>,
+    test_digest: Option<[u8; 32]>,
 }
 
 impl<'fixture, 'attempt> TrapCustody<'_, 'fixture, 'attempt> {
+    fn probe(&self) -> Option<TrapProbe> {
+        self.control.as_ref().map(|control| control.probe)
+    }
+
+    fn mark(&mut self, bit: u32) {
+        if let Some(control) = self.control.as_mut() {
+            control.mark(bit);
+        }
+    }
+
     pub(super) fn accept_validated_plan(
         &mut self,
         admitted: &AdmittedAttempt<'fixture, 'attempt>,
@@ -242,6 +278,7 @@ impl<'fixture, 'attempt> TrapCustody<'_, 'fixture, 'attempt> {
         self.issuer
             .require_attempt(attempt)
             .map_err(|error| attempt.fail(error))?;
+        self.mark(REACHED_OWNER_GUARD_ENTERED);
         let contract = admitted.contract();
         if self.observed.is_some()
             || !ptr::eq(self.original, admitted)
@@ -254,10 +291,33 @@ impl<'fixture, 'attempt> TrapCustody<'_, 'fixture, 'attempt> {
         {
             return Err(attempt.fail(ExecutionError::integrity("N1 trap custody original owner")));
         }
+        self.mark(REACHED_OWNER_GUARD_PASSED);
+
+        let selected_profile = match self.probe() {
+            Some(TrapProbe::WrongStaticProfile) => Profile {
+                backend: super::plan::Backend::DirectLlvm,
+                ..self.issuer.profile()
+            },
+            _ => self.issuer.profile(),
+        };
+        let decode_wire = match self.probe() {
+            Some(TrapProbe::AlternateDecodeWire) => self.test_wire,
+            _ => None,
+        };
 
         in_validation_budget(attempt, |budget| {
-            let encoded =
-                validate_trap_object(admitted, &plan, ledger, budget, self.issuer.profile())?;
+            let probe_wire = self
+                .control
+                .as_deref_mut()
+                .map(|control| (control, decode_wire));
+            let encoded = validate_trap_object(
+                admitted,
+                &plan,
+                ledger,
+                budget,
+                selected_profile,
+                probe_wire,
+            )?;
             budget.work(T2_RECEIPT_WORK)?;
             let retained_limit =
                 T2_RETAINED_WORK + T2_ISSUER_WORK + T2_ORIGIN_WORK + T2_RECEIPT_WORK;
@@ -268,13 +328,31 @@ impl<'fixture, 'attempt> TrapCustody<'_, 'fixture, 'attempt> {
                     attempt.fail(ExecutionError::integrity("N1 trap custody retained work"))
                 );
             }
+            self.mark(REACHED_RETAINED_PREFIX_PASSED);
             phase("t2-oracle-and-finalization", attempt);
             budget.work(ORACLE_LEN + 64)?;
-            if encoded.bytes() != self.oracle || hex(encoded.digest()) != ORACLE_DIGEST.as_bytes() {
+            self.mark(REACHED_ORACLE_ENTERED);
+            let oracle_wire = match self.probe() {
+                Some(TrapProbe::PostValidationPerturbWire) => {
+                    self.test_wire.expect("post-validation wire operand")
+                }
+                _ => encoded.bytes(),
+            };
+            let mut oracle_digest = match self.probe() {
+                Some(TrapProbe::AlternateOracleDigest) => {
+                    self.test_digest.expect("foreign digest operand")
+                }
+                _ => encoded.digest(),
+            };
+            if matches!(self.probe(), Some(TrapProbe::PostValidationPerturbDigest)) {
+                oracle_digest[31] ^= 1;
+            }
+            if oracle_wire != self.oracle || hex(oracle_digest) != ORACLE_DIGEST.as_bytes() {
                 return Err(
                     attempt.fail(ExecutionError::integrity("N1 trap custody object mismatch"))
                 );
             }
+            self.mark(REACHED_RETIREMENT_PREFLIGHT_ENTERED);
             budget.preflight_trap_retirement(admitted.custody_cleanup(), lowering)?;
 
             // Every fallible check is above this boundary. The exact three
@@ -308,6 +386,9 @@ fn run_trap_custody(
         original_contract: admitted.contract(),
         oracle,
         observed: None,
+        control: None,
+        test_wire: None,
+        test_digest: None,
     };
     lower_accounted_trap_custody(&admitted, &mut custody).map_err(|error| attempt.fail(error))?;
     Ok(custody.observed)
@@ -966,7 +1047,7 @@ mod wave_one_c {
             terminal_peak: 3_145_728,
             first_scope: (3, 3, 1_572_864),
             site_file: "compiler/execution/native/trap_plan.rs",
-            site_line: 261,
+            site_line: 321,
         });
     }
 
@@ -987,7 +1068,7 @@ mod wave_one_c {
             terminal_peak: 3_145_728,
             first_scope: (3, 3, 1_572_864),
             site_file: "compiler/execution/native/trap_plan.rs",
-            site_line: 272,
+            site_line: 333,
         });
     }
 
@@ -1010,5 +1091,823 @@ mod wave_one_c {
             site_file: "compiler/execution/native/fixture/attempt.rs",
             site_line: 1031,
         });
+    }
+}
+
+const REACHED_ISSUER_CHECK: u32 = 1 << 0;
+const REACHED_ADMISSION: u32 = 1 << 1;
+const REACHED_OWNER_GUARD_ENTERED: u32 = 1 << 2;
+const REACHED_OWNER_GUARD_PASSED: u32 = 1 << 3;
+const REACHED_STATIC_SOURCE_ENTERED: u32 = 1 << 4;
+const REACHED_ENCODED: u32 = 1 << 5;
+const REACHED_DECODE_ENTERED: u32 = 1 << 6;
+const REACHED_DECODE_PASSED: u32 = 1 << 7;
+const REACHED_SOURCE_VALIDATION_ENTERED: u32 = 1 << 8;
+const REACHED_SOURCE_VALIDATION_PASSED: u32 = 1 << 9;
+const REACHED_RETAINED_PREFIX_PASSED: u32 = 1 << 10;
+const REACHED_ORACLE_ENTERED: u32 = 1 << 11;
+const REACHED_RETIREMENT_PREFLIGHT_ENTERED: u32 = 1 << 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrapProbe {
+    ObserveOwnerBoundary,
+    PriorObservation,
+    WrongStaticProfile,
+    AlternateDecodeWire,
+    AlternateOracleDigest,
+    PostValidationPerturbDigest,
+    PostValidationPerturbWire,
+}
+
+struct TrapControl {
+    probe: TrapProbe,
+    reached: u32,
+}
+
+impl TrapControl {
+    fn new(probe: TrapProbe) -> Self {
+        Self { probe, reached: 0 }
+    }
+
+    fn mark(&mut self, bit: u32) {
+        self.reached |= bit;
+    }
+}
+
+fn run_controlled_trap_custody<'fixture>(
+    issuer: &TrapRequest<'fixture>,
+    attempt: &Attempt<'fixture>,
+    oracle: &[u8; ORACLE_LEN],
+    control: &mut TrapControl,
+    bound_contract: Option<&Contract<'fixture>>,
+    evidence: (Option<&[u8]>, Option<[u8; 32]>),
+) -> Result<Option<TrapCustodyReceipt>, ExecutionError> {
+    attempt.work(T2_ISSUER_WORK)?;
+    issuer
+        .require_attempt(attempt)
+        .map_err(|error| attempt.fail(error))?;
+    control.mark(REACHED_ISSUER_CHECK);
+    let admitted = admit_accounted(attempt)?;
+    control.mark(REACHED_ADMISSION);
+    let observed = match control.probe {
+        TrapProbe::PriorObservation => Some(TrapCustodyReceipt {
+            bytes: ORACLE_LEN,
+            digest: evidence.1.expect("prior receipt digest"),
+        }),
+        _ => None,
+    };
+    let mut custody = TrapCustody {
+        issuer,
+        original: &admitted,
+        original_contract: bound_contract.unwrap_or_else(|| admitted.contract()),
+        oracle,
+        observed,
+        control: Some(control),
+        test_wire: evidence.0,
+        test_digest: evidence.1,
+    };
+    lower_accounted_trap_custody(&admitted, &mut custody).map_err(|error| attempt.fail(error))?;
+    Ok(custody.observed)
+}
+
+/// BED-038 Stage N1 `trap` T2 Wave 2A: authorized MIX-001 (6), REPLAY-001 (2),
+/// and TOCTOU-001 (2) adversarial custody arrangements (paired with ABA-001 in
+/// `fixture::attempt::tests`). Every runtime failure issues its own fresh
+/// one-shot account at its exact derived work/storage floor, proves reach to
+/// its named rejection boundary without setup masking, and verifies
+/// LIFECYCLE-001 through LIFECYCLE-004 on that poisoned Attempt.
+#[cfg(test)]
+mod wave_two_a {
+    use super::{
+        admit_accounted, codec, fs, hex, ptr, run_controlled_trap_custody, run_trap_custody,
+        Attempt, ExecutionError, Fixture, Profile, Request, TrapControl, TrapProbe, TrapRequest,
+        ORACLE_DIGEST, ORACLE_LEN, PHASE, PROFILE, REACHED_ADMISSION, REACHED_DECODE_ENTERED,
+        REACHED_DECODE_PASSED, REACHED_ENCODED, REACHED_ISSUER_CHECK, REACHED_ORACLE_ENTERED,
+        REACHED_OWNER_GUARD_ENTERED, REACHED_OWNER_GUARD_PASSED, REACHED_RETAINED_PREFIX_PASSED,
+        REACHED_RETIREMENT_PREFLIGHT_ENTERED, REACHED_SOURCE_VALIDATION_ENTERED,
+        REACHED_SOURCE_VALIDATION_PASSED, REACHED_STATIC_SOURCE_ENTERED, ROOT, T2_ISSUER_WORK,
+        T2_STORAGE,
+    };
+    use crate::execution::native::{plan::Backend, sha256};
+    use crate::execution::ErrorKind;
+    use crate::hir::FunctionId;
+
+    const COMPUTE_ORACLE_LEN: usize = 61_219;
+    const COMPUTE_ORACLE_DIGEST: &str =
+        "b604ab3bc5d92f311e187954bed401291058399b691a6cf928c93411913b33a6";
+
+    const FOREIGN_ATTEMPT: &str = "N1 foreign trap attempt";
+    const ISSUED: &str = "N1 trap request already issued";
+    const SELECTED_PROFILE: &str = "N1 trap custody selected profile";
+    const ORIGINAL_OWNER: &str = "N1 trap custody original owner";
+    const APPROVED_SOURCE: &str = "N1 trap plan approved source";
+    const MALFORMED_WIRE: &str = "N1 trap plan malformed or noncanonical";
+    const OBJECT_MISMATCH: &str = "N1 trap custody object mismatch";
+
+    const W_ADMIT_ONLY: usize = 393;
+    const W_OWNER_GUARD: usize = 21_968;
+    const W_PROFILE_STATIC: usize = 21_979;
+    const W_WIRE_FRAMING: usize = 472_029;
+    const W_WIRE_SOURCE: usize = 578_879;
+    const W_ORACLE_MISMATCH: usize = 698_617;
+
+    const SCOPES_OWNER_GUARD: &[(usize, usize, usize)] =
+        &[(3, 3, 1_572_864), (104, 50, 442_384), (3, 3, 1_572_864)];
+    const SCOPES_STATIC_PROFILE: &[(usize, usize, usize)] = &[
+        (3, 3, 1_572_864),
+        (0, 0, 0),
+        (104, 50, 442_384),
+        (3, 3, 1_572_864),
+    ];
+    const SCOPES_WIRE_FRAMING: &[(usize, usize, usize)] = &[
+        (3, 3, 1_572_864),
+        (1, 1, 1_152),
+        (24, 24, 1_046_656),
+        (104, 50, 442_384),
+        (3, 3, 1_572_864),
+    ];
+    const SCOPES_POST_DECODE: &[(usize, usize, usize)] = &[
+        (3, 3, 1_572_864),
+        (1, 1, 1_152),
+        (27, 27, 1_057_317),
+        (104, 50, 442_384),
+        (3, 3, 1_572_864),
+    ];
+
+    struct IntegratedExpectation {
+        id: &'static str,
+        work: usize,
+        storage: usize,
+        expected_error: &'static str,
+        expected_reached: u32,
+        scopes: &'static [(usize, usize, usize)],
+    }
+
+    fn prepare_fixture() -> Fixture {
+        Fixture::prepare(Fixture::frozen_bytes()).expect("authenticated frozen source")
+    }
+
+    fn trap_oracle() -> ([u8; ORACLE_LEN], [u8; 32]) {
+        let path =
+            std::env::var_os("BOWFIN_WAVE_TWO_A_TRAP_ORACLE").expect("authenticated trap oracle");
+        let bytes: [u8; ORACLE_LEN] = fs::read(path)
+            .expect("read trap oracle")
+            .try_into()
+            .expect("exact trap oracle length");
+        let digest = sha256::digest(&bytes).expect("trap oracle digest");
+        assert_eq!(hex(digest), ORACLE_DIGEST.as_bytes());
+        (bytes, digest)
+    }
+
+    fn compute_oracle() -> (Vec<u8>, [u8; 32]) {
+        let path = std::env::var_os("BOWFIN_WAVE_TWO_A_COMPUTE_ORACLE")
+            .expect("authenticated compute oracle");
+        let bytes = fs::read(path).expect("read compute oracle");
+        assert_eq!(bytes.len(), COMPUTE_ORACLE_LEN);
+        let digest = sha256::digest(&bytes).expect("compute oracle digest");
+        assert_eq!(hex(digest), COMPUTE_ORACLE_DIGEST.as_bytes());
+        (bytes, digest)
+    }
+
+    fn verify_integrated_failure(
+        expect: IntegratedExpectation,
+        issuer: &TrapRequest<'_>,
+        attempt: Attempt<'_>,
+        oracle: &[u8; ORACLE_LEN],
+        control: &TrapControl,
+        result: Result<Option<super::TrapCustodyReceipt>, ExecutionError>,
+    ) {
+        let _ = PHASE.replace(None);
+        let first = match result {
+            Ok(Some(_)) => panic!("{} unexpectedly minted a seal receipt", expect.id),
+            Ok(None) => panic!("{} unexpectedly succeeded without error", expect.id),
+            Err(error) => error,
+        };
+        let post_failure = issuer.entry_observation();
+        eprintln!(
+            "{} reached=0x{:x} work_spent={} work_left={} first={first:?}",
+            expect.id,
+            control.reached,
+            expect.work - post_failure.work_left,
+            post_failure.work_left
+        );
+        assert_eq!(first, ExecutionError::integrity(expect.expected_error));
+        assert!(matches!(&first.kind, ErrorKind::Integrity(_)));
+        assert!(
+            attempt.construction_denial().is_none() && !post_failure.has_denial,
+            "{} hit resource denial instead of integrity boundary: {:?}",
+            expect.id,
+            attempt.construction_denial()
+        );
+        assert_eq!(
+            control.reached, expect.expected_reached,
+            "{} reached mask mismatch",
+            expect.id
+        );
+        assert_eq!(
+            control.reached & REACHED_RETIREMENT_PREFLIGHT_ENTERED,
+            0,
+            "{} must reject before retirement preflight",
+            expect.id
+        );
+        assert_eq!(
+            post_failure.work_left, 0,
+            "{} work floor not exact (initial={}, left={})",
+            expect.id, expect.work, post_failure.work_left
+        );
+        assert_eq!(post_failure.work_initial, expect.work);
+        assert_eq!(post_failure.storage.0, 0);
+        assert_eq!(post_failure.storage.1, expect.storage);
+        assert_eq!(post_failure.storage.2, expect.storage);
+        assert_eq!(post_failure.cleanup_reserved, 1);
+        assert_eq!(post_failure.first.as_ref(), Some(&first));
+        assert_eq!(post_failure.compute_step_body_started, 0);
+        assert!(post_failure.first_terminal.is_none() && post_failure.last_terminal.is_none());
+        assert_eq!(post_failure.terminal_through, 0);
+
+        let events = issuer.cleanup_events();
+        eprintln!("{} cleanup_events={events:?}", expect.id);
+        assert!(events.iter().all(|event| event.destroyed));
+        let observed_tuples: Vec<(usize, usize, usize)> = events
+            .iter()
+            .map(|event| (event.reserved, event.allocations, event.bytes))
+            .collect();
+        assert_eq!(observed_tuples.as_slice(), expect.scopes);
+        let disposed: usize = events.iter().map(|event| event.allocations).sum();
+        assert_eq!(post_failure.storage.3, disposed);
+
+        // LIFECYCLE-001: sticky retry returns first error with zero debit/callback/allocation.
+        let retry = run_trap_custody(issuer, &attempt, oracle)
+            .err()
+            .expect("sticky poisoned retry");
+        let _ = PHASE.replace(None);
+        assert_eq!(retry, first);
+        assert_eq!(issuer.entry_observation(), post_failure);
+        assert_eq!(issuer.cleanup_events(), events);
+
+        // LIFECYCLE-002 (active): issuer refuses second Attempt while active.
+        let active_reissue = issuer
+            .begin_attempt(expect.work, expect.storage)
+            .err()
+            .expect("active reissue must reject");
+        assert_eq!(active_reissue, ExecutionError::integrity(ISSUED));
+        assert_eq!(issuer.entry_observation(), post_failure);
+
+        // LIFECYCLE-003 & LIFECYCLE-004: close reconciles escrow, preserves first error,
+        // leaves zero live storage, and emits zero downstream authority.
+        let pre_close = issuer.entry_observation();
+        let close = attempt.finish_closed();
+        assert_eq!(close, Err(first.clone()));
+        let closed = issuer.entry_observation();
+        let terminal = closed.last_terminal.as_ref().expect("terminal record");
+        assert_eq!(terminal.id, pre_close.attempt_id);
+        assert_eq!(terminal.failure.as_ref(), Some(&first));
+        assert_eq!(terminal.work_spent, expect.work - post_failure.work_left);
+        assert_eq!(terminal.cleanup_spent, disposed);
+        assert_eq!(terminal.storage_peak, expect.storage);
+        assert_eq!(closed.phase, "closed");
+        assert_eq!(closed.terminal_through, pre_close.generation);
+        assert_eq!(closed.cleanup_reserved, 0);
+        assert_eq!(
+            closed.storage,
+            (0, expect.storage, expect.storage, disposed)
+        );
+        assert_eq!(closed.first.as_ref(), Some(&first));
+        assert_eq!(closed.first_terminal.as_ref(), Some(terminal));
+
+        // LIFECYCLE-002 (closed): issuer refuses second Attempt after close.
+        let closed_reissue = issuer
+            .begin_attempt(expect.work, expect.storage)
+            .err()
+            .expect("closed reissue must reject");
+        assert_eq!(closed_reissue, ExecutionError::integrity(ISSUED));
+        assert_eq!(issuer.entry_observation(), closed);
+        eprintln!(
+            "{} terminal={terminal:?} seal_consumed=0 publication=false status=PASS",
+            expect.id
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A MIX-001 profile witness"]
+    fn mix_001_profile() {
+        let (oracle, _) = trap_oracle();
+        let wrong_profile = Profile {
+            backend: Backend::DirectLlvm,
+            ..PROFILE
+        };
+        assert_eq!(wrong_profile.target, PROFILE.target);
+        assert_eq!(wrong_profile.mode, PROFILE.mode);
+        assert_ne!(wrong_profile.backend, PROFILE.backend);
+
+        // Pre-issuance gate calibration (0 accounts opened).
+        let pre_fixture = prepare_fixture();
+        let pre_err = TrapRequest::new(&pre_fixture, wrong_profile)
+            .err()
+            .expect("pre-issuance profile gate");
+        assert_eq!(pre_err, ExecutionError::integrity(SELECTED_PROFILE));
+
+        // Integrated inner static-source mixed-profile rejection on fresh one-shot account.
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(W_PROFILE_STATIC, T2_STORAGE)
+            .expect("exact profile-mix account");
+        let mut control = TrapControl::new(TrapProbe::WrongStaticProfile);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        verify_integrated_failure(
+            IntegratedExpectation {
+                id: "MIX-001-profile",
+                work: W_PROFILE_STATIC,
+                storage: T2_STORAGE,
+                expected_error: APPROVED_SOURCE,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED,
+                scopes: SCOPES_STATIC_PROFILE,
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            &control,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A MIX-001 pure foreign-root attempt witness"]
+    fn mix_001_attempt_pure() {
+        let compute_request =
+            Request::new(prepare_fixture(), FunctionId(2)).expect("valid root-2 compute issuer");
+        let trap_issuer =
+            TrapRequest::new(compute_request.fixture(), PROFILE).expect("valid root-3 trap issuer");
+        let trap_attempt = trap_issuer
+            .begin_attempt(1, 0)
+            .expect("trap escrow account");
+        let compute_attempt = compute_request
+            .begin_attempt(1, 0)
+            .expect("compute escrow account");
+        assert!(ptr::eq(trap_attempt.fixture(), compute_attempt.fixture()));
+        assert_eq!(trap_attempt.root(), ROOT);
+        assert_eq!(compute_attempt.root(), FunctionId(2));
+
+        let trap_before = trap_issuer.entry_observation();
+        let compute_before = compute_request.attempt_snapshot();
+        assert_eq!(trap_issuer.require_attempt(&trap_attempt), Ok(()));
+        let rejected = trap_issuer
+            .require_attempt(&compute_attempt)
+            .expect_err("mixed root-2 compute attempt must reject");
+        assert_eq!(rejected, ExecutionError::integrity(FOREIGN_ATTEMPT));
+        assert_eq!(trap_issuer.entry_observation(), trap_before);
+        assert_eq!(compute_request.attempt_snapshot(), compute_before);
+
+        assert_eq!(compute_attempt.finish_closed(), Ok(()));
+        assert_eq!(trap_attempt.finish_closed(), Ok(()));
+        eprintln!(
+            "MIX-001-attempt-pure same_fixture=true roots=(3,2) error={rejected:?} debits=0 status=PASS"
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A MIX-001 entry foreign-root attempt witness"]
+    fn mix_001_attempt_entry() {
+        let (oracle, _) = trap_oracle();
+        let compute_request =
+            Request::new(prepare_fixture(), FunctionId(2)).expect("valid root-2 compute issuer");
+        let trap_issuer =
+            TrapRequest::new(compute_request.fixture(), PROFILE).expect("valid root-3 trap issuer");
+        let trap_attempt = trap_issuer
+            .begin_attempt(1, 0)
+            .expect("trap bystander escrow");
+        let compute_attempt = compute_request
+            .begin_attempt(1 + T2_ISSUER_WORK, 0)
+            .expect("exact 33-unit compute entry account");
+        assert!(ptr::eq(trap_attempt.fixture(), compute_attempt.fixture()));
+        assert_eq!(compute_attempt.remaining(), (T2_ISSUER_WORK, 0, 1));
+        let trap_before = trap_issuer.entry_observation();
+
+        let first = run_trap_custody(&trap_issuer, &compute_attempt, &oracle)
+            .err()
+            .expect("entry must reject mixed root-2 compute attempt");
+        let _ = PHASE.replace(None);
+        assert_eq!(first, ExecutionError::integrity(FOREIGN_ATTEMPT));
+        assert!(compute_attempt.construction_denial().is_none());
+        assert_eq!(compute_attempt.remaining(), (0, 0, 1));
+        assert_eq!(compute_request.attempt_snapshot(), (0, 0, true, false));
+        assert_eq!(trap_issuer.entry_observation(), trap_before);
+
+        // LIFECYCLE-001: sticky retry on poisoned compute_attempt charges zero work.
+        let retry = run_trap_custody(&trap_issuer, &compute_attempt, &oracle)
+            .err()
+            .expect("sticky poisoned retry");
+        let _ = PHASE.replace(None);
+        assert_eq!(retry, first);
+        assert_eq!(compute_attempt.remaining(), (0, 0, 1));
+        assert_eq!(trap_issuer.entry_observation(), trap_before);
+
+        // LIFECYCLE-002: active reissue blocked on both issuers.
+        assert_eq!(
+            trap_issuer.begin_attempt(1, 0).err(),
+            Some(ExecutionError::integrity(ISSUED))
+        );
+        assert_eq!(
+            compute_request.begin_attempt(1, 0).err(),
+            Some(ExecutionError::integrity("N1 attempt still active"))
+        );
+
+        // LIFECYCLE-003 & LIFECYCLE-004: close preserves first error on compute_attempt
+        // and leaves trap_attempt clean.
+        assert_eq!(compute_attempt.finish_closed(), Err(first.clone()));
+        assert_eq!(compute_request.attempt_storage_snapshot(), (0, 0, 0, 0));
+        assert_eq!(compute_request.attempt_snapshot(), (0, 0, true, true));
+        assert_eq!(trap_attempt.finish_closed(), Ok(()));
+        assert_eq!(
+            trap_issuer.begin_attempt(1, 0).err(),
+            Some(ExecutionError::integrity(ISSUED))
+        );
+        eprintln!(
+            "MIX-001-attempt-entry first={first:?} compute_work_spent=33 seal_consumed=0 status=PASS"
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A MIX-001 foreign digest witness"]
+    fn mix_001_digest() {
+        let (oracle, _) = trap_oracle();
+        let (_, compute_digest) = compute_oracle();
+        assert_ne!(hex(compute_digest), ORACLE_DIGEST.as_bytes());
+
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(W_ORACLE_MISMATCH, T2_STORAGE)
+            .expect("exact oracle-digest-mix account");
+        let mut control = TrapControl::new(TrapProbe::AlternateOracleDigest);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, Some(compute_digest)),
+        );
+        verify_integrated_failure(
+            IntegratedExpectation {
+                id: "MIX-001-digest",
+                work: W_ORACLE_MISMATCH,
+                storage: T2_STORAGE,
+                expected_error: OBJECT_MISMATCH,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED
+                    | REACHED_DECODE_PASSED
+                    | REACHED_SOURCE_VALIDATION_ENTERED
+                    | REACHED_SOURCE_VALIDATION_PASSED
+                    | REACHED_RETAINED_PREFIX_PASSED
+                    | REACHED_ORACLE_ENTERED,
+                scopes: SCOPES_POST_DECODE,
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            &control,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A MIX-001 foreign compute wire framing witness"]
+    fn mix_001_wire_framing() {
+        let (oracle, _) = trap_oracle();
+        let (compute_wire, _) = compute_oracle();
+        assert!(compute_wire.len() <= codec::CAP);
+        assert_eq!(&compute_wire[..8], b"BWN1DCT1");
+
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(W_WIRE_FRAMING, T2_STORAGE)
+            .expect("exact wire-framing-mix account");
+        let mut control = TrapControl::new(TrapProbe::AlternateDecodeWire);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (Some(compute_wire.as_slice()), None),
+        );
+        verify_integrated_failure(
+            IntegratedExpectation {
+                id: "MIX-001-wire-framing",
+                work: W_WIRE_FRAMING,
+                storage: T2_STORAGE,
+                expected_error: MALFORMED_WIRE,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED,
+                scopes: SCOPES_WIRE_FRAMING,
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            &control,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A MIX-001 foreign contract-association wire witness"]
+    fn mix_001_wire_source() {
+        let (oracle, _) = trap_oracle();
+        let (compute_wire, _) = compute_oracle();
+        // Frame 1 (association) payload begins at byte 26 (21-byte prefix + 5-byte frame header):
+        // [26..58] = fixture_sha256 (equal), [58..90] = contract_sha256 (root-3 vs root-2).
+        assert_eq!(&oracle[26..58], &compute_wire[26..58]);
+        assert_ne!(&oracle[58..90], &compute_wire[58..90]);
+        let mut mixed_wire = oracle;
+        mixed_wire[58..90].copy_from_slice(&compute_wire[58..90]);
+
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(W_WIRE_SOURCE, T2_STORAGE)
+            .expect("exact wire-source-mix account");
+        let mut control = TrapControl::new(TrapProbe::AlternateDecodeWire);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (Some(&mixed_wire[..]), None),
+        );
+        verify_integrated_failure(
+            IntegratedExpectation {
+                id: "MIX-001-wire-source",
+                work: W_WIRE_SOURCE,
+                storage: T2_STORAGE,
+                expected_error: APPROVED_SOURCE,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED
+                    | REACHED_DECODE_PASSED
+                    | REACHED_SOURCE_VALIDATION_ENTERED,
+                scopes: SCOPES_POST_DECODE,
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            &control,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A REPLAY-001 active authority replay witness"]
+    fn replay_001_active() {
+        let (oracle, _) = trap_oracle();
+        let fixture = prepare_fixture();
+
+        // Donor active account: healthy admitted root-3 Contract on the same Fixture.
+        let donor_issuer = TrapRequest::new(&fixture, PROFILE).expect("donor trap issuer");
+        let donor_attempt = donor_issuer
+            .begin_attempt(W_ADMIT_ONLY, T2_STORAGE)
+            .expect("exact donor admission account");
+        let donor_admitted = admit_accounted(&donor_attempt).expect("donor admission");
+        let donor_active = donor_issuer.entry_observation();
+        assert_eq!(donor_active.phase, "active");
+        assert!(donor_active.first.is_none());
+        assert_eq!(donor_active.work_left, 0);
+        assert_eq!(donor_active.storage.0, 1_572_864);
+
+        // Same-issuer replay while healthy active must reject without poisoning donor.
+        assert_eq!(
+            donor_issuer.begin_attempt(W_ADMIT_ONLY, T2_STORAGE).err(),
+            Some(ExecutionError::integrity(ISSUED))
+        );
+        assert_eq!(donor_issuer.entry_observation(), donor_active);
+
+        // Fresh one-shot account on the same Fixture attempting to replay donor's active Contract.
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("fresh trap issuer");
+        let attempt = issuer
+            .begin_attempt(W_OWNER_GUARD, T2_STORAGE)
+            .expect("exact replay-active account");
+        assert!(ptr::eq(donor_attempt.fixture(), attempt.fixture()));
+        let mut control = TrapControl::new(TrapProbe::ObserveOwnerBoundary);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            Some(donor_admitted.contract()),
+            (None, None),
+        );
+        verify_integrated_failure(
+            IntegratedExpectation {
+                id: "REPLAY-001-active",
+                work: W_OWNER_GUARD,
+                storage: T2_STORAGE,
+                expected_error: ORIGINAL_OWNER,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED,
+                scopes: SCOPES_OWNER_GUARD,
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            &control,
+            result,
+        );
+
+        // Donor remained completely unperturbed and closes cleanly with zero live storage.
+        assert_eq!(donor_issuer.entry_observation(), donor_active);
+        drop(donor_admitted);
+        assert_eq!(donor_attempt.finish_closed(), Ok(()));
+        let donor_closed = donor_issuer.entry_observation();
+        assert_eq!(donor_closed.phase, "closed");
+        assert!(donor_closed.first.is_none());
+        assert_eq!(donor_closed.storage.0, 0);
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A REPLAY-001 closed authority and receipt replay witness"]
+    fn replay_001_closed() {
+        let (oracle, oracle_digest) = trap_oracle();
+        let fixture = prepare_fixture();
+
+        // First issuer completes real admission, retires all storage, and closes cleanly (Ok(())).
+        let prior_issuer = TrapRequest::new(&fixture, PROFILE).expect("prior trap issuer");
+        let prior_attempt = prior_issuer
+            .begin_attempt(W_ADMIT_ONLY, T2_STORAGE)
+            .expect("exact prior admission account");
+        let prior_admitted = admit_accounted(&prior_attempt).expect("prior admission");
+        drop(prior_admitted);
+        assert_eq!(prior_attempt.finish_closed(), Ok(()));
+        let prior_closed = prior_issuer.entry_observation();
+        assert_eq!(prior_closed.phase, "closed");
+        assert_eq!(prior_closed.generation, 1);
+        assert_eq!(prior_closed.terminal_through, 1);
+        assert_eq!(prior_closed.cleanup_reserved, 0);
+        assert_eq!(prior_closed.storage, (0, T2_STORAGE, T2_STORAGE, 6));
+        assert!(prior_closed.first.is_none());
+
+        // Reissuing on the cleanly reconciled closed TrapRequest must still fail closed.
+        assert_eq!(
+            prior_issuer.begin_attempt(W_ADMIT_ONLY, T2_STORAGE).err(),
+            Some(ExecutionError::integrity(ISSUED))
+        );
+        assert_eq!(prior_issuer.entry_observation(), prior_closed);
+
+        // Replaying a prior receipt observation into a fresh Attempt must fail at
+        // accept_validated_plan's prior-observation guard (`self.observed.is_some()`).
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("fresh trap issuer");
+        let attempt = issuer
+            .begin_attempt(W_OWNER_GUARD, T2_STORAGE)
+            .expect("exact replay-closed account");
+        let mut control = TrapControl::new(TrapProbe::PriorObservation);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, Some(oracle_digest)),
+        );
+        verify_integrated_failure(
+            IntegratedExpectation {
+                id: "REPLAY-001-closed",
+                work: W_OWNER_GUARD,
+                storage: T2_STORAGE,
+                expected_error: ORIGINAL_OWNER,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED,
+                scopes: SCOPES_OWNER_GUARD,
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            &control,
+            result,
+        );
+        assert_eq!(prior_issuer.entry_observation(), prior_closed);
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A TOCTOU-001 post-validation digest substitution witness"]
+    fn toctou_001_digest() {
+        let (oracle, _) = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(W_ORACLE_MISMATCH, T2_STORAGE)
+            .expect("exact toctou-digest account");
+        let mut control = TrapControl::new(TrapProbe::PostValidationPerturbDigest);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        verify_integrated_failure(
+            IntegratedExpectation {
+                id: "TOCTOU-001-digest",
+                work: W_ORACLE_MISMATCH,
+                storage: T2_STORAGE,
+                expected_error: OBJECT_MISMATCH,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED
+                    | REACHED_DECODE_PASSED
+                    | REACHED_SOURCE_VALIDATION_ENTERED
+                    | REACHED_SOURCE_VALIDATION_PASSED
+                    | REACHED_RETAINED_PREFIX_PASSED
+                    | REACHED_ORACLE_ENTERED,
+                scopes: SCOPES_POST_DECODE,
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            &control,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2A TOCTOU-001 post-validation wire substitution witness"]
+    fn toctou_001_wire() {
+        let (oracle, _) = trap_oracle();
+        let mut post_validation_wire = oracle;
+        post_validation_wire[ORACLE_LEN - 1] ^= 1;
+
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(W_ORACLE_MISMATCH, T2_STORAGE)
+            .expect("exact toctou-wire account");
+        let mut control = TrapControl::new(TrapProbe::PostValidationPerturbWire);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (Some(&post_validation_wire[..]), None),
+        );
+        verify_integrated_failure(
+            IntegratedExpectation {
+                id: "TOCTOU-001-wire",
+                work: W_ORACLE_MISMATCH,
+                storage: T2_STORAGE,
+                expected_error: OBJECT_MISMATCH,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED
+                    | REACHED_DECODE_PASSED
+                    | REACHED_SOURCE_VALIDATION_ENTERED
+                    | REACHED_SOURCE_VALIDATION_PASSED
+                    | REACHED_RETAINED_PREFIX_PASSED
+                    | REACHED_ORACLE_ENTERED,
+                scopes: SCOPES_POST_DECODE,
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            &control,
+            result,
+        );
     }
 }
