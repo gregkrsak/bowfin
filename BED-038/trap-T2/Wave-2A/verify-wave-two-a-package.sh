@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# != 6 )); then
+    printf '%s\n' 'Usage: bash verify-wave-two-a-package.sh ARCHIVE NEW_RECOVERY_DIR EXPECTED_BYTES EXPECTED_SHA256 EXPECTED_COMMIT EXPECTED_TREE' >&2
+    exit 2
+fi
+
+archive=$(realpath -e -- "$1")
+destination_parent=$(realpath -e -- "$(dirname -- "$2")")
+destination_name=$(basename -- "$2")
+destination="$destination_parent/$destination_name"
+expected_bytes=$3
+expected_sha256=$4
+expected_commit=$5
+expected_tree=$6
+[[ -f "$archive" && -d "$destination_parent" ]]
+[[ "$destination_name" != / && "$destination_name" != . && "$destination_name" != .. ]]
+[[ ! -e "$destination" && ! -L "$destination" ]]
+[[ "$expected_bytes" =~ ^[0-9]+$ && "$expected_sha256" =~ ^[a-f0-9]{64}$ ]]
+[[ "$expected_commit" =~ ^[a-f0-9]{40}$ && "$expected_tree" =~ ^[a-f0-9]{40}$ ]]
+test "$(stat -c %s -- "$archive")" = "$expected_bytes"
+test "$(sha256sum < "$archive" | cut -d ' ' -f 1)" = "$expected_sha256"
+printf 'ARCHIVE_BYTES_AND_SHA256 PASS %s bytes %s\n' "$expected_bytes" "$expected_sha256"
+
+python3 -I -B - "$archive" "$destination" <<'PY'
+import pathlib
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+archive, destination = map(pathlib.Path, sys.argv[1:])
+with tempfile.TemporaryDirectory(prefix="wave-two-a-verifier.", dir=destination.parent) as directory:
+    verifier = pathlib.Path(directory) / "continuation-package.py"
+    with zipfile.ZipFile(archive) as package:
+        verifier.write_bytes(package.read("tools/continuation-package.py"))
+    subprocess.run(
+        [sys.executable, "-I", "-B", str(verifier), "verify", str(archive),
+         "--extract-to", str(destination)],
+        check=True,
+    )
+PY
+
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+export GIT_OPTIONAL_LOCKS=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C
+baseline=4f9b2256834e7c3c5c0b657dac776790a3c5bb7b
+restored="$destination/restored"
+git_repo() { git -C "$restored" "$@"; }
+test "$(git_repo branch --show-current)" = bed-038-n1-implementation
+test "$(git_repo rev-parse HEAD)" = "$expected_commit"
+test "$(git_repo rev-parse 'HEAD^{tree}')" = "$expected_tree"
+test "$(git_repo show -s --format=%P HEAD)" = "$baseline"
+test "$(git_repo rev-parse "$baseline^{tree}")" = 8ca28786030a07c3e82329c6e2dfbfe55dd43a98
+test "$(git_repo show -s --format=%P "$baseline")" = ade59fcb1d823887373ea23b90c45033ec284183
+test "$(git_repo show -s --format=%B HEAD)" = 'test: verify trap T2 Wave 2A adversarial boundaries'
+test "$(git_repo ls-files -z | tr -cd '\0' | wc -c)" -eq 571
+git_repo diff --name-status --no-renames "$baseline" HEAD -- \
+    | cmp - "$destination/receipts/approved-changed-paths.tsv"
+git_repo cat-file commit HEAD | cmp - "$destination/receipts/checkpoint.commit"
+git_repo diff --check "$baseline" HEAD --
+
+check_raw_index() {
+    local label=$1 inventory=$2
+    GIT_INDEX_FILE="$destination/receipts/$label.raw.index" git_repo ls-files --stage -z \
+        | cmp - "$destination/$inventory"
+    printf 'RAW_INDEX_READBACK PASS %s\n' "$label"
+}
+
+check_raw_index baseline pre-edit.inventory.stage.z
+check_raw_index final final.inventory.stage.z
+
+for patch in continuation.patch full-from-preserved-checkout-head.patch full-from-frozen-head.patch; do
+    printf 'PATCH_RECEIPT_SHA256 %s %s\n' "$patch" \
+        "$(sha256sum < "$destination/$patch" | cut -d ' ' -f 1)"
+done
+
+(
+    cd -- "$destination/receipts/retained-objects"
+    test "$(stat -c %s -- rust-trap-object.bin)" = 28920
+    test "$(stat -c %s -- rust-compute-object.bin)" = 61219
+    sha256sum -c <<'OBJECTS'
+b36d92fca336ea476b1326454667285d9d8ac08a6ed30582da0372fd531584aa  rust-trap-object.bin
+b604ab3bc5d92f311e187954bed401291058399b691a6cf928c93411913b33a6  rust-compute-object.bin
+OBJECTS
+)
+
+executable=$(cat "$destination/receipts/library-test-executable.path")
+name=$(basename -- "$executable")
+python3 -I -B - "$archive" "receipts/executable/$name" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as package:
+    info = package.getinfo(sys.argv[2])
+mode = (info.external_attr >> 16) & 0o777
+if mode != 0o755:
+    raise SystemExit(f"executable member mode {oct(mode)} is not 0o755")
+print(f"EXECUTABLE_MEMBER PASS mode {oct(mode)} bytes {info.file_size}")
+PY
+test "$(stat -c %s -- "$destination/receipts/executable/$name")" = 346485768
+(
+    cd -- "$destination/receipts/executable"
+    sha256sum -c SHA256SUMS
+)
+printf 'EXECUTABLE_IDENTITY PASS mode 755 bytes 346485768\n'
+
+test -z "$(git_repo status --porcelain=v1 --untracked-files=all)"
+printf 'INDEPENDENT_RECOVERY PASS %s\n' "$restored"

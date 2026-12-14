@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "checkpoint": "BED-038 Stage N1 trap T2 Wave 2A",
+  "publication_kind": "local validation and publication bundle",
+  "publication_date": "2026-12-14",
+  "status": "engineering complete; independent review pending",
+  "producer": {
+    "role": "Arnold",
+    "environment": "Antigravity / Gemini 4 Carbon High"
+  },
+  "candidate": {
+    "branch": "bed-038-n1-implementation",
+    "commit": "2c8a9b19a8e4cef7f60d1a6754c36b3bb16eceb8",
+    "tree": "2b60fd5ffadbf163aec4d44ecdaa2d2e2350b037",
+    "sole_parent": "4f9b2256834e7c3c5c0b657dac776790a3c5bb7b",
+    "indexed_paths": 571
+  },
+  "artifacts": [
+    {
+      "canonical_name": "BED-038-N1-trap-T2-Wave-2A.zip",
+      "bytes": 81481360,
+      "sha256": "7f28b34335dd3b0b1dfc9bfa5cdfbad0fb2e5bf2d1f1f79b5697f526ee2330cd",
+      "zip_test": true,
+      "parts": [
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2A.zip.part-000",
+          "bytes": 8388608,
+          "sha256": "c8f392db1c333ab18ecdd4a178a3cd582ec8da6bcfb0c453e5389f4964cae004"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2A.zip.part-001",
+          "bytes": 8388608,
+          "sha256": "f3271c109bcdb61782a789559101a0da5c01fe567d7ac7cc8a805c72fe6197d4"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2A.zip.part-002",
+          "bytes": 8388608,
+          "sha256": "c376d9e72c81344b6d95453353985eb24da93e36e89934ee05e3b167d32116cf"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2A.zip.part-003",
+          "bytes": 8388608,
+          "sha256": "56a46d10915f30ef015c6f418fea814296608314fd68a5be465e313dacd65f0d"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2A.zip.part-004",
+          "bytes": 8388608,
+          "sha256": "4fddaf3dee4f5c364d835bceb4e650f0a8658a89e6a9af53484a78dddb999b33"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2A.zip.part-005",
+          "bytes": 8388608,
+          "sha256": "5b4f219640e582bf1803221ca27a22ed68bcf9442ac808c70a39addfd416c6d0"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2A.zip.part-006",
+          "bytes": 8388608,
+          "sha256": "e5a2dd27c77cc4a316eedd2105b338c17830b59fc6b4074de82593684728c946"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2A.zip.part-007",
+          "bytes": 8388608,
+          "sha256": "5fc7defef3f4792e2e73d4c2066aebf195495a9e48524a57369597e8c26ceb90"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2A.zip.part-008",
+          "bytes": 8388608,
+          "sha256": "580714751014c69f752264a5df60469566386c22092071b753bfec5f4c484f34"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2A.zip.part-009",
+          "bytes": 5983888,
+          "sha256": "4fb18a63a24880bed43570c219fb04d06cf90c53e74190a1d222c641a0b1fee9"
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "WAVE-TWO-A-REPORT.md",
+      "bytes": 28767,
+      "sha256": "f280944c17f1c671192a7e854ec98e09f06c13d789abf6da761f2a428b2f16c9"
+    },
+    {
+      "path": "TRANSPORT-MANIFEST.txt",
+      "bytes": 3415,
+      "sha256": "02c588664b24c5318a414915490995ef44f6f26d534149bf29f38f4a8812bf18"
+    },
+    {
+      "path": "verify-wave-two-a-package.sh",
+      "bytes": 4563,
+      "sha256": "13875444a84cb76b32e230b657e9a6b28eb6d62c15f14d8e1d0af730d88aeac8"
+    }
+  ],
+  "review": {
+    "disposition": "PENDING",
+    "credit": "No independent technical or owner acceptance is implied by publication."
+  },
+  "authority": "Local validation and packaging only; no expanded engineering, review, push, PR, merge, continuation, or admission authority."
+}
