@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "checkpoint": "BED-038 Stage N1 trap T2 Wave 2A",
+  "publication_kind": "independent adversarial technical review",
+  "publication_date": "2026-12-14",
+  "publication_status": "published_append_only_at_owner_direction",
+  "target_branch": "cybersecurity-evidence",
+  "expected_parent": "fc1e388d9feb6bbfea483af18c406d19d2aa6913",
+  "target_directory": "BED-038/trap-T2/Wave-2A/review",
+  "commit_subject": "chore: publish BED-038 trap T2 Wave 2A technical review [skip ci]",
+  "reviewer": {
+    "role": "Sarah",
+    "platform": "Antigravity / Claude Opus 5.5",
+    "charter_commit": "3722a4266588fddc9199bd19c469bab95c3bea43",
+    "charter_blob": "e1494ce14c4c8804729af97bd4faa7f30b8de47b"
+  },
+  "candidate": {
+    "branch": "bed-038-n1-implementation",
+    "commit": "2c8a9b19a8e4cef7f60d1a6754c36b3bb16eceb8",
+    "tree": "2b60fd5ffadbf163aec4d44ecdaa2d2e2350b037",
+    "sole_parent": "4f9b2256834e7c3c5c0b657dac776790a3c5bb7b"
+  },
+  "review": {
+    "recommendation": "RECOMMEND ACCEPT AFTER MINOR CLARIFICATIONS",
+    "disposition": "NO BLOCKING FINDINGS IDENTIFIED.",
+    "findings_census": {
+      "blocker": 0,
+      "major": 0,
+      "minor": 5,
+      "observation": 6
+    },
+    "merge_authorization": "NOT GRANTED BY THIS REVIEW.",
+    "owner_acceptance_required": true
+  },
+  "files": [
+    {
+      "path": "Sarah-BED038-N1-Trap-T2-Wave-2A-Technical-Review.md",
+      "bytes": 22514,
+      "sha256": "64c8999432add0a08e85707e6da95a0626d1f8fcfd7737e33931ea35ff6b7752"
+    }
+  ]
+}
