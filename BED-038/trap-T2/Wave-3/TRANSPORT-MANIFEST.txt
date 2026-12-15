@@ -1,0 +1,76 @@
+BED-038 Stage N1 trap T2 Wave 3 -- transport manifest
+=====================================================
+
+Canonical unsplit recovery artifact
+-----------------------------------
+filename      BED-038-N1-trap-T2-Wave-3.zip
+byte length   91359251
+sha256        c9371d7467c925450d81adba406a518b3841781e9ce875eecf6bbcd977661370
+
+The canonical artifact exceeds 25,000,000 bytes, so an exact 8 MiB
+(8,388,608-byte) binary chunk transport set is staged under package/.
+Every chunk is at or below 8,388,608 bytes (well under 25,000,000 bytes).
+
+Transport chunks, in order
+--------------------------
+ 0 package/BED-038-N1-trap-T2-Wave-3.zip.part-000
+   byte length  8388608
+   sha256       f8981e2a574abff2924991661dca68fda590950faecf2f501cd531fe45e41fb8
+ 1 package/BED-038-N1-trap-T2-Wave-3.zip.part-001
+   byte length  8388608
+   sha256       aac195474630eb9d8c297d4ff94921dab8ec7e179e60f4093a2b0a1869e79b6c
+ 2 package/BED-038-N1-trap-T2-Wave-3.zip.part-002
+   byte length  8388608
+   sha256       2f293d7f2ac740753c713625a41105eb7e3515193981cf7e1fa3cd67b617b2f8
+ 3 package/BED-038-N1-trap-T2-Wave-3.zip.part-003
+   byte length  8388608
+   sha256       4b09b8356e1ca88d93f1d5586ffc6a0c99a9214967450d150f71965e124e2a2a
+ 4 package/BED-038-N1-trap-T2-Wave-3.zip.part-004
+   byte length  8388608
+   sha256       9fba0b1b9937425bbc35928a9b82961f5ea9b3ddcb2426533593d31e40f806da
+ 5 package/BED-038-N1-trap-T2-Wave-3.zip.part-005
+   byte length  8388608
+   sha256       f4b7ccbad28e074b64ddb1d20b4008dad911460503d4a84e71f07d2604993de6
+ 6 package/BED-038-N1-trap-T2-Wave-3.zip.part-006
+   byte length  8388608
+   sha256       96d153279379a8a9d4c5b724a28b024be56073546eda481c5c7ec44e9d5ab123
+ 7 package/BED-038-N1-trap-T2-Wave-3.zip.part-007
+   byte length  8388608
+   sha256       524883f04b9713deec8de72ea1881329236e8fd7173e6daf410ab2cda7c1ac9b
+ 8 package/BED-038-N1-trap-T2-Wave-3.zip.part-008
+   byte length  8388608
+   sha256       63449ac0a0deb95df8c7e2359fe4fc74658b72e69a4aafcfc9ccd72e3674c551
+ 9 package/BED-038-N1-trap-T2-Wave-3.zip.part-009
+   byte length  8388608
+   sha256       e511efd2c80f3d602c82360b886c971fb3365d1ff85f06c9ed4c300adbc722b9
+10 package/BED-038-N1-trap-T2-Wave-3.zip.part-010
+   byte length  7473171
+   sha256       d1d995f4a53f38663280af1a3ee2b6478be19a227ac3849267fff849251fa2e9
+
+Expected rejoined artifact
+--------------------------
+byte length   91359251
+sha256        c9371d7467c925450d81adba406a518b3841781e9ce875eecf6bbcd977661370
+The rejoined artifact is byte-identical to the canonical unsplit ZIP.
+
+Exact split command
+-------------------
+split -b 8388608 -d -a 3 BED-038-N1-trap-T2-Wave-3.zip \
+    package/BED-038-N1-trap-T2-Wave-3.zip.part-
+
+Exact reassembly commands
+-------------------------
+cat package/BED-038-N1-trap-T2-Wave-3.zip.part-* > BED-038-N1-trap-T2-Wave-3-rejoined.zip
+python3 verify_wave.py BED-038/trap-T2/Wave-3 --output-dir <fresh_output_dir>
+
+Verification performed on the rejoined artifact
+-----------------------------------------------
+cmp            rejoined artifact is byte-identical to the canonical ZIP
+sha256sum      c9371d7467c925450d81adba406a518b3841781e9ce875eecf6bbcd977661370
+unzip -t       No errors detected in compressed data
+bundled        verify-wave-three-package.sh (byte-identical to
+verifier       receipts/verify-wave-three-package.sh) run against the rejoined
+               artifact in a fresh destination; all routes and identities pass
+
+The package/*.part-* chunks are transport shards only. The canonical unsplit
+ZIP is the artifact of record and is preserved unchanged.
