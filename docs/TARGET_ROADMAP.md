@@ -1,0 +1,58 @@
+# Bowfin Native Target Roadmap
+
+**Status:** Authoritative directional target roadmap (locked by owner Greg Krsak on 2026-12-15; supersedes retired Issue #77).  
+**Prepared by:** Miles (Chief Architect) at Greg Krsak's direction.
+
+This document records Bowfin's canonical native-code target progression. It is a directional roadmap—not a platform-support commitment, certification claim, or implementation authorization. Each target requires its own design freeze, implementation evidence, independent review, and human acceptance before claiming support.
+
+## Core architectural invariant
+
+> **Bowfin semantics do not change with the target. Only their validated realization changes.**
+
+Ownership, `Result` obligations, effects, deterministic cleanup order, bounded execution, and terminal-outcome classification remain language properties across hosted, freestanding, and aerospace targets.
+
+Host, backend, target, mode, and qualification profile remain separate concepts:
+
+- **Host:** the machine running the Bowfin compiler and tooling (one authoritative Rust compiler source tree per DP-020).
+- **Backend:** the lowering route consuming approved MIR and a validated `NativePlan` (Direct LLVM and C/GCC under BED-038).
+- **Target:** CPU architecture, operating environment, ABI, object format, and (for embedded/spaceflight) BSP and execution profile.
+- **Qualification profile:** target-qualified platform hardening and evidence rules, kept distinct from invariant Bowfin semantics.
+
+Use **ARM64** in human-facing Bowfin prose; preserve literal `aarch64` where toolchains, target triples, APIs, or artifact identities require that exact spelling.
+
+## Authoritative target progression
+
+| # | Target / Triple | Role & Architectural Axis | Primary Open CI / Validation Route |
+|---|---|---|---|
+| **1** | `x86_64-unknown-linux-gnu` | **Hosted baseline.** 64-bit ELF, System V AMD64 ABI. Active proving ground for BED-038 dual backends (Direct LLVM + C/GCC). | Native Linux host (pinned toolchain) |
+| **2** | `x86_64-pc-windows-gnu` | **Hosted Windows native platform.** Holds the ISA constant while flipping ABI, object format, and unwind model (System V/ELF to Win64/PE-COFF), isolating the multi-target seam while keeping Direct LLVM and C/GCC aligned. | Windows host / MinGW-w64 cross-toolchain |
+| **3** | `thumbv7em-none-eabihf` | **Cortex-M family (Cortex-M4F/M7F).** First bare-metal / freestanding profile: 32-bit pointers, hard-float ABI, no OS/allocator, static stack/flash/RAM budgets, startup, linker maps, and MMIO/interrupt boundaries. | `arm-none-eabi-gcc` + LLVM, QEMU / Renode, commodity Cortex-M hardware |
+| **4** | `aarch64-unknown-linux-gnu` | **ARM64 Linux.** First 64-bit non-x86 hosted target; covers modern servers, SBCs, flight computers, and future seL4 foundations, and validates weak memory ordering once concurrency is introduced. | Native ARM64 Linux or `qemu-aarch64` / `qemu-system-aarch64` |
+| **5** | `riscv32imac-unknown-none-elf` | **RV32 bare metal.** Open-ISA 32-bit freestanding target; proves Bowfin's freestanding layer is not ARM-specific. | `riscv32` GCC + LLVM, `qemu-system-riscv32` / Renode, commodity RV32 MCUs |
+| **6** | `SPARC V8 / LEON` | **Aerospace heritage.** Big-endian, strict-alignment, radiation-hardened spaceflight lineage (LEON3/LEON4, bare-metal or RTEMS). C/GCC (`sparc-gaisler-elf-gcc` / `sparc-rtems-gcc`) is expected to lead where upstream 32-bit SPARC LLVM is thin. | `qemu-system-sparc -M leon3_generic`, RTEMS SIS (`sparc-rtems-sis`), optional GRLIB FPGA soft-core |
+| **7** | `RV64 / HPSC` | **Next-generation spaceflight.** 64-bit RISC-V freestanding / RTEMS profile (`riscv64gc` baseline) aligned to NASA/Microchip High-Performance Spaceflight Computing (PIC64-HPSC / SiFive X280 ISA baseline). | `qemu-system-riscv64` (`-machine virt`), optional open RV64 FPGA/SBC; physical PIC64-HPSC BSP and flight qualification remain partner-hardware-dependent |
+
+## Deferred / experimental targets
+
+Targets below are intentionally excluded from the core progression above so they do not gate or dilute `#1` through `#7`:
+
+- **`MSP430`:** Retained as an optional future 16-bit ultra-low-power stress-test candidate. Deferred from the core gate ahead of `SPARC V8 / LEON` and `RV64 / HPSC` due to upstream LLVM MSP430 maturity limits (wide integer lowering, 20-bit MSP430X addressing) and the permanent compiler complexity of 16-bit pointer widths.
+
+## Required precursor decisions before freestanding and aerospace targets
+
+Before claiming any freestanding (`#3`, `#5`) or aerospace (`#6`, `#7`) target, Bowfin requires explicit, reviewed decisions for:
+
+- canonical target descriptor schema (word size, pointer width, endianness, alignment, ABI, ISA extensions);
+- freestanding vs. hosted execution profiles and static/bounded allocation rules;
+- startup, reset, linker scripts, fixed memory maps, and terminal-stop behavior;
+- volatile memory, MMIO, device-register access, and interrupt boundaries;
+- cross-compilation, reproducible builds, and target-qualified artifact checks.
+
+## Verification honesty boundaries
+
+- **Simulator and FPGA proof is not flight certification.** Passing open CI on `qemu-system-sparc`, RTEMS SIS, `qemu-system-riscv64`, or a commercial FPGA verifies compiler and runtime behavior on that execution model; it never implies physical rad-hard silicon validation or DO-178C / NPR 7150.2 / ARINC 653 certification.
+- **Bounded execution is not automatic hard real-time.** Configured fuel and work bounds do not by themselves establish worst-case execution time (WCET) on specific hardware pipelines, caches, or interrupt schedules.
+
+## Revision history
+
+- **2026-12-15:** Initial canonical publication of the 7-target progression (`#1`–`#7` plus deferred `MSP430`), retiring Issue #77 as the active roadmap record.
