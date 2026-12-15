@@ -2289,4 +2289,923 @@ mod tests {
         );
         eprintln!("UNWIND-001-component physical_drops=1 storage_live=8 status=PASS");
     }
+
+    struct SplitMix64 {
+        state: u64,
+    }
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self {
+                state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
+            }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn range(&mut self, upper_exclusive: usize) -> usize {
+            assert!(upper_exclusive > 0);
+            (self.next_u64() as usize) % upper_exclusive
+        }
+    }
+
+    struct ShadowModel {
+        work_initial: usize,
+        work_left: usize,
+        storage_initial: usize,
+        storage_left: usize,
+        storage_live: usize,
+        storage_peak: usize,
+        cleanup_reserved: usize,
+        cleanup_left: usize,
+        cleanup_spent: usize,
+        sticky_first: Option<ExecutionError>,
+    }
+
+    impl ShadowModel {
+        fn new(work: usize, storage: usize, cleanup_limit: usize) -> Self {
+            Self {
+                work_initial: work,
+                work_left: work - 1,
+                storage_initial: storage,
+                storage_left: storage,
+                storage_live: 0,
+                storage_peak: 0,
+                cleanup_reserved: 1,
+                cleanup_left: cleanup_limit,
+                cleanup_spent: 0,
+                sticky_first: None,
+            }
+        }
+
+        fn latch(&mut self, err: ExecutionError) -> ExecutionError {
+            if self.sticky_first.is_none() {
+                self.sticky_first = Some(err);
+            }
+            self.sticky_first.clone().expect("sticky failure latched")
+        }
+
+        fn assert_matches(&self, req: &Request, attempt: &Attempt<'_>) {
+            let rec = req.attempt.borrow();
+            assert_eq!(rec.phase, Phase::Active);
+            assert_eq!(rec.work_initial, self.work_initial);
+            assert_eq!(rec.work_left, self.work_left);
+            assert!(rec.work_left <= rec.work_initial);
+            assert_eq!(rec.storage_left, self.storage_left);
+            assert_eq!(rec.storage_live, self.storage_live);
+            assert_eq!(
+                rec.storage_live.checked_add(rec.storage_left),
+                Some(self.storage_initial)
+            );
+            assert_eq!(rec.storage_peak, self.storage_peak);
+            assert!(rec.storage_peak >= rec.storage_live);
+            assert_eq!(rec.cleanup_reserved, self.cleanup_reserved);
+            assert_eq!(rec.cleanup_left, self.cleanup_left);
+            assert_eq!(rec.cleanup_spent, self.cleanup_spent);
+            assert_eq!(rec.first.map(FirstFailure::error), self.sticky_first);
+            drop(rec);
+            assert_eq!(
+                attempt.remaining(),
+                (self.work_left, self.storage_left, self.cleanup_reserved)
+            );
+            assert_eq!(
+                attempt.work_spent(),
+                Some(self.work_initial - self.work_left)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 3 PROP-001 deterministic accounting and custody conservation property suite"]
+    fn prop_001_accounting_and_custody_conservation() {
+        let profile = crate::execution::native::trap_plan_static::PROFILE;
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).expect("authentic frozen fixture");
+
+        let mut total_ops = 0_usize;
+        let mut clean_closes = 0_usize;
+        let mut work_denials = 0_usize;
+        let mut storage_denials = 0_usize;
+        let mut cleanup_denials = 0_usize;
+        let mut integrity_denials = 0_usize;
+        let mut preflight_ok = 0_usize;
+        let mut preflight_err = 0_usize;
+        let mut unwind_seeds = 0_usize;
+
+        for seed in 0..512_u64 {
+            let mut rng = SplitMix64::new(seed);
+            let req = Request::new(
+                Fixture::prepare(Fixture::frozen_bytes()).expect("request fixture"),
+                FunctionId(3),
+            )
+            .expect("root-3 request");
+            let foreign_req = request(FunctionId(3));
+            let foreign_attempt = foreign_req
+                .begin_attempt(64, 64)
+                .expect("foreign active attempt");
+
+            // Exercise 1..=3 sequential generations per seed unless an unreconciled unwind seals the Request.
+            let generations = 1 + rng.range(3);
+            let mut sealed_unreconciled = false;
+
+            for expected_gen in 1..=generations {
+                if sealed_unreconciled {
+                    let err = req
+                        .begin_attempt(32, 64)
+                        .err()
+                        .expect("unreconciled prior generation must block reissue");
+                    assert_eq!(
+                        err,
+                        ExecutionError::integrity("N1 prior attempt unreconciled")
+                    );
+                    integrity_denials += 1;
+                    break;
+                }
+
+                // Periodically probe W=0 issuance denial before opening the generation's real attempt.
+                if rng.range(8) == 0 {
+                    let zero_issuer =
+                        TrapRequest::new(&fixture, profile).expect("one-shot zero issuer");
+                    let err = zero_issuer
+                        .begin_attempt(0, 128)
+                        .err()
+                        .expect("work=0 must reject");
+                    assert_eq!(err.kind, ErrorKind::ConfiguredLimit("N1 attempt cleanup"));
+                    assert_eq!(
+                        zero_issuer.begin_attempt(16, 128).err(),
+                        Some(ExecutionError::integrity("N1 trap request already issued"))
+                    );
+                    work_denials += 1;
+                    integrity_denials += 1;
+                }
+
+                let clean_seed = seed % 4 == 0;
+                let work_budget = if clean_seed {
+                    3_500 + rng.range(500)
+                } else {
+                    match rng.range(6) {
+                        0 => 1,
+                        1 => 2 + rng.range(12),
+                        2 => 99 + rng.range(40),
+                        _ => 180 + rng.range(400),
+                    }
+                };
+                let storage_budget = if clean_seed {
+                    512
+                } else {
+                    match rng.range(5) {
+                        0 => 0,
+                        1 => 8 + rng.range(32),
+                        _ => (64 + rng.range(512)) & !7,
+                    }
+                };
+                let cleanup_limit = if clean_seed {
+                    work_budget
+                } else {
+                    match rng.range(5) {
+                        0 => 0,
+                        1 => 1 + rng.range(3),
+                        _ => work_budget,
+                    }
+                };
+
+                if !clean_seed
+                    && seed % 16 == 1
+                    && expected_gen == generations
+                    && storage_budget >= 16
+                    && work_budget >= 8
+                {
+                    // Controlled unproved unwind transition: physical RAII frees Vec, counted storage stays live.
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let attempt = req
+                            .begin_with_cleanup(work_budget, storage_budget, cleanup_limit)
+                            .expect("unwind generation");
+                        // SAFETY: local Vec drops physically during unwind before closure frame exits.
+                        let _: Result<(), ExecutionError> = unsafe {
+                            attempt.with_temporary_scope(|scope| {
+                                scope.reserve_allocation(1)?;
+                                let mut v = Vec::<u64>::new();
+                                attempt.reserve_vec(&mut v, 2, scope)?;
+                                v.push(seed);
+                                panic!("PROP-001 controlled unwind");
+                            })
+                        };
+                    }));
+                    assert!(caught.is_err());
+                    let rec = req.attempt.borrow();
+                    assert_eq!(rec.phase, Phase::Closed);
+                    assert_eq!(rec.storage_live, 16);
+                    assert_eq!(rec.cleanup_reserved, 0);
+                    assert_eq!(
+                        rec.first.map(FirstFailure::error),
+                        Some(ExecutionError::integrity("N1 destruction not established"))
+                    );
+                    drop(rec);
+                    sealed_unreconciled = true;
+                    unwind_seeds += 1;
+                    total_ops += 1;
+                    continue;
+                }
+
+                let attempt = req
+                    .begin_with_cleanup(work_budget, storage_budget, cleanup_limit)
+                    .expect("active generation");
+                let mut shadow = ShadowModel::new(work_budget, storage_budget, cleanup_limit);
+                shadow.assert_matches(&req, &attempt);
+
+                // Double-begin while active must always fail without perturbing active balances.
+                assert_eq!(
+                    req.begin_attempt(16, 16).err(),
+                    Some(ExecutionError::integrity("N1 attempt still active"))
+                );
+                shadow.assert_matches(&req, &attempt);
+
+                let steps = 8 + rng.range(25);
+                for _ in 0..steps {
+                    total_ops += 1;
+                    let prev_work_left = shadow.work_left;
+                    let prev_peak = shadow.storage_peak;
+
+                    let op_choice = if clean_seed {
+                        match rng.range(5) {
+                            0 => 0,
+                            1 => 1,
+                            2 => 2,
+                            3 => 5,
+                            _ => 6,
+                        }
+                    } else {
+                        rng.range(8)
+                    };
+
+                    match op_choice {
+                        0 => {
+                            // Direct work debit (including 0, boundary, and usize::MAX overflow).
+                            let units = if clean_seed {
+                                rng.range(5)
+                            } else {
+                                match rng.range(5) {
+                                    0 => 0,
+                                    1 => shadow.work_left,
+                                    2 => shadow.work_left.saturating_add(1),
+                                    3 => usize::MAX,
+                                    _ => 1 + rng.range(9),
+                                }
+                            };
+                            let actual = attempt.work(units);
+                            if let Some(first) = shadow.sticky_first.clone() {
+                                assert_eq!(actual, Err(first));
+                            } else if let Some(left) = shadow.work_left.checked_sub(units) {
+                                shadow.work_left = left;
+                                assert_eq!(actual, Ok(()));
+                            } else {
+                                let err = shadow.latch(limit("N1 attempt work"));
+                                assert_eq!(actual, Err(err));
+                                work_denials += 1;
+                            }
+                        }
+                        1 => {
+                            // Scoped Vec<u64> reservation and release.
+                            let count = if clean_seed {
+                                rng.range(6)
+                            } else {
+                                match rng.range(5) {
+                                    0 => 0,
+                                    1 => (usize::MAX / 8) + 1,
+                                    _ => 1 + rng.range(12),
+                                }
+                            };
+                            let reserve_units = if clean_seed || rng.range(6) != 0 {
+                                1
+                            } else {
+                                0
+                            };
+                            // SAFETY: local `buf` is dropped before `with_temporary_scope` closure returns.
+                            let actual = unsafe {
+                                attempt.with_temporary_scope(|scope| {
+                                    if reserve_units > 0 {
+                                        scope.reserve_allocation(reserve_units)?;
+                                    }
+                                    let mut buf = Vec::<u64>::new();
+                                    attempt.reserve_vec(&mut buf, count, scope)?;
+                                    if count > 0 && count <= 16 {
+                                        buf.push(seed);
+                                    }
+                                    Ok(())
+                                })
+                            };
+
+                            // Replicate exact production transitions in ShadowModel.
+                            let mut scope_reserved = 0_usize;
+                            let mut scope_allocs = 0_usize;
+                            let mut scope_bytes = 0_usize;
+                            let mut body_err: Option<ExecutionError> = None;
+
+                            if reserve_units > 0 {
+                                if let Some(first) = shadow.sticky_first.clone() {
+                                    body_err = Some(first);
+                                } else if let Some(left) =
+                                    shadow.work_left.checked_sub(reserve_units)
+                                {
+                                    shadow.work_left = left;
+                                    shadow.cleanup_reserved += reserve_units;
+                                    scope_reserved += reserve_units;
+                                } else {
+                                    body_err = Some(shadow.latch(limit("N1 attempt work")));
+                                    work_denials += 1;
+                                }
+                            }
+
+                            if body_err.is_none() {
+                                if let Some(first) = shadow.sticky_first.clone() {
+                                    body_err = Some(first);
+                                } else if let Some(left) = shadow.work_left.checked_sub(1) {
+                                    shadow.work_left = left;
+                                    if count == 0 {
+                                        // 0-element fresh Vec succeeds without storage charge.
+                                    } else if let Ok(layout) = Layout::array::<u64>(count) {
+                                        if layout.size() > shadow.storage_left {
+                                            body_err =
+                                                Some(shadow.latch(limit("N1 attempt storage")));
+                                            storage_denials += 1;
+                                        } else {
+                                            shadow.storage_left -= layout.size();
+                                            shadow.storage_live += layout.size();
+                                            shadow.storage_peak =
+                                                shadow.storage_peak.max(shadow.storage_live);
+                                            scope_bytes += layout.size();
+                                            scope_allocs += 1;
+                                        }
+                                    } else {
+                                        body_err =
+                                            Some(shadow.latch(limit("N1 vector storage overflow")));
+                                        storage_denials += 1;
+                                    }
+                                } else {
+                                    body_err = Some(shadow.latch(limit("N1 attempt work")));
+                                    work_denials += 1;
+                                }
+                            }
+
+                            if let Some(e) = body_err {
+                                shadow.latch(e);
+                            }
+                            // cleanup.destroyed() runs in with_temporary_scope, then Drop reconciles.
+                            shadow.cleanup_reserved -= scope_reserved;
+                            shadow.cleanup_spent += scope_allocs;
+                            if let Some(left) = shadow.cleanup_left.checked_sub(scope_allocs) {
+                                shadow.cleanup_left = left;
+                            } else {
+                                shadow.cleanup_left = 0;
+                                shadow.latch(limit("N1 cleanup allowance"));
+                                cleanup_denials += 1;
+                            }
+                            shadow.storage_live -= scope_bytes;
+                            shadow.storage_left += scope_bytes;
+
+                            match shadow.sticky_first.clone() {
+                                Some(err) => assert_eq!(actual, Err(err)),
+                                None => assert_eq!(actual, Ok(())),
+                            }
+                        }
+                        2 => {
+                            // Scoped try_box<[u8; 24]> or ZST try_box(()).
+                            let use_zst = rng.range(3) == 0;
+                            // SAFETY: boxed value drops inside closure before scope reconciliation.
+                            let actual = unsafe {
+                                attempt.with_temporary_scope(|scope| {
+                                    if !use_zst {
+                                        scope.reserve_allocation(1)?;
+                                        let b = attempt.try_box([7_u8; 24], scope)?;
+                                        assert_eq!(b[0], 7);
+                                    } else {
+                                        let b = attempt.try_box((), scope)?;
+                                        drop(b);
+                                    }
+                                    Ok(())
+                                })
+                            };
+
+                            let mut scope_reserved = 0_usize;
+                            let mut scope_allocs = 0_usize;
+                            let mut scope_bytes = 0_usize;
+                            let mut body_err: Option<ExecutionError> = None;
+
+                            if !use_zst {
+                                if let Some(first) = shadow.sticky_first.clone() {
+                                    body_err = Some(first);
+                                } else if let Some(left) = shadow.work_left.checked_sub(1) {
+                                    shadow.work_left = left;
+                                    shadow.cleanup_reserved += 1;
+                                    scope_reserved = 1;
+                                } else {
+                                    body_err = Some(shadow.latch(limit("N1 attempt work")));
+                                    work_denials += 1;
+                                }
+                            }
+
+                            if body_err.is_none() {
+                                if let Some(first) = shadow.sticky_first.clone() {
+                                    body_err = Some(first);
+                                } else if let Some(left) = shadow.work_left.checked_sub(1) {
+                                    shadow.work_left = left;
+                                    if !use_zst {
+                                        if 24 > shadow.storage_left {
+                                            body_err =
+                                                Some(shadow.latch(limit("N1 attempt storage")));
+                                            storage_denials += 1;
+                                        } else {
+                                            shadow.storage_left -= 24;
+                                            shadow.storage_live += 24;
+                                            shadow.storage_peak =
+                                                shadow.storage_peak.max(shadow.storage_live);
+                                            scope_bytes = 24;
+                                            scope_allocs = 1;
+                                        }
+                                    }
+                                } else {
+                                    body_err = Some(shadow.latch(limit("N1 attempt work")));
+                                    work_denials += 1;
+                                }
+                            }
+
+                            if let Some(e) = body_err {
+                                shadow.latch(e);
+                            }
+                            shadow.cleanup_reserved -= scope_reserved;
+                            shadow.cleanup_spent += scope_allocs;
+                            if let Some(left) = shadow.cleanup_left.checked_sub(scope_allocs) {
+                                shadow.cleanup_left = left;
+                            } else {
+                                shadow.cleanup_left = 0;
+                                shadow.latch(limit("N1 cleanup allowance"));
+                                cleanup_denials += 1;
+                            }
+                            shadow.storage_live -= scope_bytes;
+                            shadow.storage_left += scope_bytes;
+
+                            match shadow.sticky_first.clone() {
+                                Some(err) => assert_eq!(actual, Err(err)),
+                                None => assert_eq!(actual, Ok(())),
+                            }
+                        }
+                        3 => {
+                            // Foreign cleanup scope rejection must not mutate either account when unlatched,
+                            // and must return sticky error only via `attempt` if checked after require_attempt.
+                            let mut foreign_scope = foreign_attempt.cleanup_scope();
+                            let mut buf = Vec::<u64>::new();
+                            let err = attempt
+                                .reserve_vec(&mut buf, 1, &mut foreign_scope)
+                                .expect_err("foreign scope must reject");
+                            assert_eq!(
+                                err,
+                                ExecutionError::integrity("N1 foreign cleanup account")
+                            );
+                            foreign_scope.destroyed();
+                            integrity_denials += 1;
+                        }
+                        4 => {
+                            // Non-empty Vec integrity rejection inside temporary scope.
+                            // SAFETY: pre-populated `bad` is not registered to `scope` and drops cleanly.
+                            let actual = unsafe {
+                                attempt.with_temporary_scope(|scope| {
+                                    let mut bad = Vec::with_capacity(2);
+                                    bad.push(1_u64);
+                                    attempt.reserve_vec(&mut bad, 1, scope)
+                                })
+                            };
+                            if let Some(first) = shadow.sticky_first.clone() {
+                                assert_eq!(actual, Err(first));
+                            } else if let Some(left) = shadow.work_left.checked_sub(1) {
+                                shadow.work_left = left;
+                                let err = shadow.latch(ExecutionError::integrity(
+                                    "N1 vector must be fresh and empty",
+                                ));
+                                assert_eq!(actual, Err(err));
+                                integrity_denials += 1;
+                            } else {
+                                let err = shadow.latch(limit("N1 attempt work"));
+                                assert_eq!(actual, Err(err));
+                                work_denials += 1;
+                            }
+                        }
+                        5 => {
+                            // Retained temporary holding live storage across check, then dropping cleanly.
+                            // SAFETY: returned Vec<u64> is owned by `Temporary` and dropped before its scope.
+                            let retained_res = unsafe {
+                                attempt.retain_temporary(|scope| {
+                                    scope.reserve_allocation(1)?;
+                                    let mut v = Vec::<u64>::new();
+                                    attempt.reserve_vec(&mut v, 2, scope)?;
+                                    v.push(11);
+                                    v.push(22);
+                                    Ok(v)
+                                })
+                            };
+                            let mut scope_reserved = 0_usize;
+                            let mut scope_allocs = 0_usize;
+                            let mut scope_bytes = 0_usize;
+                            if shadow.sticky_first.is_none() {
+                                if let Some(left) = shadow.work_left.checked_sub(1) {
+                                    shadow.work_left = left;
+                                    shadow.cleanup_reserved += 1;
+                                    scope_reserved = 1;
+                                    if let Some(left2) = shadow.work_left.checked_sub(1) {
+                                        shadow.work_left = left2;
+                                        if 16 <= shadow.storage_left {
+                                            shadow.storage_left -= 16;
+                                            shadow.storage_live += 16;
+                                            shadow.storage_peak =
+                                                shadow.storage_peak.max(shadow.storage_live);
+                                            scope_allocs = 1;
+                                            scope_bytes = 16;
+                                        } else {
+                                            shadow.latch(limit("N1 attempt storage"));
+                                            storage_denials += 1;
+                                        }
+                                    } else {
+                                        shadow.latch(limit("N1 attempt work"));
+                                        work_denials += 1;
+                                    }
+                                } else {
+                                    shadow.latch(limit("N1 attempt work"));
+                                    work_denials += 1;
+                                }
+                            }
+
+                            match retained_res {
+                                Ok(temp) => {
+                                    assert_eq!(temp.get().as_slice(), &[11, 22]);
+                                    shadow.assert_matches(&req, &attempt);
+                                    drop(temp);
+                                }
+                                Err(err) => {
+                                    assert_eq!(Some(err), shadow.sticky_first);
+                                }
+                            }
+                            shadow.cleanup_reserved -= scope_reserved;
+                            shadow.cleanup_spent += scope_allocs;
+                            if let Some(left) = shadow.cleanup_left.checked_sub(scope_allocs) {
+                                shadow.cleanup_left = left;
+                            } else {
+                                shadow.cleanup_left = 0;
+                                shadow.latch(limit("N1 cleanup allowance"));
+                                cleanup_denials += 1;
+                            }
+                            shadow.storage_live -= scope_bytes;
+                            shadow.storage_left += scope_bytes;
+                        }
+                        _ => {
+                            // 3-scope preflight_trap_retirement conservation check (valid vs duplicate).
+                            let duplicate = !clean_seed && rng.range(2) == 0;
+                            let s0 = attempt.cleanup_scope();
+                            let s1 = attempt.cleanup_scope();
+                            let s2 = attempt.cleanup_scope();
+                            let actual = if duplicate {
+                                attempt.preflight_trap_retirement([&s0, &s1, &s1])
+                            } else {
+                                attempt.preflight_trap_retirement([&s0, &s1, &s2])
+                            };
+                            s2.destroyed();
+                            s1.destroyed();
+                            s0.destroyed();
+
+                            if let Some(first) = shadow.sticky_first.clone() {
+                                assert_eq!(actual, Err(first));
+                            } else if let Some(left) = shadow.work_left.checked_sub(96) {
+                                shadow.work_left = left;
+                                if duplicate {
+                                    let err = shadow.latch(ExecutionError::integrity(
+                                        "N1 trap retirement ledger",
+                                    ));
+                                    assert_eq!(actual, Err(err));
+                                    preflight_err += 1;
+                                    integrity_denials += 1;
+                                } else {
+                                    assert_eq!(actual, Ok(()));
+                                    preflight_ok += 1;
+                                }
+                            } else {
+                                let err = shadow.latch(limit("N1 attempt work"));
+                                assert_eq!(actual, Err(err));
+                                work_denials += 1;
+                            }
+                        }
+                    }
+
+                    // Universal conservation invariants after every single step:
+                    assert!(
+                        shadow.work_left <= prev_work_left,
+                        "work_left must never be refunded"
+                    );
+                    assert!(
+                        shadow.storage_peak >= prev_peak,
+                        "storage_peak must be monotonic"
+                    );
+                    shadow.assert_matches(&req, &attempt);
+                }
+
+                // Close or abandon generation and verify post-close state against ShadowModel.
+                if !clean_seed && rng.range(7) == 0 {
+                    drop(attempt);
+                    let expected_err = shadow
+                        .sticky_first
+                        .unwrap_or_else(|| ExecutionError::integrity("N1 attempt abandoned"));
+                    let rec = req.attempt.borrow();
+                    assert_eq!(rec.phase, Phase::Closed);
+                    assert_eq!(rec.generation, expected_gen as u64);
+                    assert_eq!(rec.terminal_through, expected_gen as u64);
+                    assert_eq!(rec.storage_live, 0);
+                    assert_eq!(rec.cleanup_reserved, 0);
+                    assert_eq!(rec.first.map(FirstFailure::error), Some(expected_err));
+                } else {
+                    let close_res = attempt.finish_closed();
+                    match shadow.sticky_first {
+                        None => {
+                            assert_eq!(close_res, Ok(()));
+                            clean_closes += 1;
+                        }
+                        Some(expected_err) => {
+                            assert_eq!(close_res, Err(expected_err));
+                        }
+                    }
+                    let rec = req.attempt.borrow();
+                    assert_eq!(rec.phase, Phase::Closed);
+                    assert_eq!(rec.generation, expected_gen as u64);
+                    assert_eq!(rec.terminal_through, expected_gen as u64);
+                    assert_eq!(rec.storage_live, 0);
+                    assert_eq!(rec.storage_left, storage_budget);
+                    assert_eq!(rec.cleanup_reserved, 0);
+                }
+            }
+
+            assert_eq!(foreign_attempt.finish_closed(), Ok(()));
+        }
+
+        assert!(total_ops > 10_000);
+        assert!(clean_closes > 50);
+        assert!(work_denials > 100);
+        assert!(storage_denials > 50);
+        assert!(cleanup_denials > 20);
+        assert!(integrity_denials > 100);
+        assert!(preflight_ok > 50);
+        assert!(preflight_err > 50);
+        assert!(unwind_seeds > 10);
+
+        eprintln!(
+            "PROP-001 seeds=512 ops={total_ops} clean_closes={clean_closes} work_denials={work_denials} storage_denials={storage_denials} cleanup_denials={cleanup_denials} integrity_denials={integrity_denials} preflight_ok={preflight_ok} preflight_err={preflight_err} unwinds={unwind_seeds} status=PASS"
+        );
+    }
+
+    struct DropOrderTag<'a> {
+        log: &'a RefCell<Vec<&'static str>>,
+        label: &'static str,
+    }
+
+    impl Drop for DropOrderTag<'_> {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push(self.label);
+        }
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 3 DESTROY-ORDER-001 nested LIFO and out-of-order/missing destruction control"]
+    fn destroy_order_001_component_lifo_and_violations() {
+        // Subprobe A: 4-layer nested/retained ownership LIFO order on both Ok(()) and Err(...) propagation.
+        for fail_inner in [false, true] {
+            let log = RefCell::new(Vec::<&'static str>::new());
+            let req = request(FunctionId(3));
+            let attempt = req.begin_attempt(4_096, 4_000_000).expect("lifo attempt");
+
+            let route_result: Result<(), ExecutionError> = (|| {
+                let _admitted_tag = DropOrderTag {
+                    log: &log,
+                    label: "after_admitted_scope_reconciled",
+                };
+                let admitted = crate::execution::native::admit::admit_accounted(&attempt)?;
+                let _before_admitted_drop = DropOrderTag {
+                    log: &log,
+                    label: "before_admitted_drop",
+                };
+                // SAFETY: owned tuple `(Vec<u64>, DropOrderTag)` drops inside `Temporary::drop` before its scope.
+                let outer_temp = unsafe {
+                    attempt.retain_temporary(|scope| {
+                        scope.reserve_allocation(1)?;
+                        let mut v = Vec::<u64>::new();
+                        attempt.reserve_vec(&mut v, 4, scope)?;
+                        v.push(1);
+                        Ok((
+                            v,
+                            DropOrderTag {
+                                log: &log,
+                                label: "payload_drop:L1_outer_temp",
+                            },
+                        ))
+                    })?
+                };
+                // SAFETY: owned tuple `(Box<[u8; 48]>, DropOrderTag)` drops inside `Temporary::drop` before its scope.
+                let mid_temp = unsafe {
+                    attempt.retain_temporary(|scope| {
+                        scope.reserve_allocation(1)?;
+                        let b = attempt.try_box([9_u8; 48], scope)?;
+                        Ok((
+                            b,
+                            DropOrderTag {
+                                log: &log,
+                                label: "payload_drop:L2_mid_temp",
+                            },
+                        ))
+                    })?
+                };
+                assert_eq!(outer_temp.get().0[0], 1);
+                assert_eq!(mid_temp.get().0[0], 9);
+
+                // SAFETY: local `inner_vec` and `DropOrderTag` drop before `with_temporary_scope` closure returns.
+                unsafe {
+                    attempt.with_temporary_scope(|scope| {
+                        scope.reserve_allocation(1)?;
+                        let mut inner_vec = Vec::<u64>::new();
+                        attempt.reserve_vec(&mut inner_vec, 2, scope)?;
+                        inner_vec.push(99);
+                        let _inner_tag = DropOrderTag {
+                            log: &log,
+                            label: "payload_drop:L3_inner_scope",
+                        };
+                        if fail_inner {
+                            return Err(ExecutionError::integrity("N1 inner construction stop"));
+                        }
+                        Ok(())
+                    })?;
+                }
+                let _ = &admitted;
+                Ok(())
+            })();
+
+            assert_eq!(
+                log.borrow().as_slice(),
+                &[
+                    "payload_drop:L3_inner_scope",
+                    "payload_drop:L2_mid_temp",
+                    "payload_drop:L1_outer_temp",
+                    "before_admitted_drop",
+                    "after_admitted_scope_reconciled",
+                ]
+            );
+
+            let rec = req.attempt.borrow();
+            assert_eq!(rec.cleanup_events_len, 5);
+            let events: Vec<CleanupEvent> = rec.cleanup_events[..5]
+                .iter()
+                .map(|e| e.expect("recorded scope event"))
+                .collect();
+            assert_eq!(
+                events,
+                vec![
+                    CleanupEvent {
+                        reserved: 3,
+                        allocations: 3,
+                        bytes: 1_572_864,
+                        destroyed: true,
+                    },
+                    CleanupEvent {
+                        reserved: 1,
+                        allocations: 1,
+                        bytes: 16,
+                        destroyed: true,
+                    },
+                    CleanupEvent {
+                        reserved: 1,
+                        allocations: 1,
+                        bytes: 48,
+                        destroyed: true,
+                    },
+                    CleanupEvent {
+                        reserved: 1,
+                        allocations: 1,
+                        bytes: 32,
+                        destroyed: true,
+                    },
+                    CleanupEvent {
+                        reserved: 3,
+                        allocations: 3,
+                        bytes: 1_572_864,
+                        destroyed: true,
+                    },
+                ]
+            );
+            assert_eq!(rec.storage_live, 0);
+            drop(rec);
+
+            if fail_inner {
+                let expected = ExecutionError::integrity("N1 inner construction stop");
+                assert_eq!(route_result, Err(expected.clone()));
+                assert_eq!(attempt.finish_closed(), Err(expected));
+            } else {
+                assert_eq!(route_result, Ok(()));
+                assert_eq!(attempt.finish_closed(), Ok(()));
+            }
+        }
+
+        // Subprobe B: Out-of-order and unproved CleanupScope drop (`outer` dropped before `inner` without `destroyed()`).
+        let ooo_req = request(FunctionId(3));
+        let ooo_attempt = ooo_req
+            .begin_attempt(512, 1_024)
+            .expect("out-of-order probe attempt");
+        let mut scope_outer = ooo_attempt.cleanup_scope();
+        scope_outer.reserve_allocation(1).expect("outer reserve");
+        let mut outer_vec = Vec::<u64>::new();
+        ooo_attempt
+            .reserve_vec(&mut outer_vec, 8, &mut scope_outer)
+            .expect("outer 64B");
+
+        let mut scope_inner = ooo_attempt.cleanup_scope();
+        scope_inner.reserve_allocation(1).expect("inner reserve");
+        let mut inner_vec = Vec::<u64>::new();
+        ooo_attempt
+            .reserve_vec(&mut inner_vec, 4, &mut scope_inner)
+            .expect("inner 32B");
+
+        // Drop `scope_outer` out-of-order while `outer_vec` and `scope_inner` are still live.
+        drop(scope_outer);
+        drop(outer_vec);
+        drop(inner_vec);
+        scope_inner.destroyed();
+
+        let rec = ooo_req.attempt.borrow();
+        assert_eq!(rec.cleanup_events_len, 2);
+        assert_eq!(
+            rec.cleanup_events[0],
+            Some(CleanupEvent {
+                reserved: 1,
+                allocations: 1,
+                bytes: 64,
+                destroyed: false,
+            })
+        );
+        assert_eq!(
+            rec.cleanup_events[1],
+            Some(CleanupEvent {
+                reserved: 1,
+                allocations: 1,
+                bytes: 32,
+                destroyed: true,
+            })
+        );
+        assert_eq!(
+            rec.storage_live, 64,
+            "out-of-order unproved scope retains 64B while proved inner scope releases 32B"
+        );
+        assert_eq!(
+            rec.first.map(FirstFailure::error),
+            Some(ExecutionError::integrity("N1 destruction not established"))
+        );
+        drop(rec);
+
+        let s_a = ooo_attempt.cleanup_scope();
+        let s_b = ooo_attempt.cleanup_scope();
+        let s_c = ooo_attempt.cleanup_scope();
+        assert_eq!(
+            ooo_attempt.preflight_trap_retirement([&s_a, &s_b, &s_c]),
+            Err(ExecutionError::integrity("N1 destruction not established"))
+        );
+        s_c.destroyed();
+        s_b.destroyed();
+        s_a.destroyed();
+        assert_eq!(
+            ooo_attempt.finish_closed(),
+            Err(ExecutionError::integrity("N1 destruction not established"))
+        );
+        assert_eq!(
+            ooo_req.begin_attempt(64, 64).err(),
+            Some(ExecutionError::integrity("N1 prior attempt unreconciled"))
+        );
+
+        // Subprobe C: Missing destruction at close (`finish_closed` while an active scope still holds escrow/bytes).
+        let miss_req = request(FunctionId(3));
+        let miss_attempt = miss_req
+            .begin_attempt(256, 512)
+            .expect("missing-destruction attempt");
+        let mut live_scope = miss_attempt.cleanup_scope();
+        live_scope.reserve_allocation(1).expect("live reserve");
+        let mut live_vec = Vec::<u64>::new();
+        miss_attempt
+            .reserve_vec(&mut live_vec, 2, &mut live_scope)
+            .expect("live 16B");
+        // Attempt cannot call `finish_closed(self)` while `live_scope` borrows `miss_attempt` (enforced by borrowck);
+        // dropping `live_scope` without `destroyed()` latches `"N1 destruction not established"` before `finish_closed`.
+        drop(live_vec);
+        drop(live_scope);
+        assert_eq!(
+            miss_attempt.finish_closed(),
+            Err(ExecutionError::integrity("N1 destruction not established"))
+        );
+        assert_eq!(miss_req.attempt_storage_snapshot().0, 16);
+
+        eprintln!("DESTROY-ORDER-001 subprobes=A,B,C lifo_events=5 ooo_retained=64 missing_retained=16 status=PASS");
+    }
 }

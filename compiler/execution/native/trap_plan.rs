@@ -2981,3 +2981,1467 @@ mod wave_two_b {
         eprintln!("CONFIG-001 debug_assertions={debug_mode} status=PASS");
     }
 }
+
+/// BED-038 Stage N1 `trap` T2 Wave 3 (`gregkrsak/bowfin#143`, parent `#117`):
+/// positive T2 custody qualification, T2 budget-conservation properties,
+/// deterministic structured `BWN1PLAN` representation/custody fuzzing with
+/// durable corpus export, 200-cycle soak verification, T2 innermost-first
+/// destruction-order verification, and real OS `RLIMIT_AS` host-memory-pressure
+/// separation from Bowfin deterministic counted-resource denials.
+///
+/// Hook-boundary preservation (`W2B-M01`): Wave 3 introduces zero new
+/// `TrapProbe` variants and makes zero edits to `trap_plan.rs:1..=2983`.
+///
+/// Scope hygiene: claims zero credit for still-open Wave 1 negative items
+/// (`RESOURCE-003`, `SELECT-002` runtime lowerer, `AUTH-002`, `AUTH-003`,
+/// `AUTH-006`, numeric stale-generation `AUTH-005`, `REP-*`, `LEDGER-*`).
+#[cfg(test)]
+mod wave_three {
+    use super::{
+        admit_accounted, codec, fs, hex, in_validation_budget, lower_accounted_trap_custody,
+        lower_accounted_trap_plan, path_frames, run_controlled_trap_custody, run_trap_custody,
+        trap_plan_paths, Attempt, Budget, ExecutionError, Fixture, Profile, Request, StaticFrames,
+        Token, TrapControl, TrapCustody, TrapProbe, TrapRequest, ORACLE_DIGEST, ORACLE_LEN, PHASE,
+        PROFILE, REACHED_DECODE_ENTERED, REACHED_DECODE_PASSED, REACHED_SOURCE_VALIDATION_ENTERED,
+        ROOT, T2_STORAGE, T2_WORK,
+    };
+    use crate::execution::{
+        native::{plan::Backend, sha256},
+        ErrorKind, START,
+    };
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const MIN_T2_WORK: usize = 698_713;
+    const MIN_T2_STORAGE: usize = T2_STORAGE;
+    const ISSUED_ERR: &str = "N1 trap request already issued";
+    const CORRESPONDENCE_ERR: &str = "N1 trap plan original source correspondence";
+    const MALFORMED_ERR: &str = "N1 trap plan malformed or noncanonical";
+    const OBJECT_MISMATCH_ERR: &str = "N1 trap custody object mismatch";
+
+    struct SplitMix64 {
+        state: u64,
+    }
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self {
+                state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
+            }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn range(&mut self, upper_exclusive: usize) -> usize {
+            assert!(upper_exclusive > 0);
+            (self.next_u64() as usize) % upper_exclusive
+        }
+    }
+
+    fn limit_error(label: &'static str) -> ExecutionError {
+        ExecutionError::new(ErrorKind::ConfiguredLimit(label), START)
+    }
+
+    fn host_error(label: &'static str) -> ExecutionError {
+        ExecutionError::new(ErrorKind::Host(label), START)
+    }
+
+    fn prepare_fixture() -> Fixture {
+        Fixture::prepare(Fixture::frozen_bytes()).expect("authenticated frozen fixture")
+    }
+
+    fn trap_oracle() -> [u8; ORACLE_LEN] {
+        let path = std::env::var_os("BOWFIN_WAVE_THREE_TRAP_ORACLE")
+            .or_else(|| std::env::var_os("BOWFIN_WAVE_TWO_B_TRAP_ORACLE"))
+            .or_else(|| std::env::var_os("BOWFIN_T2_TRAP_ORACLE"))
+            .expect("authenticated root-3 trap oracle path");
+        let bytes = fs::read(path).expect("read authenticated trap oracle");
+        assert_eq!(bytes.len(), ORACLE_LEN);
+        let digest = sha256::digest(&bytes).expect("hash authenticated trap oracle");
+        assert_eq!(hex(digest), ORACLE_DIGEST.as_bytes());
+        bytes.try_into().expect("ORACLE_LEN array")
+    }
+
+    fn verify_profile_flag() -> bool {
+        let debug_mode = cfg!(debug_assertions);
+        if let Some(expected) = std::env::var_os("BOWFIN_EXPECT_DEBUG_ASSERTIONS") {
+            let expected_bool = match expected.to_str() {
+                Some("true") => true,
+                Some("false") => false,
+                other => panic!("unexpected BOWFIN_EXPECT_DEBUG_ASSERTIONS={other:?}"),
+            };
+            assert_eq!(
+                debug_mode, expected_bool,
+                "profile debug_assertions mismatch"
+            );
+        }
+        debug_mode
+    }
+
+    fn cleanup_tuples(issuer: &TrapRequest<'_>) -> Vec<(usize, usize, usize, bool)> {
+        issuer
+            .cleanup_events()
+            .into_iter()
+            .map(|e| (e.reserved, e.allocations, e.bytes, e.destroyed))
+            .collect()
+    }
+
+    fn expected_full_t2_cleanup_tuples() -> Vec<(usize, usize, usize, bool)> {
+        vec![
+            (3, 3, 1_572_864, true),
+            (1, 1, 1_152, true),
+            (27, 27, 1_057_317, true),
+            (104, 50, 442_384, true),
+            (3, 3, 1_572_864, true),
+        ]
+    }
+
+    fn assert_failed_trap_lifecycle(
+        issuer: &TrapRequest<'_>,
+        attempt: Attempt<'_>,
+        oracle: &[u8; ORACLE_LEN],
+        expected_first: &ExecutionError,
+        storage_cap: usize,
+    ) {
+        let _ = PHASE.replace(None);
+        let pre_balances = attempt.remaining();
+        let pre_denial = attempt.construction_denial();
+        let pre_snapshot = issuer.attempt_storage_snapshot();
+        assert_eq!(
+            pre_snapshot.0, 0,
+            "all initialized scopes must drop to 0 live bytes"
+        );
+        assert_eq!(pre_snapshot.2, storage_cap);
+
+        // LIFECYCLE-001: post-failure work(0) returns sticky first error with zero balance drift.
+        assert_eq!(attempt.work(0).as_ref(), Err(expected_first));
+        assert_eq!(attempt.remaining(), pre_balances);
+
+        // LIFECYCLE-002: retry on poisoned Attempt returns sticky first error with zero progress.
+        assert_eq!(
+            run_trap_custody(issuer, &attempt, oracle).err().as_ref(),
+            Some(expected_first)
+        );
+        assert_eq!(attempt.remaining(), pre_balances);
+        assert_eq!(attempt.construction_denial(), pre_denial);
+        assert_eq!(issuer.attempt_storage_snapshot(), pre_snapshot);
+
+        // LIFECYCLE-003: active TrapRequest rejects second issuance.
+        assert_eq!(
+            issuer.begin_attempt(T2_WORK, storage_cap).err(),
+            Some(ExecutionError::integrity(ISSUED_ERR))
+        );
+
+        let events = issuer.cleanup_events();
+        assert!(
+            events.iter().all(|e| e.destroyed),
+            "non-unwinding failure must establish destruction on every initialized scope"
+        );
+
+        // LIFECYCLE-004: finish_closed preserves original sticky first error and consumes terminal escrow.
+        assert_eq!(attempt.finish_closed().as_ref(), Err(expected_first));
+        let post = issuer.entry_observation();
+        assert_eq!(post.phase, "closed");
+        assert_eq!(post.generation, 1);
+        assert_eq!(post.terminal_through, 1);
+        assert_eq!(post.cleanup_reserved, 0);
+        assert_eq!(post.storage.0, 0);
+        assert_eq!(post.storage.2, storage_cap);
+        assert_eq!(post.first.as_ref(), Some(expected_first));
+        assert_eq!(
+            issuer.begin_attempt(T2_WORK, storage_cap).err(),
+            Some(ExecutionError::integrity(ISSUED_ERR))
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 3 POSITIVE-T2-001 custody, accounting, seal, and retirement audit"]
+    fn positive_t2_001_exact_custody_accounting_and_retirement_audit() {
+        let debug_mode = verify_profile_flag();
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+
+        // 1. Nominal T2 ceiling (`T2_WORK = 727,185`, `T2_STORAGE = 3,145,728`).
+        let _ = PHASE.replace(None);
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("nominal T2 issuer");
+        let attempt = issuer
+            .begin_attempt(T2_WORK, T2_STORAGE)
+            .expect("nominal T2 attempt");
+        let receipt = run_trap_custody(&issuer, &attempt, &oracle)
+            .expect("nominal T2 must succeed")
+            .expect("nominal T2 must consume TrapSeal once");
+        let final_phase = PHASE.replace(None);
+        assert_eq!(final_phase, Some("t2-oracle-and-finalization"));
+        assert_eq!(receipt.bytes, ORACLE_LEN);
+        assert_eq!(hex(receipt.digest), ORACLE_DIGEST.as_bytes());
+        assert_eq!(attempt.remaining(), (T2_WORK - MIN_T2_WORK, T2_STORAGE, 1));
+        assert_eq!(attempt.work_spent(), Some(MIN_T2_WORK));
+        assert!(attempt.construction_denial().is_none());
+        assert_eq!(
+            issuer.attempt_storage_snapshot(),
+            (0, T2_STORAGE, T2_STORAGE, 84)
+        );
+        assert_eq!(cleanup_tuples(&issuer), expected_full_t2_cleanup_tuples());
+        assert_eq!(
+            issuer.begin_attempt(T2_WORK, T2_STORAGE).err(),
+            Some(ExecutionError::integrity(ISSUED_ERR))
+        );
+        assert_eq!(attempt.finish_closed(), Ok(()));
+
+        let obs = issuer.entry_observation();
+        assert_eq!(obs.phase, "closed");
+        assert_eq!(obs.generation, 1);
+        assert_eq!(obs.terminal_through, 1);
+        assert_eq!(obs.work_initial, T2_WORK);
+        assert_eq!(obs.work_left, T2_WORK - MIN_T2_WORK);
+        assert_eq!(obs.cleanup_reserved, 0);
+        assert_eq!(obs.storage, (0, T2_STORAGE, T2_STORAGE, 84));
+        assert!(obs.first.is_none());
+        assert!(!obs.has_denial);
+        let term = obs.first_terminal.expect("first terminal recorded");
+        assert_eq!(obs.last_terminal, Some(term.clone()));
+        assert_eq!(term.failure, None);
+        assert_eq!(term.work_spent, MIN_T2_WORK);
+        assert_eq!(term.cleanup_spent, 84);
+        assert_eq!(term.storage_peak, T2_STORAGE);
+        assert_eq!(
+            issuer.begin_attempt(T2_WORK, T2_STORAGE).err(),
+            Some(ExecutionError::integrity(ISSUED_ERR))
+        );
+
+        // 2. Zero-slack floor (`MIN_T2_WORK = 698,713`, `MIN_T2_STORAGE = 3,145,728`).
+        let exact_issuer = TrapRequest::new(&fixture, PROFILE).expect("exact-floor T2 issuer");
+        let exact_attempt = exact_issuer
+            .begin_attempt(MIN_T2_WORK, MIN_T2_STORAGE)
+            .expect("exact-floor T2 attempt");
+        let exact_receipt = run_trap_custody(&exact_issuer, &exact_attempt, &oracle)
+            .expect("exact-floor T2 must succeed")
+            .expect("exact-floor TrapSeal receipt");
+        let _ = PHASE.replace(None);
+        assert_eq!(exact_receipt.bytes, ORACLE_LEN);
+        assert_eq!(hex(exact_receipt.digest), ORACLE_DIGEST.as_bytes());
+        assert_eq!(exact_attempt.remaining(), (0, MIN_T2_STORAGE, 1));
+        assert_eq!(exact_attempt.work_spent(), Some(MIN_T2_WORK));
+        assert_eq!(exact_attempt.finish_closed(), Ok(()));
+
+        // 3. Exact -1 neighbor denials on both axes (`698,712` work and `3,145,727` storage).
+        let short_work_issuer = TrapRequest::new(&fixture, PROFILE).expect("short-work issuer");
+        let short_work_attempt = short_work_issuer
+            .begin_attempt(MIN_T2_WORK - 1, MIN_T2_STORAGE)
+            .expect("short-work attempt");
+        let work_err = run_trap_custody(&short_work_issuer, &short_work_attempt, &oracle)
+            .err()
+            .expect("MIN_T2_WORK - 1 must fail");
+        assert_eq!(work_err, limit_error("N1 attempt work"));
+        assert_failed_trap_lifecycle(
+            &short_work_issuer,
+            short_work_attempt,
+            &oracle,
+            &work_err,
+            MIN_T2_STORAGE,
+        );
+
+        let short_store_issuer = TrapRequest::new(&fixture, PROFILE).expect("short-storage issuer");
+        let short_store_attempt = short_store_issuer
+            .begin_attempt(MIN_T2_WORK, MIN_T2_STORAGE - 1)
+            .expect("short-storage attempt");
+        let store_err = run_trap_custody(&short_store_issuer, &short_store_attempt, &oracle)
+            .err()
+            .expect("MIN_T2_STORAGE - 1 must fail");
+        assert_eq!(store_err, limit_error("N1 attempt storage"));
+        assert_failed_trap_lifecycle(
+            &short_store_issuer,
+            short_store_attempt,
+            &oracle,
+            &store_err,
+            MIN_T2_STORAGE - 1,
+        );
+
+        eprintln!(
+            "POSITIVE-T2-001 debug_assertions={debug_mode} min_work={MIN_T2_WORK} min_storage={MIN_T2_STORAGE} disposals=84 bytes={ORACLE_LEN} sha256={ORACLE_DIGEST} status=PASS"
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 3 PROP-002 deterministic T2 custody work/storage threshold property suite"]
+    fn prop_002_t2_custody_budget_conservation() {
+        let debug_mode = verify_profile_flag();
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+
+        let work_anchors: [usize; 16] = [
+            0,
+            1,
+            32,
+            33,
+            425,
+            428,
+            21_904,
+            21_967,
+            92_320,
+            472_018,
+            575_000,
+            669_377,
+            698_617,
+            MIN_T2_WORK - 1,
+            MIN_T2_WORK,
+            T2_WORK,
+        ];
+        let storage_anchors: [usize; 8] = [
+            0,
+            120,
+            1_572_863,
+            1_572_864,
+            2_015_248,
+            3_072_565,
+            MIN_T2_STORAGE - 1,
+            MIN_T2_STORAGE,
+        ];
+
+        let mut pass_count = 0_usize;
+        let mut work_fail_count = 0_usize;
+        let mut storage_fail_count = 0_usize;
+        let mut zero_work_count = 0_usize;
+
+        for seed in 0..64_u64 {
+            let mut rng = SplitMix64::new(seed ^ 0x5eed_cafe_1234_5678);
+            let work = if seed < 32 {
+                let base = work_anchors[(seed as usize) % work_anchors.len()];
+                base.saturating_add(rng.range(3)).saturating_sub(1)
+            } else if rng.range(4) == 0 {
+                MIN_T2_WORK + rng.range(40_000)
+            } else {
+                rng.range(T2_WORK + 5_000)
+            };
+            let storage = if seed % 3 != 0 {
+                MIN_T2_STORAGE + rng.range(65_536)
+            } else {
+                storage_anchors[rng.range(storage_anchors.len())]
+            };
+
+            let issuer = TrapRequest::new(&fixture, PROFILE).expect("prop_002 trap issuer");
+            if work == 0 {
+                let err = issuer
+                    .begin_attempt(0, storage)
+                    .err()
+                    .expect("work=0 must reject at issuance");
+                assert_eq!(err, limit_error("N1 attempt cleanup"));
+                zero_work_count += 1;
+                continue;
+            }
+
+            let attempt = issuer
+                .begin_attempt(work, storage)
+                .expect("work>=1 attempt issued");
+            let expected_success = work >= MIN_T2_WORK && storage >= MIN_T2_STORAGE;
+            let outcome = run_trap_custody(&issuer, &attempt, &oracle);
+            let _ = PHASE.replace(None);
+
+            if expected_success {
+                let receipt = outcome
+                    .expect("above-threshold T2 must succeed")
+                    .expect("above-threshold T2 must yield receipt");
+                assert_eq!(receipt.bytes, ORACLE_LEN);
+                assert_eq!(hex(receipt.digest), ORACLE_DIGEST.as_bytes());
+                assert_eq!(attempt.work_spent(), Some(MIN_T2_WORK));
+                assert_eq!(attempt.remaining(), (work - MIN_T2_WORK, storage, 1));
+                assert_eq!(
+                    issuer.attempt_storage_snapshot(),
+                    (0, MIN_T2_STORAGE, storage, 84)
+                );
+                assert_eq!(attempt.finish_closed(), Ok(()));
+                pass_count += 1;
+            } else {
+                let err = outcome.err().expect("below-threshold T2 must fail closed");
+                assert!(attempt.construction_denial().is_some());
+                match err.kind {
+                    ErrorKind::ConfiguredLimit("N1 attempt work") => work_fail_count += 1,
+                    ErrorKind::ConfiguredLimit("N1 attempt storage") => storage_fail_count += 1,
+                    other => panic!("unexpected T2 budget error on seed {seed}: {other:?}"),
+                }
+                assert_failed_trap_lifecycle(&issuer, attempt, &oracle, &err, storage);
+            }
+        }
+
+        assert!(pass_count >= 10);
+        assert!(work_fail_count >= 20);
+        assert!(storage_fail_count >= 10);
+        assert!(zero_work_count >= 1);
+
+        eprintln!(
+            "PROP-002 debug_assertions={debug_mode} seeds=64 pass={pass_count} work_denials={work_fail_count} storage_denials={storage_fail_count} zero_work={zero_work_count} status=PASS"
+        );
+    }
+
+    fn unpack_bwn1plan_frames(wire: &[u8]) -> [Vec<u8>; 9] {
+        assert_eq!(&wire[..8], b"BWN1PLAN");
+        assert_eq!(u32::from_le_bytes(wire[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(wire[12..16].try_into().unwrap()), 3);
+        assert_eq!(
+            u32::from_le_bytes(wire[16..20].try_into().unwrap()) as usize,
+            wire.len()
+        );
+        assert_eq!(wire[20], 9);
+        let mut cursor = 21_usize;
+        let frames: Vec<Vec<u8>> = (0..9)
+            .map(|idx| {
+                assert_eq!(wire[cursor], (idx + 1) as u8);
+                let len =
+                    u32::from_le_bytes(wire[cursor + 1..cursor + 5].try_into().unwrap()) as usize;
+                let payload = wire[cursor + 5..cursor + 5 + len].to_vec();
+                cursor += 5 + len;
+                payload
+            })
+            .collect();
+        assert_eq!(cursor, wire.len());
+        frames.try_into().expect("exact 9 BWN1PLAN frames")
+    }
+
+    fn repack_bwn1plan_frames(frames: &[Vec<u8>; 9]) -> Vec<u8> {
+        let payload_sum: usize = frames.iter().map(|f| 5 + f.len()).sum();
+        let total = 21 + payload_sum;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"BWN1PLAN");
+        out.extend_from_slice(&2_u32.to_le_bytes());
+        out.extend_from_slice(&3_u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.push(9_u8);
+        for (idx, frame) in frames.iter().enumerate() {
+            out.push((idx + 1) as u8);
+            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            out.extend_from_slice(frame);
+        }
+        assert_eq!(out.len(), total);
+        out
+    }
+
+    fn mutate_structured_wire(
+        oracle: &[u8; ORACLE_LEN],
+        base_frames: &[Vec<u8>; 9],
+        op: usize,
+        rng: &mut SplitMix64,
+    ) -> (&'static str, Vec<u8>) {
+        match op % 12 {
+            0 => {
+                // Header magic / version / root / frame-count corruption.
+                let mut w = oracle.to_vec();
+                let pos = match rng.range(4) {
+                    0 => rng.range(8),
+                    1 => 8,
+                    2 => 12,
+                    _ => 20,
+                };
+                w[pos] ^= 1 + (rng.range(127) as u8);
+                ("header-framing", w)
+            }
+            1 => {
+                // Frame-split drift preserving total_len == 28,920 (shifts boundary between adjacent frames).
+                let mut w = oracle.to_vec();
+                let first_len = u32::from_le_bytes(w[22..26].try_into().unwrap());
+                w[22..26].copy_from_slice(&(first_len + 1).to_le_bytes());
+                ("frame-length-drift", w)
+            }
+            2 => {
+                // Aggregate cap overflow (> 65,536 bytes).
+                let mut frames = base_frames.clone();
+                frames[0].resize(codec::CAP, 0x41);
+                ("aggregate-cap-overflow", repack_bwn1plan_frames(&frames))
+            }
+            3 => {
+                // Truncated wire payload with matching header total_len vs truncated raw tail.
+                let cut = 22 + rng.range(ORACLE_LEN - 23);
+                let mut w = oracle[..cut].to_vec();
+                if rng.range(2) == 0 && w.len() >= 21 {
+                    let len = w.len() as u32;
+                    w[16..20].copy_from_slice(&len.to_le_bytes());
+                }
+                ("truncated-wire", w)
+            }
+            4 => {
+                // Decode-passing static Frame 1 (`association`) digest byte mutation -> caught by StaticFrames::compare!
+                let mut frames = base_frames.clone();
+                let idx = rng.range(64);
+                frames[0][idx] ^= 1 << (rng.range(8) as u8);
+                (
+                    "decode-pass-static-association",
+                    repack_bwn1plan_frames(&frames),
+                )
+            }
+            5 => {
+                // Decode-passing static Frame 2 (`static_types`) range-0 upper-bound perturbation (`1000 -> 999 >= lower=0`).
+                let mut frames = base_frames.clone();
+                let upper = 999_i64 - (rng.range(500) as i64);
+                frames[1][16..24].copy_from_slice(&upper.to_le_bytes());
+                ("decode-pass-static-types", repack_bwn1plan_frames(&frames))
+            }
+            6 => {
+                // Static leaf structural violation in Frame 2..6 (invalid tag / span start>=end / relationship bitmask).
+                let mut frames = base_frames.clone();
+                let target_frame = 1 + rng.range(5);
+                let pos = rng.range(frames[target_frame].len());
+                frames[target_frame][pos] ^= 0xff;
+                ("leaf-schema-corrupt", repack_bwn1plan_frames(&frames))
+            }
+            7 => {
+                // Atom table (Frame 7): append lexicographically-greatest unused ASCII atom `~wave3_unused`.
+                let mut frames = base_frames.clone();
+                let count = u16::from_le_bytes(frames[6][0..2].try_into().unwrap());
+                frames[6][0..2].copy_from_slice(&(count + 1).to_le_bytes());
+                let atom = b"~wave3_unused";
+                frames[6].push(atom.len() as u8);
+                frames[6].extend_from_slice(atom);
+                ("unused-atom-injected", repack_bwn1plan_frames(&frames))
+            }
+            8 => {
+                // Atom table (Frame 7): non-printable byte (0x7f or 0x1f) or lexicographic inversion.
+                let mut frames = base_frames.clone();
+                if frames[6].len() > 6 {
+                    frames[6][4] = if rng.range(2) == 0 { 0x7f } else { 0x1f };
+                }
+                ("atom-charset-or-order", repack_bwn1plan_frames(&frames))
+            }
+            9 => {
+                // Decode-passing dynamic Frame 9 (`maxima`) canonical integer value perturbation -> caught by compare_dynamic!
+                let mut frames = base_frames.clone();
+                let f9 = &mut frames[8];
+                const F9_INT_TAIL_OFFSETS: [usize; 7] = [1, 3, 5, 10, 12, 14, 16];
+                let val_pos = f9.len() - F9_INT_TAIL_OFFSETS[rng.range(F9_INT_TAIL_OFFSETS.len())];
+                assert_eq!(
+                    f9[val_pos - 1],
+                    3,
+                    "Frame 9 tail slot must follow Token::Int tag"
+                );
+                // Flip bit 1 (`^ 2`) to toggle value by +/-1 while remaining a valid non-negative 1-byte minimal zigzag varint.
+                f9[val_pos] = (f9[val_pos] ^ 2) & 0x7e;
+                (
+                    "decode-pass-dynamic-maxima",
+                    repack_bwn1plan_frames(&frames),
+                )
+            }
+            10 => {
+                // Dynamic Frame 8 (`paths`): non-minimal signed varint `[3, 0x80, 0x00]` or invalid TLV tag `7`.
+                let mut frames = base_frames.clone();
+                let f8 = &mut frames[7];
+                let pos = 4 + rng.range(f8.len().saturating_sub(8));
+                f8[pos] = if rng.range(2) == 0 { 7 } else { 0x80 };
+                if pos + 1 < f8.len() && f8[pos] == 0x80 {
+                    f8[pos + 1] = 0x00;
+                }
+                ("dynamic-tlv-or-varint", repack_bwn1plan_frames(&frames))
+            }
+            _ => {
+                // Arbitrary multi-byte bitflip inside Frames 7..9 with valid outer framing.
+                let mut frames = base_frames.clone();
+                let idx = 6 + rng.range(3);
+                let flips = 1 + rng.range(3);
+                for _ in 0..flips {
+                    let pos = rng.range(frames[idx].len());
+                    frames[idx][pos] ^= 1 << (rng.range(8) as u8);
+                }
+                (
+                    "multi-bit-frame-perturbation",
+                    repack_bwn1plan_frames(&frames),
+                )
+            }
+        }
+    }
+
+    fn write_corpus_artifacts(
+        export_dir: &Path,
+        oracle: &[u8; ORACLE_LEN],
+        samples: &[(&'static str, u64, &'static str, u32, Vec<u8>)],
+    ) {
+        fs::create_dir_all(export_dir).expect("create fuzz corpus export directory");
+        let seed_path = export_dir.join("seed-000-authentic-root3.bin");
+        fs::write(&seed_path, oracle).expect("write authentic seed");
+
+        let mut json_entries = Vec::new();
+        json_entries.push(format!(
+            "    {{\"id\": \"seed-000-authentic-root3\", \"kind\": \"seed\", \"prng_seed\": 0, \"operator\": \"authentic\", \"reached_mask\": \"0x1fff\", \"bytes\": {}, \"sha256\": \"{}\", \"file\": \"seed-000-authentic-root3.bin\"}}",
+            oracle.len(),
+            ORACLE_DIGEST
+        ));
+
+        for (idx, (operator, seed, tier, reached, data)) in samples.iter().enumerate() {
+            let file_name = format!("reproducer-{:03}-{}.bin", idx + 1, operator);
+            let mut stream = sha256::Stream::new();
+            stream.update(data);
+            let digest = hex(stream.finish((data.len() as u64) * 8));
+            let digest_str = std::str::from_utf8(&digest).expect("hex ascii");
+            fs::write(export_dir.join(&file_name), data).expect("write reproducer binary");
+            json_entries.push(format!(
+                "    {{\"id\": \"reproducer-{:03}-{}\", \"kind\": \"reproducer\", \"prng_seed\": {}, \"operator\": \"{}\", \"rejection_tier\": \"{}\", \"reached_mask\": \"0x{:x}\", \"bytes\": {}, \"sha256\": \"{}\", \"file\": \"{}\"}}",
+                idx + 1,
+                operator,
+                seed,
+                operator,
+                tier,
+                reached,
+                data.len(),
+                digest_str,
+                file_name
+            ));
+        }
+
+        let manifest = format!(
+            "{{\n  \"schema\": 1,\n  \"suite\": \"BED-038 Stage N1 trap T2 Wave 3 FUZZ-001\",\n  \"generator\": \"SplitMix64 deterministic structured BWN1PLAN v2 fuzzer\",\n  \"wire_cases\": 512,\n  \"encoder_cases\": 128,\n  \"custody_cases\": 64,\n  \"entries\": [\n{}\n  ]\n}}\n",
+            json_entries.join(",\n")
+        );
+        fs::write(export_dir.join("corpus-manifest.json"), manifest)
+            .expect("write corpus-manifest.json");
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 3 FUZZ-001 deterministic structured codec and trap-custody fuzzing suite"]
+    fn fuzz_001_structured_codec_and_custody() {
+        let debug_mode = verify_profile_flag();
+        let oracle = trap_oracle();
+        let base_frames = unpack_bwn1plan_frames(&oracle);
+        assert_eq!(repack_bwn1plan_frames(&base_frames).as_slice(), &oracle[..]);
+
+        let fixture = prepare_fixture();
+
+        // Tier 1: 512 structured wire decode + static/dynamic source-correspondence fuzz cases
+        // evaluated against an authentic lowered NativePlanV1 and StaticFrames reference.
+        let ref_req = Request::new(prepare_fixture(), ROOT).expect("fuzz reference request");
+        let ref_attempt = ref_req
+            .begin_attempt(40_000_000, 16_000_000)
+            .expect("fuzz reference attempt");
+        let ref_admitted = admit_accounted(&ref_attempt).expect("fuzz reference admission");
+
+        let mut tier_aggregate_limit = 0_usize;
+        let mut tier_malformed = 0_usize;
+        let mut tier_static_correspondence = 0_usize;
+        let mut tier_dynamic_correspondence = 0_usize;
+        let mut saved_samples: Vec<(&'static str, u64, &'static str, u32, Vec<u8>)> = Vec::new();
+
+        lower_accounted_trap_plan(&ref_admitted, &mut |plan, ledger| {
+            in_validation_budget(ref_admitted.attempt(), |ref_budget| {
+                let source = StaticFrames::new(&ref_admitted, plan, PROFILE, ref_budget)?;
+                let proof = trap_plan_paths::derive(ref_budget, plan, ledger)?;
+                let (paths, maxima) = path_frames(plan, &proof, ref_budget)?;
+
+                // Calibration: unmodified oracle decodes and passes both static and dynamic correspondence.
+                let cal_decoded = codec::decode(ref_budget, &oracle, codec::CAP)?;
+                for tag in 1..=6 {
+                    let frame = cal_decoded.frame(tag).expect("static frame");
+                    source.compare(tag, frame, ref_budget)?;
+                    assert_eq!(frame, base_frames[usize::from(tag - 1)].as_slice());
+                }
+                cal_decoded.compare_dynamic(ref_budget, paths.as_slice(), maxima.as_slice())?;
+
+                for seed in 0..512_u64 {
+                    let mut rng = SplitMix64::new(seed ^ 0xf022_0003_2026_1215);
+                    let op = (seed as usize) % 12;
+                    let (op_name, candidate) =
+                        mutate_structured_wire(&oracle, &base_frames, op, &mut rng);
+                    if candidate.as_slice() == &oracle[..] {
+                        continue;
+                    }
+
+                    // Run each fuzz case in its own isolated fresh Request/Budget so errors never cross-contaminate.
+                    let case_req =
+                        Request::new(prepare_fixture(), ROOT).expect("fuzz case request");
+                    let case_attempt = case_req
+                        .begin_attempt(500_000, 4_000_000)
+                        .expect("fuzz case attempt");
+                    let mut reached = REACHED_DECODE_ENTERED;
+                    let mut static_checked = false;
+
+                    let case_res = in_validation_budget(&case_attempt, |case_budget| {
+                        let decoded = codec::decode(case_budget, &candidate, codec::CAP)?;
+                        reached |= REACHED_DECODE_PASSED | REACHED_SOURCE_VALIDATION_ENTERED;
+                        for tag in 1..=6 {
+                            let frame = decoded.frame(tag).ok_or_else(|| {
+                                ExecutionError::integrity("N1 trap plan static frame")
+                            })?;
+                            case_budget.work(frame.len() + 1)?;
+                            if frame != base_frames[usize::from(tag - 1)].as_slice() {
+                                return Err(ExecutionError::integrity(
+                                    "N1 trap plan approved source",
+                                ));
+                            }
+                        }
+                        static_checked = true;
+                        decoded.compare_dynamic(case_budget, paths.as_slice(), maxima.as_slice())
+                    });
+
+                    let err = case_res.expect_err("every distinct mutated wire object must reject");
+                    let tier_label = match err.kind {
+                        ErrorKind::ConfiguredLimit("N1 trap plan aggregate") => {
+                            tier_aggregate_limit += 1;
+                            "aggregate_limit"
+                        }
+                        ErrorKind::Integrity(msg) if msg == MALFORMED_ERR => {
+                            tier_malformed += 1;
+                            "malformed_or_noncanonical"
+                        }
+                        ErrorKind::Integrity("N1 trap plan approved source") => {
+                            assert_ne!(reached & REACHED_DECODE_PASSED, 0);
+                            assert!(!static_checked);
+                            tier_static_correspondence += 1;
+                            "decode_passed_static_correspondence"
+                        }
+                        ErrorKind::Integrity(msg) if msg == CORRESPONDENCE_ERR => {
+                            assert_ne!(reached & REACHED_DECODE_PASSED, 0);
+                            assert!(static_checked);
+                            tier_dynamic_correspondence += 1;
+                            "decode_passed_dynamic_correspondence"
+                        }
+                        other => panic!(
+                            "unexpected wire fuzz error on seed {seed} ({op_name}): {other:?}"
+                        ),
+                    };
+
+                    if !saved_samples
+                        .iter()
+                        .any(|(saved_op, _, _, _, _)| *saved_op == op_name)
+                    {
+                        saved_samples.push((op_name, seed, tier_label, reached, candidate));
+                    }
+
+                    let _ = case_attempt.finish_closed();
+                    assert_eq!(case_req.attempt_storage_snapshot().0, 0);
+                }
+
+                // Tier 2: 128 structured `codec::encode` Token-tree fuzz cases (valid round-trips + malformed Token streams).
+                let mut valid_encodes = 0_usize;
+                let mut invalid_encodes = 0_usize;
+                for seed in 0..128_u64 {
+                    let mut rng = SplitMix64::new(seed ^ 0xec0d_e128_55aa_7711);
+                    let enc_req =
+                        Request::new(prepare_fixture(), ROOT).expect("encode fuzz request");
+                    let enc_attempt = enc_req
+                        .begin_attempt(600_000, 4_000_000)
+                        .expect("encode fuzz attempt");
+
+                    let variant = (seed as usize) % 8;
+                    let res = in_validation_budget(&enc_attempt, |enc_budget| {
+                        let (bad_paths, bad_maxima, cap, should_pass): (
+                            Vec<Token>,
+                            Vec<Token>,
+                            usize,
+                            bool,
+                        ) = match variant {
+                            0 => (
+                                paths.as_slice().to_vec(),
+                                maxima.as_slice().to_vec(),
+                                codec::CAP,
+                                true,
+                            ),
+                            1 => (
+                                vec![
+                                    Token::Map(2),
+                                    Token::Key("z_key"),
+                                    Token::Null,
+                                    Token::Key("a_key"),
+                                    Token::Null,
+                                ],
+                                maxima.as_slice().to_vec(),
+                                codec::CAP,
+                                false,
+                            ),
+                            2 => (
+                                vec![
+                                    Token::Map(2),
+                                    Token::Key("dup"),
+                                    Token::Null,
+                                    Token::Key("dup"),
+                                    Token::Bool(true),
+                                ],
+                                maxima.as_slice().to_vec(),
+                                codec::CAP,
+                                false,
+                            ),
+                            3 => (
+                                vec![Token::List(3), Token::Int(1), Token::Int(2)],
+                                maxima.as_slice().to_vec(),
+                                codec::CAP,
+                                false,
+                            ),
+                            4 => (
+                                vec![Token::Null, Token::Bool(false)],
+                                maxima.as_slice().to_vec(),
+                                codec::CAP,
+                                false,
+                            ),
+                            5 => {
+                                let mut deep = Vec::with_capacity(23);
+                                for _ in 0..22 {
+                                    deep.push(Token::List(1));
+                                }
+                                deep.push(Token::Int(rng.next_u64() as i128));
+                                (deep, maxima.as_slice().to_vec(), codec::CAP, false)
+                            }
+                            6 => (
+                                vec![Token::Atom("bad\x7fatom")],
+                                maxima.as_slice().to_vec(),
+                                codec::CAP,
+                                false,
+                            ),
+                            _ => (
+                                paths.as_slice().to_vec(),
+                                maxima.as_slice().to_vec(),
+                                if rng.range(2) == 0 {
+                                    20
+                                } else {
+                                    codec::CAP + 1
+                                },
+                                false,
+                            ),
+                        };
+
+                        let encoded = codec::encode(
+                            enc_budget,
+                            cap,
+                            &bad_paths,
+                            &bad_maxima,
+                            |tag, writer| source.write(tag, writer),
+                        )?;
+                        assert!(
+                            should_pass,
+                            "malformed token tree Variant {variant} unexpectedly encoded"
+                        );
+                        assert_eq!(encoded.bytes(), &oracle[..]);
+                        assert_eq!(hex(encoded.digest()), ORACLE_DIGEST.as_bytes());
+                        Ok(())
+                    });
+
+                    if variant == 0 {
+                        assert_eq!(res, Ok(()));
+                        assert_eq!(enc_attempt.finish_closed(), Ok(()));
+                        valid_encodes += 1;
+                    } else {
+                        assert!(res.is_err());
+                        let _ = enc_attempt.finish_closed();
+                        invalid_encodes += 1;
+                    }
+                    assert_eq!(enc_req.attempt_storage_snapshot().0, 0);
+                }
+                assert_eq!(valid_encodes, 16);
+                assert_eq!(invalid_encodes, 112);
+                Ok(())
+            })
+        })
+        .expect("reference fuzz plan lowering");
+        drop(ref_admitted);
+        assert_eq!(ref_attempt.finish_closed(), Ok(()));
+
+        // Tier 3: 64 full one-shot `TrapCustody` executions over deterministic structured representation/custody faults.
+        let mut custody_oracle_rejects = 0_usize;
+        let mut custody_decode_rejects = 0_usize;
+        let mut custody_correspondence_rejects = 0_usize;
+        let mut custody_profile_rejects = 0_usize;
+
+        for seed in 0..64_u64 {
+            let mut rng = SplitMix64::new(seed ^ 0xc057_0d11_9988_7766);
+            let issuer = TrapRequest::new(&fixture, PROFILE).expect("custody fuzz issuer");
+            let attempt = issuer
+                .begin_attempt(T2_WORK + 65_536, T2_STORAGE)
+                .expect("custody fuzz attempt");
+
+            let mode = (seed as usize) % 16;
+            let (probe, wire_opt, digest_opt): (TrapProbe, Option<Vec<u8>>, Option<[u8; 32]>) =
+                match mode {
+                    0..=11 => {
+                        let (_, w) = mutate_structured_wire(&oracle, &base_frames, mode, &mut rng);
+                        (TrapProbe::AlternateDecodeWire, Some(w), None)
+                    }
+                    12 => {
+                        let mut wrong_wire = oracle.to_vec();
+                        let pos = rng.range(ORACLE_LEN);
+                        wrong_wire[pos] ^= 1;
+                        (TrapProbe::PostValidationPerturbWire, Some(wrong_wire), None)
+                    }
+                    13 => {
+                        let mut wrong_digest = sha256::digest(&oracle).expect("oracle sha256");
+                        wrong_digest[rng.range(32)] ^= 1 << (rng.range(8) as u8);
+                        (TrapProbe::AlternateOracleDigest, None, Some(wrong_digest))
+                    }
+                    14 => (TrapProbe::PostValidationPerturbDigest, None, None),
+                    _ => (TrapProbe::WrongStaticProfile, None, None),
+                };
+
+            let mut control = TrapControl::new(probe);
+            let err = run_controlled_trap_custody(
+                &issuer,
+                &attempt,
+                &oracle,
+                &mut control,
+                None,
+                (wire_opt.as_deref(), digest_opt),
+            )
+            .err()
+            .expect("all 64 adversarial custody fuzz inputs must fail closed");
+
+            match err.kind {
+                ErrorKind::ConfiguredLimit("N1 trap plan aggregate") => custody_decode_rejects += 1,
+                ErrorKind::Integrity(msg) if msg == MALFORMED_ERR => custody_decode_rejects += 1,
+                ErrorKind::Integrity("N1 trap plan approved source") => {
+                    if (control.reached & REACHED_DECODE_PASSED) != 0 {
+                        custody_correspondence_rejects += 1;
+                    } else {
+                        custody_profile_rejects += 1;
+                    }
+                }
+                ErrorKind::Integrity(msg) if msg == CORRESPONDENCE_ERR => {
+                    assert_ne!(control.reached & REACHED_DECODE_PASSED, 0);
+                    custody_correspondence_rejects += 1;
+                }
+                ErrorKind::Integrity(msg) if msg == OBJECT_MISMATCH_ERR => {
+                    custody_oracle_rejects += 1;
+                }
+                other => panic!("unexpected custody fuzz error on seed {seed}: {other:?}"),
+            }
+
+            assert_failed_trap_lifecycle(&issuer, attempt, &oracle, &err, T2_STORAGE);
+        }
+
+        assert!(tier_aggregate_limit >= 40);
+        assert!(tier_malformed >= 200);
+        assert!(tier_static_correspondence >= 80);
+        assert!(tier_dynamic_correspondence >= 40);
+        assert_eq!(saved_samples.len(), 12);
+        assert!(custody_decode_rejects >= 24);
+        assert!(custody_correspondence_rejects >= 12);
+        assert!(custody_oracle_rejects >= 12);
+        assert_eq!(custody_profile_rejects, 4);
+
+        if let Some(export_dir) = std::env::var_os("BOWFIN_WAVE_THREE_EXPORT_CORPUS") {
+            write_corpus_artifacts(&PathBuf::from(export_dir), &oracle, &saved_samples);
+        }
+
+        eprintln!(
+            "FUZZ-001 debug_assertions={debug_mode} wire=512(agg={tier_aggregate_limit},malformed={tier_malformed},static_corr={tier_static_correspondence},dyn_corr={tier_dynamic_correspondence}) encode=128 custody=64(decode={custody_decode_rejects},corr={custody_correspondence_rejects},oracle={custody_oracle_rejects},profile={custody_profile_rejects}) samples={} status=PASS",
+            saved_samples.len()
+        );
+    }
+
+    fn current_vm_kib(field: &str) -> usize {
+        let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix(field) {
+                return rest
+                    .split_whitespace()
+                    .next()
+                    .expect("kib value")
+                    .parse::<usize>()
+                    .expect("parse kib");
+            }
+        }
+        panic!("{field} missing in /proc/self/status");
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 3 SOAK-001 200-cycle construction, rejection, cleanup, and multi-generation stability suite"]
+    fn soak_001_repeated_custody_and_rejection_cycles() {
+        let debug_mode = verify_profile_flag();
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let base_frames = unpack_bwn1plan_frames(&oracle);
+
+        let multi_req = Request::new(prepare_fixture(), ROOT).expect("multi-gen soak request");
+        let mut multi_gen_count = 0_u64;
+        let mut positive_count = 0_usize;
+        let mut negative_count = 0_usize;
+        let mut prev_attempt_id = 0_u64;
+        let mut rss_warmup_kib = 0_usize;
+        let mut rss_mid_kib = 0_usize;
+
+        let partial_ceilings: [usize; 8] =
+            [32, 428, 21_967, 92_320, 472_018, 575_000, 669_632, 698_712];
+
+        for iter in 0..200_usize {
+            let _ = PHASE.replace(None);
+            match iter % 10 {
+                0..=2 => {
+                    // Positive T2 custody completion (60 cycles total).
+                    let issuer = TrapRequest::new(&fixture, PROFILE).expect("soak positive issuer");
+                    let attempt = issuer
+                        .begin_attempt(T2_WORK, T2_STORAGE)
+                        .expect("soak positive attempt");
+                    let id = attempt.identity();
+                    assert!(id > prev_attempt_id);
+                    prev_attempt_id = id;
+                    let receipt = run_trap_custody(&issuer, &attempt, &oracle)
+                        .expect("soak positive T2")
+                        .expect("soak positive receipt");
+                    let _ = PHASE.replace(None);
+                    assert_eq!(receipt.bytes, ORACLE_LEN);
+                    assert_eq!(hex(receipt.digest), ORACLE_DIGEST.as_bytes());
+                    assert_eq!(attempt.work_spent(), Some(MIN_T2_WORK));
+                    assert_eq!(
+                        issuer.attempt_storage_snapshot(),
+                        (0, MIN_T2_STORAGE, T2_STORAGE, 84)
+                    );
+                    assert_eq!(attempt.finish_closed(), Ok(()));
+                    assert_eq!(issuer.entry_observation().cleanup_reserved, 0);
+                    positive_count += 1;
+                }
+                3..=6 => {
+                    // Negative T2 rejection + cleanup (80 cycles total across partial work, storage cap, wire, and oracle).
+                    let sub = (iter / 10) % 4;
+                    let issuer = TrapRequest::new(&fixture, PROFILE).expect("soak negative issuer");
+                    let (work, storage) = match sub {
+                        0 => (
+                            partial_ceilings[(iter / 5) % partial_ceilings.len()],
+                            T2_STORAGE,
+                        ),
+                        1 => (T2_WORK, 1_572_863),
+                        _ => (T2_WORK, T2_STORAGE),
+                    };
+                    let attempt = issuer
+                        .begin_attempt(work, storage)
+                        .expect("soak negative attempt");
+                    let id = attempt.identity();
+                    assert!(id > prev_attempt_id);
+                    prev_attempt_id = id;
+
+                    let err = match sub {
+                        0 | 1 => run_trap_custody(&issuer, &attempt, &oracle)
+                            .err()
+                            .expect("soak budget denial"),
+                        2 => {
+                            let mut rng = SplitMix64::new(iter as u64);
+                            let (_, bad_wire) =
+                                mutate_structured_wire(&oracle, &base_frames, 9, &mut rng);
+                            let mut ctrl = TrapControl::new(TrapProbe::AlternateDecodeWire);
+                            run_controlled_trap_custody(
+                                &issuer,
+                                &attempt,
+                                &oracle,
+                                &mut ctrl,
+                                None,
+                                (Some(bad_wire.as_slice()), None),
+                            )
+                            .err()
+                            .expect("soak correspondence denial")
+                        }
+                        _ => {
+                            let mut ctrl = TrapControl::new(TrapProbe::PostValidationPerturbDigest);
+                            run_controlled_trap_custody(
+                                &issuer,
+                                &attempt,
+                                &oracle,
+                                &mut ctrl,
+                                None,
+                                (None, None),
+                            )
+                            .err()
+                            .expect("soak oracle denial")
+                        }
+                    };
+                    assert_failed_trap_lifecycle(&issuer, attempt, &oracle, &err, storage);
+                    negative_count += 1;
+                }
+                _ => {
+                    // Reused multi-generation `Request(FunctionId(3))` lowering + clean retirement (60 generations).
+                    multi_gen_count += 1;
+                    let attempt = multi_req
+                        .begin_attempt(21_872, T2_STORAGE)
+                        .expect("multi-gen attempt");
+                    let id = attempt.identity();
+                    assert!(id > prev_attempt_id);
+                    prev_attempt_id = id;
+                    let admitted = admit_accounted(&attempt).expect("multi-gen admission");
+                    let mut saw_plan = false;
+                    lower_accounted_trap_plan(&admitted, &mut |plan, _ledger| {
+                        assert_eq!(plan.root, ROOT);
+                        saw_plan = true;
+                        Ok(())
+                    })
+                    .expect("multi-gen lowering");
+                    drop(admitted);
+                    assert!(saw_plan);
+                    assert_eq!(attempt.remaining(), (0, T2_STORAGE, 1));
+                    assert_eq!(
+                        multi_req.attempt_storage_snapshot(),
+                        (0, T2_STORAGE, T2_STORAGE, 56)
+                    );
+                    assert_eq!(attempt.finish_closed(), Ok(()));
+                }
+            }
+
+            if iter == 9 {
+                rss_warmup_kib = current_vm_kib("VmRSS:");
+            } else if iter == 99 {
+                rss_mid_kib = current_vm_kib("VmRSS:");
+            }
+        }
+
+        let rss_end_kib = current_vm_kib("VmRSS:");
+        let rss_drift_kib = rss_end_kib.saturating_sub(rss_warmup_kib);
+        assert_eq!(positive_count, 60);
+        assert_eq!(negative_count, 80);
+        assert_eq!(multi_gen_count, 60);
+        assert!(
+            rss_drift_kib <= 16_384,
+            "unexpected steady-state RSS growth across 200 soak cycles: warmup={rss_warmup_kib}KiB mid={rss_mid_kib}KiB end={rss_end_kib}KiB"
+        );
+
+        eprintln!(
+            "SOAK-001 debug_assertions={debug_mode} cycles=200 positive={positive_count} negative={negative_count} multi_gen={multi_gen_count} rss_kib=({rss_warmup_kib},{rss_mid_kib},{rss_end_kib}) drift_kib={rss_drift_kib} status=PASS"
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 3 DESTROY-ORDER-002 T2 5-scope innermost-first retirement and seal field-order audit"]
+    fn destroy_order_002_t2_innermost_first_and_retirement() {
+        let debug_mode = verify_profile_flag();
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+
+        // 1. Positive route: verify exact 5-scope innermost-first retirement order across TrapSeal consumption.
+        let pos_issuer =
+            TrapRequest::new(&fixture, PROFILE).expect("destroy_order positive issuer");
+        let pos_attempt = pos_issuer
+            .begin_attempt(MIN_T2_WORK, MIN_T2_STORAGE)
+            .expect("destroy_order positive attempt");
+        let receipt = run_trap_custody(&pos_issuer, &pos_attempt, &oracle)
+            .expect("positive custody")
+            .expect("TrapSeal receipt");
+        let _ = PHASE.replace(None);
+        assert_eq!(receipt.bytes, ORACLE_LEN);
+        let pos_events = cleanup_tuples(&pos_issuer);
+        assert_eq!(pos_events, expected_full_t2_cleanup_tuples());
+        // Scope[2] (validation budget owning `Encoded` inside `TrapSeal`) retired strictly before Scope[3] (`NativePlanV1` + `TrapCutLedger`),
+        // which retired strictly before Scope[4] (`AdmittedAttempt` `Contract`).
+        assert_eq!(pos_events[2].2, 1_057_317);
+        assert_eq!(pos_events[3].2, 442_384);
+        assert_eq!(pos_events[4].2, 1_572_864);
+        assert_eq!(pos_attempt.finish_closed(), Ok(()));
+
+        // 2. Pre-seal failure at oracle mismatch (`TOCTOU-001` wire boundary): identical 5-scope LIFO order with 0 seals.
+        let neg_issuer =
+            TrapRequest::new(&fixture, PROFILE).expect("destroy_order negative issuer");
+        let neg_attempt = neg_issuer
+            .begin_attempt(MIN_T2_WORK, MIN_T2_STORAGE)
+            .expect("destroy_order negative attempt");
+        let mut ctrl = TrapControl::new(TrapProbe::PostValidationPerturbDigest);
+        let err = run_controlled_trap_custody(
+            &neg_issuer,
+            &neg_attempt,
+            &oracle,
+            &mut ctrl,
+            None,
+            (None, None),
+        )
+        .err()
+        .expect("perturbed digest must fail before TrapSeal");
+        assert_eq!(err, ExecutionError::integrity(OBJECT_MISMATCH_ERR));
+        assert_eq!(
+            cleanup_tuples(&neg_issuer),
+            expected_full_t2_cleanup_tuples()
+        );
+        assert_failed_trap_lifecycle(&neg_issuer, neg_attempt, &oracle, &err, MIN_T2_STORAGE);
+
+        // 3. Wrong-backend profile check confirms `Backend::DirectLlvm` stays rejected before budget allocations.
+        let bad_profile = Profile {
+            backend: Backend::DirectLlvm,
+            ..PROFILE
+        };
+        assert_eq!(
+            TrapRequest::new(&fixture, bad_profile).err(),
+            Some(ExecutionError::integrity(
+                "N1 trap custody selected profile"
+            ))
+        );
+
+        eprintln!(
+            "DESTROY-ORDER-002 debug_assertions={debug_mode} positive_scopes=5 negative_scopes=5 order=[extract,static,validation_budget,plan_lowering,contract_custody] status=PASS"
+        );
+    }
+
+    struct SoftAddressSpaceLimit {
+        pid: String,
+    }
+
+    impl SoftAddressSpaceLimit {
+        fn warmup() {
+            let pid = std::process::id().to_string();
+            let status = Command::new("prlimit")
+                .args(["--pid", &pid, "--as=unlimited:unlimited"])
+                .status()
+                .expect("invoke prlimit warmup");
+            assert!(status.success(), "prlimit warmup must succeed");
+        }
+
+        fn apply(soft_bytes: usize) -> Self {
+            let pid = std::process::id().to_string();
+            let spec = format!("--as={soft_bytes}:unlimited");
+            let status = Command::new("prlimit")
+                .args(["--pid", &pid, &spec])
+                .status()
+                .expect("invoke prlimit to lower soft RLIMIT_AS");
+            assert!(status.success(), "prlimit lower soft RLIMIT_AS failed");
+            Self { pid }
+        }
+    }
+
+    impl Drop for SoftAddressSpaceLimit {
+        fn drop(&mut self) {
+            let status = Command::new("prlimit")
+                .args(["--pid", &self.pid, "--as=unlimited:unlimited"])
+                .status()
+                .expect("invoke prlimit to restore soft RLIMIT_AS");
+            assert!(status.success(), "prlimit restore soft RLIMIT_AS failed");
+        }
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 3 HOST-PRESSURE-001 Linux RLIMIT_AS ENOMEM vs Bowfin ConfiguredLimit separation"]
+    fn host_pressure_001_os_rlimit_vs_counted_denial() {
+        let debug_mode = verify_profile_flag();
+        // Spawn a dedicated child invocation with `MALLOC_ARENA_MAX=1` and `MALLOC_MMAP_THRESHOLD_=131072`
+        // so glibc does not pre-map a 64 MiB secondary worker-thread arena and every >=128 KiB reservation
+        // directly invokes the Linux kernel `mmap` syscall under soft `RLIMIT_AS`.
+        if std::env::var_os("BOWFIN_HOST_PRESSURE_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current test binary path");
+            let out = Command::new(exe)
+                .args([
+                    "execution::native::trap_plan::wave_three::host_pressure_001_os_rlimit_vs_counted_denial",
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("BOWFIN_HOST_PRESSURE_CHILD", "1")
+                .env("MALLOC_ARENA_MAX", "1")
+                .env("MALLOC_MMAP_THRESHOLD_", "131072")
+                .env("MALLOC_TRIM_THRESHOLD_", "0")
+                .env_remove("LD_PRELOAD")
+                .output()
+                .expect("spawn isolated HOST-PRESSURE-001 child process");
+            let child_stderr = String::from_utf8_lossy(&out.stderr);
+            let child_stdout = String::from_utf8_lossy(&out.stdout);
+            eprint!("{child_stderr}");
+            assert!(
+                out.status.success() && child_stderr.contains("HOST-PRESSURE-001"),
+                "HOST-PRESSURE-001 child failed (status={:?}):\nstdout:\n{child_stdout}\nstderr:\n{child_stderr}",
+                out.status
+            );
+            return;
+        }
+        assert!(
+            std::env::var_os("LD_PRELOAD").is_none(),
+            "HOST-PRESSURE-001 child uses kernel RLIMIT_AS without LD_PRELOAD shadow memory"
+        );
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        SoftAddressSpaceLimit::warmup();
+
+        // Pair 1: `Attempt::reserve_vec` — OS kernel ENOMEM (`ErrorKind::Host`) vs Bowfin cap (`ConfiguredLimit`).
+        const VEC_BYTES: usize = 8 * 1024 * 1024;
+        {
+            let host_issuer = TrapRequest::new(&fixture, PROFILE).expect("pair1 host issuer");
+            let host_attempt = host_issuer
+                .begin_attempt(64, 32 * 1024 * 1024)
+                .expect("pair1 generous Bowfin storage");
+            let vm_bytes = current_vm_kib("VmSize:") * 1024;
+            // SAFETY: `vec_buf` remains empty on null alloc and drops inside closure before scope reconciliation.
+            let res = unsafe {
+                host_attempt.with_temporary_scope(|scope| {
+                    scope.reserve_allocation(1)?;
+                    let mut vec_buf = Vec::<u8>::new();
+                    let _guard = SoftAddressSpaceLimit::apply(vm_bytes + 2 * 1024 * 1024);
+                    host_attempt.reserve_vec(&mut vec_buf, VEC_BYTES, scope)
+                })
+            };
+            let expected = host_error("N1 vector allocation");
+            assert_eq!(res, Err(expected.clone()));
+            assert!(
+                host_attempt.construction_denial().is_none(),
+                "OS allocator failure must not populate Bowfin ConstructionDenial"
+            );
+            assert_eq!(
+                host_issuer.attempt_storage_snapshot(),
+                (0, 0, 32 * 1024 * 1024, 0),
+                "cancel_unallocated_reservation must restore storage_left with peak=0"
+            );
+            assert_eq!(host_attempt.work_spent(), Some(3)); // 1 terminal escrow + 1 reserve + 1 alloc work
+            assert_eq!(host_attempt.finish_closed(), Err(expected));
+        }
+        {
+            let cap_issuer = TrapRequest::new(&fixture, PROFILE).expect("pair1 cap issuer");
+            let cap_attempt = cap_issuer
+                .begin_attempt(64, VEC_BYTES - 1)
+                .expect("pair1 tight Bowfin storage");
+            // SAFETY: denied allocation leaves `vec_buf` empty inside closure.
+            let res = unsafe {
+                cap_attempt.with_temporary_scope(|scope| {
+                    scope.reserve_allocation(1)?;
+                    let mut vec_buf = Vec::<u8>::new();
+                    cap_attempt.reserve_vec(&mut vec_buf, VEC_BYTES, scope)
+                })
+            };
+            let expected = limit_error("N1 attempt storage");
+            assert_eq!(res, Err(expected.clone()));
+            let denial = cap_attempt
+                .construction_denial()
+                .expect("Bowfin storage limit must populate ConstructionDenial");
+            assert_eq!(denial.resource, "storage");
+            assert_eq!(denial.requested, VEC_BYTES);
+            assert_eq!(denial.available, VEC_BYTES - 1);
+            assert_eq!(cap_attempt.finish_closed(), Err(expected));
+        }
+
+        // Pair 2: `Attempt::try_box` — OS kernel ENOMEM (`ErrorKind::Host("N1 box allocation")`) vs Bowfin cap.
+        const BOX_BYTES: usize = 2 * 1024 * 1024;
+        std::thread::Builder::new()
+            .name("wave3-box-pressure".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let thread_fixture = prepare_fixture();
+                let host_issuer =
+                    TrapRequest::new(&thread_fixture, PROFILE).expect("pair2 host issuer");
+                let host_attempt = host_issuer
+                    .begin_attempt(64, 16 * 1024 * 1024)
+                    .expect("pair2 generous Bowfin storage");
+                let vm_bytes = current_vm_kib("VmSize:") * 1024;
+                // SAFETY: failed `try_box` owns no heap allocation; scope reconciles cleanly.
+                let res = unsafe {
+                    host_attempt.with_temporary_scope(|scope| {
+                        scope.reserve_allocation(1)?;
+                        let _guard = SoftAddressSpaceLimit::apply(vm_bytes + 512 * 1024);
+                        let _boxed = host_attempt.try_box([0_u8; BOX_BYTES], scope)?;
+                        Ok(())
+                    })
+                };
+                let expected = host_error("N1 box allocation");
+                assert_eq!(res, Err(expected.clone()));
+                assert!(host_attempt.construction_denial().is_none());
+                assert_eq!(
+                    host_issuer.attempt_storage_snapshot(),
+                    (0, 0, 16 * 1024 * 1024, 0)
+                );
+                assert_eq!(host_attempt.work_spent(), Some(3));
+                assert_eq!(host_attempt.finish_closed(), Err(expected));
+
+                let cap_issuer =
+                    TrapRequest::new(&thread_fixture, PROFILE).expect("pair2 cap issuer");
+                let cap_attempt = cap_issuer
+                    .begin_attempt(64, BOX_BYTES - 1)
+                    .expect("pair2 tight Bowfin storage");
+                // SAFETY: denied `try_box` owns no heap allocation.
+                let cap_res = unsafe {
+                    cap_attempt.with_temporary_scope(|scope| {
+                        scope.reserve_allocation(1)?;
+                        let _boxed = cap_attempt.try_box([0_u8; BOX_BYTES], scope)?;
+                        Ok(())
+                    })
+                };
+                let cap_expected = limit_error("N1 attempt storage");
+                assert_eq!(cap_res, Err(cap_expected.clone()));
+                assert_eq!(
+                    cap_attempt.construction_denial().unwrap().resource,
+                    "storage"
+                );
+                assert_eq!(cap_attempt.finish_closed(), Err(cap_expected));
+            })
+            .expect("spawn 16MiB-stack box pressure thread")
+            .join()
+            .expect("box pressure thread must pass");
+
+        // Pair 3A: Full `run_trap_custody` under early OS kernel ENOMEM (inside `admit_accounted`'s 1 MiB Contract vector).
+        {
+            let early_issuer = TrapRequest::new(&fixture, PROFILE).expect("pair3a early issuer");
+            let early_attempt = early_issuer
+                .begin_attempt(T2_WORK, T2_STORAGE)
+                .expect("pair3a full T2 budgets");
+            let vm_bytes = current_vm_kib("VmSize:") * 1024;
+            let err = {
+                let _guard = SoftAddressSpaceLimit::apply(vm_bytes + 512 * 1024);
+                run_trap_custody(&early_issuer, &early_attempt, &oracle)
+                    .err()
+                    .expect("tight RLIMIT_AS must fail T2 with Host error")
+            };
+            let _ = PHASE.replace(None);
+            assert_eq!(err, host_error("N1 vector allocation"));
+            assert!(early_attempt.construction_denial().is_none());
+            assert_failed_trap_lifecycle(&early_issuer, early_attempt, &oracle, &err, T2_STORAGE);
+        }
+
+        // Pair 3B: Mid-route T2 custody kernel ENOMEM after `AdmittedAttempt` (`1,572,864` B) is already live!
+        {
+            let mid_issuer = TrapRequest::new(&fixture, PROFILE).expect("pair3b mid issuer");
+            let mid_attempt = mid_issuer
+                .begin_attempt(T2_WORK, T2_STORAGE)
+                .expect("pair3b full T2 budgets");
+            mid_attempt.work(32).expect("issuer work");
+            mid_issuer
+                .require_attempt(&mid_attempt)
+                .expect("issuer check");
+            let admitted = admit_accounted(&mid_attempt).expect("admit Contract before RLIMIT_AS");
+            assert_eq!(mid_issuer.attempt_storage_snapshot().0, 1_572_864);
+
+            let vm_after_admit = current_vm_kib("VmSize:") * 1024;
+            let err = {
+                let mut custody = TrapCustody {
+                    issuer: &mid_issuer,
+                    original: &admitted,
+                    original_contract: admitted.contract(),
+                    oracle: &oracle,
+                    observed: None,
+                    control: None,
+                    test_wire: None,
+                    test_digest: None,
+                };
+                let _guard = SoftAddressSpaceLimit::apply(vm_after_admit + 768 * 1024);
+                let res = lower_accounted_trap_custody(&admitted, &mut custody)
+                    .map_err(|e| mid_attempt.fail(e));
+                assert!(
+                    custody.observed.is_none(),
+                    "no receipt may be observed on Host ENOMEM"
+                );
+                res.expect_err("mid-route RLIMIT_AS must fail with Host error")
+            };
+            drop(admitted);
+            let _ = PHASE.replace(None);
+
+            assert_eq!(err, host_error("N1 vector allocation"));
+            assert!(mid_attempt.construction_denial().is_none());
+            let events = cleanup_tuples(&mid_issuer);
+            assert!(
+                events.len() >= 3,
+                "expected extraction, mid-route scope(s), and AdmittedAttempt cleanup events; got {events:?}"
+            );
+            assert!(events.iter().all(|e| e.3));
+            assert_eq!(events.last().unwrap().2, 1_572_864);
+            assert_failed_trap_lifecycle(&mid_issuer, mid_attempt, &oracle, &err, T2_STORAGE);
+        }
+
+        // Pair 3C: Contrast against Bowfin deterministic counted storage denial (`MIN_T2_STORAGE - 1`) under unlimited OS memory.
+        {
+            let lim_issuer = TrapRequest::new(&fixture, PROFILE).expect("pair3c limit issuer");
+            let lim_attempt = lim_issuer
+                .begin_attempt(T2_WORK, MIN_T2_STORAGE - 1)
+                .expect("pair3c tight Bowfin storage");
+            let err = run_trap_custody(&lim_issuer, &lim_attempt, &oracle)
+                .err()
+                .expect("MIN_T2_STORAGE - 1 must fail with ConfiguredLimit");
+            assert_eq!(err, limit_error("N1 attempt storage"));
+            assert_eq!(
+                lim_attempt.construction_denial().unwrap().resource,
+                "storage"
+            );
+            assert_failed_trap_lifecycle(
+                &lim_issuer,
+                lim_attempt,
+                &oracle,
+                &err,
+                MIN_T2_STORAGE - 1,
+            );
+        }
+
+        let _ = Budget::work;
+        eprintln!(
+            "HOST-PRESSURE-001 debug_assertions={debug_mode} pairs=reserve_vec,try_box,t2_early_and_mid_enomem_vs_counted_limit status=PASS"
+        );
+    }
+}
