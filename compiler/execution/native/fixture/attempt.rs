@@ -1817,4 +1817,476 @@ mod tests {
             closed.attempt_id, retire_closed.attempt_id
         );
     }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B ACCOUNTING-001 component arithmetic and escrow probe"]
+    fn accounting_001_component_boundaries() {
+        let profile = crate::execution::native::trap_plan_static::PROFILE;
+        let root = FunctionId(3);
+        let fixture = Fixture::prepare(Fixture::frozen_bytes()).expect("authentic frozen fixture");
+
+        // Subprobe A: zero-work issuance (terminal escrow unavailable) and 1-unit escrow-only issuance.
+        let zero_issuer = TrapRequest::new(&fixture, profile).expect("zero-work trap issuer");
+        let zero_err = zero_issuer
+            .begin_attempt(0, 64)
+            .err()
+            .expect("work=0 must fail terminal escrow");
+        assert_eq!(
+            zero_err.kind,
+            ErrorKind::ConfiguredLimit("N1 attempt cleanup")
+        );
+        let zero_obs = zero_issuer.entry_observation();
+        assert_eq!(zero_obs.phase, "closed");
+        assert_eq!(zero_obs.generation, 1);
+        assert_eq!(zero_obs.terminal_through, 1);
+        assert_eq!(zero_obs.cleanup_reserved, 0);
+        assert_eq!(zero_obs.first.as_ref(), Some(&zero_err));
+        assert_eq!(
+            zero_obs.last_terminal.as_ref().map(|t| t.work_spent),
+            Some(0)
+        );
+        assert_eq!(
+            zero_issuer.begin_attempt(2, 64).err(),
+            Some(ExecutionError::integrity("N1 trap request already issued"))
+        );
+
+        let one_clean_issuer = TrapRequest::new(&fixture, profile).expect("1-unit clean issuer");
+        let one_clean = one_clean_issuer
+            .begin_attempt(1, 0)
+            .expect("1-unit escrow account");
+        assert_eq!(one_clean.remaining(), (0, 0, 1));
+        assert_eq!(one_clean.work(0), Ok(()));
+        assert_eq!(one_clean.finish_closed(), Ok(()));
+        let one_clean_obs = one_clean_issuer.entry_observation();
+        assert_eq!(one_clean_obs.phase, "closed");
+        assert_eq!(one_clean_obs.cleanup_reserved, 0);
+        assert_eq!(
+            one_clean_obs.last_terminal.as_ref().map(|t| t.work_spent),
+            Some(1)
+        );
+
+        let one_short_issuer = TrapRequest::new(&fixture, profile).expect("1-unit short issuer");
+        let one_short = one_short_issuer
+            .begin_attempt(1, 0)
+            .expect("1-unit short account");
+        let one_short_err = one_short
+            .work(1)
+            .expect_err("0 available after terminal escrow");
+        assert_eq!(
+            one_short_err.kind,
+            ErrorKind::ConfiguredLimit("N1 attempt work")
+        );
+        let denial = one_short.construction_denial().expect("work denial record");
+        assert_eq!((denial.requested, denial.available), (1, 0));
+        assert_eq!(one_short.finish_closed(), Err(one_short_err));
+
+        // Subprobe B: checked work underflow and cleanup-reservation overflow boundaries.
+        let overflow_req = request(root);
+        let overflow_owner = overflow_req
+            .begin_attempt(10, 0)
+            .expect("work-overflow account");
+        let max_work_err = overflow_owner
+            .work(usize::MAX)
+            .expect_err("usize::MAX work must reject");
+        assert_eq!(
+            max_work_err.kind,
+            ErrorKind::ConfiguredLimit("N1 attempt work")
+        );
+        assert_eq!(overflow_owner.remaining(), (9, 0, 1));
+        assert_eq!(overflow_owner.work(0), Err(max_work_err.clone()));
+        assert_eq!(overflow_owner.finish_closed(), Err(max_work_err));
+
+        let scope_ovf_req = request(root);
+        let scope_ovf_owner = scope_ovf_req
+            .begin_attempt(10, 0)
+            .expect("scope-count account");
+        let mut scope_ovf = scope_ovf_owner.cleanup_scope();
+        scope_ovf.reserve_allocation(1).expect("reserve 1");
+        let count_ovf_err = scope_ovf
+            .reserve_allocation(usize::MAX)
+            .expect_err("scope.reserved + usize::MAX must overflow");
+        assert_eq!(
+            count_ovf_err.kind,
+            ErrorKind::ConfiguredLimit("N1 cleanup count overflow")
+        );
+        // Failed scope checked_add happens before reserve_cleanup debits work.
+        assert_eq!(scope_ovf_owner.remaining(), (8, 0, 2));
+        scope_ovf.destroyed();
+        assert_eq!(scope_ovf_owner.finish_closed(), Err(count_ovf_err));
+
+        let rec_escrow_req = request(root);
+        let rec_escrow_owner = rec_escrow_req
+            .begin_attempt(4, 0)
+            .expect("escrow-ovf account");
+        rec_escrow_req.attempt.borrow_mut().cleanup_reserved = usize::MAX;
+        let escrow_ovf_err = rec_escrow_owner
+            .reserve_cleanup(1)
+            .expect_err("record.cleanup_reserved + 1 must overflow");
+        assert_eq!(
+            escrow_ovf_err.kind,
+            ErrorKind::ConfiguredLimit("N1 cleanup overflow")
+        );
+        drop(rec_escrow_owner);
+
+        // Subprobe C: storage, vector length/layout, ZST, live-storage, and release arithmetic.
+        let layout_req = request(root);
+        let layout_owner = layout_req
+            .begin_attempt(20, usize::MAX)
+            .expect("layout account");
+        let mut layout_scope = layout_owner.cleanup_scope();
+        let mut big_vec = Vec::<u64>::new();
+        let layout_err = layout_owner
+            .reserve_vec(
+                &mut big_vec,
+                (usize::MAX / size_of::<u64>()) + 1,
+                &mut layout_scope,
+            )
+            .expect_err("Layout::array::<u64> must overflow");
+        assert_eq!(
+            layout_err.kind,
+            ErrorKind::ConfiguredLimit("N1 vector storage overflow")
+        );
+        assert_eq!(big_vec.capacity(), 0);
+        assert_eq!(layout_req.attempt_storage_snapshot().0, 0);
+        layout_scope.destroyed();
+        drop(layout_owner);
+
+        let vlen_req = request(root);
+        let vlen_owner = vlen_req.begin_attempt(20, 64).expect("vec-len account");
+        let mut vlen_scope = vlen_owner.cleanup_scope();
+        let mut non_empty = vec![7_u8];
+        let vlen_err = vlen_owner
+            .reserve_vec(&mut non_empty, usize::MAX, &mut vlen_scope)
+            .expect_err("1 + usize::MAX vector length must overflow");
+        assert_eq!(
+            vlen_err.kind,
+            ErrorKind::ConfiguredLimit("N1 vector length overflow")
+        );
+        vlen_scope.destroyed();
+        drop(vlen_owner);
+
+        let zst_req = request(root);
+        let zst_owner = zst_req.begin_attempt(20, 64).expect("zst account");
+        let mut zst_box_scope = zst_owner.cleanup_scope();
+        let unit_box = zst_owner
+            .try_box((), &mut zst_box_scope)
+            .expect("zero-sized try_box charges 1 work and 0 storage");
+        drop(unit_box);
+        assert_eq!(zst_req.attempt_storage_snapshot(), (0, 0, 64, 0));
+        zst_box_scope.destroyed();
+        let mut zst_scope = zst_owner.cleanup_scope();
+        let mut zst_vec = Vec::<()>::new();
+        assert_eq!(zst_vec.capacity(), usize::MAX);
+        // Rust's Vec<ZST>::new() has capacity == usize::MAX, so line 924 dominates line 934.
+        let zst_err = zst_owner
+            .reserve_vec(&mut zst_vec, 4, &mut zst_scope)
+            .expect_err("zero-sized vector allocation must reject fail-closed");
+        assert_eq!(
+            zst_err.kind,
+            ErrorKind::Integrity("N1 vector must be fresh and empty")
+        );
+        zst_scope.destroyed();
+        drop(zst_owner);
+
+        let scoped_bytes_req = request(root);
+        let scoped_bytes_owner = scoped_bytes_req
+            .begin_attempt(20, 64)
+            .expect("scoped-bytes");
+        let mut scoped_bytes_scope = scoped_bytes_owner.cleanup_scope();
+        scoped_bytes_scope.bytes = usize::MAX;
+        assert_eq!(
+            scoped_bytes_scope
+                .preflight_bytes(&scoped_bytes_owner, 1)
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfiguredLimit("N1 scoped storage overflow")
+        );
+        scoped_bytes_scope.bytes = 0;
+        scoped_bytes_scope.destroyed();
+        drop(scoped_bytes_owner);
+
+        let alloc_cnt_req = request(root);
+        let alloc_cnt_owner = alloc_cnt_req.begin_attempt(20, 64).expect("alloc-count");
+        let mut alloc_cnt_scope = alloc_cnt_owner.cleanup_scope();
+        alloc_cnt_scope.allocations = usize::MAX;
+        assert_eq!(
+            alloc_cnt_scope
+                .preflight_bytes(&alloc_cnt_owner, 1)
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfiguredLimit("N1 allocation count overflow")
+        );
+        alloc_cnt_scope.allocations = 0;
+        alloc_cnt_scope.destroyed();
+        drop(alloc_cnt_owner);
+
+        let live_ovf_req = request(root);
+        let live_ovf_owner = live_ovf_req.begin_attempt(20, 64).expect("live-overflow");
+        live_ovf_req.attempt.borrow_mut().storage_live = usize::MAX;
+        assert_eq!(
+            live_ovf_owner.charge_storage(1).unwrap_err().kind,
+            ErrorKind::ConfiguredLimit("N1 live storage overflow")
+        );
+        drop(live_ovf_owner);
+
+        let rel_ovf_req = request(root);
+        let rel_ovf_owner = rel_ovf_req
+            .begin_attempt(20, usize::MAX)
+            .expect("release-overflow");
+        {
+            let mut rec = rel_ovf_req.attempt.borrow_mut();
+            rec.storage_live = 1;
+            rec.storage_left = usize::MAX;
+        }
+        assert_eq!(
+            rel_ovf_owner.release_destroyed(1).unwrap_err().kind,
+            ErrorKind::ConfiguredLimit("N1 storage release overflow")
+        );
+        drop(rel_ovf_owner);
+
+        // Subprobe D: cleanup disposal count overflow, unreconciled escrow, and live-storage close.
+        let disp_ovf_req = request(root);
+        let disp_ovf_owner = disp_ovf_req
+            .begin_attempt(20, 0)
+            .expect("disposal-overflow");
+        disp_ovf_req.attempt.borrow_mut().cleanup_spent = usize::MAX;
+        assert_eq!(
+            disp_ovf_owner.cleanup(0, 1).unwrap_err().kind,
+            ErrorKind::ConfiguredLimit("N1 cleanup count overflow")
+        );
+        drop(disp_ovf_owner);
+
+        let unrec_esc_req = request(root);
+        let unrec_esc_owner = unrec_esc_req
+            .begin_attempt(20, 0)
+            .expect("unreconciled-escrow");
+        unrec_esc_owner
+            .reserve_cleanup(1)
+            .expect("extra unretired escrow");
+        assert_eq!(
+            unrec_esc_owner.finish_closed().unwrap_err().kind,
+            ErrorKind::Integrity("N1 unreconciled cleanup")
+        );
+
+        let live_close_req = request(root);
+        let live_close_owner = live_close_req.begin_attempt(20, 64).expect("live-at-close");
+        live_close_owner
+            .charge_storage(8)
+            .expect("provisional 8 bytes");
+        assert_eq!(
+            live_close_owner.finish_closed().unwrap_err().kind,
+            ErrorKind::Integrity("N1 live storage at closure")
+        );
+        assert_eq!(
+            live_close_req.begin_attempt(20, 64).err().unwrap().kind,
+            ErrorKind::Integrity("N1 prior attempt unreconciled")
+        );
+
+        // Subprobe E: seal-preflight arithmetic, distinctness, conservation, and terminal-escrow checks.
+        // 1. Exact conservation positive control (99 work = 1 escrow + 1 reserve + 1 alloc + 96 preflight).
+        {
+            let ok_issuer = TrapRequest::new(&fixture, profile).expect("preflight exact issuer");
+            let ok_live = ok_issuer
+                .begin_attempt(99, 8)
+                .expect("1 escrow + 1 reserve + 1 alloc + 96 preflight");
+            let mut s0 = ok_live.cleanup_scope();
+            let s1 = ok_live.cleanup_scope();
+            let s2 = ok_live.cleanup_scope();
+            s0.reserve_allocation(1).expect("reserve 1");
+            let mut buf = Vec::<u64>::new();
+            ok_live
+                .reserve_vec(&mut buf, 1, &mut s0)
+                .expect("8-byte vec");
+            assert_eq!(ok_live.preflight_trap_retirement([&s0, &s1, &s2]), Ok(()));
+            assert_eq!(ok_live.remaining(), (0, 0, 2));
+            drop(buf);
+            s2.destroyed();
+            s1.destroyed();
+            s0.destroyed();
+            assert_eq!(ok_live.finish_closed(), Ok(()));
+        }
+        // 2. Zero-byte duplicate scope check (undominated by sum conservation).
+        {
+            let dup_issuer = TrapRequest::new(&fixture, profile).expect("dup-scope issuer");
+            let dup_live = dup_issuer.begin_attempt(99, 8).expect("dup-scope account");
+            let mut s0 = dup_live.cleanup_scope();
+            let s1 = dup_live.cleanup_scope();
+            s0.reserve_allocation(1).expect("reserve 1");
+            let mut buf = Vec::<u64>::new();
+            dup_live
+                .reserve_vec(&mut buf, 1, &mut s0)
+                .expect("8-byte vec");
+            let err = dup_live
+                .preflight_trap_retirement([&s0, &s1, &s1])
+                .expect_err("duplicate empty scope must reject even when sums match");
+            assert_eq!(err, ExecutionError::integrity("N1 trap retirement ledger"));
+            drop(buf);
+            s1.destroyed();
+            s0.destroyed();
+            assert_eq!(dup_live.finish_closed(), Err(err));
+        }
+        // 3. Checked-add overflows and conservation limbs inside preflight_trap_retirement.
+        for case in [
+            "scope_destroyed",
+            "scope_allocs_gt_reserved",
+            "bytes_overflow",
+            "allocations_overflow",
+            "reserved_overflow",
+            "work_left_above_initial",
+            "storage_live_mismatch",
+            "missing_terminal_escrow",
+            "storage_cap_mismatch",
+            "cleanup_left_short",
+            "cleanup_spent_overflow",
+        ] {
+            let p_issuer = TrapRequest::new(&fixture, profile).expect("preflight limb issuer");
+            let p_live = p_issuer
+                .begin_attempt(97, 8)
+                .expect("97-unit preflight account");
+            let mut s0 = p_live.cleanup_scope();
+            let mut s1 = p_live.cleanup_scope();
+            let s2 = p_live.cleanup_scope();
+            match case {
+                "scope_destroyed" => {
+                    s0.destroyed = true;
+                }
+                "scope_allocs_gt_reserved" => {
+                    s0.allocations = 1;
+                    s0.reserved = 0;
+                }
+                "bytes_overflow" => {
+                    s0.bytes = usize::MAX;
+                    s1.bytes = 1;
+                }
+                "allocations_overflow" => {
+                    s0.reserved = usize::MAX - 1;
+                    s0.allocations = usize::MAX - 1;
+                    s1.reserved = 2;
+                    s1.allocations = 2;
+                }
+                "reserved_overflow" => {
+                    s0.reserved = usize::MAX;
+                }
+                "work_left_above_initial" => {
+                    let mut rec = p_issuer.attempt.borrow_mut();
+                    rec.work_left = rec.work_initial + 97; // 194 - 96 == 98 > 97 (work_initial)
+                }
+                "storage_live_mismatch" => {
+                    p_issuer.attempt.borrow_mut().storage_live = 8;
+                }
+                "missing_terminal_escrow" => {
+                    p_issuer.attempt.borrow_mut().cleanup_reserved = 0;
+                }
+                "storage_cap_mismatch" => {
+                    s0.bytes = 8;
+                    let mut rec = p_issuer.attempt.borrow_mut();
+                    rec.storage_live = 8;
+                    rec.storage_left = 1; // 8 + 1 != storage_initial (8)
+                }
+                "cleanup_left_short" => {
+                    s0.reserved = 1;
+                    s0.allocations = 1;
+                    let mut rec = p_issuer.attempt.borrow_mut();
+                    rec.cleanup_reserved = 2;
+                    rec.cleanup_left = 0;
+                }
+                "cleanup_spent_overflow" => {
+                    s0.reserved = 1;
+                    s0.allocations = 1;
+                    let mut rec = p_issuer.attempt.borrow_mut();
+                    rec.cleanup_reserved = 2;
+                    rec.cleanup_spent = usize::MAX;
+                }
+                _ => unreachable!(),
+            }
+            let err = p_live
+                .preflight_trap_retirement([&s0, &s1, &s2])
+                .expect_err(case);
+            assert_eq!(
+                err,
+                ExecutionError::integrity("N1 trap retirement ledger"),
+                "{case}"
+            );
+            assert_eq!(p_live.work(0), Err(err.clone()), "{case} sticky");
+            if case == "work_left_above_initial" {
+                p_issuer.attempt.borrow_mut().work_left = 0;
+            }
+            s0.bytes = 0;
+            s0.allocations = 0;
+            s0.reserved = 0;
+            s1.bytes = 0;
+            s1.allocations = 0;
+            s1.reserved = 0;
+            std::mem::forget(s2);
+            std::mem::forget(s1);
+            std::mem::forget(s0);
+            drop(p_live);
+        }
+        eprintln!("ACCOUNTING-001-component subprobes=A..E status=PASS");
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B UNWIND-001 component physical drop vs counted ledger probe"]
+    fn unwind_001_component_reconciliation() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct DropWitness<'a>(&'a AtomicUsize);
+        impl Drop for DropWitness<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let physical_drops = AtomicUsize::new(0);
+        let retained = request(FunctionId(3));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let owner = retained.begin_attempt(10, 64).expect("generation 1");
+            // SAFETY: registered Vec and witness live inside this closure and drop on unwind.
+            let _: Result<(), ExecutionError> = unsafe {
+                owner.with_temporary_scope(|scope| {
+                    scope.reserve_allocation(1)?;
+                    let mut buf = Vec::<u64>::new();
+                    owner.reserve_vec(&mut buf, 1, scope)?;
+                    buf.push(0xdead_beef);
+                    let _witness = DropWitness(&physical_drops);
+                    panic!("controlled Wave 2B component unwind");
+                })
+            };
+        }));
+        assert!(caught.is_err(), "test profile must unwind");
+        assert_eq!(
+            physical_drops.load(AtomicOrdering::SeqCst),
+            1,
+            "stack locals and Vec dropped physically during unwind"
+        );
+        let rec = retained.attempt.borrow();
+        assert_eq!(rec.phase, Phase::Closed);
+        assert_eq!(rec.generation, 1);
+        assert_eq!(rec.terminal_through, 1);
+        assert_eq!(rec.cleanup_reserved, 0);
+        assert_eq!(
+            rec.storage_live, 8,
+            "unproved scope leaves counted storage charged"
+        );
+        assert_eq!(rec.cleanup_events_len, 1);
+        assert_eq!(
+            rec.cleanup_events[0],
+            Some(CleanupEvent {
+                reserved: 1,
+                allocations: 1,
+                bytes: 8,
+                destroyed: false,
+            })
+        );
+        assert_eq!(
+            rec.first.unwrap().error(),
+            ExecutionError::integrity("N1 destruction not established")
+        );
+        drop(rec);
+        assert_eq!(
+            retained.begin_attempt(10, 64).err(),
+            Some(ExecutionError::integrity("N1 prior attempt unreconciled"))
+        );
+        eprintln!("UNWIND-001-component physical_drops=1 storage_live=8 status=PASS");
+    }
 }

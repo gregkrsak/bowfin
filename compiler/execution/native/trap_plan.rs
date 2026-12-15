@@ -157,6 +157,9 @@ fn validate_trap_object<'budget>(
     .map_err(latch)?;
     if let Some((control, _)) = probe_wire.as_mut() {
         control.mark(REACHED_ENCODED);
+        if matches!(control.probe, TrapProbe::UnwindAfterEncode) {
+            panic!("controlled Wave 2B unwind after encode");
+        }
     }
     phase("bounded-structural-decode", attempt);
     if let Some((control, _)) = probe_wire.as_mut() {
@@ -292,6 +295,9 @@ impl<'fixture, 'attempt> TrapCustody<'_, 'fixture, 'attempt> {
             return Err(attempt.fail(ExecutionError::integrity("N1 trap custody original owner")));
         }
         self.mark(REACHED_OWNER_GUARD_PASSED);
+        if matches!(self.probe(), Some(TrapProbe::UnwindAtOwnerBoundary)) {
+            panic!("controlled Wave 2B unwind at owner boundary");
+        }
 
         let selected_profile = match self.probe() {
             Some(TrapProbe::WrongStaticProfile) => Profile {
@@ -332,16 +338,12 @@ impl<'fixture, 'attempt> TrapCustody<'_, 'fixture, 'attempt> {
             phase("t2-oracle-and-finalization", attempt);
             budget.work(ORACLE_LEN + 64)?;
             self.mark(REACHED_ORACLE_ENTERED);
-            let oracle_wire = match self.probe() {
-                Some(TrapProbe::PostValidationPerturbWire) => {
-                    self.test_wire.expect("post-validation wire operand")
-                }
+            let oracle_wire = match (self.probe(), self.test_wire) {
+                (Some(TrapProbe::PostValidationPerturbWire), Some(wire)) => wire,
                 _ => encoded.bytes(),
             };
-            let mut oracle_digest = match self.probe() {
-                Some(TrapProbe::AlternateOracleDigest) => {
-                    self.test_digest.expect("foreign digest operand")
-                }
+            let mut oracle_digest = match (self.probe(), self.test_digest) {
+                (Some(TrapProbe::AlternateOracleDigest), Some(digest)) => digest,
                 _ => encoded.digest(),
             };
             if matches!(self.probe(), Some(TrapProbe::PostValidationPerturbDigest)) {
@@ -353,7 +355,21 @@ impl<'fixture, 'attempt> TrapCustody<'_, 'fixture, 'attempt> {
                 );
             }
             self.mark(REACHED_RETIREMENT_PREFLIGHT_ENTERED);
-            budget.preflight_trap_retirement(admitted.custody_cleanup(), lowering)?;
+            match self.probe() {
+                Some(TrapProbe::UnwindBeforeRetirement) => {
+                    panic!("controlled Wave 2B unwind before retirement preflight");
+                }
+                Some(TrapProbe::RetirementDuplicateLowering) => {
+                    attempt.preflight_trap_retirement([
+                        admitted.custody_cleanup(),
+                        lowering,
+                        lowering,
+                    ])?;
+                }
+                _ => {
+                    budget.preflight_trap_retirement(admitted.custody_cleanup(), lowering)?;
+                }
+            }
 
             // Every fallible check is above this boundary. The exact three
             // preflighted scopes outlive their physical owners. Only the
@@ -1047,7 +1063,7 @@ mod wave_one_c {
             terminal_peak: 3_145_728,
             first_scope: (3, 3, 1_572_864),
             site_file: "compiler/execution/native/trap_plan.rs",
-            site_line: 321,
+            site_line: 327,
         });
     }
 
@@ -1068,7 +1084,7 @@ mod wave_one_c {
             terminal_peak: 3_145_728,
             first_scope: (3, 3, 1_572_864),
             site_file: "compiler/execution/native/trap_plan.rs",
-            site_line: 333,
+            site_line: 339,
         });
     }
 
@@ -1117,6 +1133,11 @@ enum TrapProbe {
     AlternateOracleDigest,
     PostValidationPerturbDigest,
     PostValidationPerturbWire,
+    RetirementDuplicateLowering,
+    UnwindAfterAdmission,
+    UnwindAtOwnerBoundary,
+    UnwindAfterEncode,
+    UnwindBeforeRetirement,
 }
 
 struct TrapControl {
@@ -1149,10 +1170,13 @@ fn run_controlled_trap_custody<'fixture>(
     control.mark(REACHED_ISSUER_CHECK);
     let admitted = admit_accounted(attempt)?;
     control.mark(REACHED_ADMISSION);
-    let observed = match control.probe {
-        TrapProbe::PriorObservation => Some(TrapCustodyReceipt {
+    if matches!(control.probe, TrapProbe::UnwindAfterAdmission) {
+        panic!("controlled Wave 2B unwind after admission");
+    }
+    let observed = match (control.probe, evidence.1) {
+        (TrapProbe::PriorObservation, Some(digest)) => Some(TrapCustodyReceipt {
             bytes: ORACLE_LEN,
-            digest: evidence.1.expect("prior receipt digest"),
+            digest,
         }),
         _ => None,
     };
@@ -1909,5 +1933,1051 @@ mod wave_two_a {
             &control,
             result,
         );
+    }
+}
+
+/// BED-038 Stage N1 `trap` T2 Wave 2B: authorized second-wave items 5–9
+/// (`PARTIAL-001`, `UNWIND-001`, `ACCOUNTING-001`, `THREAD-001`, `CONFIG-001`),
+/// paired with component accounting/unwind probes in `fixture::attempt::tests`,
+/// out-of-tree `THREAD-001` metadata compile-fail probes, and out-of-tree
+/// `MUTATION-001` guard-kill overlays. Zero credit is claimed for still-open
+/// Wave 1 negative items (`RESOURCE-003`, `SELECT-002` runtime, `AUTH-002`,
+/// `AUTH-003`, `AUTH-006`, numeric stale-generation `AUTH-005`, `REP-*`,
+/// `LEDGER-*`), Wave 3 hardening, or positive `trap_plan_t2_positive_custody`.
+#[cfg(test)]
+mod wave_two_b {
+    use super::{
+        admit_accounted, fs, hex, lower_accounted_trap_plan, run_controlled_trap_custody,
+        run_trap_custody, Attempt, ExecutionError, Fixture, NativePlanV1, Request, TrapControl,
+        TrapCutLedger, TrapProbe, TrapRequest, ORACLE_DIGEST, ORACLE_LEN, PHASE, PROFILE,
+        REACHED_ADMISSION, REACHED_DECODE_ENTERED, REACHED_DECODE_PASSED, REACHED_ENCODED,
+        REACHED_ISSUER_CHECK, REACHED_ORACLE_ENTERED, REACHED_OWNER_GUARD_ENTERED,
+        REACHED_OWNER_GUARD_PASSED, REACHED_RETAINED_PREFIX_PASSED,
+        REACHED_RETIREMENT_PREFLIGHT_ENTERED, REACHED_SOURCE_VALIDATION_ENTERED,
+        REACHED_SOURCE_VALIDATION_PASSED, REACHED_STATIC_SOURCE_ENTERED, ROOT, T2_STORAGE,
+    };
+    use crate::execution::native::sha256;
+    use crate::execution::{ErrorKind, START};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    const ISSUED: &str = "N1 trap request already issued";
+    const DESTRUCTION_UNPROVED: &str = "N1 destruction not established";
+    const ABANDONED: &str = "N1 attempt abandoned";
+    const RETAINED_WORK_ERR: &str = "N1 trap custody retained work";
+    const RETIREMENT_LEDGER_ERR: &str = "N1 trap retirement ledger";
+
+    fn prepare_fixture() -> Fixture {
+        Fixture::prepare(Fixture::frozen_bytes()).expect("authenticated frozen source")
+    }
+
+    fn trap_oracle() -> [u8; ORACLE_LEN] {
+        let path =
+            std::env::var_os("BOWFIN_WAVE_TWO_B_TRAP_ORACLE").expect("authenticated trap oracle");
+        let bytes: [u8; ORACLE_LEN] = fs::read(path)
+            .expect("read trap oracle")
+            .try_into()
+            .expect("exact trap oracle length");
+        let digest = sha256::digest(&bytes).expect("trap oracle digest");
+        assert_eq!(hex(digest), ORACLE_DIGEST.as_bytes());
+        bytes
+    }
+
+    fn limit_error(label: &'static str) -> ExecutionError {
+        ExecutionError::new(ErrorKind::ConfiguredLimit(label), START)
+    }
+
+    struct PartialExpectation<'a> {
+        id: &'static str,
+        work: usize,
+        storage: usize,
+        expected_error: ExecutionError,
+        expected_left: usize,
+        expected_peak: usize,
+        expected_reached: u32,
+        expected_scopes: &'a [(usize, usize, usize)],
+    }
+
+    fn verify_partial_failure(
+        expect: PartialExpectation<'_>,
+        issuer: &TrapRequest<'_>,
+        attempt: Attempt<'_>,
+        oracle: &[u8; ORACLE_LEN],
+        reached: u32,
+        result: Result<Option<super::TrapCustodyReceipt>, ExecutionError>,
+    ) {
+        let _ = PHASE.replace(None);
+        let first = match result {
+            Ok(Some(_)) => panic!("{} unexpectedly minted a seal receipt", expect.id),
+            Ok(None) => panic!("{} unexpectedly succeeded without error", expect.id),
+            Err(error) => error,
+        };
+        let post_failure = issuer.entry_observation();
+        let events = issuer.cleanup_events();
+        let observed_scopes: Vec<(usize, usize, usize)> = events
+            .iter()
+            .map(|e| (e.reserved, e.allocations, e.bytes))
+            .collect();
+        eprintln!(
+            "{} reached=0x{:x} work_spent={} work_left={} scopes={observed_scopes:?} first={first:?}",
+            expect.id,
+            reached,
+            expect.work - post_failure.work_left,
+            post_failure.work_left
+        );
+        assert_eq!(first, expect.expected_error, "{} first error", expect.id);
+        assert_eq!(reached, expect.expected_reached, "{} reach mask", expect.id);
+        assert_eq!(
+            post_failure.work_left, expect.expected_left,
+            "{} work_left",
+            expect.id
+        );
+        assert_eq!(post_failure.work_initial, expect.work);
+        assert_eq!(post_failure.phase, "active");
+        assert_eq!(post_failure.terminal_through, 0);
+        assert_eq!(post_failure.cleanup_reserved, 1);
+        assert_eq!(post_failure.first.as_ref(), Some(&first));
+        assert_eq!(post_failure.compute_step_body_started, 0);
+        assert!(events.iter().all(|e| e.destroyed));
+        assert_eq!(
+            observed_scopes.as_slice(),
+            expect.expected_scopes,
+            "{} ordered disposal scopes",
+            expect.id
+        );
+        let disposed: usize = events.iter().map(|e| e.allocations).sum();
+        assert_eq!(
+            post_failure.storage,
+            (0, expect.expected_peak, expect.storage, disposed)
+        );
+
+        // LIFECYCLE-001: sticky poisoned retry charges zero work and runs zero callbacks.
+        let retry = run_trap_custody(issuer, &attempt, oracle)
+            .err()
+            .expect("sticky retry");
+        let _ = PHASE.replace(None);
+        assert_eq!(retry, first);
+        assert_eq!(issuer.entry_observation(), post_failure);
+        assert_eq!(issuer.cleanup_events(), events);
+
+        // LIFECYCLE-002 (active): issuer refuses second Attempt while active.
+        assert_eq!(
+            issuer.begin_attempt(expect.work, expect.storage).err(),
+            Some(ExecutionError::integrity(ISSUED))
+        );
+        assert_eq!(issuer.entry_observation(), post_failure);
+
+        // LIFECYCLE-003 & LIFECYCLE-004: close preserves first error and reconciles live=0.
+        assert_eq!(attempt.finish_closed(), Err(first.clone()));
+        let closed = issuer.entry_observation();
+        let terminal = closed.last_terminal.as_ref().expect("terminal summary");
+        assert_eq!(terminal.id, post_failure.attempt_id);
+        assert_eq!(terminal.failure.as_ref(), Some(&first));
+        assert_eq!(terminal.work_spent, expect.work - expect.expected_left);
+        assert_eq!(terminal.cleanup_spent, disposed);
+        assert_eq!(terminal.storage_peak, expect.expected_peak);
+        assert_eq!(closed.phase, "closed");
+        assert_eq!(closed.terminal_through, 1);
+        assert_eq!(closed.cleanup_reserved, 0);
+        assert_eq!(
+            closed.storage,
+            (0, expect.expected_peak, expect.storage, disposed)
+        );
+        assert_eq!(closed.first.as_ref(), Some(&first));
+
+        // LIFECYCLE-002 (closed): issuer refuses second Attempt after close.
+        assert_eq!(
+            issuer.begin_attempt(expect.work, expect.storage).err(),
+            Some(ExecutionError::integrity(ISSUED))
+        );
+        assert_eq!(issuer.entry_observation(), closed);
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B PARTIAL-001 stage 1 (Attempt opened, pre-admission)"]
+    fn partial_001_stage1_attempt_opened() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        // 1 terminal escrow + 31 available = 32 (< T2_ISSUER_WORK = 32).
+        let attempt = issuer.begin_attempt(32, 0).expect("stage 1 account");
+        let mut control = TrapControl::new(TrapProbe::ObserveOwnerBoundary);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        let denial = attempt.construction_denial().expect("stage 1 work denial");
+        assert_eq!((denial.requested, denial.available), (32, 31));
+        verify_partial_failure(
+            PartialExpectation {
+                id: "PARTIAL-001-stage1",
+                work: 32,
+                storage: 0,
+                expected_error: limit_error("N1 attempt work"),
+                expected_left: 31,
+                expected_peak: 0,
+                expected_reached: 0,
+                expected_scopes: &[],
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            control.reached,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B PARTIAL-001 stage 2 (Contract admitted + 1 lowering Vec)"]
+    fn partial_001_stage2_contract_admitted_partial_lowering() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        // 425 (admission complete) + 1 (lowering entry) + 1 (reserve_allocation) + 1 (reserve_vec functions) = 428.
+        let attempt = issuer
+            .begin_attempt(428, T2_STORAGE)
+            .expect("stage 2 account");
+        let mut control = TrapControl::new(TrapProbe::ObserveOwnerBoundary);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        let denial = attempt.construction_denial().expect("stage 2 work denial");
+        assert_eq!((denial.requested, denial.available), (1, 0));
+        let events = issuer.cleanup_events();
+        assert_eq!(events.len(), 3);
+        assert!(events[1].bytes > 0);
+        let expected = [
+            (3, 3, 1_572_864),
+            (1, 1, events[1].bytes),
+            (3, 3, 1_572_864),
+        ];
+        verify_partial_failure(
+            PartialExpectation {
+                id: "PARTIAL-001-stage2",
+                work: 428,
+                storage: T2_STORAGE,
+                expected_error: limit_error("N1 attempt work"),
+                expected_left: 0,
+                expected_peak: T2_STORAGE,
+                expected_reached: REACHED_ISSUER_CHECK | REACHED_ADMISSION,
+                expected_scopes: &expected,
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            control.reached,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B PARTIAL-001 stage 3 (NativePlanV1 assembled)"]
+    fn partial_001_stage3_plan_assembled() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        // 21,904 through lowering + 63 (< T2_ORIGIN_WORK = 64) = 21,967.
+        let attempt = issuer
+            .begin_attempt(21_967, T2_STORAGE)
+            .expect("stage 3 account");
+        let mut control = TrapControl::new(TrapProbe::ObserveOwnerBoundary);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        let denial = attempt.construction_denial().expect("stage 3 work denial");
+        assert_eq!((denial.requested, denial.available), (64, 63));
+        verify_partial_failure(
+            PartialExpectation {
+                id: "PARTIAL-001-stage3",
+                work: 21_967,
+                storage: T2_STORAGE,
+                expected_error: limit_error("N1 attempt work"),
+                expected_left: 63,
+                expected_peak: T2_STORAGE,
+                expected_reached: REACHED_ISSUER_CHECK | REACHED_ADMISSION,
+                expected_scopes: &[(3, 3, 1_572_864), (104, 50, 442_384), (3, 3, 1_572_864)],
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            control.reached,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B PARTIAL-001 stage 4 (StaticFrames + PathProof + path buffers built)"]
+    fn partial_001_stage4_static_and_paths_built() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        // Exact prefix through StaticFrames::new, trap_plan_paths::derive, and path_frames = 92,320.
+        let attempt = issuer
+            .begin_attempt(92_320, T2_STORAGE)
+            .expect("stage 4 account");
+        let mut control = TrapControl::new(TrapProbe::ObserveOwnerBoundary);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        let denial = attempt.construction_denial().expect("stage 4 work denial");
+        assert_eq!((denial.requested, denial.available), (1, 0));
+        verify_partial_failure(
+            PartialExpectation {
+                id: "PARTIAL-001-stage4",
+                work: 92_320,
+                storage: T2_STORAGE,
+                expected_error: limit_error("N1 attempt work"),
+                expected_left: 0,
+                expected_peak: T2_STORAGE,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED,
+                expected_scopes: &[
+                    (3, 3, 1_572_864),
+                    (1, 1, 1_152),
+                    (21, 21, 1_000_984),
+                    (104, 50, 442_384),
+                    (3, 3, 1_572_864),
+                ],
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            control.reached,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B PARTIAL-001 stage 5 (Encoded owner built)"]
+    fn partial_001_stage5_encoded_built() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(472_018, T2_STORAGE)
+            .expect("stage 5 account");
+        let mut control = TrapControl::new(TrapProbe::ObserveOwnerBoundary);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        let denial = attempt.construction_denial().expect("stage 5 work denial");
+        assert_eq!((denial.requested, denial.available), (1, 0));
+        verify_partial_failure(
+            PartialExpectation {
+                id: "PARTIAL-001-stage5",
+                work: 472_018,
+                storage: T2_STORAGE,
+                expected_error: limit_error("N1 attempt work"),
+                expected_left: 0,
+                expected_peak: T2_STORAGE,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED,
+                expected_scopes: &[
+                    (3, 3, 1_572_864),
+                    (1, 1, 1_152),
+                    (24, 24, 1_046_656),
+                    (104, 50, 442_384),
+                    (3, 3, 1_572_864),
+                ],
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            control.reached,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B PARTIAL-001 stage 6 (Decoded + Replay comparison scratch built)"]
+    fn partial_001_stage6_decoded_and_scratch_built() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        // 549,322 reaches comparator entry (26 budget allocs); 575,000 is strictly inside
+        // trap_plan_compare::validate after witness() and boxed Replay (27th budget alloc =
+        // 8,400 B -> 1,057,317 B; live = 3,072,565 B; reserved = 135) while both Decoded
+        // and Scratch<Replay> are live on the stack (before 578,868 comparator exit).
+        let attempt = issuer
+            .begin_attempt(575_000, T2_STORAGE)
+            .expect("stage 6 account");
+        let mut control = TrapControl::new(TrapProbe::ObserveOwnerBoundary);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        let denial = attempt.construction_denial().expect("stage 6 work denial");
+        assert_eq!(
+            denial.site.file(),
+            "compiler/execution/native/trap_plan_compare.rs"
+        );
+        assert_eq!(denial.live, 3_072_565);
+        assert_eq!(denial.reserved, 135);
+        let left = issuer.entry_observation().work_left;
+        assert!(denial.available == left && denial.requested > denial.available);
+        verify_partial_failure(
+            PartialExpectation {
+                id: "PARTIAL-001-stage6",
+                work: 575_000,
+                storage: T2_STORAGE,
+                expected_error: limit_error("N1 attempt work"),
+                expected_left: left,
+                expected_peak: T2_STORAGE,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED
+                    | REACHED_DECODE_PASSED
+                    | REACHED_SOURCE_VALIDATION_ENTERED,
+                expected_scopes: &[
+                    (3, 3, 1_572_864),
+                    (1, 1, 1_152),
+                    (27, 27, 1_057_317),
+                    (104, 50, 442_384),
+                    (3, 3, 1_572_864),
+                ],
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            control.reached,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B PARTIAL-001 stage 7 (Source comparison complete, Encoded retained)"]
+    fn partial_001_stage7_source_compared() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(669_632, T2_STORAGE)
+            .expect("stage 7 account");
+        let mut control = TrapControl::new(TrapProbe::ObserveOwnerBoundary);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        let denial = attempt.construction_denial().expect("stage 7 work denial");
+        assert_eq!((denial.requested, denial.available), (256, 255));
+        verify_partial_failure(
+            PartialExpectation {
+                id: "PARTIAL-001-stage7",
+                work: 669_632,
+                storage: T2_STORAGE,
+                expected_error: limit_error("N1 attempt work"),
+                expected_left: 255,
+                expected_peak: T2_STORAGE,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED
+                    | REACHED_DECODE_PASSED
+                    | REACHED_SOURCE_VALIDATION_ENTERED
+                    | REACHED_SOURCE_VALIDATION_PASSED,
+                expected_scopes: &[
+                    (3, 3, 1_572_864),
+                    (1, 1, 1_152),
+                    (27, 27, 1_057_317),
+                    (104, 50, 442_384),
+                    (3, 3, 1_572_864),
+                ],
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            control.reached,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B PARTIAL-001 stage 8 (Oracle comparison complete, preflight debit short)"]
+    fn partial_001_stage8_oracle_complete() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(698_712, T2_STORAGE)
+            .expect("stage 8 account");
+        let mut control = TrapControl::new(TrapProbe::ObserveOwnerBoundary);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        let denial = attempt.construction_denial().expect("stage 8 work denial");
+        assert_eq!((denial.requested, denial.available), (96, 95));
+        verify_partial_failure(
+            PartialExpectation {
+                id: "PARTIAL-001-stage8",
+                work: 698_712,
+                storage: T2_STORAGE,
+                expected_error: limit_error("N1 attempt work"),
+                expected_left: 95,
+                expected_peak: T2_STORAGE,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED
+                    | REACHED_DECODE_PASSED
+                    | REACHED_SOURCE_VALIDATION_ENTERED
+                    | REACHED_SOURCE_VALIDATION_PASSED
+                    | REACHED_RETAINED_PREFIX_PASSED
+                    | REACHED_ORACLE_ENTERED
+                    | REACHED_RETIREMENT_PREFLIGHT_ENTERED,
+                expected_scopes: &[
+                    (3, 3, 1_572_864),
+                    (1, 1, 1_152),
+                    (27, 27, 1_057_317),
+                    (104, 50, 442_384),
+                    (3, 3, 1_572_864),
+                ],
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            control.reached,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B PARTIAL-001 stage 9 (Retirement preflight paid, predicate rejects pre-seal)"]
+    fn partial_001_stage9_retirement_predicate() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        // Full pre-seal work prefix = 698,617 + 96 = 698,713 (work_left = 0).
+        let attempt = issuer
+            .begin_attempt(698_713, T2_STORAGE)
+            .expect("stage 9 account");
+        let mut control = TrapControl::new(TrapProbe::RetirementDuplicateLowering);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        assert!(attempt.construction_denial().is_none());
+        verify_partial_failure(
+            PartialExpectation {
+                id: "PARTIAL-001-stage9",
+                work: 698_713,
+                storage: T2_STORAGE,
+                expected_error: ExecutionError::integrity(RETIREMENT_LEDGER_ERR),
+                expected_left: 0,
+                expected_peak: T2_STORAGE,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED
+                    | REACHED_DECODE_PASSED
+                    | REACHED_SOURCE_VALIDATION_ENTERED
+                    | REACHED_SOURCE_VALIDATION_PASSED
+                    | REACHED_RETAINED_PREFIX_PASSED
+                    | REACHED_ORACLE_ENTERED
+                    | REACHED_RETIREMENT_PREFLIGHT_ENTERED,
+                expected_scopes: &[
+                    (3, 3, 1_572_864),
+                    (1, 1, 1_152),
+                    (27, 27, 1_057_317),
+                    (104, 50, 442_384),
+                    (3, 3, 1_572_864),
+                ],
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            control.reached,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B UNWIND-001 after AdmittedAttempt construction"]
+    fn unwind_001_after_admission() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let mut reached = 0;
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let attempt = issuer
+                .begin_attempt(425, T2_STORAGE)
+                .expect("unwind-admission account");
+            let mut control = TrapControl::new(TrapProbe::UnwindAfterAdmission);
+            let res = run_controlled_trap_custody(
+                &issuer,
+                &attempt,
+                &oracle,
+                &mut control,
+                None,
+                (None, None),
+            );
+            reached = control.reached;
+            res
+        }));
+        let _ = PHASE.replace(None);
+        assert!(caught.is_err(), "panic must unwind");
+        let obs = issuer.entry_observation();
+        let events = issuer.cleanup_events();
+        // Both admission scopes (expected extraction + AdmittedAttempt::drop) establish destruction.
+        assert!(events.iter().all(|e| e.destroyed));
+        assert_eq!(events.len(), 2);
+        assert_eq!(obs.phase, "closed");
+        assert_eq!(obs.terminal_through, 1);
+        assert_eq!(obs.cleanup_reserved, 0);
+        assert_eq!(obs.storage, (0, T2_STORAGE, T2_STORAGE, 6));
+        assert_eq!(obs.first, Some(ExecutionError::integrity(ABANDONED)));
+        assert_eq!(
+            issuer.begin_attempt(425, T2_STORAGE).err(),
+            Some(ExecutionError::integrity(ISSUED))
+        );
+        eprintln!(
+            "UNWIND-001-after-admission reached_pre={reached} phase={} storage={:?} first={:?} status=PASS",
+            obs.phase, obs.storage, obs.first
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B UNWIND-001 at owner boundary with NativePlanV1 live"]
+    fn unwind_001_owner_boundary() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let attempt = issuer
+                .begin_attempt(21_968, T2_STORAGE)
+                .expect("unwind-owner account");
+            let mut control = TrapControl::new(TrapProbe::UnwindAtOwnerBoundary);
+            let _ = run_controlled_trap_custody(
+                &issuer,
+                &attempt,
+                &oracle,
+                &mut control,
+                None,
+                (None, None),
+            );
+        }));
+        let _ = PHASE.replace(None);
+        assert!(caught.is_err(), "panic must unwind");
+        let obs = issuer.entry_observation();
+        let events = issuer.cleanup_events();
+        assert_eq!(events.len(), 3);
+        assert!(events[0].destroyed && !events[1].destroyed && events[2].destroyed);
+        assert_eq!(
+            (events[1].reserved, events[1].allocations, events[1].bytes),
+            (104, 50, 442_384)
+        );
+        assert_eq!(obs.phase, "closed");
+        assert_eq!(obs.terminal_through, 1);
+        assert_eq!(obs.cleanup_reserved, 0);
+        assert_eq!(obs.storage.0, 442_384);
+        assert_eq!(obs.storage.3, 6);
+        assert_eq!(
+            obs.first,
+            Some(ExecutionError::integrity(DESTRUCTION_UNPROVED))
+        );
+        assert_eq!(
+            issuer.begin_attempt(21_968, T2_STORAGE).err(),
+            Some(ExecutionError::integrity(ISSUED))
+        );
+        eprintln!(
+            "UNWIND-001-owner-boundary storage={:?} first={:?} status=PASS",
+            obs.storage, obs.first
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B UNWIND-001 after Encoded construction"]
+    fn unwind_001_after_encode() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let attempt = issuer
+                .begin_attempt(472_018, T2_STORAGE)
+                .expect("unwind-encode account");
+            let mut control = TrapControl::new(TrapProbe::UnwindAfterEncode);
+            let _ = run_controlled_trap_custody(
+                &issuer,
+                &attempt,
+                &oracle,
+                &mut control,
+                None,
+                (None, None),
+            );
+        }));
+        let _ = PHASE.replace(None);
+        assert!(caught.is_err(), "panic must unwind");
+        let obs = issuer.entry_observation();
+        let events = issuer.cleanup_events();
+        assert_eq!(events.len(), 5);
+        assert_eq!(
+            events.iter().map(|e| e.destroyed).collect::<Vec<_>>(),
+            vec![true, true, false, false, true]
+        );
+        // Unproved budget (1,046,656) + unproved lowering (442,384) remain charged = 1,489,040.
+        assert_eq!(obs.storage.0, 1_489_040);
+        assert_eq!(obs.storage.3, 7);
+        assert_eq!(obs.phase, "closed");
+        assert_eq!(obs.cleanup_reserved, 0);
+        assert_eq!(
+            obs.first,
+            Some(ExecutionError::integrity(DESTRUCTION_UNPROVED))
+        );
+        eprintln!(
+            "UNWIND-001-after-encode storage={:?} first={:?} status=PASS",
+            obs.storage, obs.first
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B UNWIND-001 immediately before retirement preflight"]
+    fn unwind_001_pre_retirement() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        let attempt = issuer
+            .begin_attempt(698_617, T2_STORAGE)
+            .expect("unwind-pre-retirement account");
+        let mut control = TrapControl::new(TrapProbe::UnwindBeforeRetirement);
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            run_controlled_trap_custody(
+                &issuer,
+                &attempt,
+                &oracle,
+                &mut control,
+                None,
+                (None, None),
+            )
+        }));
+        let _ = PHASE.replace(None);
+        assert!(caught.is_err(), "panic must unwind before TrapSeal");
+        assert_eq!(
+            control.reached,
+            REACHED_ISSUER_CHECK
+                | REACHED_ADMISSION
+                | REACHED_OWNER_GUARD_ENTERED
+                | REACHED_OWNER_GUARD_PASSED
+                | REACHED_STATIC_SOURCE_ENTERED
+                | REACHED_ENCODED
+                | REACHED_DECODE_ENTERED
+                | REACHED_DECODE_PASSED
+                | REACHED_SOURCE_VALIDATION_ENTERED
+                | REACHED_SOURCE_VALIDATION_PASSED
+                | REACHED_RETAINED_PREFIX_PASSED
+                | REACHED_ORACLE_ENTERED
+                | REACHED_RETIREMENT_PREFLIGHT_ENTERED
+        );
+
+        let expected_err = ExecutionError::integrity(DESTRUCTION_UNPROVED);
+        let mid = issuer.entry_observation();
+        assert_eq!(mid.phase, "active");
+        assert_eq!(mid.work_left, 0);
+        // Unproved budget (1,057,317) + unproved lowering (442,384) = 1,499,701 bytes charged.
+        assert_eq!(mid.storage.0, 1_499_701);
+        assert_eq!(mid.cleanup_reserved, 1);
+        assert_eq!(mid.first.as_ref(), Some(&expected_err));
+
+        // Post-unwind sticky retry and readiness fail closed with zero debit and zero RefCell poison.
+        assert_eq!(attempt.work(0), Err(expected_err.clone()));
+        let retry = run_trap_custody(&issuer, &attempt, &oracle)
+            .err()
+            .expect("post-unwind sticky retry");
+        let _ = PHASE.replace(None);
+        assert_eq!(retry, expected_err);
+        assert_eq!(issuer.entry_observation(), mid);
+
+        assert_eq!(attempt.finish_closed(), Err(expected_err.clone()));
+        let closed = issuer.entry_observation();
+        assert_eq!(closed.phase, "closed");
+        assert_eq!(closed.terminal_through, 1);
+        assert_eq!(closed.cleanup_reserved, 0);
+        assert_eq!(closed.storage.0, 1_499_701);
+        assert_eq!(closed.first, Some(expected_err));
+        assert_eq!(
+            issuer.begin_attempt(698_617, T2_STORAGE).err(),
+            Some(ExecutionError::integrity(ISSUED))
+        );
+        eprintln!(
+            "UNWIND-001-pre-retirement storage={:?} terminal={:?} status=PASS",
+            closed.storage, closed.last_terminal
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B ACCOUNTING-001 integrated T2 zero and 1-unit escrow floor"]
+    fn accounting_001_t2_zero_and_escrow_floor() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+
+        // Work = 0 rejected at begin_attempt before any Attempt handle exists.
+        let zero_issuer = TrapRequest::new(&fixture, PROFILE).expect("zero issuer");
+        let zero_err = zero_issuer
+            .begin_attempt(0, T2_STORAGE)
+            .err()
+            .expect("0 work must reject");
+        assert_eq!(zero_err, limit_error("N1 attempt cleanup"));
+        assert_eq!(zero_issuer.entry_observation().phase, "closed");
+        assert_eq!(
+            zero_issuer.begin_attempt(1, T2_STORAGE).err(),
+            Some(ExecutionError::integrity(ISSUED))
+        );
+
+        // Work = 1 pays terminal escrow only; run_trap_custody fails at T2_ISSUER_WORK (32/0).
+        let one_issuer = TrapRequest::new(&fixture, PROFILE).expect("1-unit issuer");
+        let one_attempt = one_issuer
+            .begin_attempt(1, T2_STORAGE)
+            .expect("1-unit escrow account");
+        let result = run_trap_custody(&one_issuer, &one_attempt, &oracle);
+        let denial = one_attempt
+            .construction_denial()
+            .expect("entry work denial");
+        assert_eq!((denial.requested, denial.available), (32, 0));
+        verify_partial_failure(
+            PartialExpectation {
+                id: "ACCOUNTING-001-t2-escrow-only",
+                work: 1,
+                storage: T2_STORAGE,
+                expected_error: limit_error("N1 attempt work"),
+                expected_left: 0,
+                expected_peak: 0,
+                expected_reached: 0,
+                expected_scopes: &[],
+            },
+            &one_issuer,
+            one_attempt,
+            &oracle,
+            0,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B ACCOUNTING-001 integrated T2 retained-prefix over-limit rejection"]
+    fn accounting_001_t2_retained_prefix_over_limit() {
+        let oracle = trap_oracle();
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("trap issuer");
+        // Retained limit = 669,633. Issue 669,634 and spend 1 lawful unit pre-entry so the
+        // unchanged T2 route reaches trap_plan.rs retained_prefix_ok with spent = 669,634
+        // (limit + 1) and work_left = 0.
+        let attempt = issuer
+            .begin_attempt(669_634, T2_STORAGE)
+            .expect("exact retained-prefix+1 account");
+        attempt.work(1).expect("1 pre-entry work debit");
+        let mut control = TrapControl::new(TrapProbe::ObserveOwnerBoundary);
+        let result = run_controlled_trap_custody(
+            &issuer,
+            &attempt,
+            &oracle,
+            &mut control,
+            None,
+            (None, None),
+        );
+        assert!(attempt.construction_denial().is_none());
+        verify_partial_failure(
+            PartialExpectation {
+                id: "ACCOUNTING-001-t2-retained-prefix",
+                work: 669_634,
+                storage: T2_STORAGE,
+                expected_error: ExecutionError::integrity(RETAINED_WORK_ERR),
+                expected_left: 0,
+                expected_peak: T2_STORAGE,
+                expected_reached: REACHED_ISSUER_CHECK
+                    | REACHED_ADMISSION
+                    | REACHED_OWNER_GUARD_ENTERED
+                    | REACHED_OWNER_GUARD_PASSED
+                    | REACHED_STATIC_SOURCE_ENTERED
+                    | REACHED_ENCODED
+                    | REACHED_DECODE_ENTERED
+                    | REACHED_DECODE_PASSED
+                    | REACHED_SOURCE_VALIDATION_ENTERED
+                    | REACHED_SOURCE_VALIDATION_PASSED,
+                expected_scopes: &[
+                    (3, 3, 1_572_864),
+                    (1, 1, 1_152),
+                    (27, 27, 1_057_317),
+                    (104, 50, 442_384),
+                    (3, 3, 1_572_864),
+                ],
+            },
+            &issuer,
+            attempt,
+            &oracle,
+            control.reached,
+            result,
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B ACCOUNTING-001 root-3 disposal conservation boundary"]
+    fn accounting_001_t2_disposal_allowance_boundary() {
+        let req = Request::new(prepare_fixture(), ROOT).expect("root-3 request");
+        // 1 escrow + 392 admit + 21,479 lower_accounted_trap_plan = 21,872 exact work, 56 disposals.
+        let attempt = req
+            .begin_attempt(21_872, T2_STORAGE)
+            .expect("exact root-3 lowering account");
+        let admitted = admit_accounted(&attempt).expect("root-3 admission");
+        let mut observed_ops = 0;
+        lower_accounted_trap_plan(
+            &admitted,
+            &mut |plan: &NativePlanV1<'_>, ledger: &TrapCutLedger| {
+                observed_ops = plan.operations.len() + ledger.rows.len();
+                Ok(())
+            },
+        )
+        .expect("root-3 trap plan lowering");
+        assert!(observed_ops > 0);
+        assert_eq!(attempt.remaining().0, 0);
+        drop(admitted);
+        assert_eq!(attempt.finish_closed(), Ok(()));
+        assert_eq!(
+            req.attempt_storage_snapshot(),
+            (0, T2_STORAGE, T2_STORAGE, 56)
+        );
+        eprintln!("ACCOUNTING-001-t2-disposal exact_work=21872 disposals=56 status=PASS");
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B THREAD-001 OS-thread isolation of IDs, TLS PHASE, and active state"]
+    fn thread_001_independent_thread_isolation() {
+        let oracle = trap_oracle();
+        let main_fixture = prepare_fixture();
+        let main_issuer = TrapRequest::new(&main_fixture, PROFILE).expect("main trap issuer");
+        let main_attempt = main_issuer
+            .begin_attempt(32, 0)
+            .expect("main active attempt");
+        let main_before = main_issuer.entry_observation();
+        assert_eq!(PHASE.replace(Some("main-thread-sentinel")), None);
+
+        let worker_ids = std::thread::spawn(move || {
+            // Worker thread starts with clean TLS PHASE and prepares its own thread-local owners.
+            assert_eq!(PHASE.get(), None);
+            let worker_fixture = prepare_fixture();
+            let worker_issuer =
+                TrapRequest::new(&worker_fixture, PROFILE).expect("worker trap issuer");
+            let worker_attempt = worker_issuer
+                .begin_attempt(32, 0)
+                .expect("worker active attempt");
+            let err = run_trap_custody(&worker_issuer, &worker_attempt, &oracle)
+                .err()
+                .expect("worker work-short rejection");
+            let _ = PHASE.replace(None);
+            assert_eq!(err, limit_error("N1 attempt work"));
+            let w_req = worker_attempt.request_identity();
+            let w_att = worker_attempt.identity();
+            assert_eq!(worker_attempt.finish_closed(), Err(err));
+            (w_req, w_att)
+        })
+        .join()
+        .expect("worker thread join");
+
+        // Main thread TLS sentinel and active TrapRequest/Attempt state are completely untouched.
+        assert_eq!(PHASE.replace(None), Some("main-thread-sentinel"));
+        assert_eq!(main_issuer.entry_observation(), main_before);
+        assert_ne!(main_before.request_id, worker_ids.0);
+        assert_ne!(main_before.attempt_id, worker_ids.1);
+        assert_ne!(worker_ids.0, worker_ids.1);
+        assert_eq!(main_attempt.finish_closed(), Ok(()));
+        eprintln!(
+            "THREAD-001-runtime main=({},{}) worker={worker_ids:?} tls_isolated=true status=PASS",
+            main_before.request_id, main_before.attempt_id
+        );
+    }
+
+    #[test]
+    #[ignore = "owner-authorized BED-038 Wave 2B CONFIG-001 debug/release profile invariant witness"]
+    fn config_001_profile_invariants() {
+        let oracle = trap_oracle();
+        let debug_mode = cfg!(debug_assertions);
+        if let Some(expected) = std::env::var_os("BOWFIN_EXPECT_DEBUG_ASSERTIONS") {
+            let expected_bool = match expected.to_str() {
+                Some("true") => true,
+                Some("false") => false,
+                other => panic!("unexpected BOWFIN_EXPECT_DEBUG_ASSERTIONS={other:?}"),
+            };
+            assert_eq!(
+                debug_mode, expected_bool,
+                "profile debug_assertions mismatch"
+            );
+        }
+
+        // Verify checked arithmetic and custody rejection behave identically regardless of debug_assertions.
+        let fixture = prepare_fixture();
+        let issuer = TrapRequest::new(&fixture, PROFILE).expect("config trap issuer");
+        let attempt = issuer
+            .begin_attempt(669_634, T2_STORAGE)
+            .expect("config retained-prefix+1 account");
+        assert_eq!(
+            attempt.work(usize::MAX),
+            Err(limit_error("N1 attempt work"))
+        );
+        // First failure latched by usize::MAX checked_sub underflow even when overflow-checks=false.
+        assert_eq!(attempt.remaining(), (669_633, T2_STORAGE, 1));
+        assert_eq!(
+            run_trap_custody(&issuer, &attempt, &oracle).err(),
+            Some(limit_error("N1 attempt work"))
+        );
+        assert_eq!(attempt.finish_closed(), Err(limit_error("N1 attempt work")));
+        eprintln!("CONFIG-001 debug_assertions={debug_mode} status=PASS");
     }
 }
