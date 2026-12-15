@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "checkpoint": "BED-038 Stage N1 trap T2 Wave 2B",
+  "publication_kind": "local validation and publication bundle",
+  "publication_date": "2026-12-15",
+  "status": "engineering complete; independent review pending",
+  "governing_issues": {
+    "tracking_issue": "gregkrsak/bowfin#145",
+    "parent_issue": "gregkrsak/bowfin#117"
+  },
+  "producer": {
+    "role": "Arnold",
+    "environment": "Antigravity / Gemini 4 Carbon High"
+  },
+  "candidate": {
+    "branch": "bed-038-n1-implementation",
+    "commit": "56d8d9f8c452d70cb7441eb1290461d6b924f5e7",
+    "tree": "a7582c7629e5a2ac29a05ea42007d4197282e29d",
+    "sole_parent": "2c8a9b19a8e4cef7f60d1a6754c36b3bb16eceb8",
+    "indexed_paths": 571
+  },
+  "artifacts": [
+    {
+      "canonical_name": "BED-038-N1-trap-T2-Wave-2B.zip",
+      "bytes": 91193318,
+      "sha256": "11f3a39a777663efcaed5a0cb7b18239af0ce2e378160a1557343d4ada29cf36",
+      "zip_test": true,
+      "parts": [
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-000",
+          "bytes": 8388608,
+          "sha256": "8858af9da96e606edca8a3305cb1efb133d1e3f4c24bb1d2b9ca44a2a6d6a52a"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-001",
+          "bytes": 8388608,
+          "sha256": "0ef36bdcbee69099b8225520733c3b7bcaa121cbf0fc1e2dce1e1528ff900164"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-002",
+          "bytes": 8388608,
+          "sha256": "88284038d8ae560cebe9682d2c1a66431e0b0b8843e7ed5c47274a531367b682"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-003",
+          "bytes": 8388608,
+          "sha256": "5f685584b01226c42f53bfc1b68ccb9f64f97dc0119ae08088934073911a329b"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-004",
+          "bytes": 8388608,
+          "sha256": "f33a14ec04532f94bbd19e3aaa15b02f41634d698cde5a9929677dd62ecde70d"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-005",
+          "bytes": 8388608,
+          "sha256": "4527b50afc1275d227848826fe1cf99d4ca225d309d812a87e92a7fe7c4be63b"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-006",
+          "bytes": 8388608,
+          "sha256": "bfb20077a554f0e6342241d37316019d0e0768bf0ac5857c4248c4ea1f929e01"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-007",
+          "bytes": 8388608,
+          "sha256": "93fe4260cfb6ff4370658e0d14bf53ddd15fb05b7ea28498be04ed61c441e641"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-008",
+          "bytes": 8388608,
+          "sha256": "e72d2b9df099e8d1a8ad33e79e502f74125ae14a7587deaef13f044bb3b76ecb"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-009",
+          "bytes": 8388608,
+          "sha256": "c11631cfced0bc4c68412f535d5638ef96cc08e11260e812d2ca1eb2f305267b"
+        },
+        {
+          "path": "package/BED-038-N1-trap-T2-Wave-2B.zip.part-010",
+          "bytes": 7307238,
+          "sha256": "c74b7cb411377b551f2ecfe9329ba7ac37b492fb156b7c27f75a5c188e214629"
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "WAVE-TWO-B-REPORT.md",
+      "bytes": 37631,
+      "sha256": "be92a534464b80d41e9c288707ea1449b1b56f5aed8540b057359bb8bb6c8398"
+    },
+    {
+      "path": "TRANSPORT-MANIFEST.txt",
+      "bytes": 3571,
+      "sha256": "d0feb2b95de13082b068617ce27f3019d7848dfedd0dff54c8091459ec6df5ff"
+    },
+    {
+      "path": "verify-wave-two-b-package.sh",
+      "bytes": 4918,
+      "sha256": "f0bc517f9ba342413095ca9c6aa9b1de87f22dd9530ba9c1d108365822b6ceff"
+    }
+  ],
+  "review": {
+    "disposition": "PENDING",
+    "credit": "No independent technical or owner acceptance is implied by publication."
+  },
+  "authority": "Owner-authorized Wave 2B (Items 5-10) engineering validation and cybersecurity-evidence publication only; no merge, PR, staging/prod modification, or downstream admission authority."
+}
