@@ -3,7 +3,10 @@
 //! This is a structural plan foundation.  Geometry, event templates and
 //! canonical serialization remain separate required pre-entry obligations.
 use super::super::*;
-use crate::{hir::TypedExpr, mir::{BasicBlockId, Origin, Statement, Terminator}};
+use crate::{
+    hir::TypedExpr,
+    mir::{BasicBlockId, Origin, Statement, Terminator},
+};
 
 #[path = "compute_exit_operations.rs"]
 pub(super) mod compute_exit_operations;
@@ -6907,7 +6910,11 @@ pub(super) struct PlanFunction {
 /// with a Branch's true edge before its false edge. Goto owns one edge.
 /// Dynamic selected-branch evidence must still prove the actual condition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EdgeKind { Goto, BranchTrue, BranchFalse }
+pub(super) enum EdgeKind {
+    Goto,
+    BranchTrue,
+    BranchFalse,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PlanEdge {
     pub(super) id: u32,
@@ -6917,14 +6924,29 @@ pub(super) struct PlanEdge {
     pub(super) kind: EdgeKind,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PlanRole { Entry, Statement, Terminator, Expression }
+pub(super) enum PlanRole {
+    Entry,
+    Statement,
+    Terminator,
+    Expression,
+}
 
 /// The logical vectors in the machine schedule. A site may reserve more than
 /// one vector atomically; reserve(0) still owns a logical-storage cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum GeometryVector { Frames, Tasks, Values, FrameSlots, RecordFields, PublicFields }
+pub(super) enum GeometryVector {
+    Frames,
+    Tasks,
+    Values,
+    FrameSlots,
+    RecordFields,
+    PublicFields,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct VectorState { pub(super) length: u32, pub(super) capacity: u32 }
+pub(super) struct VectorState {
+    pub(super) length: u32,
+    pub(super) capacity: u32,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ReserveComponent {
     pub(super) vector: GeometryVector,
@@ -6952,22 +6974,64 @@ pub(super) struct GeometryCut {
     pub(super) publication: Publication,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Publication { Frame, Task, Value, FrameSlot, RecordField, PublicField, LookupOnly }
+pub(super) enum Publication {
+    Frame,
+    Task,
+    Value,
+    FrameSlot,
+    RecordField,
+    PublicField,
+    LookupOnly,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Transfer { Copy, Move }
+pub(super) enum Transfer {
+    Copy,
+    Move,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SlotRole { Parameter, Local, Expression, RecordBuild, CallArgument, CallResult, ReturnDelivery, TrapOperand, ControlValue }
+pub(super) enum SlotRole {
+    Parameter,
+    Local,
+    Expression,
+    RecordBuild,
+    CallArgument,
+    CallResult,
+    ReturnDelivery,
+    TrapOperand,
+    ControlValue,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SlotValueKind { Bool, Range, State, WideSigned }
+pub(super) enum SlotValueKind {
+    Bool,
+    Range,
+    State,
+    WideSigned,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ActivationSource { Current, Parent, Child }
+pub(super) enum ActivationSource {
+    Current,
+    Parent,
+    Child,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GenerationRule { FirstForSemanticIdentity, NextForSemanticIdentity }
+pub(super) enum GenerationRule {
+    FirstForSemanticIdentity,
+    NextForSemanticIdentity,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LifetimeExitKind { Vacant, Transferred, RetainedAtTerminal }
+pub(super) enum LifetimeExitKind {
+    Vacant,
+    Transferred,
+    RetainedAtTerminal,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LifetimePath { Normal, RangeTrap, ConfiguredLimit, ForcedRhsControl }
+pub(super) enum LifetimePath {
+    Normal,
+    RangeTrap,
+    ConfiguredLimit,
+    ForcedRhsControl,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LifetimeExit {
     pub(super) path: LifetimePath,
@@ -6989,37 +7053,102 @@ pub(super) struct SlotSite {
     pub(super) exits: Vec<LifetimeExit>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CutKind { Fuel, CallDepth, ExpressionDepth, LogicalStorage }
+pub(super) enum CutKind {
+    Fuel,
+    CallDepth,
+    ExpressionDepth,
+    LogicalStorage,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EventKind {
-    Cut, OpReached, OpSuspend, OpComplete, ActivationEnter, ActivationLeave,
-    SlotWrite, SlotTransfer, Branch, ShortCircuit, ReturnDeliver, RangeTrap, LimitStop, Terminal,
+    Cut,
+    OpReached,
+    OpSuspend,
+    OpComplete,
+    ActivationEnter,
+    ActivationLeave,
+    SlotWrite,
+    SlotTransfer,
+    Branch,
+    ShortCircuit,
+    ReturnDeliver,
+    RangeTrap,
+    LimitStop,
+    Terminal,
 }
 /// A template is operation-local; neither emitter may infer missing events from
 /// an aggregate count. Conditions distinguish normal, stop and trap prefixes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EventCondition { Always, OnSuccess, OnFailure, OnTrap, OnBranchTrue, OnBranchFalse, OnGrowth, OnCopy, OnMove }
+pub(super) enum EventCondition {
+    Always,
+    OnSuccess,
+    OnFailure,
+    OnTrap,
+    OnBranchTrue,
+    OnBranchFalse,
+    OnGrowth,
+    OnCopy,
+    OnMove,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SlotAction { Reserve, Partial, Available, Vacate, InPlaceMutation }
+pub(super) enum SlotAction {
+    Reserve,
+    Partial,
+    Available,
+    Vacate,
+    InPlaceMutation,
+}
 /// Exact FC6 suspension tags; CFG successors are completion targets, not
 /// fabricated suspended children.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SuspensionReason { Child, Call, Control }
+pub(super) enum SuspensionReason {
+    Child,
+    Call,
+    Control,
+}
 /// Compile-time descriptions of event operands; emitters must lower these to
 /// direct operations, never interpret these nodes during native execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum EventOperand {
-    Constant(u64), WorkId, ParentWorkId, ChildWorkId, NextWorkId,
-    ContinuationOperation, ProducerOperation, NextOperation, ActivationId, ParentActivationId,
-    CurrentFuel, AttemptedFuel, CurrentStorage, AttemptedStorage, StorageHighWater, SelectedEdge, SelectedBlock,
-    PriorExpressionDepth, ExpressionDepth, PriorCallDepth, CallDepth, LoopIteration, ComputedLow, TrapLow, TrapHigh,
-    ValueBits { slot: u16, half: u8 }, SlotGeneration(u16), NextSlotGeneration(u16),
+    Constant(u64),
+    WorkId,
+    ParentWorkId,
+    ChildWorkId,
+    NextWorkId,
+    ContinuationOperation,
+    ProducerOperation,
+    NextOperation,
+    ActivationId,
+    ParentActivationId,
+    CurrentFuel,
+    AttemptedFuel,
+    CurrentStorage,
+    AttemptedStorage,
+    StorageHighWater,
+    SelectedEdge,
+    SelectedBlock,
+    PriorExpressionDepth,
+    ExpressionDepth,
+    PriorCallDepth,
+    CallDepth,
+    LoopIteration,
+    ComputedLow,
+    TrapLow,
+    TrapHigh,
+    ValueBits { slot: u16, half: u8 },
+    SlotGeneration(u16),
+    NextSlotGeneration(u16),
     Pack32(Box<EventOperand>, Box<EventOperand>),
     Pack16(Box<EventOperand>, Box<EventOperand>),
     Pack32_16_16(Box<EventOperand>, Box<EventOperand>, Box<EventOperand>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ExitTarget { Continue(usize), Return, TrapUnwind, LimitUnwind }
+pub(super) enum ExitTarget {
+    Continue(usize),
+    Return,
+    TrapUnwind,
+    LimitUnwind,
+}
 /// FA3's distinct normal successor forms. These are static expectations;
 /// an actual fresh work ID, open parent and selected edge require replay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7029,7 +7158,12 @@ pub(super) enum CompletionTarget {
     NoSuccessor,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CompletionDisposition { Value, Control, NoValue, Terminal }
+pub(super) enum CompletionDisposition {
+    Value,
+    Control,
+    NoValue,
+    Terminal,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Completion {
     pub(super) disposition: CompletionDisposition,
@@ -7082,7 +7216,10 @@ pub(super) struct TemplateStep {
     pub(super) detail: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Responsibility { Generated, Primitive(&'static str) }
+pub(super) enum Responsibility {
+    Generated,
+    Primitive(&'static str),
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct OperationFacts {
     pub(super) fuel_charge: u8,
@@ -7093,11 +7230,18 @@ pub(super) struct OperationFacts {
     pub(super) responsibility: Responsibility,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Backend { DirectLlvm, RestrictedC }
+pub(super) enum Backend {
+    DirectLlvm,
+    RestrictedC,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Target { X86_64LinuxSysV }
+pub(super) enum Target {
+    X86_64LinuxSysV,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NativeMode { Unoptimized }
+pub(super) enum NativeMode {
+    Unoptimized,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PlanAssociation {
     pub(super) fixture_sha256: [u8; 32],
@@ -7112,9 +7256,10 @@ pub(super) struct PlanAssociation {
 /// the exact frozen fixture, selected backend and sealed schema/schedule. The
 /// digest is not authority; plan validation and post-production byte binding
 /// remain separate mandatory gates.
-pub(super) fn proposed_association(plan: &NativePlanV1<'_>, backend: Backend)
-    -> Result<PlanAssociation, ExecutionError>
-{
+pub(super) fn proposed_association(
+    plan: &NativePlanV1<'_>,
+    backend: Backend,
+) -> Result<PlanAssociation, ExecutionError> {
     use super::super::contract::Schema;
     let contract = super::admit::admit(plan.fixture, plan.root)?;
     contract.validate()?;
@@ -7126,19 +7271,29 @@ pub(super) fn proposed_association(plan: &NativePlanV1<'_>, backend: Backend)
     for (index, value) in schedule.quantities().take(8).enumerate() {
         quantities[index] = u64::try_from(value).map_err(|_| relation_error())?;
     }
-    if quantities != super::carrier::SCHEDULE { return Err(ExecutionError::integrity("N1 plan schedule")); }
+    if quantities != super::carrier::SCHEDULE {
+        return Err(ExecutionError::integrity("N1 plan schedule"));
+    }
     let fixture_sha256 = super::sha256::digest(super::fixture::Fixture::frozen_bytes())
         .ok_or_else(relation_error)?;
     let (_, contract_sha256) = super::canonical::approved_contract_record(plan)?;
-    Ok(PlanAssociation { fixture_sha256, contract_sha256, target: Target::X86_64LinuxSysV,
-        backend, mode: NativeMode::Unoptimized, schedule: quantities })
+    Ok(PlanAssociation {
+        fixture_sha256,
+        contract_sha256,
+        target: Target::X86_64LinuxSysV,
+        backend,
+        mode: NativeMode::Unoptimized,
+        schedule: quantities,
+    })
 }
 
 /// Verify a caller-selected backend against a freshly re-extracted approval;
 /// never let a mutable proposed association select its own expected backend.
 /// This is one necessary check only, not a plan-validation seal.
-pub(super) fn check_selected_association(plan: &NativePlanV1<'_>, selected: Backend)
-    -> Result<(), ExecutionError> {
+pub(super) fn check_selected_association(
+    plan: &NativePlanV1<'_>,
+    selected: Backend,
+) -> Result<(), ExecutionError> {
     let expected = proposed_association(plan, selected)?;
     if plan.association.as_ref() != Some(&expected) {
         return Err(ExecutionError::integrity("N1 selected plan association"));
@@ -7149,8 +7304,10 @@ pub(super) fn check_selected_association(plan: &NativePlanV1<'_>, selected: Back
 /// Attach the source-derived wide association and maxima as untrusted
 /// proposals, atomically after both have been derived. This does not create a
 /// validated plan or permit emission; full independent proof is still needed.
-pub(super) fn attach_wide_metadata_proposal(plan: &mut NativePlanV1<'_>, selected: Backend)
-    -> Result<(), ExecutionError> {
+pub(super) fn attach_wide_metadata_proposal(
+    plan: &mut NativePlanV1<'_>,
+    selected: Backend,
+) -> Result<(), ExecutionError> {
     if plan.root.0 != 6 || plan.association.is_some() || plan.maxima.is_some() {
         return Err(ExecutionError::integrity("N1 wide metadata proposal"));
     }
@@ -7167,9 +7324,13 @@ pub(super) fn attach_wide_metadata_proposal(plan: &mut NativePlanV1<'_>, selecte
 /// these walks/allocations have not yet been charged to the one shared
 /// validation budget, and complete all-path/control/lifecycle, actual native
 /// replay and authenticated post-production binding are still absent.
-pub(super) fn check_wide_necessary_candidate(plan: &NativePlanV1<'_>, selected: Backend)
-    -> Result<(Vec<u8>, [u8; 32]), ExecutionError> {
-    if plan.root.0 != 6 { return Err(relation_error()); }
+pub(super) fn check_wide_necessary_candidate(
+    plan: &NativePlanV1<'_>,
+    selected: Backend,
+) -> Result<(Vec<u8>, [u8; 32]), ExecutionError> {
+    if plan.root.0 != 6 {
+        return Err(relation_error());
+    }
     check_selected_association(plan, selected)?;
     super::validate::fuel_charge_bindings(plan)?;
     super::validate::wide_operation_fact_bindings(plan)?;
@@ -7179,7 +7340,9 @@ pub(super) fn check_wide_necessary_candidate(plan: &NativePlanV1<'_>, selected: 
     super::validate::wide_all_limit_suffixes(plan)?;
     let _depth_sites = proposed_depth_update_sites(plan)?;
     let expected = super::geometry::wide_maxima_proposal(plan).map_err(|_| relation_error())?;
-    if plan.maxima != Some(expected) { return Err(ExecutionError::integrity("N1 wide maxima proposal")); }
+    if plan.maxima != Some(expected) {
+        return Err(ExecutionError::integrity("N1 wide maxima proposal"));
+    }
     super::canonical::proposal(plan)
 }
 
@@ -7191,27 +7354,37 @@ pub(super) fn check_wide_necessary_candidate(plan: &NativePlanV1<'_>, selected: 
 /// does not independently prove all-path liveness, overall maxima, producer custody,
 /// or charge these validation walks to a complete shared resource budget.
 pub(super) fn inspect_wide_retained_candidate(
-    plan: &NativePlanV1<'_>, retained: &super::super::contract::Contract<'_>,
-    expected_root: FunctionId, selected: Backend,
+    plan: &NativePlanV1<'_>,
+    retained: &super::super::contract::Contract<'_>,
+    expected_root: FunctionId,
+    selected: Backend,
 ) -> Result<(Vec<u8>, [u8; 32]), ExecutionError> {
-    if expected_root.0 != 6 { return Err(relation_error()); }
+    if expected_root.0 != 6 {
+        return Err(relation_error());
+    }
     super::validate::structural_approval(plan, retained, expected_root)?;
     let mut counts = [0_usize; 4];
     for operation in &plan.operations {
         let index = match operation.role {
-            PlanRole::Entry => 0, PlanRole::Statement => 1,
-            PlanRole::Terminator => 2, PlanRole::Expression => 3,
+            PlanRole::Entry => 0,
+            PlanRole::Statement => 1,
+            PlanRole::Terminator => 2,
+            PlanRole::Expression => 3,
         };
         counts[index] = counts[index].checked_add(1).ok_or_else(relation_error)?;
     }
-    if counts != [2, 0, 2, 4] { return Err(relation_error()); }
+    if counts != [2, 0, 2, 4] {
+        return Err(relation_error());
+    }
     // Each is a necessary source-derived component. These checks are not a
     // complete plan proof and their repeated work remains unbudgeted.
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
     super::validate::fuel_charge_bindings(plan)?;
     let independent_depth = super::validate::depth_update_sites(plan)?;
-    if independent_depth != proposed_depth_update_sites(plan)? { return Err(relation_error()); }
+    if independent_depth != proposed_depth_update_sites(plan)? {
+        return Err(relation_error());
+    }
     super::geometry::check_wide_nominal_capacity_maxima(plan, retained, expected_root)
         .map_err(|_| relation_error())?;
     super::geometry::check_wide_nominal_candidate_geometry(plan, retained, expected_root)
@@ -7337,12 +7510,22 @@ impl NativePlanV1<'_> {
 /// existing conditional cut; it is not a newly created carrier event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fa8PrefixStep {
-    FuelCut, Reached, OptionalContinuingDriveGrowth, LocalLookupCut, PriorNextVacancyAfterSuccessfulLookup,
+    FuelCut,
+    Reached,
+    OptionalContinuingDriveGrowth,
+    LocalLookupCut,
+    PriorNextVacancyAfterSuccessfulLookup,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Fa8OccurrenceCase { First, Reused }
+pub(super) enum Fa8OccurrenceCase {
+    First,
+    Reused,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Fa8PriorGeneration { Absent, ImmediatelyPreviousAvailable }
+pub(super) enum Fa8PriorGeneration {
+    Absent,
+    ImmediatelyPreviousAvailable,
+}
 
 /// A symbolic, uncolored source proposal. `PriorNextVacancyAfterSuccessfulLookup` applies only
 /// after the local lookup succeeds; it is the already-counted EV2 event.
@@ -7363,44 +7546,89 @@ pub(super) struct Fa8LetPrefixProposal {
 /// Its first/reuse case must later be derived from independently replayed
 /// occurrence and generation history. The incomplete suffix is untouched;
 /// the source walks and allocations are not yet charged to a shared budget.
-pub(super) fn propose_fa8_let_prefix(plan: &NativePlanV1<'_>, case: Fa8OccurrenceCase)
-    -> Result<Fa8LetPrefixProposal, ExecutionError> {
-    use crate::{hir::{ExprKind, FunctionId, LocalId}, mir::Statement};
+pub(super) fn propose_fa8_let_prefix(
+    plan: &NativePlanV1<'_>,
+    case: Fa8OccurrenceCase,
+) -> Result<Fa8LetPrefixProposal, ExecutionError> {
+    use crate::{
+        hir::{ExprKind, FunctionId, LocalId},
+        mir::Statement,
+    };
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
     let shape = super::compute_plan::structure(plan).map_err(|_| relation_error())?;
-    let op = plan.operations.get(shape.next_let).ok_or_else(relation_error)?;
+    let op = plan
+        .operations
+        .get(shape.next_let)
+        .ok_or_else(relation_error)?;
     let function = plan.executable.function(plan.root)?;
-    let statement = function.block(op.block).statements().get(op.statement).ok_or_else(relation_error)?;
-    let Statement::Let { local, initializer, .. } = statement else { return Err(relation_error()); };
-    if plan.root != FunctionId(2) || *local != LocalId(1) || shape.step_call >= plan.operations.len()
+    let statement = function
+        .block(op.block)
+        .statements()
+        .get(op.statement)
+        .ok_or_else(relation_error)?;
+    let Statement::Let {
+        local, initializer, ..
+    } = statement
+    else {
+        return Err(relation_error());
+    };
+    if plan.root != FunctionId(2)
+        || *local != LocalId(1)
+        || shape.step_call >= plan.operations.len()
         || op.children.as_slice() != [shape.step_call]
         || !matches!(&initializer.kind, ExprKind::Call { function, arguments }
             if *function == FunctionId(1) && arguments.len() == 1)
-        || plan.operations[shape.step_call].expression.as_ref() != Some(initializer) { return Err(relation_error()); }
+        || plan.operations[shape.step_call].expression.as_ref() != Some(initializer)
+    {
+        return Err(relation_error());
+    }
     use Fa8PrefixStep as S;
     let (prior, last) = match case {
         Fa8OccurrenceCase::First => (Fa8PriorGeneration::Absent, None),
-        Fa8OccurrenceCase::Reused => (Fa8PriorGeneration::ImmediatelyPreviousAvailable, Some(S::PriorNextVacancyAfterSuccessfulLookup)),
+        Fa8OccurrenceCase::Reused => (
+            Fa8PriorGeneration::ImmediatelyPreviousAvailable,
+            Some(S::PriorNextVacancyAfterSuccessfulLookup),
+        ),
     };
-    Ok(Fa8LetPrefixProposal { root: plan.root, operation: shape.next_let, initializer: shape.step_call,
-        local: *local, case, prior, steps: [Some(S::FuelCut), Some(S::Reached),
-            Some(S::OptionalContinuingDriveGrowth), Some(S::LocalLookupCut), last] })
+    Ok(Fa8LetPrefixProposal {
+        root: plan.root,
+        operation: shape.next_let,
+        initializer: shape.step_call,
+        local: *local,
+        case,
+        prior,
+        steps: [
+            Some(S::FuelCut),
+            Some(S::Reached),
+            Some(S::OptionalContinuingDriveGrowth),
+            Some(S::LocalLookupCut),
+            last,
+        ],
+    })
 }
 /// Intentionally has no constructor until the full geometry/event proof exists.
 /// Structural correspondence alone must not authorize an emitter.
-pub(super) struct ValidatedPlan<'p, 'a> { plan: &'p NativePlanV1<'a> }
+pub(super) struct ValidatedPlan<'p, 'a> {
+    plan: &'p NativePlanV1<'a>,
+}
 impl<'p, 'a> ValidatedPlan<'p, 'a> {
-    pub(super) fn plan(&self) -> &'p NativePlanV1<'a> { self.plan }
+    pub(super) fn plan(&self) -> &'p NativePlanV1<'a> {
+        self.plan
+    }
 
     /// Identify the already validated depth gate to which a generated writer
     /// must attach the FA4 successful-cut update. This lookup supplies no
     /// runtime depth, value, or permission independent of the plan seal.
-    pub(super) fn depth_update_site(&self, operation: usize, template_index: usize)
-        -> Result<DepthUpdateSite, ExecutionError>
-    {
+    pub(super) fn depth_update_site(
+        &self,
+        operation: usize,
+        template_index: usize,
+    ) -> Result<DepthUpdateSite, ExecutionError> {
         let site = proposed_depth_update_site(self.plan, operation)?.ok_or_else(relation_error)?;
-        if site.template_index != template_index { return Err(relation_error()); }
+        if site.template_index != template_index {
+            return Err(relation_error());
+        }
         Ok(site)
     }
 }
@@ -7421,21 +7649,32 @@ pub(super) struct DepthUpdateSite {
 /// This checks only necessary template shape; independent plan validation must
 /// still rederive it from the approved MIR, prove every dynamic occurrence,
 /// and verify the generated writer's actual success-branch ordering.
-pub(super) fn proposed_depth_update_site(plan: &NativePlanV1<'_>, operation: usize)
-    -> Result<Option<DepthUpdateSite>, ExecutionError>
-{
+pub(super) fn proposed_depth_update_site(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+) -> Result<Option<DepthUpdateSite>, ExecutionError> {
     use EventOperand as O;
     let op = plan.operations.get(operation).ok_or_else(relation_error)?;
     let facts = op.facts.as_ref().ok_or_else(relation_error)?;
     let expected = match op.role {
         PlanRole::Entry => Some((CutKind::CallDepth, 84, 2, O::PriorCallDepth, O::CallDepth)),
-        PlanRole::Expression => Some((CutKind::ExpressionDepth, 92, 3,
-                                     O::PriorExpressionDepth, O::ExpressionDepth)),
+        PlanRole::Expression => Some((
+            CutKind::ExpressionDepth,
+            92,
+            3,
+            O::PriorExpressionDepth,
+            O::ExpressionDepth,
+        )),
         PlanRole::Statement | PlanRole::Terminator => None,
     };
     let mut found = None;
     for (index, step) in facts.template.iter().enumerate() {
-        if !matches!(step.cut, Some(CutKind::CallDepth | CutKind::ExpressionDepth)) { continue; }
+        if !matches!(
+            step.cut,
+            Some(CutKind::CallDepth | CutKind::ExpressionDepth)
+        ) {
+            continue;
+        }
         let Some((kind, header_offset, subject, ref before, ref attempted)) = expected else {
             return Err(relation_error());
         };
@@ -7445,46 +7684,82 @@ pub(super) fn proposed_depth_update_site(plan: &NativePlanV1<'_>, operation: usi
         // fuel path or before this depth gate's successful branch.
         let fuel = facts.template.first().ok_or_else(relation_error)?;
         let reached = facts.template.get(1).ok_or_else(relation_error)?;
-        if index != 2 || fuel.kind != EventKind::Cut || fuel.cut != Some(CutKind::Fuel)
-            || fuel.condition != EventCondition::Always || fuel.subject != O::Constant(1)
-            || fuel.payload0 != O::CurrentFuel || fuel.payload1 != O::AttemptedFuel
-            || fuel.success_target != ExitTarget::Continue(1) || fuel.failure_target != ExitTarget::Continue(1)
-            || reached.kind != EventKind::OpReached || reached.condition != EventCondition::Always
-            || reached.success_target != ExitTarget::Continue(2) || reached.failure_target != ExitTarget::LimitUnwind
-            || found.is_some() || step.kind != EventKind::Cut || step.cut != Some(kind)
-            || step.condition != EventCondition::Always || step.subject != O::Constant(subject)
-            || &step.payload0 != before || &step.payload1 != attempted
-            || step.child.is_some() || step.suspension_reason.is_some() || step.completion.is_some()
-            || step.source_slot.is_some() || step.destination_slot.is_some() || step.transfer.is_some()
-            || step.slot_action.is_some() || step.growth_component.is_some()
-            || step.mask_before != 0 || step.mask_after != 0 || step.detail != 0
+        if index != 2
+            || fuel.kind != EventKind::Cut
+            || fuel.cut != Some(CutKind::Fuel)
+            || fuel.condition != EventCondition::Always
+            || fuel.subject != O::Constant(1)
+            || fuel.payload0 != O::CurrentFuel
+            || fuel.payload1 != O::AttemptedFuel
+            || fuel.success_target != ExitTarget::Continue(1)
+            || fuel.failure_target != ExitTarget::Continue(1)
+            || reached.kind != EventKind::OpReached
+            || reached.condition != EventCondition::Always
+            || reached.success_target != ExitTarget::Continue(2)
+            || reached.failure_target != ExitTarget::LimitUnwind
+            || found.is_some()
+            || step.kind != EventKind::Cut
+            || step.cut != Some(kind)
+            || step.condition != EventCondition::Always
+            || step.subject != O::Constant(subject)
+            || &step.payload0 != before
+            || &step.payload1 != attempted
+            || step.child.is_some()
+            || step.suspension_reason.is_some()
+            || step.completion.is_some()
+            || step.source_slot.is_some()
+            || step.destination_slot.is_some()
+            || step.transfer.is_some()
+            || step.slot_action.is_some()
+            || step.growth_component.is_some()
+            || step.mask_before != 0
+            || step.mask_after != 0
+            || step.detail != 0
             || step.failure_target != ExitTarget::LimitUnwind
-            || index.checked_add(1).filter(|next| *next < facts.template.len())
-                .map(ExitTarget::Continue) != Some(step.success_target)
-        { return Err(relation_error()); }
-        found = Some(DepthUpdateSite { operation, template_index: index, kind, header_offset });
+            || index
+                .checked_add(1)
+                .filter(|next| *next < facts.template.len())
+                .map(ExitTarget::Continue)
+                != Some(step.success_target)
+        {
+            return Err(relation_error());
+        }
+        found = Some(DepthUpdateSite {
+            operation,
+            template_index: index,
+            kind,
+            header_offset,
+        });
     }
-    if expected.is_some() != found.is_some() { return Err(relation_error()); }
+    if expected.is_some() != found.is_some() {
+        return Err(relation_error());
+    }
     Ok(found)
 }
 
 /// Enumerate every expected update site in bounded canonical operation order.
 /// The result is a proposal only and must never substitute for positive plan
 /// validation or observations from an actual engine invocation.
-pub(super) fn proposed_depth_update_sites(plan: &NativePlanV1<'_>)
-    -> Result<Vec<DepthUpdateSite>, ExecutionError>
-{
+pub(super) fn proposed_depth_update_sites(
+    plan: &NativePlanV1<'_>,
+) -> Result<Vec<DepthUpdateSite>, ExecutionError> {
     super::validate::structural(plan)?;
     // A depth writer is associated with a selected original-MIR occurrence,
     // not just an operation-shaped template in an unrelated graph. These
     // independently rederive both relationship and CFG edge identities.
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    if plan.operations.len() > 64 { return Err(relation_error()); }
+    if plan.operations.len() > 64 {
+        return Err(relation_error());
+    }
     let mut sites = Vec::new();
-    sites.try_reserve_exact(plan.operations.len()).map_err(|_| relation_error())?;
+    sites
+        .try_reserve_exact(plan.operations.len())
+        .map_err(|_| relation_error())?;
     for operation in 0..plan.operations.len() {
-        if let Some(site) = proposed_depth_update_site(plan, operation)? { sites.push(site); }
+        if let Some(site) = proposed_depth_update_site(plan, operation)? {
+            sites.push(site);
+        }
     }
     Ok(sites)
 }
@@ -7492,34 +7767,88 @@ pub(super) fn proposed_depth_update_sites(plan: &NativePlanV1<'_>)
 /// Source-bound nominal reach order for the entire eight-operation wide
 /// closure. Relationship identities are proposals, never evidence that work
 /// ran or remained open; actual dynamic IDs and stop prefixes require replay.
-pub(super) fn wide_reach_proposal(plan: &NativePlanV1<'_>) -> Result<[ReachRelationship; 8], ExecutionError> {
+pub(super) fn wide_reach_proposal(
+    plan: &NativePlanV1<'_>,
+) -> Result<[ReachRelationship; 8], ExecutionError> {
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    let (book, published) =
+        super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
     super::validate::wide_neighbors(plan, 952, &book, published)?;
-    if !published || plan.root.0 != 6 || plan.operations.len() != 8 { return Err(relation_error()); }
-    let mut root_entries = plan.operations.iter().enumerate().filter(|(_, op)| op.function == plan.root && op.role == PlanRole::Entry);
-    let root = root_entries.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if root_entries.next().is_some() { return Err(relation_error()); }
-    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function == plan.root && op.role == PlanRole::Terminator);
+    if !published || plan.root.0 != 6 || plan.operations.len() != 8 {
+        return Err(relation_error());
+    }
+    let mut root_entries = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.function == plan.root && op.role == PlanRole::Entry);
+    let root = root_entries
+        .next()
+        .map(|(i, _)| i)
+        .ok_or_else(relation_error)?;
+    if root_entries.next().is_some() {
+        return Err(relation_error());
+    }
+    let mut returns = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.function == plan.root && op.role == PlanRole::Terminator);
     let ret = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if returns.next().is_some() { return Err(relation_error()); }
-    let binary = *plan.operations[ret].children.first().ok_or_else(relation_error)?;
-    let [call, rhs] = plan.operations.get(binary).ok_or_else(relation_error)?.children.as_slice() else { return Err(relation_error()); };
+    if returns.next().is_some() {
+        return Err(relation_error());
+    }
+    let binary = *plan.operations[ret]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
+    let [call, rhs] = plan
+        .operations
+        .get(binary)
+        .ok_or_else(relation_error)?
+        .children
+        .as_slice()
+    else {
+        return Err(relation_error());
+    };
     let seed_entry = entry_operation(plan, FunctionId(5))?;
-    let mut seed_returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function == FunctionId(5) && op.role == PlanRole::Terminator);
-    let seed_ret = seed_returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if seed_returns.next().is_some() { return Err(relation_error()); }
-    let seed_value = *plan.operations[seed_ret].children.first().ok_or_else(relation_error)?;
-    let rows = [root_relationship(plan)?, contained_relationship(plan, root, root, ret, None)?,
-        operand_relationship(plan, ret, 0)?, operand_relationship(plan, binary, 0)?,
+    let mut seed_returns = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.function == FunctionId(5) && op.role == PlanRole::Terminator);
+    let seed_ret = seed_returns
+        .next()
+        .map(|(i, _)| i)
+        .ok_or_else(relation_error)?;
+    if seed_returns.next().is_some() {
+        return Err(relation_error());
+    }
+    let seed_value = *plan.operations[seed_ret]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
+    let rows = [
+        root_relationship(plan)?,
+        contained_relationship(plan, root, root, ret, None)?,
+        operand_relationship(plan, ret, 0)?,
+        operand_relationship(plan, binary, 0)?,
         contained_relationship(plan, *call, *call, seed_entry, None)?,
         contained_relationship(plan, seed_entry, seed_entry, seed_ret, None)?,
-        operand_relationship(plan, seed_ret, 0)?, operand_relationship(plan, binary, 1)?];
-    let expected = [root, ret, binary, *call, seed_entry, seed_ret, seed_value, *rhs];
+        operand_relationship(plan, seed_ret, 0)?,
+        operand_relationship(plan, binary, 1)?,
+    ];
+    let expected = [
+        root, ret, binary, *call, seed_entry, seed_ret, seed_value, *rhs,
+    ];
     for (index, (row, &operation)) in rows.iter().zip(expected.iter()).enumerate() {
-        if row.operation as usize != operation || !relationship_matches(plan, *row) ||
-            expected[..index].contains(&operation) { return Err(relation_error()); }
+        if row.operation as usize != operation
+            || !relationship_matches(plan, *row)
+            || expected[..index].contains(&operation)
+        {
+            return Err(relation_error());
+        }
     }
     Ok(rows)
 }
@@ -7537,39 +7866,65 @@ pub(super) struct ProposedTaskOrigin {
     pub(super) expression: Option<crate::lexer::Span>,
 }
 
-pub(super) fn proposed_task_origin(plan: &NativePlanV1<'_>, operation: usize,
-    caller: Option<usize>) -> Result<ProposedTaskOrigin, ExecutionError>
-{
+pub(super) fn proposed_task_origin(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+    caller: Option<usize>,
+) -> Result<ProposedTaskOrigin, ExecutionError> {
     super::validate::relationships(plan)?;
     let op = plan.operations.get(operation).ok_or_else(relation_error)?;
     if op.role == PlanRole::Entry {
         if op.function == plan.root {
-            if caller.is_some() { return Err(relation_error()); }
-            return Ok(ProposedTaskOrigin { frame: None,
-                origin: crate::mir::Origin { span: plan.executable.program.function(plan.root).span(),
-                    kind: crate::mir::OriginKind::FunctionBoundary }, expression: None });
+            if caller.is_some() {
+                return Err(relation_error());
+            }
+            return Ok(ProposedTaskOrigin {
+                frame: None,
+                origin: crate::mir::Origin {
+                    span: plan.executable.program.function(plan.root).span(),
+                    kind: crate::mir::OriginKind::FunctionBoundary,
+                },
+                expression: None,
+            });
         }
         let caller_index = caller.ok_or_else(relation_error)?;
         let relation = contained_relationship(plan, caller_index, caller_index, operation, None)?;
-        if !plan.relationships.contains(&relation) { return Err(relation_error()); }
+        if !plan.relationships.contains(&relation) {
+            return Err(relation_error());
+        }
         return proposed_task_origin(plan, caller_index, None);
     }
-    if caller.is_some() { return Err(relation_error()); }
+    if caller.is_some() {
+        return Err(relation_error());
+    }
     let function = plan.executable.function(op.function)?;
-    let (_, block) = function.blocks().find(|(id, _)| *id == op.block).ok_or_else(relation_error)?;
+    let (_, block) = function
+        .blocks()
+        .find(|(id, _)| *id == op.block)
+        .ok_or_else(relation_error)?;
     let origin = if let Some(statement) = block.statements().get(op.statement) {
         let span = match statement {
             Statement::Let { span, .. } | Statement::CopyFieldAssign { span, .. } => *span,
             _ => return Err(relation_error()),
         };
-        crate::mir::Origin { span, kind: crate::mir::OriginKind::Statement }
+        crate::mir::Origin {
+            span,
+            kind: crate::mir::OriginKind::Statement,
+        }
     } else if op.statement == block.statements().len() {
         plan.executable.origin(op.function, op.block)?
-    } else { return Err(relation_error()); };
-    Ok(ProposedTaskOrigin { frame: Some((op.function, op.block)), origin,
+    } else {
+        return Err(relation_error());
+    };
+    Ok(ProposedTaskOrigin {
+        frame: Some((op.function, op.block)),
+        origin,
         expression: if op.role == PlanRole::Expression {
             Some(op.expression.as_ref().ok_or_else(relation_error)?.span)
-        } else { None } })
+        } else {
+            None
+        },
+    })
 }
 
 /// A pre-emission, noncircular product descriptor derived only from an opaque
@@ -7580,16 +7935,28 @@ pub(super) fn proposed_task_origin(plan: &NativePlanV1<'_>, operation: usize,
 /// producer commands and inspected identities before native entry is permitted.
 /// Merely constructing this descriptor grants no permission to execute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ProductEntry { Normal, ShortRhsControl }
+pub(super) enum ProductEntry {
+    Normal,
+    ShortRhsControl,
+}
 
-fn product_descriptor(root: FunctionId, plan_digest: &[u8; 32], selected: &PlanAssociation,
-    entry: ProductEntry) -> Result<(Vec<u8>, [u8; 32]), ExecutionError> {
-    if entry == ProductEntry::ShortRhsControl && root.0 != 4 { return Err(relation_error()); }
+fn product_descriptor(
+    root: FunctionId,
+    plan_digest: &[u8; 32],
+    selected: &PlanAssociation,
+    entry: ProductEntry,
+) -> Result<(Vec<u8>, [u8; 32]), ExecutionError> {
+    if entry == ProductEntry::ShortRhsControl && root.0 != 4 {
+        return Err(relation_error());
+    }
     let mut writer = super::canonical::Writer::new();
     writer.bytes(b"BWN1PRD1")?;
     writer.u32(1)?;
     writer.index(root.0)?;
-    writer.byte(match entry { ProductEntry::Normal => 1, ProductEntry::ShortRhsControl => 2 })?;
+    writer.byte(match entry {
+        ProductEntry::Normal => 1,
+        ProductEntry::ShortRhsControl => 2,
+    })?;
     writer.bytes(plan_digest)?;
     super::canonical::association(&mut writer, selected)?;
     writer.finish()
@@ -7602,83 +7969,132 @@ pub(super) struct PlannedProduct<'p, 'a> {
     association: super::carrier::N1AssociationV1,
 }
 impl<'p, 'a> PlannedProduct<'p, 'a> {
-    pub(super) fn from_validated(validated: &ValidatedPlan<'p, 'a>) -> Result<Self, ExecutionError> {
+    pub(super) fn from_validated(
+        validated: &ValidatedPlan<'p, 'a>,
+    ) -> Result<Self, ExecutionError> {
         Self::for_selected_entry(validated, ProductEntry::Normal)
     }
 
     /// The named short-RHS fault control has a separate generated entry in
     /// the same selected backend product. Its descriptor must differ from the
     /// normal entry; neither descriptor authenticates produced bytes by itself.
-    pub(super) fn for_selected_entry(validated: &ValidatedPlan<'p, 'a>, entry: ProductEntry)
-        -> Result<Self, ExecutionError> {
+    pub(super) fn for_selected_entry(
+        validated: &ValidatedPlan<'p, 'a>,
+        entry: ProductEntry,
+    ) -> Result<Self, ExecutionError> {
         let plan = validated.plan();
-        if entry == ProductEntry::ShortRhsControl && plan.root.0 != 4 { return Err(relation_error()); }
+        if entry == ProductEntry::ShortRhsControl && plan.root.0 != 4 {
+            return Err(relation_error());
+        }
         let selected = plan.association.as_ref().ok_or_else(relation_error)?;
         // ValidatedPlan must retain the real original approval; the plan's
         // byte associations are checked independently during validation.
         let (_, plan_digest) = super::canonical::proposal(plan)?;
-        let (record, product_digest) = product_descriptor(plan.root, &plan_digest, selected, entry)?;
+        let (record, product_digest) =
+            product_descriptor(plan.root, &plan_digest, selected, entry)?;
         let association = super::carrier::N1AssociationV1 {
             fixture: selected.fixture_sha256,
             plan: plan_digest,
             product: product_digest,
             contract: selected.contract_sha256,
         };
-        Ok(Self { plan, entry, record, association })
+        Ok(Self {
+            plan,
+            entry,
+            record,
+            association,
+        })
     }
 
     /// Exact planned bytes and expected carrier fields; this is usable during
     /// emission only, not as a substitute for post-emission authentication.
-    pub(super) fn for_plan(&self, validated: &ValidatedPlan<'p, 'a>)
-        -> Result<(&[u8], super::carrier::N1AssociationV1), ExecutionError>
-    {
-        if !std::ptr::eq(self.plan, validated.plan()) { return Err(relation_error()); }
+    pub(super) fn for_plan(
+        &self,
+        validated: &ValidatedPlan<'p, 'a>,
+    ) -> Result<(&[u8], super::carrier::N1AssociationV1), ExecutionError> {
+        if !std::ptr::eq(self.plan, validated.plan()) {
+            return Err(relation_error());
+        }
         Ok((&self.record, self.association))
     }
 
     /// Called by a named entry's emitter/coordinator to prevent a normal and
     /// control entry from sharing an association under the same plan/backend.
-    pub(super) fn require_entry(&self, validated: &ValidatedPlan<'p, 'a>, entry: ProductEntry)
-        -> Result<(&[u8], super::carrier::N1AssociationV1), ExecutionError> {
-        if self.entry != entry { return Err(relation_error()); }
+    pub(super) fn require_entry(
+        &self,
+        validated: &ValidatedPlan<'p, 'a>,
+        entry: ProductEntry,
+    ) -> Result<(&[u8], super::carrier::N1AssociationV1), ExecutionError> {
+        if self.entry != entry {
+            return Err(relation_error());
+        }
         self.for_plan(validated)
     }
 }
 
 /// Decompose the admitted structural closure. This alone does not prove N1
 /// readiness: only the future fully validated geometry/event plan may emit.
-pub(super) fn lower<'a>(fixture: &'a super::fixture::Fixture, contract: &super::super::contract::Contract<'a>) -> Result<NativePlanV1<'a>, ExecutionError> {
+pub(super) fn lower<'a>(
+    fixture: &'a super::fixture::Fixture,
+    contract: &super::super::contract::Contract<'a>,
+) -> Result<NativePlanV1<'a>, ExecutionError> {
     contract.validate()?;
     let executable = contract.executable;
-    if !std::ptr::eq(executable, fixture.executable()) { return Err(ExecutionError::integrity("N1 fixture approval association")); }
+    if !std::ptr::eq(executable, fixture.executable()) {
+        return Err(ExecutionError::integrity("N1 fixture approval association"));
+    }
     let admitted = super::admit::admit(fixture, contract.entry())?;
-    if !contract.same_approval(&admitted) || contract.functions() != admitted.functions() ||
-        contract.sites() != admitted.sites() || contract.schedule() != admitted.schedule() {
+    if !contract.same_approval(&admitted)
+        || contract.functions() != admitted.functions()
+        || contract.sites() != admitted.sites()
+        || contract.schedule() != admitted.schedule()
+    {
         return Err(ExecutionError::integrity("N1 plan admission association"));
     }
-    let operation_count = contract.functions().len().checked_add(contract.sites().len())
+    let operation_count = contract
+        .functions()
+        .len()
+        .checked_add(contract.sites().len())
         .ok_or_else(|| ExecutionError::integrity("N1 plan operations"))?;
     if operation_count > 64 || contract.functions().len() > 64 {
         return Err(ExecutionError::integrity("N1 plan operations"));
     }
     let mut functions = Vec::new();
-    functions.try_reserve_exact(contract.functions().len())
+    functions
+        .try_reserve_exact(contract.functions().len())
         .map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
     let mut operations = Vec::new();
-    operations.try_reserve_exact(operation_count)
+    operations
+        .try_reserve_exact(operation_count)
         .map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
     for &id in contract.functions() {
         let f = executable.function(id)?;
-        if f.blocks().len() > 64 { return Err(ExecutionError::integrity("N1 plan blocks")); }
+        if f.blocks().len() > 64 {
+            return Err(ExecutionError::integrity("N1 plan blocks"));
+        }
         let mut blocks = Vec::new();
-        blocks.try_reserve_exact(f.blocks().len())
+        blocks
+            .try_reserve_exact(f.blocks().len())
             .map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
-        operations.push(PlanOperation { function: id, block: f.entry(), statement: usize::MAX,
-            role: PlanRole::Entry, contract_site: None, origin: executable.program.function(id).span(),
-            origin_kind: crate::mir::OriginKind::FunctionBoundary, expression: None, children: Vec::new(), facts: None });
+        operations.push(PlanOperation {
+            function: id,
+            block: f.entry(),
+            statement: usize::MAX,
+            role: PlanRole::Entry,
+            contract_site: None,
+            origin: executable.program.function(id).span(),
+            origin_kind: crate::mir::OriginKind::FunctionBoundary,
+            expression: None,
+            children: Vec::new(),
+            facts: None,
+        });
         for (bid, block) in f.blocks() {
-            blocks.push(PlanBlock { id: bid, origin: executable.origin(id, bid)?,
-                statements: block.statements().to_vec(), terminator: block.terminator().clone() });
+            blocks.push(PlanBlock {
+                id: bid,
+                origin: executable.origin(id, bid)?,
+                statements: block.statements().to_vec(),
+                terminator: block.terminator().clone(),
+            });
         }
         for site in contract.sites().iter().filter(|site| site.function == id) {
             let role = match site.role {
@@ -7687,35 +8103,67 @@ pub(super) fn lower<'a>(fixture: &'a super::fixture::Fixture, contract: &super::
                 super::super::contract::Role::Expression => PlanRole::Expression,
             };
             let expression = if role == PlanRole::Expression {
-                let (value, _) = contract.expressions().iter().find(|(_, ordinal)| *ordinal == site.ordinal)
+                let (value, _) = contract
+                    .expressions()
+                    .iter()
+                    .find(|(_, ordinal)| *ordinal == site.ordinal)
                     .ok_or_else(|| ExecutionError::integrity("N1 expression site"))?;
                 Some((**value).clone())
-            } else { None };
-            operations.push(PlanOperation { function: id, block: site.block,
-                statement: site.statement, role, contract_site: Some(site.ordinal), origin: site.origin,
-                origin_kind: executable.origin(id, site.block)?.kind, expression, children: Vec::new(), facts: None });
+            } else {
+                None
+            };
+            operations.push(PlanOperation {
+                function: id,
+                block: site.block,
+                statement: site.statement,
+                role,
+                contract_site: Some(site.ordinal),
+                origin: site.origin,
+                origin_kind: executable.origin(id, site.block)?.kind,
+                expression,
+                children: Vec::new(),
+                facts: None,
+            });
         }
-        functions.push(PlanFunction { id, entry: f.entry(), blocks });
+        functions.push(PlanFunction {
+            id,
+            entry: f.entry(),
+            blocks,
+        });
     }
-    if operations.len() > 64 { return Err(ExecutionError::integrity("N1 plan operations")); }
+    if operations.len() > 64 {
+        return Err(ExecutionError::integrity("N1 plan operations"));
+    }
     for index in 0..operations.len() {
         let mut next = index + 1;
         let mut children = Vec::new();
-        children.try_reserve_exact(2).map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
+        children
+            .try_reserve_exact(2)
+            .map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
         if let Some(expr) = &operations[index].expression {
             for child in direct_children(expr)? {
-                let actual = operations.get(next).ok_or_else(|| ExecutionError::integrity("N1 plan child"))?;
-                if actual.expression.as_ref() != Some(child) || actual.function != operations[index].function ||
-                    actual.block != operations[index].block || actual.statement != operations[index].statement {
+                let actual = operations
+                    .get(next)
+                    .ok_or_else(|| ExecutionError::integrity("N1 plan child"))?;
+                if actual.expression.as_ref() != Some(child)
+                    || actual.function != operations[index].function
+                    || actual.block != operations[index].block
+                    || actual.statement != operations[index].statement
+                {
                     return Err(ExecutionError::integrity("N1 plan child correspondence"));
                 }
                 children.push(next);
-                next = next.checked_add(subtree_nodes(child, 0)?).ok_or_else(|| ExecutionError::integrity("N1 plan child overflow"))?;
+                next = next
+                    .checked_add(subtree_nodes(child, 0)?)
+                    .ok_or_else(|| ExecutionError::integrity("N1 plan child overflow"))?;
             }
         } else if operations[index].role != PlanRole::Entry {
             if let Some(candidate) = operations.get(next) {
-                if candidate.role == PlanRole::Expression && candidate.function == operations[index].function &&
-                    candidate.block == operations[index].block && candidate.statement == operations[index].statement {
+                if candidate.role == PlanRole::Expression
+                    && candidate.function == operations[index].function
+                    && candidate.block == operations[index].block
+                    && candidate.statement == operations[index].statement
+                {
                     children.push(next);
                 }
             }
@@ -7977,7 +8425,8 @@ fn compute_joined_timeline_rejects_corruptions_without_resuming_attempt() {
         ),
     ] {
         let root = FunctionId(2);
-        let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap();
+        let request =
+            Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap();
         let attempt = request.begin_attempt(5_000_000, 20_000_000).unwrap();
         {
             let admitted = admit_accounted(&attempt).unwrap();
@@ -7989,7 +8438,9 @@ fn compute_joined_timeline_rejects_corruptions_without_resuming_attempt() {
                 if let CandidateFault::CheckedComputeCuts(cuts) = view {
                     if let Some(remainder) = remainder {
                         let before = attempt.remaining().0;
-                        attempt.work(before.checked_sub(remainder).unwrap()).unwrap();
+                        attempt
+                            .work(before.checked_sub(remainder).unwrap())
+                            .unwrap();
                     }
                     checked = Some(compute_joined_evidence::check(
                         &admitted, &proposal, cuts, control, false,
@@ -7997,7 +8448,11 @@ fn compute_joined_timeline_rejects_corruptions_without_resuming_attempt() {
                     let remaining = attempt.remaining();
                     assert_eq!(
                         compute_joined_evidence::check(
-                            &admitted, &proposal, cuts, Control::None, false,
+                            &admitted,
+                            &proposal,
+                            cuts,
+                            Control::None,
+                            false,
                         ),
                         Err(expected.clone()),
                     );
@@ -8021,8 +8476,11 @@ fn compute_joined_timeline_reconciles_original_payloads_and_all_stops() {
     };
     const WORK: usize = 9_000_000;
     const STORAGE: usize = 20_000_000;
-    let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), FunctionId(2))
-        .unwrap();
+    let request = Request::new(
+        Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
+        FunctionId(2),
+    )
+    .unwrap();
     let run = |attempt: &super::fixture::Attempt<'_>| -> Result<_, ExecutionError> {
         let admitted = admit_accounted(attempt)?;
         let original = admitted.contract();
@@ -8036,7 +8494,11 @@ fn compute_joined_timeline_reconciles_original_payloads_and_all_stops() {
                 checked = Some((|| {
                     let before = attempt.remaining();
                     let joined = compute_joined_evidence::check(
-                        &admitted, &proposal, cuts, Control::None, true,
+                        &admitted,
+                        &proposal,
+                        cuts,
+                        Control::None,
+                        true,
                     )?;
                     let after = attempt.remaining();
                     assert_eq!(before.1, after.1);
@@ -8053,13 +8515,18 @@ fn compute_joined_timeline_reconciles_original_payloads_and_all_stops() {
     assert_eq!(live, 0);
     attempt.finish_closed().unwrap();
 
-    let binding = |bytes: [u8; 32]| -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    };
+    let binding =
+        |bytes: [u8; 32]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
     let timeline = binding(joined.timeline);
     let candidate = binding(joined.candidate);
-    assert_eq!(timeline, "9def1c3efafe40a2c150398d799fd4ff9788b919285896ecadb06c417c47689b");
-    assert_eq!(candidate, "39e43454ffdab3b5f084308d400363793719ecde101e0bad4ed14d412c90ee93");
+    assert_eq!(
+        timeline,
+        "9def1c3efafe40a2c150398d799fd4ff9788b919285896ecadb06c417c47689b"
+    );
+    assert_eq!(
+        candidate,
+        "39e43454ffdab3b5f084308d400363793719ecde101e0bad4ed14d412c90ee93"
+    );
     eprintln!(
         "compute joined pre-emission timeline binding {timeline}; candidate binding {candidate}; {joined_work} joined work units, {used} measured total work units, {peak} peak bytes, {disposed} disposals",
     );
@@ -8067,7 +8534,10 @@ fn compute_joined_timeline_reconciles_original_payloads_and_all_stops() {
     let attempt = request.begin_attempt(used, peak).unwrap();
     assert_eq!(run(&attempt), Ok((joined, joined_work)));
     assert_eq!(attempt.remaining(), (0, peak, 1));
-    assert_eq!(request.attempt_storage_snapshot(), (0, peak, peak, disposed));
+    assert_eq!(
+        request.attempt_storage_snapshot(),
+        (0, peak, peak, disposed)
+    );
     attempt.finish_closed().unwrap();
 
     for (work, storage, limit) in [
@@ -8096,13 +8566,19 @@ fn compute_joined_timeline_reconciles_original_payloads_and_all_stops() {
     let remaining = attempt.remaining();
     assert_eq!(run(&attempt), Err(error.clone()));
     assert_eq!(attempt.remaining(), remaining);
-    eprintln!("compute joined checkpoint at 5,000,000 work units rejected with {} work remaining", remaining.0);
+    eprintln!(
+        "compute joined checkpoint at 5,000,000 work units rejected with {} work remaining",
+        remaining.0
+    );
     assert_eq!(attempt.finish_closed(), Err(error));
 }
 
 #[test]
 fn compute_construction_control_facts_share_the_checked_shape_and_cut_budget() {
-    use super::{admit::admit_accounted, fixture::{Fixture, Request}};
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
     use crate::execution::ErrorKind;
 
     const WORK: usize = 5_000_000;
@@ -8114,11 +8590,16 @@ fn compute_construction_control_facts_share_the_checked_shape_and_cut_budget() {
     .unwrap();
     let run = |attempt: &super::fixture::Attempt<'_>, cut_count: &mut usize| {
         let admitted = admit_accounted(attempt)?;
-        lower_accounted_with_compute_control_facts(&admitted, ComputeEnd::RootReturn, true, |view| {
-            if let CandidateFault::CheckedComputeCuts(cuts) = view {
-                *cut_count = cuts.len();
-            }
-        })
+        lower_accounted_with_compute_control_facts(
+            &admitted,
+            ComputeEnd::RootReturn,
+            true,
+            |view| {
+                if let CandidateFault::CheckedComputeCuts(cuts) = view {
+                    *cut_count = cuts.len();
+                }
+            },
+        )
     };
     let attempt = request.begin_attempt(WORK, STORAGE).unwrap();
     let mut cut_count = 0;
@@ -8136,7 +8617,10 @@ fn compute_construction_control_facts_share_the_checked_shape_and_cut_budget() {
     run(&attempt, &mut cut_count).unwrap();
     assert_eq!(cut_count, 4_258);
     assert_eq!(attempt.remaining(), (0, peak, 1));
-    assert_eq!(request.attempt_storage_snapshot(), (0, peak, peak, disposed));
+    assert_eq!(
+        request.attempt_storage_snapshot(),
+        (0, peak, peak, disposed)
+    );
     attempt.finish_closed().unwrap();
 
     for (work, storage, limit) in [
@@ -8161,14 +8645,18 @@ fn compute_construction_control_facts_share_the_checked_shape_and_cut_budget() {
 
 #[test]
 fn compute_construction_seed_stops_on_exact_debit_and_destroys_partial_owners() {
-    use super::{admit::admit_accounted, fixture::{Fixture, Request}};
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
 
     const WORK: usize = 5_000_000;
     const STORAGE: usize = 20_000_000;
     let request = Request::new(
         Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
         FunctionId(2),
-    ).unwrap();
+    )
+    .unwrap();
     let run = |attempt: &super::fixture::Attempt<'_>,
                phase: &mut Option<ComputeSeedAssembly>,
                before_let: &mut usize,
@@ -8176,7 +8664,10 @@ fn compute_construction_seed_stops_on_exact_debit_and_destroys_partial_owners() 
                transfer_count: &mut usize| {
         let admitted = admit_accounted(attempt)?;
         lower_accounted_with_compute_facts(
-            &admitted, ComputeEnd::RootReturn, Some(ComputeFactsEnd::Seed), |view| {
+            &admitted,
+            ComputeEnd::RootReturn,
+            Some(ComputeFactsEnd::Seed),
+            |view| {
                 match view {
                     CandidateFault::ComputeSeedAssembly(stage) => {
                         *phase = Some(stage);
@@ -8224,7 +8715,10 @@ fn compute_construction_seed_stops_on_exact_debit_and_destroys_partial_owners() 
     assert_eq!(used - before_let, setup);
     assert_eq!(transfers, 1);
     assert_eq!(attempt.remaining(), (0, peak, 1));
-    assert_eq!(request.attempt_storage_snapshot(), (0, peak, peak, disposed));
+    assert_eq!(
+        request.attempt_storage_snapshot(),
+        (0, peak, peak, disposed)
+    );
     attempt.finish_closed().unwrap();
 
     for (work, storage, limit, corrupt) in [
@@ -8237,15 +8731,25 @@ fn compute_construction_seed_stops_on_exact_debit_and_destroys_partial_owners() 
         phase = None;
         before_let = 0;
         transfers = 0;
-        let error = run(&attempt, &mut phase, &mut before_let, corrupt, &mut transfers)
-            .unwrap_err();
+        let error = run(
+            &attempt,
+            &mut phase,
+            &mut before_let,
+            corrupt,
+            &mut transfers,
+        )
+        .unwrap_err();
         let denial = attempt.construction_denial();
         match limit {
             Some(limit) => {
                 assert_eq!(error.kind, ErrorKind::ConfiguredLimit(limit));
                 let denial = denial.expect("configured stop has an exact denied debit");
                 assert!(denial.requested > denial.available);
-                let expected = if limit == "N1 attempt work" { "work" } else { "storage" };
+                let expected = if limit == "N1 attempt work" {
+                    "work"
+                } else {
+                    "storage"
+                };
                 assert_eq!(denial.resource, expected);
                 if work == used - 1 {
                     assert_eq!(phase, Some(ComputeSeedAssembly::InstalledEvidence));
@@ -8280,7 +8784,10 @@ fn compute_construction_seed_stops_on_exact_debit_and_destroys_partial_owners() 
 
 #[test]
 fn compute_construction_loop_branch_shares_limits_and_destroys_partial_owners() {
-    use super::{admit::admit_accounted, fixture::{Fixture, Request}};
+    use super::{
+        admit::admit_accounted,
+        fixture::{Fixture, Request},
+    };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Control {
@@ -8293,13 +8800,17 @@ fn compute_construction_loop_branch_shares_limits_and_destroys_partial_owners() 
     let request = Request::new(
         Fixture::prepare(Fixture::frozen_bytes()).unwrap(),
         FunctionId(2),
-    ).unwrap();
+    )
+    .unwrap();
     let run = |attempt: &super::fixture::Attempt<'_>,
                phase: &mut Option<ComputeLoopAssembly>,
                control: Control| {
         let admitted = admit_accounted(attempt)?;
         lower_accounted_with_compute_facts(
-            &admitted, ComputeEnd::RootReturn, Some(ComputeFactsEnd::Branch), |view| match view {
+            &admitted,
+            ComputeEnd::RootReturn,
+            Some(ComputeFactsEnd::Branch),
+            |view| match view {
                 CandidateFault::ComputeLoopAssembly(stage) => *phase = Some(stage),
                 CandidateFault::ComputeLoopGeometryStorage(constrain) => {
                     *constrain = control == Control::NestedGeometry;
@@ -8331,14 +8842,32 @@ fn compute_construction_loop_branch_shares_limits_and_destroys_partial_owners() 
     run(&attempt, &mut phase, Control::Nominal).unwrap();
     assert_eq!(phase, Some(ComputeLoopAssembly::Complete));
     assert_eq!(attempt.remaining(), (0, peak, 1));
-    assert_eq!(request.attempt_storage_snapshot(), (0, peak, peak, disposed));
+    assert_eq!(
+        request.attempt_storage_snapshot(),
+        (0, peak, peak, disposed)
+    );
     attempt.finish_closed().unwrap();
 
     for (limit, storage, control, stop) in [
-        (work - 1, peak, Control::Nominal, Some(ComputeLoopAssembly::InstalledEvidence)),
+        (
+            work - 1,
+            peak,
+            Control::Nominal,
+            Some(ComputeLoopAssembly::InstalledEvidence),
+        ),
         (work, peak - 1, Control::Nominal, None),
-        (work, peak, Control::NestedGeometry, Some(ComputeLoopAssembly::Geometry)),
-        (work, peak, Control::SuccessorOperand, Some(ComputeLoopAssembly::InstalledEvidence)),
+        (
+            work,
+            peak,
+            Control::NestedGeometry,
+            Some(ComputeLoopAssembly::Geometry),
+        ),
+        (
+            work,
+            peak,
+            Control::SuccessorOperand,
+            Some(ComputeLoopAssembly::InstalledEvidence),
+        ),
     ] {
         let attempt = request.begin_attempt(limit, storage).unwrap();
         phase = None;
@@ -8346,7 +8875,10 @@ fn compute_construction_loop_branch_shares_limits_and_destroys_partial_owners() 
         assert_eq!(phase, stop);
         let denied = attempt.construction_denial();
         if control == Control::SuccessorOperand {
-            assert_eq!(error.kind, ErrorKind::Integrity("N1 compute loop Branch and predicate facts"));
+            assert_eq!(
+                error.kind,
+                ErrorKind::Integrity("N1 compute loop Branch and predicate facts")
+            );
             assert!(denied.is_none());
         } else {
             let detail = denied.expect("configured denial recorded");
@@ -8371,7 +8903,10 @@ fn compute_construction_loop_branch_shares_limits_and_destroys_partial_owners() 
         eprintln!("accounted Branch rejection: caps {limit}/{storage}, control {control:?}, phase {phase:?}, {error:?}, denied {denied:?}, peak {partial_peak}, disposals {released}");
         let remaining = attempt.remaining();
         phase = None;
-        assert_eq!(run(&attempt, &mut phase, Control::Nominal), Err(error.clone()));
+        assert_eq!(
+            run(&attempt, &mut phase, Control::Nominal),
+            Err(error.clone())
+        );
         assert_eq!(phase, None);
         assert_eq!(attempt.remaining(), remaining);
         assert_eq!(attempt.construction_denial(), denied);
@@ -8742,9 +9277,7 @@ fn compute_construction_exit_shares_limits_and_destroys_partial_owners() {
                 |view| {
                     observed.callbacks += 1;
                     match view {
-                        CandidateFault::ComputeStepAssembly(
-                            ComputeStepAssembly::Complete,
-                        ) => {
+                        CandidateFault::ComputeStepAssembly(ComputeStepAssembly::Complete) => {
                             observed.step_complete = true;
                         }
                         CandidateFault::ComputeExitAssembly(stage) => {
@@ -10699,9 +11232,12 @@ fn lower_accounted_selected<'fixture, 'attempt>(
                             // Both continuations destroy their owners before it reconciles.
                             let result = match check {
                                 TrapLowering::Characterize(observe) => observe(&plan, &ledger),
-                                TrapLowering::Custody(custody) => {
-                                    custody.accept_validated_plan(admitted, plan, &ledger, local_cleanup)
-                                }
+                                TrapLowering::Custody(custody) => custody.accept_validated_plan(
+                                    admitted,
+                                    plan,
+                                    &ledger,
+                                    local_cleanup,
+                                ),
                             };
                             return result.map_err(|error| attempt.fail(error));
                         }
@@ -11064,9 +11600,7 @@ fn lower_accounted_selected<'fixture, 'attempt>(
                                         functions: std::mem::take(&mut candidate.functions),
                                         edges: std::mem::take(&mut candidate.edges),
                                         operations: std::mem::take(&mut candidate.operations),
-                                        relationships: std::mem::take(
-                                            &mut candidate.relationships,
-                                        ),
+                                        relationships: std::mem::take(&mut candidate.relationships),
                                         geometry: Vec::new(),
                                         limit_suffixes: Vec::new(),
                                         qualified_next_let: None,
@@ -11378,154 +11912,281 @@ fn advance_accounted_compute(
 
 /// Reproduce the canonical lookup's complete uniqueness scan, charging each
 /// source function actually visited. There is no separately unmetered probe.
-fn function_accounted<'a>(attempt: &super::fixture::Attempt<'_>,
-    executable: &'a CheckedExecutable, id: FunctionId) -> Result<&'a crate::mir::MirFunction, ExecutionError>
-{
+fn function_accounted<'a>(
+    attempt: &super::fixture::Attempt<'_>,
+    executable: &'a CheckedExecutable,
+    id: FunctionId,
+) -> Result<&'a crate::mir::MirFunction, ExecutionError> {
     let mut found = None;
     for function in executable.mir.functions() {
         attempt.work(1)?;
-        if function.function() != id { continue; }
+        if function.function() != id {
+            continue;
+        }
         if found.is_some() {
-            return Err(attempt.fail(ExecutionError::integrity("duplicate canonical MIR function")));
+            return Err(attempt.fail(ExecutionError::integrity(
+                "duplicate canonical MIR function",
+            )));
         }
         found = Some(function);
     }
-    found.ok_or_else(|| attempt.fail(ExecutionError::integrity("canonical ordinary MIR function is missing")))
+    found.ok_or_else(|| {
+        attempt.fail(ExecutionError::integrity(
+            "canonical ordinary MIR function is missing",
+        ))
+    })
 }
 
 /// Mirror CheckedExecutable::origin's first-match scans with a charge for
 /// every visited function and block, including failed lookups.
-fn origin_accounted(attempt: &super::fixture::Attempt<'_>,
-    executable: &CheckedExecutable, id: FunctionId, block: BasicBlockId)
-    -> Result<Origin, ExecutionError>
-{
+fn origin_accounted(
+    attempt: &super::fixture::Attempt<'_>,
+    executable: &CheckedExecutable,
+    id: FunctionId,
+    block: BasicBlockId,
+) -> Result<Origin, ExecutionError> {
     let mut selected = None;
     for (index, function) in executable.mir.functions().iter().enumerate() {
         attempt.work(1)?;
-        if function.function() == id { selected = Some((index, function)); break; }
+        if function.function() == id {
+            selected = Some((index, function));
+            break;
+        }
     }
-    let (index, function) = selected.ok_or_else(|| attempt.fail(ExecutionError::integrity("origin function missing")))?;
+    let (index, function) = selected
+        .ok_or_else(|| attempt.fail(ExecutionError::integrity("origin function missing")))?;
     let mut position = None;
     for (n, (candidate, _)) in function.blocks().enumerate() {
         attempt.work(1)?;
-        if candidate == block { position = Some(n); break; }
+        if candidate == block {
+            position = Some(n);
+            break;
+        }
     }
-    let position = position.ok_or_else(|| attempt.fail(ExecutionError::integrity("origin block missing")))?;
+    let position =
+        position.ok_or_else(|| attempt.fail(ExecutionError::integrity("origin block missing")))?;
     attempt.work(1)?;
-    executable.origins.get(index).and_then(|origins| origins.get(position)).copied()
+    executable
+        .origins
+        .get(index)
+        .and_then(|origins| origins.get(position))
+        .copied()
         .ok_or_else(|| attempt.fail(ExecutionError::integrity("lowering origin missing")))
 }
 
-fn same_expr_accounted(attempt: &super::fixture::Attempt<'_>, left: &TypedExpr,
-    right: &TypedExpr, depth: usize) -> Result<bool, ExecutionError>
-{
+fn same_expr_accounted(
+    attempt: &super::fixture::Attempt<'_>,
+    left: &TypedExpr,
+    right: &TypedExpr,
+    depth: usize,
+) -> Result<bool, ExecutionError> {
     attempt.work(1)?;
-    if depth >= 64 { return Err(attempt.fail(ExecutionError::integrity("N1 accounted comparison depth"))); }
-    if left.ty != right.ty || left.span != right.span { return Ok(false); }
+    if depth >= 64 {
+        return Err(attempt.fail(ExecutionError::integrity("N1 accounted comparison depth")));
+    }
+    if left.ty != right.ty || left.span != right.span {
+        return Ok(false);
+    }
     let same = match (&left.kind, &right.kind) {
         (hir::ExprKind::BoolLiteral(a), hir::ExprKind::BoolLiteral(b)) => a == b,
         (hir::ExprKind::IntegerLiteral(a), hir::ExprKind::IntegerLiteral(b)) => a == b,
         (hir::ExprKind::FormedRangeLiteral(a), hir::ExprKind::FormedRangeLiteral(b)) => a == b,
         (hir::ExprKind::Parameter(a), hir::ExprKind::Parameter(b)) => a == b,
         (hir::ExprKind::Local(a), hir::ExprKind::Local(b)) => a == b,
-        (hir::ExprKind::CopyFieldRead { owner:a, record:ar, field:af },
-         hir::ExprKind::CopyFieldRead { owner:b, record:br, field:bf }) => a == b && ar == br && af == bf,
-        (hir::ExprKind::RecordConstruct { record:ar, fields:a },
-         hir::ExprKind::RecordConstruct { record:br, fields:b }) => {
-            if ar != br || a.len() != b.len() { return Ok(false); }
-            for (af,bf) in a.iter().zip(b) {
+        (
+            hir::ExprKind::CopyFieldRead {
+                owner: a,
+                record: ar,
+                field: af,
+            },
+            hir::ExprKind::CopyFieldRead {
+                owner: b,
+                record: br,
+                field: bf,
+            },
+        ) => a == b && ar == br && af == bf,
+        (
+            hir::ExprKind::RecordConstruct {
+                record: ar,
+                fields: a,
+            },
+            hir::ExprKind::RecordConstruct {
+                record: br,
+                fields: b,
+            },
+        ) => {
+            if ar != br || a.len() != b.len() {
+                return Ok(false);
+            }
+            for (af, bf) in a.iter().zip(b) {
                 attempt.work(1)?;
-                if af.field != bf.field || af.span != bf.span ||
-                    !same_expr_accounted(attempt, &af.value, &bf.value, depth + 1)? { return Ok(false); }
+                if af.field != bf.field
+                    || af.span != bf.span
+                    || !same_expr_accounted(attempt, &af.value, &bf.value, depth + 1)?
+                {
+                    return Ok(false);
+                }
             }
             true
-        },
-        (hir::ExprKind::Call { function:af, arguments:a },
-         hir::ExprKind::Call { function:bf, arguments:b }) => {
-            if af != bf || a.len() != b.len() { return Ok(false); }
-            for (ae,be) in a.iter().zip(b) {
-                if !same_expr_accounted(attempt, ae, be, depth + 1)? { return Ok(false); }
+        }
+        (
+            hir::ExprKind::Call {
+                function: af,
+                arguments: a,
+            },
+            hir::ExprKind::Call {
+                function: bf,
+                arguments: b,
+            },
+        ) => {
+            if af != bf || a.len() != b.len() {
+                return Ok(false);
+            }
+            for (ae, be) in a.iter().zip(b) {
+                if !same_expr_accounted(attempt, ae, be, depth + 1)? {
+                    return Ok(false);
+                }
             }
             true
-        },
-        (hir::ExprKind::Binary { op:ao, left:al, right:ar },
-         hir::ExprKind::Binary { op:bo, left:bl, right:br }) => ao == bo &&
-             same_expr_accounted(attempt, al, bl, depth + 1)? &&
-             same_expr_accounted(attempt, ar, br, depth + 1)?,
+        }
+        (
+            hir::ExprKind::Binary {
+                op: ao,
+                left: al,
+                right: ar,
+            },
+            hir::ExprKind::Binary {
+                op: bo,
+                left: bl,
+                right: br,
+            },
+        ) => {
+            ao == bo
+                && same_expr_accounted(attempt, al, bl, depth + 1)?
+                && same_expr_accounted(attempt, ar, br, depth + 1)?
+        }
         _ => false,
     };
     Ok(same)
 }
 
-fn direct_children_accounted<'a>(attempt: &super::fixture::Attempt<'_>, expr: &'a TypedExpr)
-    -> Result<[Option<&'a TypedExpr>; 2], ExecutionError>
-{
+fn direct_children_accounted<'a>(
+    attempt: &super::fixture::Attempt<'_>,
+    expr: &'a TypedExpr,
+) -> Result<[Option<&'a TypedExpr>; 2], ExecutionError> {
     attempt.work(1)?;
     match &expr.kind {
         hir::ExprKind::RecordConstruct { fields, .. } if fields.len() <= 2 => {
             attempt.work(fields.len())?;
-            Ok([fields.first().map(|f| &f.value), fields.get(1).map(|f| &f.value)])
-        },
+            Ok([
+                fields.first().map(|f| &f.value),
+                fields.get(1).map(|f| &f.value),
+            ])
+        }
         hir::ExprKind::Call { arguments, .. } if arguments.len() <= 2 => {
             attempt.work(arguments.len())?;
             Ok([arguments.first(), arguments.get(1)])
-        },
-        hir::ExprKind::Binary { left, right, .. } => Ok([Some(left.as_ref()), Some(right.as_ref())]),
-        hir::ExprKind::RecordConstruct { .. } | hir::ExprKind::Call { .. } =>
-            Err(attempt.fail(ExecutionError::integrity("N1 accounted child bound"))),
+        }
+        hir::ExprKind::Binary { left, right, .. } => {
+            Ok([Some(left.as_ref()), Some(right.as_ref())])
+        }
+        hir::ExprKind::RecordConstruct { .. } | hir::ExprKind::Call { .. } => {
+            Err(attempt.fail(ExecutionError::integrity("N1 accounted child bound")))
+        }
         _ => Ok([None, None]),
     }
 }
 
-fn subtree_nodes_accounted(attempt: &super::fixture::Attempt<'_>, expr: &TypedExpr, depth: usize)
-    -> Result<usize, ExecutionError>
-{
+fn subtree_nodes_accounted(
+    attempt: &super::fixture::Attempt<'_>,
+    expr: &TypedExpr,
+    depth: usize,
+) -> Result<usize, ExecutionError> {
     attempt.work(1)?;
-    if depth >= 64 { return Err(attempt.fail(ExecutionError::integrity("N1 accounted child bound"))); }
+    if depth >= 64 {
+        return Err(attempt.fail(ExecutionError::integrity("N1 accounted child bound")));
+    }
     let mut count = 1usize;
-    for child in direct_children_accounted(attempt, expr)?.into_iter().flatten() {
-        count = count.checked_add(subtree_nodes_accounted(attempt, child, depth + 1)?)
-            .ok_or_else(|| attempt.fail(ExecutionError::integrity("N1 accounted child overflow")))?;
-        if count > 64 { return Err(attempt.fail(ExecutionError::integrity("N1 accounted child bound"))); }
+    for child in direct_children_accounted(attempt, expr)?
+        .into_iter()
+        .flatten()
+    {
+        count = count
+            .checked_add(subtree_nodes_accounted(attempt, child, depth + 1)?)
+            .ok_or_else(|| {
+                attempt.fail(ExecutionError::integrity("N1 accounted child overflow"))
+            })?;
+        if count > 64 {
+            return Err(attempt.fail(ExecutionError::integrity("N1 accounted child bound")));
+        }
     }
     Ok(count)
 }
 
-fn clone_expr_accounted(attempt: &super::fixture::Attempt<'_>,
-    cleanup: &mut super::fixture::CleanupScope<'_, '_>, expr: &TypedExpr, depth: usize)
-    -> Result<TypedExpr, ExecutionError>
-{
+fn clone_expr_accounted(
+    attempt: &super::fixture::Attempt<'_>,
+    cleanup: &mut super::fixture::CleanupScope<'_, '_>,
+    expr: &TypedExpr,
+    depth: usize,
+) -> Result<TypedExpr, ExecutionError> {
     attempt.work(1)?;
     cleanup.reserve_allocation(1)?; // one expression node's destructor
     #[cfg(test)]
     ACCOUNTED_CLONE_VISITS.with(|visits| visits.set(visits.get() + 1));
-    if depth >= 64 { return Err(attempt.fail(ExecutionError::integrity("N1 accounted clone depth"))); }
+    if depth >= 64 {
+        return Err(attempt.fail(ExecutionError::integrity("N1 accounted clone depth")));
+    }
     let kind = match &expr.kind {
         hir::ExprKind::BoolLiteral(value) => hir::ExprKind::BoolLiteral(*value),
         hir::ExprKind::IntegerLiteral(value) => hir::ExprKind::IntegerLiteral(*value),
         hir::ExprKind::FormedRangeLiteral(value) => hir::ExprKind::FormedRangeLiteral(*value),
         hir::ExprKind::Parameter(id) => hir::ExprKind::Parameter(*id),
         hir::ExprKind::Local(id) => hir::ExprKind::Local(*id),
-        hir::ExprKind::CopyFieldRead { owner, record, field } =>
-            hir::ExprKind::CopyFieldRead { owner: *owner, record: *record, field: *field },
+        hir::ExprKind::CopyFieldRead {
+            owner,
+            record,
+            field,
+        } => hir::ExprKind::CopyFieldRead {
+            owner: *owner,
+            record: *record,
+            field: *field,
+        },
         hir::ExprKind::RecordConstruct { record, fields } if fields.len() <= 2 => {
             let mut cloned = Vec::new();
-            if !fields.is_empty() { cleanup.reserve_allocation(1)?; }
+            if !fields.is_empty() {
+                cleanup.reserve_allocation(1)?;
+            }
             attempt.reserve_vec(&mut cloned, fields.len(), cleanup)?;
             for field in fields {
                 attempt.work(1)?;
-                cloned.push(hir::RecordFieldInit { field: field.field,
-                    value: clone_expr_accounted(attempt, cleanup, &field.value, depth + 1)?, span: field.span });
+                cloned.push(hir::RecordFieldInit {
+                    field: field.field,
+                    value: clone_expr_accounted(attempt, cleanup, &field.value, depth + 1)?,
+                    span: field.span,
+                });
             }
-            hir::ExprKind::RecordConstruct { record: *record, fields: cloned }
-        },
-        hir::ExprKind::Call { function, arguments } if arguments.len() <= 2 => {
+            hir::ExprKind::RecordConstruct {
+                record: *record,
+                fields: cloned,
+            }
+        }
+        hir::ExprKind::Call {
+            function,
+            arguments,
+        } if arguments.len() <= 2 => {
             let mut cloned = Vec::new();
-            if !arguments.is_empty() { cleanup.reserve_allocation(1)?; }
+            if !arguments.is_empty() {
+                cleanup.reserve_allocation(1)?;
+            }
             attempt.reserve_vec(&mut cloned, arguments.len(), cleanup)?;
-            for arg in arguments { cloned.push(clone_expr_accounted(attempt, cleanup, arg, depth + 1)?); }
-            hir::ExprKind::Call { function: *function, arguments: cloned }
-        },
+            for arg in arguments {
+                cloned.push(clone_expr_accounted(attempt, cleanup, arg, depth + 1)?);
+            }
+            hir::ExprKind::Call {
+                function: *function,
+                arguments: cloned,
+            }
+        }
         hir::ExprKind::Binary { op, left, right } => {
             let left_value = clone_expr_accounted(attempt, cleanup, left, depth + 1)?;
             cleanup.reserve_allocation(1)?;
@@ -11533,11 +12194,19 @@ fn clone_expr_accounted(attempt: &super::fixture::Attempt<'_>,
             let right_value = clone_expr_accounted(attempt, cleanup, right, depth + 1)?;
             cleanup.reserve_allocation(1)?;
             let right = attempt.try_box(right_value, cleanup)?;
-            hir::ExprKind::Binary { op: *op, left, right }
-        },
+            hir::ExprKind::Binary {
+                op: *op,
+                left,
+                right,
+            }
+        }
         _ => return Err(attempt.fail(ExecutionError::integrity("N1 accounted clone shape"))),
     };
-    Ok(TypedExpr { kind, ty: expr.ty, span: expr.span })
+    Ok(TypedExpr {
+        kind,
+        ty: expr.ty,
+        span: expr.span,
+    })
 }
 
 #[cfg(test)]
@@ -11545,66 +12214,107 @@ thread_local! {
     static ACCOUNTED_CLONE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn clone_statement_accounted(attempt: &super::fixture::Attempt<'_>,
-    cleanup: &mut super::fixture::CleanupScope<'_, '_>, statement: &Statement)
-    -> Result<Statement, ExecutionError>
-{
+fn clone_statement_accounted(
+    attempt: &super::fixture::Attempt<'_>,
+    cleanup: &mut super::fixture::CleanupScope<'_, '_>,
+    statement: &Statement,
+) -> Result<Statement, ExecutionError> {
     attempt.work(1)?;
     cleanup.reserve_allocation(1)?; // one MIR statement element
     match statement {
-        Statement::Let { local, initializer, span } => Ok(Statement::Let {
-            local: *local, initializer: clone_expr_accounted(attempt, cleanup, initializer, 0)?, span: *span }),
-        Statement::CopyFieldAssign { owner, record, field, owner_span, field_span, value, span } =>
-            Ok(Statement::CopyFieldAssign { owner: *owner, record: *record, field: *field,
-                owner_span: *owner_span, field_span: *field_span,
-                value: clone_expr_accounted(attempt, cleanup, value, 0)?, span: *span }),
+        Statement::Let {
+            local,
+            initializer,
+            span,
+        } => Ok(Statement::Let {
+            local: *local,
+            initializer: clone_expr_accounted(attempt, cleanup, initializer, 0)?,
+            span: *span,
+        }),
+        Statement::CopyFieldAssign {
+            owner,
+            record,
+            field,
+            owner_span,
+            field_span,
+            value,
+            span,
+        } => Ok(Statement::CopyFieldAssign {
+            owner: *owner,
+            record: *record,
+            field: *field,
+            owner_span: *owner_span,
+            field_span: *field_span,
+            value: clone_expr_accounted(attempt, cleanup, value, 0)?,
+            span: *span,
+        }),
         _ => Err(attempt.fail(ExecutionError::integrity("N1 accounted statement shape"))),
     }
 }
 
-fn clone_terminator_accounted(attempt: &super::fixture::Attempt<'_>,
-    cleanup: &mut super::fixture::CleanupScope<'_, '_>, term: &Terminator)
-    -> Result<Terminator, ExecutionError>
-{
+fn clone_terminator_accounted(
+    attempt: &super::fixture::Attempt<'_>,
+    cleanup: &mut super::fixture::CleanupScope<'_, '_>,
+    term: &Terminator,
+) -> Result<Terminator, ExecutionError> {
     attempt.work(1)?;
     cleanup.reserve_allocation(1)?; // one MIR terminator element
     match term {
         Terminator::Goto { target } => Ok(Terminator::Goto { target: *target }),
-        Terminator::Branch { condition, then_target, else_target } => Ok(Terminator::Branch {
+        Terminator::Branch {
+            condition,
+            then_target,
+            else_target,
+        } => Ok(Terminator::Branch {
             condition: clone_expr_accounted(attempt, cleanup, condition, 0)?,
-            then_target: *then_target, else_target: *else_target }),
+            then_target: *then_target,
+            else_target: *else_target,
+        }),
         Terminator::Return { value } => Ok(Terminator::Return {
-            value: clone_expr_accounted(attempt, cleanup, value, 0)? }),
+            value: clone_expr_accounted(attempt, cleanup, value, 0)?,
+        }),
         _ => Err(attempt.fail(ExecutionError::integrity("N1 accounted terminator shape"))),
     }
 }
 
 fn direct_children(expr: &TypedExpr) -> Result<Vec<&TypedExpr>, ExecutionError> {
     let mut children = Vec::new();
-    children.try_reserve_exact(2).map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
+    children
+        .try_reserve_exact(2)
+        .map_err(|_| ExecutionError::integrity("N1 plan allocation"))?;
     match &expr.kind {
         hir::ExprKind::RecordConstruct { fields, .. } => {
-            if fields.len() > 2 { return Err(ExecutionError::integrity("N1 plan child bound")); }
+            if fields.len() > 2 {
+                return Err(ExecutionError::integrity("N1 plan child bound"));
+            }
             children.extend(fields.iter().map(|field| &field.value));
-        },
+        }
         hir::ExprKind::Call { arguments, .. } => {
-            if arguments.len() > 2 { return Err(ExecutionError::integrity("N1 plan child bound")); }
+            if arguments.len() > 2 {
+                return Err(ExecutionError::integrity("N1 plan child bound"));
+            }
             children.extend(arguments.iter());
-        },
+        }
         hir::ExprKind::Binary { left, right, .. } => {
-            children.push(left.as_ref()); children.push(right.as_ref());
-        },
+            children.push(left.as_ref());
+            children.push(right.as_ref());
+        }
         _ => (),
     }
     Ok(children)
 }
 fn subtree_nodes(expr: &TypedExpr, depth: usize) -> Result<usize, ExecutionError> {
-    if depth >= 64 { return Err(ExecutionError::integrity("N1 plan child bound")); }
+    if depth >= 64 {
+        return Err(ExecutionError::integrity("N1 plan child bound"));
+    }
     let mut count = 1_usize;
     for child in direct_children(expr)? {
-        count = count.checked_add(subtree_nodes(child, depth + 1)?)
+        count = count
+            .checked_add(subtree_nodes(child, depth + 1)?)
             .ok_or_else(|| ExecutionError::integrity("N1 plan child overflow"))?;
-        if count > 64 { return Err(ExecutionError::integrity("N1 plan child bound")); }
+        if count > 64 {
+            return Err(ExecutionError::integrity("N1 plan child bound"));
+        }
     }
     Ok(count)
 }
@@ -11627,7 +12337,9 @@ pub(super) struct ReachRelationship {
 const NO_OPERATION: u32 = u32::MAX;
 const NO_OPERAND: u16 = u16::MAX;
 
-fn relation_error() -> ExecutionError { ExecutionError::integrity("N1 plan reach relationship") }
+fn relation_error() -> ExecutionError {
+    ExecutionError::integrity("N1 plan reach relationship")
+}
 
 /// Proposal only: this deterministic order must be independently reconstructed
 /// from the original approved MIR before the plan can be sealed.
@@ -11668,16 +12380,25 @@ fn fill_cfg_edges(
                 if !found {
                     return Err(relation_error());
                 }
-                edges.push(PlanEdge { id: u32::try_from(edges.len()).map_err(|_| relation_error())?,
-                    function: function.id, source: block.id, target, kind });
+                edges.push(PlanEdge {
+                    id: u32::try_from(edges.len()).map_err(|_| relation_error())?,
+                    function: function.id,
+                    source: block.id,
+                    target,
+                    kind,
+                });
                 Ok(())
             };
             match &block.terminator {
                 Terminator::Goto { target } => add(*target, EdgeKind::Goto)?,
-                Terminator::Branch { then_target, else_target, .. } => {
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
                     add(*then_target, EdgeKind::BranchTrue)?;
                     add(*else_target, EdgeKind::BranchFalse)?;
-                },
+                }
                 Terminator::Return { .. } => (),
                 _ => return Err(relation_error()),
             }
@@ -11784,24 +12505,41 @@ fn validate_edges_accounted(
 
 /// Return the proposed edge for an already observed branch result. This does
 /// not validate that the Bool was actually observed or select an edge itself.
-pub(super) fn selected_branch_edge(plan: &NativePlanV1<'_>, function: FunctionId,
-    source: BasicBlockId, actual: bool) -> Result<PlanEdge, ExecutionError>
-{
-    let kind = if actual { EdgeKind::BranchTrue } else { EdgeKind::BranchFalse };
-    let mut rows = plan.edges.iter().copied().filter(|edge|
-        edge.function == function && edge.source == source && edge.kind == kind);
+pub(super) fn selected_branch_edge(
+    plan: &NativePlanV1<'_>,
+    function: FunctionId,
+    source: BasicBlockId,
+    actual: bool,
+) -> Result<PlanEdge, ExecutionError> {
+    let kind = if actual {
+        EdgeKind::BranchTrue
+    } else {
+        EdgeKind::BranchFalse
+    };
+    let mut rows = plan
+        .edges
+        .iter()
+        .copied()
+        .filter(|edge| edge.function == function && edge.source == source && edge.kind == kind);
     let edge = rows.next().ok_or_else(relation_error)?;
-    if rows.next().is_some() { return Err(relation_error()); }
+    if rows.next().is_some() {
+        return Err(relation_error());
+    }
     Ok(edge)
 }
 
-pub(super) fn goto_edge(plan: &NativePlanV1<'_>, function: FunctionId,
-    source: BasicBlockId) -> Result<PlanEdge, ExecutionError>
-{
-    let mut rows = plan.edges.iter().copied().filter(|edge|
-        edge.function == function && edge.source == source && edge.kind == EdgeKind::Goto);
+pub(super) fn goto_edge(
+    plan: &NativePlanV1<'_>,
+    function: FunctionId,
+    source: BasicBlockId,
+) -> Result<PlanEdge, ExecutionError> {
+    let mut rows = plan.edges.iter().copied().filter(|edge| {
+        edge.function == function && edge.source == source && edge.kind == EdgeKind::Goto
+    });
     let edge = rows.next().ok_or_else(relation_error)?;
-    if rows.next().is_some() { return Err(relation_error()); }
+    if rows.next().is_some() {
+        return Err(relation_error());
+    }
     Ok(edge)
 }
 
@@ -11814,36 +12552,80 @@ pub(super) struct BranchBinding {
 /// Select an original-MIR Branch's exact observed Bool slot and CFG edges.
 /// Only an independently validated plan may reach this emitter-facing helper;
 /// actual runtime Bool, selected edge, and event bytes remain replay checks.
-pub(super) fn branch_event_binding(validated: &ValidatedPlan<'_, '_>, operation: usize,
-    template_index: usize) -> Result<BranchBinding, ExecutionError>
-{
+pub(super) fn branch_event_binding(
+    validated: &ValidatedPlan<'_, '_>,
+    operation: usize,
+    template_index: usize,
+) -> Result<BranchBinding, ExecutionError> {
     let plan = validated.plan();
     let op = plan.operations.get(operation).ok_or_else(relation_error)?;
-    if op.role != PlanRole::Terminator || op.children.len() != 1 { return Err(relation_error()); }
+    if op.role != PlanRole::Terminator || op.children.len() != 1 {
+        return Err(relation_error());
+    }
     let function = plan.executable.function(op.function)?;
-    let (_, block) = function.blocks().find(|(id, _)| *id == op.block).ok_or_else(relation_error)?;
-    let Terminator::Branch { condition, then_target, else_target } = block.terminator() else { return Err(relation_error()); };
+    let (_, block) = function
+        .blocks()
+        .find(|(id, _)| *id == op.block)
+        .ok_or_else(relation_error)?;
+    let Terminator::Branch {
+        condition,
+        then_target,
+        else_target,
+    } = block.terminator()
+    else {
+        return Err(relation_error());
+    };
     let child = *op.children.first().ok_or_else(relation_error)?;
     let child_op = plan.operations.get(child).ok_or_else(relation_error)?;
-    if child_op.expression.as_ref() != Some(condition) || operand_relationship(plan, operation, 0)?.operation as usize != child {
+    if child_op.expression.as_ref() != Some(condition)
+        || operand_relationship(plan, operation, 0)?.operation as usize != child
+    {
         return Err(relation_error());
     }
     let child_facts = child_op.facts.as_ref().ok_or_else(relation_error)?;
-    let mut sites = child_facts.slots.iter().filter(|slot| slot.operation == child &&
-        slot.role == SlotRole::ControlValue && slot.value_kind == SlotValueKind::Bool &&
-        slot.nominal_type == 0xffff_fffe && slot.color < 16);
-    let condition_color = sites.next().map(|slot| slot.color).ok_or_else(relation_error)?;
-    if sites.next().is_some() { return Err(relation_error()); }
-    let step = op.facts.as_ref().and_then(|facts| facts.template.get(template_index)).ok_or_else(relation_error)?;
-    if step.kind != EventKind::Branch || step.subject != EventOperand::SelectedEdge ||
-        step.payload0 != (EventOperand::ValueBits { slot: condition_color, half: 0 }) ||
-        step.payload1 != EventOperand::SelectedBlock { return Err(relation_error()); }
-    let if_true = selected_branch_edge(plan, op.function, op.block, true)?;
-    let if_false = selected_branch_edge(plan, op.function, op.block, false)?;
-    if if_true.target != *then_target || if_false.target != *else_target || if_true.id == if_false.id {
+    let mut sites = child_facts.slots.iter().filter(|slot| {
+        slot.operation == child
+            && slot.role == SlotRole::ControlValue
+            && slot.value_kind == SlotValueKind::Bool
+            && slot.nominal_type == 0xffff_fffe
+            && slot.color < 16
+    });
+    let condition_color = sites
+        .next()
+        .map(|slot| slot.color)
+        .ok_or_else(relation_error)?;
+    if sites.next().is_some() {
         return Err(relation_error());
     }
-    Ok(BranchBinding { condition_color, if_true, if_false })
+    let step = op
+        .facts
+        .as_ref()
+        .and_then(|facts| facts.template.get(template_index))
+        .ok_or_else(relation_error)?;
+    if step.kind != EventKind::Branch
+        || step.subject != EventOperand::SelectedEdge
+        || step.payload0
+            != (EventOperand::ValueBits {
+                slot: condition_color,
+                half: 0,
+            })
+        || step.payload1 != EventOperand::SelectedBlock
+    {
+        return Err(relation_error());
+    }
+    let if_true = selected_branch_edge(plan, op.function, op.block, true)?;
+    let if_false = selected_branch_edge(plan, op.function, op.block, false)?;
+    if if_true.target != *then_target
+        || if_false.target != *else_target
+        || if_true.id == if_false.id
+    {
+        return Err(relation_error());
+    }
+    Ok(BranchBinding {
+        condition_color,
+        if_true,
+        if_false,
+    })
 }
 fn operation_id(plan: &NativePlanV1<'_>, index: usize) -> Result<u32, ExecutionError> {
     if plan.operations.len() > 64 || plan.operations.get(index).is_none() {
@@ -11852,59 +12634,104 @@ fn operation_id(plan: &NativePlanV1<'_>, index: usize) -> Result<u32, ExecutionE
     u32::try_from(index).map_err(|_| relation_error())
 }
 fn entry_operation(plan: &NativePlanV1<'_>, function: FunctionId) -> Result<usize, ExecutionError> {
-    let mut matches = plan.operations.iter().enumerate()
+    let mut matches = plan
+        .operations
+        .iter()
+        .enumerate()
         .filter(|(_, op)| op.function == function && op.role == PlanRole::Entry);
-    let first = matches.next().map(|(index, _)| index).ok_or_else(relation_error)?;
-    if matches.next().is_some() { return Err(relation_error()); }
+    let first = matches
+        .next()
+        .map(|(index, _)| index)
+        .ok_or_else(relation_error)?;
+    if matches.next().is_some() {
+        return Err(relation_error());
+    }
     Ok(first)
 }
-fn block_first(plan: &NativePlanV1<'_>, function: FunctionId, block: BasicBlockId) -> Result<usize, ExecutionError> {
-    let block = plan.functions.iter().find(|item| item.id == function)
-        .and_then(|item| item.blocks.iter().find(|item| item.id == block)).ok_or_else(relation_error)?;
-    let role = if block.statements.is_empty() { PlanRole::Terminator } else { PlanRole::Statement };
-    let mut matches = plan.operations.iter().enumerate().filter(|(_, op)|
-        op.function == function && op.block == block.id && op.statement == 0 && op.role == role);
-    let first = matches.next().map(|(index, _)| index).ok_or_else(relation_error)?;
-    if matches.next().is_some() { return Err(relation_error()); }
+fn block_first(
+    plan: &NativePlanV1<'_>,
+    function: FunctionId,
+    block: BasicBlockId,
+) -> Result<usize, ExecutionError> {
+    let block = plan
+        .functions
+        .iter()
+        .find(|item| item.id == function)
+        .and_then(|item| item.blocks.iter().find(|item| item.id == block))
+        .ok_or_else(relation_error)?;
+    let role = if block.statements.is_empty() {
+        PlanRole::Terminator
+    } else {
+        PlanRole::Statement
+    };
+    let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function == function && op.block == block.id && op.statement == 0 && op.role == role
+    });
+    let first = matches
+        .next()
+        .map(|(index, _)| index)
+        .ok_or_else(relation_error)?;
+    if matches.next().is_some() {
+        return Err(relation_error());
+    }
     Ok(first)
 }
 
-pub(super) fn root_relationship(plan: &NativePlanV1<'_>) -> Result<ReachRelationship, ExecutionError> {
+pub(super) fn root_relationship(
+    plan: &NativePlanV1<'_>,
+) -> Result<ReachRelationship, ExecutionError> {
     let operation = operation_id(plan, entry_operation(plan, plan.root)?)?;
-    Ok(ReachRelationship { operation, parent_operation: NO_OPERATION,
-        operand_ordinal: NO_OPERAND, parent_operand_arity: 0,
-        continuation_operation: NO_OPERATION, producer_operation: NO_OPERATION, selected_target: None })
+    Ok(ReachRelationship {
+        operation,
+        parent_operation: NO_OPERATION,
+        operand_ordinal: NO_OPERAND,
+        parent_operand_arity: 0,
+        continuation_operation: NO_OPERATION,
+        producer_operation: NO_OPERATION,
+        selected_target: None,
+    })
 }
 
 /// A direct operand is indexed in MIR written order, including a skipped
 /// operand in the parent's complete arity. No task-stack order is consulted.
-pub(super) fn operand_relationship(plan: &NativePlanV1<'_>, parent: usize, ordinal: usize)
-    -> Result<ReachRelationship, ExecutionError>
-{
+pub(super) fn operand_relationship(
+    plan: &NativePlanV1<'_>,
+    parent: usize,
+    ordinal: usize,
+) -> Result<ReachRelationship, ExecutionError> {
     let parent_id = operation_id(plan, parent)?;
     let operation = plan.operations.get(parent).ok_or_else(relation_error)?;
     let arity = match operation.role {
         PlanRole::Entry => 0,
         PlanRole::Statement => 1,
         PlanRole::Terminator => {
-            let block = plan.functions.iter().find(|f| f.id == operation.function)
-                .and_then(|f| f.blocks.iter().find(|b| b.id == operation.block)).ok_or_else(relation_error)?;
-            match &block.terminator { Terminator::Goto { .. } => 0,
+            let block = plan
+                .functions
+                .iter()
+                .find(|f| f.id == operation.function)
+                .and_then(|f| f.blocks.iter().find(|b| b.id == operation.block))
+                .ok_or_else(relation_error)?;
+            match &block.terminator {
+                Terminator::Goto { .. } => 0,
                 Terminator::Branch { .. } | Terminator::Return { .. } => 1,
-                _ => return Err(relation_error()) }
-        },
+                _ => return Err(relation_error()),
+            }
+        }
         PlanRole::Expression => {
             let expression = operation.expression.as_ref().ok_or_else(relation_error)?;
             match &expression.kind {
                 hir::ExprKind::RecordConstruct { fields, .. } => fields.len(),
                 hir::ExprKind::Call { arguments, .. } => arguments.len(),
                 hir::ExprKind::Binary { .. } => 2,
-                hir::ExprKind::BoolLiteral(_) | hir::ExprKind::IntegerLiteral(_) |
-                hir::ExprKind::FormedRangeLiteral(_) | hir::ExprKind::Parameter(_) |
-                hir::ExprKind::Local(_) | hir::ExprKind::CopyFieldRead { .. } => 0,
+                hir::ExprKind::BoolLiteral(_)
+                | hir::ExprKind::IntegerLiteral(_)
+                | hir::ExprKind::FormedRangeLiteral(_)
+                | hir::ExprKind::Parameter(_)
+                | hir::ExprKind::Local(_)
+                | hir::ExprKind::CopyFieldRead { .. } => 0,
                 _ => return Err(relation_error()),
             }
-        },
+        }
     };
     if arity > 2 || operation.children.len() != arity || ordinal >= arity {
         return Err(relation_error());
@@ -11912,14 +12739,22 @@ pub(super) fn operand_relationship(plan: &NativePlanV1<'_>, parent: usize, ordin
     let child = *operation.children.get(ordinal).ok_or_else(relation_error)?;
     let child_id = operation_id(plan, child)?;
     let child_op = plan.operations.get(child).ok_or_else(relation_error)?;
-    if child_op.role != PlanRole::Expression || child_op.function != operation.function ||
-        child_op.block != operation.block || child_op.statement != operation.statement {
+    if child_op.role != PlanRole::Expression
+        || child_op.function != operation.function
+        || child_op.block != operation.block
+        || child_op.statement != operation.statement
+    {
         return Err(relation_error());
     }
-    Ok(ReachRelationship { operation: child_id, parent_operation: parent_id,
+    Ok(ReachRelationship {
+        operation: child_id,
+        parent_operation: parent_id,
         operand_ordinal: u16::try_from(ordinal).map_err(|_| relation_error())?,
         parent_operand_arity: u16::try_from(arity).map_err(|_| relation_error())?,
-        continuation_operation: parent_id, producer_operation: parent_id, selected_target: None })
+        continuation_operation: parent_id,
+        producer_operation: parent_id,
+        selected_target: None,
+    })
 }
 
 /// Derive first-body, sequential, CFG-target, or callee-entry containment.
@@ -11927,10 +12762,13 @@ pub(super) fn operand_relationship(plan: &NativePlanV1<'_>, parent: usize, ordin
 /// producer is a Branch; passing an arbitrary edge here proves nothing about
 /// the branch's observed Bool. Original-MIR correspondence and the dynamic
 /// selected edge require independent validation before any seal can be made.
-pub(super) fn contained_relationship(plan: &NativePlanV1<'_>, parent: usize,
-    producer: usize, child: usize, selected_target: Option<BasicBlockId>)
-    -> Result<ReachRelationship, ExecutionError>
-{
+pub(super) fn contained_relationship(
+    plan: &NativePlanV1<'_>,
+    parent: usize,
+    producer: usize,
+    child: usize,
+    selected_target: Option<BasicBlockId>,
+) -> Result<ReachRelationship, ExecutionError> {
     let parent_id = operation_id(plan, parent)?;
     let producer_id = operation_id(plan, producer)?;
     let child_id = operation_id(plan, child)?;
@@ -11939,52 +12777,110 @@ pub(super) fn contained_relationship(plan: &NativePlanV1<'_>, parent: usize,
     let child_op = &plan.operations[child];
     if parent_op.role == PlanRole::Expression && parent == producer {
         let expression = parent_op.expression.as_ref().ok_or_else(relation_error)?;
-        let hir::ExprKind::Call { function, .. } = &expression.kind else { return Err(relation_error()); };
-        if selected_target.is_some() || child_op.role != PlanRole::Entry || child_op.function != *function ||
-            entry_operation(plan, *function)? != child { return Err(relation_error()); }
+        let hir::ExprKind::Call { function, .. } = &expression.kind else {
+            return Err(relation_error());
+        };
+        if selected_target.is_some()
+            || child_op.role != PlanRole::Entry
+            || child_op.function != *function
+            || entry_operation(plan, *function)? != child
+        {
+            return Err(relation_error());
+        }
     } else {
-        if parent_op.role != PlanRole::Entry || entry_operation(plan, parent_op.function)? != parent ||
-            producer_op.function != parent_op.function || child_op.function != parent_op.function {
+        if parent_op.role != PlanRole::Entry
+            || entry_operation(plan, parent_op.function)? != parent
+            || producer_op.function != parent_op.function
+            || child_op.function != parent_op.function
+        {
             return Err(relation_error());
         }
         let expected = match producer_op.role {
             PlanRole::Entry if producer == parent && selected_target.is_none() => {
-                let function = plan.functions.iter().find(|f| f.id == parent_op.function).ok_or_else(relation_error)?;
+                let function = plan
+                    .functions
+                    .iter()
+                    .find(|f| f.id == parent_op.function)
+                    .ok_or_else(relation_error)?;
                 block_first(plan, function.id, function.entry)?
-            },
+            }
             PlanRole::Statement if selected_target.is_none() => {
-                let block = plan.functions.iter().find(|f| f.id == producer_op.function)
-                    .and_then(|f| f.blocks.iter().find(|b| b.id == producer_op.block)).ok_or_else(relation_error)?;
-                if producer_op.statement >= block.statements.len() { return Err(relation_error()); }
-                let next = producer_op.statement.checked_add(1).ok_or_else(relation_error)?;
-                let role = if next < block.statements.len() { PlanRole::Statement } else { PlanRole::Terminator };
-                let mut matches = plan.operations.iter().enumerate().filter(|(_, op)|
-                    op.function == producer_op.function && op.block == producer_op.block && op.statement == next && op.role == role);
-                let first = matches.next().map(|(index, _)| index).ok_or_else(relation_error)?;
-                if matches.next().is_some() { return Err(relation_error()); }
+                let block = plan
+                    .functions
+                    .iter()
+                    .find(|f| f.id == producer_op.function)
+                    .and_then(|f| f.blocks.iter().find(|b| b.id == producer_op.block))
+                    .ok_or_else(relation_error)?;
+                if producer_op.statement >= block.statements.len() {
+                    return Err(relation_error());
+                }
+                let next = producer_op
+                    .statement
+                    .checked_add(1)
+                    .ok_or_else(relation_error)?;
+                let role = if next < block.statements.len() {
+                    PlanRole::Statement
+                } else {
+                    PlanRole::Terminator
+                };
+                let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| {
+                    op.function == producer_op.function
+                        && op.block == producer_op.block
+                        && op.statement == next
+                        && op.role == role
+                });
+                let first = matches
+                    .next()
+                    .map(|(index, _)| index)
+                    .ok_or_else(relation_error)?;
+                if matches.next().is_some() {
+                    return Err(relation_error());
+                }
                 first
-            },
+            }
             PlanRole::Terminator => {
-                let block = plan.functions.iter().find(|f| f.id == producer_op.function)
-                    .and_then(|f| f.blocks.iter().find(|b| b.id == producer_op.block)).ok_or_else(relation_error)?;
+                let block = plan
+                    .functions
+                    .iter()
+                    .find(|f| f.id == producer_op.function)
+                    .and_then(|f| f.blocks.iter().find(|b| b.id == producer_op.block))
+                    .ok_or_else(relation_error)?;
                 let target = match &block.terminator {
-                    Terminator::Goto { target } if selected_target.is_none() || selected_target == Some(*target) => *target,
-                    Terminator::Branch { then_target, else_target, .. } => {
+                    Terminator::Goto { target }
+                        if selected_target.is_none() || selected_target == Some(*target) =>
+                    {
+                        *target
+                    }
+                    Terminator::Branch {
+                        then_target,
+                        else_target,
+                        ..
+                    } => {
                         let target = selected_target.ok_or_else(relation_error)?;
-                        if target != *then_target && target != *else_target { return Err(relation_error()); }
+                        if target != *then_target && target != *else_target {
+                            return Err(relation_error());
+                        }
                         target
-                    },
+                    }
                     _ => return Err(relation_error()),
                 };
                 block_first(plan, producer_op.function, target)?
-            },
+            }
             _ => return Err(relation_error()),
         };
-        if expected != child { return Err(relation_error()); }
+        if expected != child {
+            return Err(relation_error());
+        }
     }
-    Ok(ReachRelationship { operation: child_id, parent_operation: parent_id,
-        operand_ordinal: NO_OPERAND, parent_operand_arity: 0,
-        continuation_operation: parent_id, producer_operation: producer_id, selected_target })
+    Ok(ReachRelationship {
+        operation: child_id,
+        parent_operation: parent_id,
+        operand_ordinal: NO_OPERAND,
+        parent_operand_arity: 0,
+        continuation_operation: parent_id,
+        producer_operation: producer_id,
+        selected_target,
+    })
 }
 
 /// Enumerate the bounded static relationships of every admitted operation.
@@ -11992,12 +12888,20 @@ pub(super) fn contained_relationship(plan: &NativePlanV1<'_>, parent: usize,
 /// 23 expression operands, three first-body edges, five sequential edges,
 /// eighteen branch/Goto edges, and 23 call-entry edges. A distinct independently
 /// derived table and complete occurrence proof remain mandatory for validation.
-pub(super) fn relationship_table(plan: &NativePlanV1<'_>) -> Result<Vec<ReachRelationship>, ExecutionError> {
+pub(super) fn relationship_table(
+    plan: &NativePlanV1<'_>,
+) -> Result<Vec<ReachRelationship>, ExecutionError> {
     const LIMIT: usize = 128;
     let mut rows = Vec::new();
-    rows.try_reserve_exact(LIMIT).map_err(|_| relation_error())?;
-    fn add(rows: &mut Vec<ReachRelationship>, row: ReachRelationship) -> Result<(), ExecutionError> {
-        if rows.len() >= LIMIT || rows.contains(&row) { return Err(relation_error()); }
+    rows.try_reserve_exact(LIMIT)
+        .map_err(|_| relation_error())?;
+    fn add(
+        rows: &mut Vec<ReachRelationship>,
+        row: ReachRelationship,
+    ) -> Result<(), ExecutionError> {
+        if rows.len() >= LIMIT || rows.contains(&row) {
+            return Err(relation_error());
+        }
         rows.push(row);
         Ok(())
     }
@@ -12008,49 +12912,97 @@ pub(super) fn relationship_table(plan: &NativePlanV1<'_>) -> Result<Vec<ReachRel
         }
         match operation.role {
             PlanRole::Entry => {
-                let function = plan.functions.iter().find(|f| f.id == operation.function).ok_or_else(relation_error)?;
+                let function = plan
+                    .functions
+                    .iter()
+                    .find(|f| f.id == operation.function)
+                    .ok_or_else(relation_error)?;
                 let first = block_first(plan, function.id, function.entry)?;
-                add(&mut rows, contained_relationship(plan, index, index, first, None)?)?;
-            },
+                add(
+                    &mut rows,
+                    contained_relationship(plan, index, index, first, None)?,
+                )?;
+            }
             PlanRole::Statement => {
                 let parent = entry_operation(plan, operation.function)?;
-                let block = plan.functions.iter().find(|f| f.id == operation.function)
-                    .and_then(|f| f.blocks.iter().find(|b| b.id == operation.block)).ok_or_else(relation_error)?;
-                let next = operation.statement.checked_add(1).ok_or_else(relation_error)?;
-                let role = if next < block.statements.len() { PlanRole::Statement } else { PlanRole::Terminator };
-                let mut matches = plan.operations.iter().enumerate().filter(|(_, op)|
-                    op.function == operation.function && op.block == operation.block && op.statement == next && op.role == role);
+                let block = plan
+                    .functions
+                    .iter()
+                    .find(|f| f.id == operation.function)
+                    .and_then(|f| f.blocks.iter().find(|b| b.id == operation.block))
+                    .ok_or_else(relation_error)?;
+                let next = operation
+                    .statement
+                    .checked_add(1)
+                    .ok_or_else(relation_error)?;
+                let role = if next < block.statements.len() {
+                    PlanRole::Statement
+                } else {
+                    PlanRole::Terminator
+                };
+                let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| {
+                    op.function == operation.function
+                        && op.block == operation.block
+                        && op.statement == next
+                        && op.role == role
+                });
                 let child = matches.next().map(|(n, _)| n).ok_or_else(relation_error)?;
-                if matches.next().is_some() { return Err(relation_error()); }
-                add(&mut rows, contained_relationship(plan, parent, index, child, None)?)?;
-            },
+                if matches.next().is_some() {
+                    return Err(relation_error());
+                }
+                add(
+                    &mut rows,
+                    contained_relationship(plan, parent, index, child, None)?,
+                )?;
+            }
             PlanRole::Terminator => {
                 let parent = entry_operation(plan, operation.function)?;
-                let block = plan.functions.iter().find(|f| f.id == operation.function)
-                    .and_then(|f| f.blocks.iter().find(|b| b.id == operation.block)).ok_or_else(relation_error)?;
+                let block = plan
+                    .functions
+                    .iter()
+                    .find(|f| f.id == operation.function)
+                    .and_then(|f| f.blocks.iter().find(|b| b.id == operation.block))
+                    .ok_or_else(relation_error)?;
                 let targets: &[BasicBlockId] = match &block.terminator {
                     Terminator::Goto { target } => std::slice::from_ref(target),
-                    Terminator::Branch { then_target, else_target, .. } => {
+                    Terminator::Branch {
+                        then_target,
+                        else_target,
+                        ..
+                    } => {
                         for target in [*then_target, *else_target] {
                             let child = block_first(plan, operation.function, target)?;
-                            add(&mut rows, contained_relationship(plan, parent, index, child, Some(target))?)?;
+                            add(
+                                &mut rows,
+                                contained_relationship(plan, parent, index, child, Some(target))?,
+                            )?;
                         }
                         &[]
-                    },
+                    }
                     Terminator::Return { .. } => &[],
                     _ => return Err(relation_error()),
                 };
                 for &target in targets {
                     let child = block_first(plan, operation.function, target)?;
-                    add(&mut rows, contained_relationship(plan, parent, index, child, Some(target))?)?;
+                    add(
+                        &mut rows,
+                        contained_relationship(plan, parent, index, child, Some(target))?,
+                    )?;
                 }
-            },
+            }
             PlanRole::Expression => {
-                if let Some(TypedExpr { kind: hir::ExprKind::Call { function, .. }, .. }) = &operation.expression {
+                if let Some(TypedExpr {
+                    kind: hir::ExprKind::Call { function, .. },
+                    ..
+                }) = &operation.expression
+                {
                     let child = entry_operation(plan, *function)?;
-                    add(&mut rows, contained_relationship(plan, index, index, child, None)?)?;
+                    add(
+                        &mut rows,
+                        contained_relationship(plan, index, index, child, None)?,
+                    )?;
                 }
-            },
+            }
         }
     }
     Ok(rows)
@@ -12060,16 +13012,31 @@ pub(super) fn relationship_table(plan: &NativePlanV1<'_>) -> Result<Vec<ReachRel
 /// guards lowering against a substituted table row; it does not independently
 /// prove original-MIR correspondence, plan sealing, or actual branch choice.
 pub(super) fn relationship_matches(plan: &NativePlanV1<'_>, row: ReachRelationship) -> bool {
-    if plan.relationships.iter().filter(|candidate| **candidate == row).count() != 1 {
+    if plan
+        .relationships
+        .iter()
+        .filter(|candidate| **candidate == row)
+        .count()
+        != 1
+    {
         return false;
     }
     let proposed = if row.parent_operation == NO_OPERATION {
         root_relationship(plan)
     } else if row.operand_ordinal != NO_OPERAND {
-        operand_relationship(plan, row.parent_operation as usize, usize::from(row.operand_ordinal))
+        operand_relationship(
+            plan,
+            row.parent_operation as usize,
+            usize::from(row.operand_ordinal),
+        )
     } else {
-        contained_relationship(plan, row.parent_operation as usize, row.producer_operation as usize,
-            row.operation as usize, row.selected_target)
+        contained_relationship(
+            plan,
+            row.parent_operation as usize,
+            row.producer_operation as usize,
+            row.operation as usize,
+            row.selected_target,
+        )
     };
     matches!(proposed, Ok(expected) if expected == row)
 }
@@ -12079,24 +13046,37 @@ pub(super) fn relationship_matches(plan: &NativePlanV1<'_>, row: ReachRelationsh
 /// a fresh work ID exists, a Bool selected this edge, or the result slot and
 /// disposition match the operation's semantic execution; independent replay
 /// and the complete plan validator must prove all of those facts.
-pub(super) fn completion_matches(plan: &NativePlanV1<'_>, operation: usize,
-    incoming: ReachRelationship, completion: Completion) -> bool
-{
-    let Ok(operation_id) = operation_id(plan, operation) else { return false; };
-    if incoming.operation != operation_id || !relationship_matches(plan, incoming) ||
-        completion.result_slot.is_some_and(|slot| slot >= 16) { return false; }
+pub(super) fn completion_matches(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+    incoming: ReachRelationship,
+    completion: Completion,
+) -> bool {
+    let Ok(operation_id) = operation_id(plan, operation) else {
+        return false;
+    };
+    if incoming.operation != operation_id
+        || !relationship_matches(plan, incoming)
+        || completion.result_slot.is_some_and(|slot| slot >= 16)
+    {
+        return false;
+    }
     match completion.target {
-        CompletionTarget::ResumeParent { parent_operation } => parent_operation != NO_OPERATION &&
-            parent_operation == incoming.parent_operation,
+        CompletionTarget::ResumeParent { parent_operation } => {
+            parent_operation != NO_OPERATION && parent_operation == incoming.parent_operation
+        }
         CompletionTarget::Fresh { relationship } => {
-            relationship_matches(plan, relationship) &&
-                relationship.producer_operation == operation_id &&
-                relationship.parent_operation != NO_OPERATION &&
-                relationship.parent_operation == incoming.parent_operation &&
-                relationship.operand_ordinal == NO_OPERAND && relationship.parent_operand_arity == 0
-        },
-        CompletionTarget::NoSuccessor => incoming.parent_operation == NO_OPERATION &&
-            root_relationship(plan).is_ok_and(|root| root == incoming),
+            relationship_matches(plan, relationship)
+                && relationship.producer_operation == operation_id
+                && relationship.parent_operation != NO_OPERATION
+                && relationship.parent_operation == incoming.parent_operation
+                && relationship.operand_ordinal == NO_OPERAND
+                && relationship.parent_operand_arity == 0
+        }
+        CompletionTarget::NoSuccessor => {
+            incoming.parent_operation == NO_OPERATION
+                && root_relationship(plan).is_ok_and(|root| root == incoming)
+        }
     }
 }
 
@@ -12104,13 +13084,35 @@ pub(super) fn completion_matches(plan: &NativePlanV1<'_>, operation: usize,
 /// And operand and independently modeled short liveness. This only fills that
 /// one operation; all other templates, limits, dynamic histories and the
 /// independent complete plan proof remain prerequisites for a seal.
-fn template_base(kind: EventKind, condition: EventCondition, subject: EventOperand,
-                 payload0: EventOperand, payload1: EventOperand) -> TemplateStep {
-    TemplateStep { kind, condition, cut: None, child: None, suspension_reason: None,
-        completion: None, source_slot: None, destination_slot: None, transfer: None,
-        slot_action: None, mask_before: 0, mask_after: 0, activation: EventOperand::ActivationId, subject, payload0, payload1,
-        growth_component: None, success_target: ExitTarget::Return,
-        failure_target: ExitTarget::Return, detail: 0 }
+fn template_base(
+    kind: EventKind,
+    condition: EventCondition,
+    subject: EventOperand,
+    payload0: EventOperand,
+    payload1: EventOperand,
+) -> TemplateStep {
+    TemplateStep {
+        kind,
+        condition,
+        cut: None,
+        child: None,
+        suspension_reason: None,
+        completion: None,
+        source_slot: None,
+        destination_slot: None,
+        transfer: None,
+        slot_action: None,
+        mask_before: 0,
+        mask_after: 0,
+        activation: EventOperand::ActivationId,
+        subject,
+        payload0,
+        payload1,
+        growth_component: None,
+        success_target: ExitTarget::Return,
+        failure_target: ExitTarget::Return,
+        detail: 0,
+    }
 }
 fn pack32(left: EventOperand, right: EventOperand) -> EventOperand {
     EventOperand::Pack32(Box::new(left), Box::new(right))
@@ -12150,7 +13152,9 @@ impl TemplateAssembly<'_, '_, '_> {
     pub(super) fn rows<T>(&mut self, capacity: usize) -> Result<Vec<T>, ExecutionError> {
         let mut rows = Vec::new();
         match self {
-            Self::Retained => rows.try_reserve_exact(capacity).map_err(|_| relation_error())?,
+            Self::Retained => rows
+                .try_reserve_exact(capacity)
+                .map_err(|_| relation_error())?,
             Self::Accounted { attempt, cleanup } => {
                 cleanup.reserve_allocation(1)?;
                 attempt.reserve_vec(&mut rows, capacity, cleanup)?;
@@ -12169,106 +13173,246 @@ impl TemplateAssembly<'_, '_, '_> {
         }
     }
 
-    pub(super) fn pair(&mut self, a: EventOperand, b: EventOperand) -> Result<EventOperand, ExecutionError> {
+    pub(super) fn pair(
+        &mut self,
+        a: EventOperand,
+        b: EventOperand,
+    ) -> Result<EventOperand, ExecutionError> {
         self.work(1)?;
         Ok(EventOperand::Pack32(self.boxed(a)?, self.boxed(b)?))
     }
 
-    fn triple(&mut self, a: EventOperand, b: EventOperand, c: EventOperand) -> Result<EventOperand, ExecutionError> {
+    fn triple(
+        &mut self,
+        a: EventOperand,
+        b: EventOperand,
+        c: EventOperand,
+    ) -> Result<EventOperand, ExecutionError> {
         self.work(1)?;
-        Ok(EventOperand::Pack32_16_16(self.boxed(a)?, self.boxed(b)?, self.boxed(c)?))
+        Ok(EventOperand::Pack32_16_16(
+            self.boxed(a)?,
+            self.boxed(b)?,
+            self.boxed(c)?,
+        ))
     }
 }
 
 fn finish_template(template: &mut [TemplateStep]) {
     let len = template.len();
     for index in 0..len {
-        let next = if index + 1 == len { ExitTarget::Return } else { ExitTarget::Continue(index + 1) };
+        let next = if index + 1 == len {
+            ExitTarget::Return
+        } else {
+            ExitTarget::Continue(index + 1)
+        };
         template[index].success_target = next;
-        template[index].failure_target = if template[index].kind == EventKind::Cut { ExitTarget::LimitUnwind } else { next };
+        template[index].failure_target = if template[index].kind == EventKind::Cut {
+            ExitTarget::LimitUnwind
+        } else {
+            next
+        };
     }
     // FA3 records selected work even when its preceding fuel cut fails.
-    if len >= 2 && template[0].cut == Some(CutKind::Fuel) && template[1].kind == EventKind::OpReached {
+    if len >= 2
+        && template[0].cut == Some(CutKind::Fuel)
+        && template[1].kind == EventKind::OpReached
+    {
         template[0].failure_target = ExitTarget::Continue(1);
         template[1].failure_target = ExitTarget::LimitUnwind;
     }
 }
 
-pub(super) fn populate_short_left_literal(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+pub(super) fn populate_short_left_literal(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     use crate::{ast::BinaryOp, hir::ExprKind};
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    if plan.root.0 != 4 { return Err(relation_error()); }
-    let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| op.function == plan.root &&
-        matches!(op.expression.as_ref().map(|expr| &expr.kind),
-            Some(ExprKind::Binary { op: BinaryOp::And, .. })));
-    let and = matches.next().map(|(index, _)| index).ok_or_else(relation_error)?;
-    if matches.next().is_some() { return Err(relation_error()); }
+    if plan.root.0 != 4 {
+        return Err(relation_error());
+    }
+    let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function == plan.root
+            && matches!(
+                op.expression.as_ref().map(|expr| &expr.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                })
+            )
+    });
+    let and = matches
+        .next()
+        .map(|(index, _)| index)
+        .ok_or_else(relation_error)?;
+    if matches.next().is_some() {
+        return Err(relation_error());
+    }
     let reach = operand_relationship(plan, and, 0)?;
     let literal = usize::try_from(reach.operation).map_err(|_| relation_error())?;
     let operation = plan.operations.get(literal).ok_or_else(relation_error)?;
-    if !matches!(operation.expression.as_ref().map(|expr| &expr.kind), Some(ExprKind::BoolLiteral(false))) ||
-        !operation.children.is_empty() || reach.parent_operand_arity != 2 || operation.facts.is_some() {
+    if !matches!(
+        operation.expression.as_ref().map(|expr| &expr.kind),
+        Some(ExprKind::BoolLiteral(false))
+    ) || !operation.children.is_empty()
+        || reach.parent_operand_arity != 2
+        || operation.facts.is_some()
+    {
         return Err(relation_error());
     }
     let function = operation.function;
     let color = {
         let proof = super::liveness::validate_short_liveness(plan).map_err(|_| relation_error())?;
-        let mut sites = proof.sites().iter().zip(proof.colors()).filter(|(site, _)|
-            site.key.operation as usize == literal && site.key.within_operation == 0 &&
-            site.role == super::liveness::SiteRole::ControlValue);
-        let color = *sites.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-        if sites.next().is_some() { return Err(relation_error()); }
+        let mut sites = proof
+            .sites()
+            .iter()
+            .zip(proof.colors())
+            .filter(|(site, _)| {
+                site.key.operation as usize == literal
+                    && site.key.within_operation == 0
+                    && site.role == super::liveness::SiteRole::ControlValue
+            });
+        let color = *sites
+            .next()
+            .map(|(_, color)| color)
+            .ok_or_else(relation_error)?;
+        if sites.next().is_some() {
+            return Err(relation_error());
+        }
         color
     };
     let subject = u32::try_from(literal).map_err(|_| relation_error())?;
     let mut exits = Vec::new();
     exits.try_reserve_exact(2).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::Normal, operation: and, kind: LifetimeExitKind::Vacant });
-    exits.push(LifetimeExit { path: LifetimePath::ForcedRhsControl, operation: and, kind: LifetimeExitKind::Vacant });
+    exits.push(LifetimeExit {
+        path: LifetimePath::Normal,
+        operation: and,
+        kind: LifetimeExitKind::Vacant,
+    });
+    exits.push(LifetimeExit {
+        path: LifetimePath::ForcedRhsControl,
+        operation: and,
+        kind: LifetimeExitKind::Vacant,
+    });
     let mut slots = Vec::new();
     slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: literal, role: SlotRole::ControlValue, subject,
-        owner_function: function, value_kind: SlotValueKind::Bool, nominal_type: 0xffff_fffe,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color, exits });
+    slots.push(SlotSite {
+        operation: literal,
+        role: SlotRole::ControlValue,
+        subject,
+        owner_function: function,
+        value_kind: SlotValueKind::Bool,
+        nominal_type: 0xffff_fffe,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color,
+        exits,
+    });
     let mut template = Vec::new();
-    template.try_reserve_exact(7).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    template
+        .try_reserve_exact(7)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
     // Work was selected even if its fuel cut fails. The cut may precede this
     // record, but failure cannot suppress the selected work's FA3 identity.
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(2))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
-        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
-    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(0)),
+            Box::new(EventOperand::Constant(2)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    template.push(depth);
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(color)),
-            Box::new(EventOperand::Constant(9)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(subject)), EventOperand::Constant(0xffff_fffe)));
-    reserve.destination_slot = Some(color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(color)),
+            Box::new(EventOperand::Constant(9)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(subject)),
+            EventOperand::Constant(0xffff_fffe),
+        ),
+    );
+    reserve.destination_slot = Some(color);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
+    let mut available = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(color) | (3_u64 << 16)),
-        EventOperand::Constant(0), EventOperand::Constant(0));
-    available.destination_slot = Some(color); available.slot_action = Some(SlotAction::Available); template.push(available);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(reach.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
-        target: CompletionTarget::ResumeParent { parent_operation: reach.parent_operation } });
+        EventOperand::Constant(0),
+        EventOperand::Constant(0),
+    );
+    available.destination_slot = Some(color);
+    available.slot_action = Some(SlotAction::Available);
+    template.push(available);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(reach.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: reach.parent_operation,
+        },
+    });
     template.push(complete);
     finish_template(&mut template);
-    plan.operations[literal].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 2,
-        continuation: Some(and), slots, template, responsibility: Responsibility::Generated });
+    plan.operations[literal].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 2,
+        continuation: Some(and),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -12280,108 +13424,299 @@ pub(super) fn populate_short_and(plan: &mut NativePlanV1<'_>) -> Result<(), Exec
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    if plan.root.0 != 4 { return Err(relation_error()); }
-    let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| op.function == plan.root &&
-        matches!(op.expression.as_ref().map(|expr| &expr.kind),
-            Some(ExprKind::Binary { op: BinaryOp::And, .. })));
-    let and = matches.next().map(|(index, _)| index).ok_or_else(relation_error)?;
-    if matches.next().is_some() { return Err(relation_error()); }
+    if plan.root.0 != 4 {
+        return Err(relation_error());
+    }
+    let mut matches = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function == plan.root
+            && matches!(
+                op.expression.as_ref().map(|expr| &expr.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                })
+            )
+    });
+    let and = matches
+        .next()
+        .map(|(index, _)| index)
+        .ok_or_else(relation_error)?;
+    if matches.next().is_some() {
+        return Err(relation_error());
+    }
     let operation = &plan.operations[and];
-    if operation.facts.is_some() || operation.children.len() != 2 { return Err(relation_error()); }
+    if operation.facts.is_some() || operation.children.len() != 2 {
+        return Err(relation_error());
+    }
     let function = operation.function;
     let lhs = operation.children[0];
     let rhs = operation.children[1];
-    if !matches!(plan.operations.get(lhs).and_then(|op| op.expression.as_ref()).map(|expr| &expr.kind),
-        Some(ExprKind::BoolLiteral(false))) || !matches!(plan.operations.get(rhs)
-            .and_then(|op| op.expression.as_ref()).map(|expr| &expr.kind),
-            Some(ExprKind::Binary { op: BinaryOp::Equal, .. })) { return Err(relation_error()); }
-    let mut parents = plan.relationships.iter().filter(|row| row.operation as usize == and &&
-        row.operand_ordinal != NO_OPERAND);
+    if !matches!(
+        plan.operations
+            .get(lhs)
+            .and_then(|op| op.expression.as_ref())
+            .map(|expr| &expr.kind),
+        Some(ExprKind::BoolLiteral(false))
+    ) || !matches!(
+        plan.operations
+            .get(rhs)
+            .and_then(|op| op.expression.as_ref())
+            .map(|expr| &expr.kind),
+        Some(ExprKind::Binary {
+            op: BinaryOp::Equal,
+            ..
+        })
+    ) {
+        return Err(relation_error());
+    }
+    let mut parents = plan
+        .relationships
+        .iter()
+        .filter(|row| row.operation as usize == and && row.operand_ordinal != NO_OPERAND);
     let incoming = *parents.next().ok_or_else(relation_error)?;
-    if parents.next().is_some() || incoming.parent_operand_arity != 1 || incoming.operand_ordinal != 0 ||
-        !relationship_matches(plan, incoming) { return Err(relation_error()); }
+    if parents.next().is_some()
+        || incoming.parent_operand_arity != 1
+        || incoming.operand_ordinal != 0
+        || !relationship_matches(plan, incoming)
+    {
+        return Err(relation_error());
+    }
     let return_op = incoming.parent_operation as usize;
-    if plan.operations.get(return_op).map(|op| op.role) != Some(PlanRole::Terminator) { return Err(relation_error()); }
+    if plan.operations.get(return_op).map(|op| op.role) != Some(PlanRole::Terminator) {
+        return Err(relation_error());
+    }
     let left = operand_relationship(plan, and, 0)?;
     let right = operand_relationship(plan, and, 1)?;
-    if left.operation as usize != lhs || right.operation as usize != rhs || left.parent_operand_arity != 2 {
+    if left.operation as usize != lhs
+        || right.operation as usize != rhs
+        || left.parent_operand_arity != 2
+    {
         return Err(relation_error());
     }
     let (control_color, result_color) = {
         let proof = super::liveness::validate_short_liveness(plan).map_err(|_| relation_error())?;
-        let color = |operation: usize, role: super::liveness::SiteRole| -> Result<u16, ExecutionError> {
-            let mut rows = proof.sites().iter().zip(proof.colors()).filter(|(site, _)|
-                site.key.operation as usize == operation && site.key.within_operation == 0 && site.role == role);
-            let value = *rows.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-            if rows.next().is_some() { return Err(relation_error()); }
-            Ok(value)
-        };
-        (color(lhs, super::liveness::SiteRole::ControlValue)?,
-         color(and, super::liveness::SiteRole::Expression)?)
+        let color =
+            |operation: usize, role: super::liveness::SiteRole| -> Result<u16, ExecutionError> {
+                let mut rows = proof
+                    .sites()
+                    .iter()
+                    .zip(proof.colors())
+                    .filter(|(site, _)| {
+                        site.key.operation as usize == operation
+                            && site.key.within_operation == 0
+                            && site.role == role
+                    });
+                let value = *rows
+                    .next()
+                    .map(|(_, color)| color)
+                    .ok_or_else(relation_error)?;
+                if rows.next().is_some() {
+                    return Err(relation_error());
+                }
+                Ok(value)
+            };
+        (
+            color(lhs, super::liveness::SiteRole::ControlValue)?,
+            color(and, super::liveness::SiteRole::Expression)?,
+        )
     };
-    let geometry_limits = super::geometry::ShortLimits { fuel: 4, call_depth: 2, expression_depth: 2, storage: 544 };
-    let (book, outcome, _) = super::geometry::short_trace(plan, geometry_limits).map_err(|_| relation_error())?;
-    if outcome != super::geometry::ShortOutcome::ReturnedFalse ||
-        book.rows().iter().filter(|cut| cut.operation == and && cut.publication == Publication::Task &&
-            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 ||
-        book.rows().iter().filter(|cut| cut.operation == and && cut.publication == Publication::Value).count() != 1 {
+    let geometry_limits = super::geometry::ShortLimits {
+        fuel: 4,
+        call_depth: 2,
+        expression_depth: 2,
+        storage: 544,
+    };
+    let (book, outcome, _) =
+        super::geometry::short_trace(plan, geometry_limits).map_err(|_| relation_error())?;
+    if outcome != super::geometry::ShortOutcome::ReturnedFalse
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == and
+                    && cut.publication == Publication::Task
+                    && cut.components.len() == 1
+                    && cut.components[0].vector == GeometryVector::Tasks
+                    && cut.components[0].grows
+            })
+            .count()
+            != 1
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| cut.operation == and && cut.publication == Publication::Value)
+            .count()
+            != 1
+    {
         return Err(relation_error());
     }
     let and_id = u32::try_from(and).map_err(|_| relation_error())?;
     let mut exits = Vec::new();
     exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::Normal, operation: return_op, kind: LifetimeExitKind::Vacant });
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: and, role: SlotRole::Expression, subject: and_id,
-        owner_function: function, value_kind: SlotValueKind::Bool, nominal_type: 0xffff_fffe,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: result_color, exits });
-    let mut template = Vec::new(); template.try_reserve_exact(11).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
-        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
-    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(left.operation))),
-        pack32(EventOperand::Constant(u64::from(and_id)), EventOperand::Constant(3)));
-    suspend.child = Some(lhs); suspend.suspension_reason = Some(SuspensionReason::Control); template.push(suspend);
-    let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnBranchFalse,
-        EventOperand::Constant(u64::from(control_color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-    vacate.source_slot = Some(control_color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
-    template.push(template_base(EventKind::ShortCircuit, EventCondition::OnBranchFalse,
-        EventOperand::Constant(u64::from(right.operation)), EventOperand::Constant(0),
-        EventOperand::Constant(u64::from(incoming.parent_operation))));
-    let mut storage = template_base(EventKind::Cut, EventCondition::OnBranchFalse, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    exits.push(LifetimeExit {
+        path: LifetimePath::Normal,
+        operation: return_op,
+        kind: LifetimeExitKind::Vacant,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: and,
+        role: SlotRole::Expression,
+        subject: and_id,
+        owner_function: function,
+        value_kind: SlotValueKind::Bool,
+        nominal_type: 0xffff_fffe,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: result_color,
+        exits,
+    });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(11)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(0)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    template.push(depth);
+    let mut task = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    task.cut = Some(CutKind::LogicalStorage);
+    task.growth_component = Some(0);
+    template.push(task);
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(left.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(and_id)),
+            EventOperand::Constant(3),
+        ),
+    );
+    suspend.child = Some(lhs);
+    suspend.suspension_reason = Some(SuspensionReason::Control);
+    template.push(suspend);
+    let mut vacate = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnBranchFalse,
+        EventOperand::Constant(u64::from(control_color) | (4_u64 << 16)),
+        EventOperand::Constant(0),
+        EventOperand::Constant(0),
+    );
+    vacate.source_slot = Some(control_color);
+    vacate.slot_action = Some(SlotAction::Vacate);
+    template.push(vacate);
+    template.push(template_base(
+        EventKind::ShortCircuit,
+        EventCondition::OnBranchFalse,
+        EventOperand::Constant(u64::from(right.operation)),
+        EventOperand::Constant(0),
+        EventOperand::Constant(u64::from(incoming.parent_operation)),
+    ));
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::OnBranchFalse,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
-            Box::new(EventOperand::Constant(3)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(and_id)), EventOperand::Constant(0xffff_fffe)));
-    reserve.destination_slot = Some(result_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(3)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(and_id)),
+            EventOperand::Constant(0xffff_fffe),
+        ),
+    );
+    reserve.destination_slot = Some(result_color);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
+    let mut available = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)),
-        EventOperand::Constant(0), EventOperand::Constant(0));
-    available.destination_slot = Some(result_color); available.slot_action = Some(SlotAction::Available); template.push(available);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+        EventOperand::Constant(0),
+        EventOperand::Constant(0),
+    );
+    available.destination_slot = Some(result_color);
+    available.slot_action = Some(SlotAction::Available);
+    template.push(available);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result_color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
     template.push(complete);
     finish_template(&mut template);
-    plan.operations[and].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
-        continuation: Some(return_op), slots, template, responsibility: Responsibility::Generated });
+    plan.operations[and].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 1,
+        continuation: Some(return_op),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -12389,25 +13724,62 @@ pub(super) fn populate_short_and(plan: &mut NativePlanV1<'_>) -> Result<(), Exec
 /// approved MIR. The fixed false operand never takes this edge lawfully; this
 /// structural descriptor is not a claim that the right child was reached or
 /// a normal-plan template entry.
-pub(super) fn short_rhs_structural_suspend(validated: &ValidatedPlan<'_, '_>, and: usize)
-    -> Result<TemplateStep, ExecutionError> {
+pub(super) fn short_rhs_structural_suspend(
+    validated: &ValidatedPlan<'_, '_>,
+    and: usize,
+) -> Result<TemplateStep, ExecutionError> {
     use crate::{ast::BinaryOp, hir::ExprKind};
     let plan = validated.plan();
-    if plan.root.0 != 4 { return Err(relation_error()); }
+    if plan.root.0 != 4 {
+        return Err(relation_error());
+    }
     let operation = plan.operations.get(and).ok_or_else(relation_error)?;
-    let Some(ExprKind::Binary { op: BinaryOp::And, left, right }) = operation.expression.as_ref().map(|e| &e.kind)
-        else { return Err(relation_error()); };
-    if !matches!(&left.kind, ExprKind::BoolLiteral(false)) || !matches!(&right.kind, ExprKind::Binary { op: BinaryOp::Equal, .. }) ||
-        operation.children.len() != 2 { return Err(relation_error()); }
+    let Some(ExprKind::Binary {
+        op: BinaryOp::And,
+        left,
+        right,
+    }) = operation.expression.as_ref().map(|e| &e.kind)
+    else {
+        return Err(relation_error());
+    };
+    if !matches!(&left.kind, ExprKind::BoolLiteral(false))
+        || !matches!(
+            &right.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Equal,
+                ..
+            }
+        )
+        || operation.children.len() != 2
+    {
+        return Err(relation_error());
+    }
     let relationship = operand_relationship(plan, and, 1)?;
-    if relationship.parent_operand_arity != 2 || relationship.operand_ordinal != 1 ||
-        !relationship_matches(plan, relationship) { return Err(relation_error()); }
+    if relationship.parent_operand_arity != 2
+        || relationship.operand_ordinal != 1
+        || !relationship_matches(plan, relationship)
+    {
+        return Err(relation_error());
+    }
     let rhs = usize::try_from(relationship.operation).map_err(|_| relation_error())?;
-    if operation.children[1] != rhs { return Err(relation_error()); }
-    let mut step = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relationship.operation))),
-        pack32(EventOperand::Constant(u64::try_from(and).map_err(|_| relation_error())?), EventOperand::Constant(3)));
-    step.child = Some(rhs); step.suspension_reason = Some(SuspensionReason::Control);
+    if operation.children[1] != rhs {
+        return Err(relation_error());
+    }
+    let mut step = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(relationship.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::try_from(and).map_err(|_| relation_error())?),
+            EventOperand::Constant(3),
+        ),
+    );
+    step.child = Some(rhs);
+    step.suspension_reason = Some(SuspensionReason::Control);
     Ok(step)
 }
 
@@ -12415,10 +13787,14 @@ pub(super) fn short_rhs_structural_suspend(validated: &ValidatedPlan<'_, '_>, an
 /// short-RHS negative-control product. The generated control must retain its
 /// actual false operand, reached events and terminal trap; local validation
 /// must reject the unlawful RHS transition at the short-circuit/work guard.
-pub(super) fn short_rhs_fault_suspend<'p, 'a>(validated: &ValidatedPlan<'p, 'a>,
-    product: &PlannedProduct<'p, 'a>, and: usize) -> Result<TemplateStep, ExecutionError> {
+pub(super) fn short_rhs_fault_suspend<'p, 'a>(
+    validated: &ValidatedPlan<'p, 'a>,
+    product: &PlannedProduct<'p, 'a>,
+    and: usize,
+) -> Result<TemplateStep, ExecutionError> {
     product.require_entry(validated, ProductEntry::ShortRhsControl)?;
-    let geometry = super::geometry::short_forced_rhs(validated.plan()).map_err(|_| relation_error())?;
+    let geometry =
+        super::geometry::short_forced_rhs(validated.plan()).map_err(|_| relation_error())?;
     super::validate::short_forced_rhs_geometry(validated.plan(), &geometry)?;
     short_rhs_structural_suspend(validated, and)
 }
@@ -12430,53 +13806,146 @@ pub(super) fn populate_short_root_entry(plan: &mut NativePlanV1<'_>) -> Result<(
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    if plan.root.0 != 4 { return Err(relation_error()); }
+    if plan.root.0 != 4 {
+        return Err(relation_error());
+    }
     let root = root_relationship(plan)?;
     let entry = root.operation as usize;
     if plan.operations[entry].facts.is_some() || root.parent_operation != NO_OPERATION {
         return Err(relation_error());
     }
-    let limits = super::geometry::ShortLimits { fuel: 4, call_depth: 2, expression_depth: 2, storage: 544 };
-    let (book, outcome, _) = super::geometry::short_trace(plan, limits).map_err(|_| relation_error())?;
-    if outcome != super::geometry::ShortOutcome::ReturnedFalse ||
-        book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Frame).count() != 1 ||
-        book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Task &&
-            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 {
+    let limits = super::geometry::ShortLimits {
+        fuel: 4,
+        call_depth: 2,
+        expression_depth: 2,
+        storage: 544,
+    };
+    let (book, outcome, _) =
+        super::geometry::short_trace(plan, limits).map_err(|_| relation_error())?;
+    if outcome != super::geometry::ShortOutcome::ReturnedFalse
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| cut.operation == entry && cut.publication == Publication::Frame)
+            .count()
+            != 1
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == entry
+                    && cut.publication == Publication::Task
+                    && cut.components.len() == 1
+                    && cut.components[0].vector == GeometryVector::Tasks
+                    && cut.components[0].grows
+            })
+            .count()
+            != 1
+    {
         return Err(relation_error());
     }
-    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
-        EventOperand::PriorCallDepth, EventOperand::CallDepth);
-    depth.cut = Some(CutKind::CallDepth); template.push(depth);
-    let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
-    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(plan.root.0 as u64), EventOperand::Constant(u64::from(NO_OPERATION))),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
-            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))))));
-    let mut drive = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    drive.cut = Some(CutKind::LogicalStorage); drive.growth_component = Some(0); template.push(drive);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(4), EventOperand::Constant(u64::from(NO_OPERATION))),
-        pack32(EventOperand::Constant(0), EventOperand::Constant(u64::from(NO_OPERATION))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Terminal, result_slot: None,
-        target: CompletionTarget::NoSuccessor });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(7)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(2),
+        EventOperand::PriorCallDepth,
+        EventOperand::CallDepth,
+    );
+    depth.cut = Some(CutKind::CallDepth);
+    template.push(depth);
+    let mut frame = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    frame.cut = Some(CutKind::LogicalStorage);
+    template.push(frame);
+    template.push(template_base(
+        EventKind::ActivationEnter,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(plan.root.0 as u64),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
+            Box::new(EventOperand::Constant(0)),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+        ),
+    ));
+    let mut drive = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    drive.cut = Some(CutKind::LogicalStorage);
+    drive.growth_component = Some(0);
+    template.push(drive);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(4),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        pack32(
+            EventOperand::Constant(0),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Terminal,
+        result_slot: None,
+        target: CompletionTarget::NoSuccessor,
+    });
     template.push(complete);
     finish_template(&mut template);
     // Before root ACT_ENTER no activation exists; the event itself names the
     // newly entered activation in subject and its parent zero in activation.
-    for step in &mut template[..5] { step.activation = EventOperand::Constant(0); }
-    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: None, slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    for step in &mut template[..5] {
+        step.activation = EventOperand::Constant(0);
+    }
+    plan.operations[entry].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: None,
+        slots: Vec::new(),
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -12484,120 +13953,324 @@ pub(super) fn populate_short_root_entry(plan: &mut NativePlanV1<'_>) -> Result<(
 /// is owned by this Return, but the resumed root entry's completion may be
 /// interleaved after this operation's OP_COMPLETE and before that terminal.
 /// Full dynamic ordering and all failed-cut suffixes remain replay obligations.
-pub(super) fn populate_short_root_return(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+pub(super) fn populate_short_root_return(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     use crate::{ast::BinaryOp, hir::ExprKind};
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    if plan.root.0 != 4 { return Err(relation_error()); }
+    if plan.root.0 != 4 {
+        return Err(relation_error());
+    }
     let entry = entry_operation(plan, plan.root)?;
-    let function = plan.functions.iter().find(|f| f.id == plan.root).ok_or_else(relation_error)?;
+    let function = plan
+        .functions
+        .iter()
+        .find(|f| f.id == plan.root)
+        .ok_or_else(relation_error)?;
     let ret = block_first(plan, function.id, function.entry)?;
     let operation = &plan.operations[ret];
-    if operation.role != PlanRole::Terminator || operation.facts.is_some() || operation.children.len() != 1 {
+    if operation.role != PlanRole::Terminator
+        || operation.facts.is_some()
+        || operation.children.len() != 1
+    {
         return Err(relation_error());
     }
     let and = operation.children[0];
-    if !matches!(plan.operations.get(and).and_then(|op| op.expression.as_ref()).map(|expr| &expr.kind),
-        Some(ExprKind::Binary { op: BinaryOp::And, .. })) { return Err(relation_error()); }
+    if !matches!(
+        plan.operations
+            .get(and)
+            .and_then(|op| op.expression.as_ref())
+            .map(|expr| &expr.kind),
+        Some(ExprKind::Binary {
+            op: BinaryOp::And,
+            ..
+        })
+    ) {
+        return Err(relation_error());
+    }
     let incoming = contained_relationship(plan, entry, entry, ret, None)?;
     let operand = operand_relationship(plan, ret, 0)?;
-    if !relationship_matches(plan, incoming) || operand.operation as usize != and { return Err(relation_error()); }
+    if !relationship_matches(plan, incoming) || operand.operation as usize != and {
+        return Err(relation_error());
+    }
     let (source_color, delivery_color) = {
         let proof = super::liveness::validate_short_liveness(plan).map_err(|_| relation_error())?;
-        let color = |operation: usize, role: super::liveness::SiteRole| -> Result<u16, ExecutionError> {
-            let mut rows = proof.sites().iter().zip(proof.colors()).filter(|(site, _)|
-                site.key.operation as usize == operation && site.key.within_operation == 0 && site.role == role);
-            let value = *rows.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-            if rows.next().is_some() { return Err(relation_error()); }
-            Ok(value)
-        };
-        (color(and, super::liveness::SiteRole::Expression)?,
-         color(ret, super::liveness::SiteRole::ReturnDelivery)?)
+        let color =
+            |operation: usize, role: super::liveness::SiteRole| -> Result<u16, ExecutionError> {
+                let mut rows = proof
+                    .sites()
+                    .iter()
+                    .zip(proof.colors())
+                    .filter(|(site, _)| {
+                        site.key.operation as usize == operation
+                            && site.key.within_operation == 0
+                            && site.role == role
+                    });
+                let value = *rows
+                    .next()
+                    .map(|(_, color)| color)
+                    .ok_or_else(relation_error)?;
+                if rows.next().is_some() {
+                    return Err(relation_error());
+                }
+                Ok(value)
+            };
+        (
+            color(and, super::liveness::SiteRole::Expression)?,
+            color(ret, super::liveness::SiteRole::ReturnDelivery)?,
+        )
     };
-    if source_color == delivery_color { return Err(relation_error()); }
-    let limits = super::geometry::ShortLimits { fuel: 4, call_depth: 2, expression_depth: 2, storage: 544 };
-    let (book, outcome, _) = super::geometry::short_trace(plan, limits).map_err(|_| relation_error())?;
-    if outcome != super::geometry::ShortOutcome::ReturnedFalse ||
-        book.rows().iter().filter(|cut| cut.operation == ret && cut.publication == Publication::Task &&
-            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 ||
-        book.rows().iter().filter(|cut| cut.operation == ret && cut.publication == Publication::Value).count() != 1 {
+    if source_color == delivery_color {
+        return Err(relation_error());
+    }
+    let limits = super::geometry::ShortLimits {
+        fuel: 4,
+        call_depth: 2,
+        expression_depth: 2,
+        storage: 544,
+    };
+    let (book, outcome, _) =
+        super::geometry::short_trace(plan, limits).map_err(|_| relation_error())?;
+    if outcome != super::geometry::ShortOutcome::ReturnedFalse
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == ret
+                    && cut.publication == Publication::Task
+                    && cut.components.len() == 1
+                    && cut.components[0].vector == GeometryVector::Tasks
+                    && cut.components[0].grows
+            })
+            .count()
+            != 1
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| cut.operation == ret && cut.publication == Publication::Value)
+            .count()
+            != 1
+    {
         return Err(relation_error());
     }
     let ret_id = u32::try_from(ret).map_err(|_| relation_error())?;
-    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::Normal, operation: ret, kind: LifetimeExitKind::RetainedAtTerminal });
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: ret, role: SlotRole::ReturnDelivery, subject: ret_id,
-        owner_function: plan.root, value_kind: SlotValueKind::Bool, nominal_type: 0xffff_fffe,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: delivery_color, exits });
-    let mut template = Vec::new(); template.try_reserve_exact(12).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(operand.operation))),
-        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(1)));
-    suspend.child = Some(and); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
-    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit {
+        path: LifetimePath::Normal,
+        operation: ret,
+        kind: LifetimeExitKind::RetainedAtTerminal,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: ret,
+        role: SlotRole::ReturnDelivery,
+        subject: ret_id,
+        owner_function: plan.root,
+        value_kind: SlotValueKind::Bool,
+        nominal_type: 0xffff_fffe,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: delivery_color,
+        exits,
+    });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(12)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut task = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    task.cut = Some(CutKind::LogicalStorage);
+    task.growth_component = Some(0);
+    template.push(task);
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(operand.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(ret_id)),
+            EventOperand::Constant(1),
+        ),
+    );
+    suspend.child = Some(and);
+    suspend.suspension_reason = Some(SuspensionReason::Child);
+    template.push(suspend);
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(delivery_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(delivery_color)),
-            Box::new(EventOperand::Constant(7)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(0xffff_fffe)));
-    reserve.destination_slot = Some(delivery_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(delivery_color)),
+            Box::new(EventOperand::Constant(7)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(ret_id)),
+            EventOperand::Constant(0xffff_fffe),
+        ),
+    );
+    reserve.destination_slot = Some(delivery_color);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
+    let mut transfer = template_base(
+        EventKind::SlotTransfer,
+        EventCondition::OnCopy,
         EventOperand::Constant(u64::from(source_color) | (u64::from(delivery_color) << 16)),
-        pack32(EventOperand::SlotGeneration(source_color), EventOperand::SlotGeneration(delivery_color)),
-        pack32(EventOperand::ActivationId, EventOperand::Constant(1)));
-    transfer.source_slot = Some(source_color); transfer.destination_slot = Some(delivery_color);
-    transfer.transfer = Some(Transfer::Copy); template.push(transfer);
-    let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnCopy,
-        EventOperand::Constant(u64::from(source_color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-    vacate.source_slot = Some(source_color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
-    template.push(template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(u64::from(NO_OPERATION))),
-        pack32(EventOperand::Constant(u64::from(delivery_color)), EventOperand::Constant(1))));
-    template.push(template_base(EventKind::ReturnDeliver, EventCondition::OnSuccess,
-        EventOperand::Constant(u64::from(delivery_color)), EventOperand::Constant(0), EventOperand::Constant(0)));
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(delivery_color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(delivery_color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+        pack32(
+            EventOperand::SlotGeneration(source_color),
+            EventOperand::SlotGeneration(delivery_color),
+        ),
+        pack32(EventOperand::ActivationId, EventOperand::Constant(1)),
+    );
+    transfer.source_slot = Some(source_color);
+    transfer.destination_slot = Some(delivery_color);
+    transfer.transfer = Some(Transfer::Copy);
+    template.push(transfer);
+    let mut vacate = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(source_color) | (4_u64 << 16)),
+        EventOperand::Constant(0),
+        EventOperand::Constant(0),
+    );
+    vacate.source_slot = Some(source_color);
+    vacate.slot_action = Some(SlotAction::Vacate);
+    template.push(vacate);
+    template.push(template_base(
+        EventKind::ActivationLeave,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(u64::from(ret_id)),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(delivery_color)),
+            EventOperand::Constant(1),
+        ),
+    ));
+    template.push(template_base(
+        EventKind::ReturnDeliver,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(delivery_color)),
+        EventOperand::Constant(0),
+        EventOperand::Constant(0),
+    ));
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(delivery_color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(delivery_color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
     template.push(complete);
-    template.push(template_base(EventKind::Terminal, EventCondition::OnSuccess, EventOperand::Constant(2),
-        EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    template.push(template_base(
+        EventKind::Terminal,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(2),
+        EventOperand::CurrentFuel,
+        EventOperand::StorageHighWater,
+    ));
     finish_template(&mut template);
     template[8].activation = EventOperand::Constant(0); // root LEAVE names its parent
-    plan.operations[ret].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: Some(entry), slots, template, responsibility: Responsibility::Generated });
+    plan.operations[ret].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(entry),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
-fn short_color_at(plan: &NativePlanV1<'_>, operation: usize, within: u16, role: super::liveness::SiteRole)
-    -> Result<u16, ExecutionError>
-{
+fn short_color_at(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+    within: u16,
+    role: super::liveness::SiteRole,
+) -> Result<u16, ExecutionError> {
     let proof = super::liveness::validate_short_liveness(plan).map_err(|_| relation_error())?;
-    let mut sites = proof.sites().iter().zip(proof.colors()).filter(|(site, _)|
-        site.key.operation as usize == operation && site.key.within_operation == within && site.role == role);
-    let color = *sites.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-    if sites.next().is_some() { return Err(relation_error()); }
+    let mut sites = proof
+        .sites()
+        .iter()
+        .zip(proof.colors())
+        .filter(|(site, _)| {
+            site.key.operation as usize == operation
+                && site.key.within_operation == within
+                && site.role == role
+        });
+    let color = *sites
+        .next()
+        .map(|(_, color)| color)
+        .ok_or_else(relation_error)?;
+    if sites.next().is_some() {
+        return Err(relation_error());
+    }
     Ok(color)
 }
-fn short_color(plan: &NativePlanV1<'_>, operation: usize, role: super::liveness::SiteRole)
-    -> Result<u16, ExecutionError>
-{
+fn short_color(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+    role: super::liveness::SiteRole,
+) -> Result<u16, ExecutionError> {
     short_color_at(plan, operation, 0, role)
 }
 
@@ -12823,49 +14496,131 @@ fn scalar_leaf_rows(
 /// Derive argument, parameter-read, and raw-subtraction-operand templates for
 /// the deliberately forced RHS. Merely constructing these does not legalize
 /// reaching the skipped equality or permit a semantic comparison.
-pub(super) fn populate_short_forced_leaves(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+pub(super) fn populate_short_forced_leaves(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
+    use crate::{
+        ast::BinaryOp,
+        hir::{ExprKind, ExprType},
+    };
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     let forced_geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
     super::validate::short_forced_rhs_geometry(plan, &forced_geometry)?;
-    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
-        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function.0 == 4
+            && matches!(
+                op.expression.as_ref().map(|e| &e.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                })
+            )
+    });
     let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if ands.next().is_some() { return Err(relation_error()); }
-    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
-    let call = *plan.operations[equality].children.first().ok_or_else(relation_error)?;
-    let argument = *plan.operations[call].children.first().ok_or_else(relation_error)?;
+    if ands.next().is_some() {
+        return Err(relation_error());
+    }
+    let equality = *plan.operations[and]
+        .children
+        .get(1)
+        .ok_or_else(relation_error)?;
+    let call = *plan.operations[equality]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
+    let argument = *plan.operations[call]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     if !matches!(plan.operations[argument].expression.as_ref(), Some(expr)
-        if expr.ty == ExprType::Range(crate::hir::RangeTypeId(0)) && matches!(&expr.kind, ExprKind::FormedRangeLiteral(999))) {
+        if expr.ty == ExprType::Range(crate::hir::RangeTypeId(0)) && matches!(&expr.kind, ExprKind::FormedRangeLiteral(999)))
+    {
         return Err(relation_error());
     }
     let step_entry = entry_operation(plan, crate::hir::FunctionId(1))?;
-    let mut step_returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 1 && op.role == PlanRole::Terminator);
-    let step_return = step_returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if step_returns.next().is_some() { return Err(relation_error()); }
-    let binary = *plan.operations[step_return].children.first().ok_or_else(relation_error)?;
+    let mut step_returns = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.function.0 == 1 && op.role == PlanRole::Terminator);
+    let step_return = step_returns
+        .next()
+        .map(|(i, _)| i)
+        .ok_or_else(relation_error)?;
+    if step_returns.next().is_some() {
+        return Err(relation_error());
+    }
+    let binary = *plan.operations[step_return]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let step_binary = plan.operations.get(binary).ok_or_else(relation_error)?;
-    if !matches!(step_binary.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })) ||
-        step_binary.children.len() != 2 { return Err(relation_error()); }
-    let parameter = step_binary.children[0]; let raw = step_binary.children[1];
+    if !matches!(
+        step_binary.expression.as_ref().map(|e| &e.kind),
+        Some(ExprKind::Binary {
+            op: BinaryOp::Subtract,
+            ..
+        })
+    ) || step_binary.children.len() != 2
+    {
+        return Err(relation_error());
+    }
+    let parameter = step_binary.children[0];
+    let raw = step_binary.children[1];
     if !matches!(plan.operations[parameter].expression.as_ref(), Some(expr)
-        if expr.ty == ExprType::Range(crate::hir::RangeTypeId(0)) && matches!(&expr.kind, ExprKind::Parameter(id) if id.0 == 0)) ||
-        !matches!(plan.operations[raw].expression.as_ref(), Some(expr)
-            if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(-3))) ||
-        [argument, parameter, raw].iter().any(|index| plan.operations[*index].facts.is_some()) {
+        if expr.ty == ExprType::Range(crate::hir::RangeTypeId(0)) && matches!(&expr.kind, ExprKind::Parameter(id) if id.0 == 0))
+        || !matches!(plan.operations[raw].expression.as_ref(), Some(expr)
+            if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(-3)))
+        || [argument, parameter, raw]
+            .iter()
+            .any(|index| plan.operations[*index].facts.is_some())
+    {
         return Err(relation_error());
     }
     let argument_color = short_color(plan, argument, super::liveness::SiteRole::CallArgument)?;
     let parameter_color = short_color(plan, step_entry, super::liveness::SiteRole::Parameter)?;
     let read_color = short_color(plan, parameter, super::liveness::SiteRole::Expression)?;
     let raw_color = short_color(plan, raw, super::liveness::SiteRole::Expression)?;
-    let argument_facts = scalar_leaf_template(plan, argument, SlotRole::CallArgument, argument_color, 0,
-        4, call, step_entry, LifetimePath::ForcedRhsControl, Some(999), None)?;
-    let parameter_facts = scalar_leaf_template(plan, parameter, SlotRole::Expression, read_color, 0,
-        2, binary, binary, LifetimePath::ForcedRhsControl, None, Some(parameter_color))?;
-    let raw_facts = scalar_leaf_template(plan, raw, SlotRole::Expression, raw_color, 0xffff_fffd,
-        2, binary, binary, LifetimePath::ForcedRhsControl, Some(-3), None)?;
+    let argument_facts = scalar_leaf_template(
+        plan,
+        argument,
+        SlotRole::CallArgument,
+        argument_color,
+        0,
+        4,
+        call,
+        step_entry,
+        LifetimePath::ForcedRhsControl,
+        Some(999),
+        None,
+    )?;
+    let parameter_facts = scalar_leaf_template(
+        plan,
+        parameter,
+        SlotRole::Expression,
+        read_color,
+        0,
+        2,
+        binary,
+        binary,
+        LifetimePath::ForcedRhsControl,
+        None,
+        Some(parameter_color),
+    )?;
+    let raw_facts = scalar_leaf_template(
+        plan,
+        raw,
+        SlotRole::Expression,
+        raw_color,
+        0xffff_fffd,
+        2,
+        binary,
+        binary,
+        LifetimePath::ForcedRhsControl,
+        Some(-3),
+        None,
+    )?;
     plan.operations[argument].facts = Some(argument_facts);
     plan.operations[parameter].facts = Some(parameter_facts);
     plan.operations[raw].facts = Some(raw_facts);
@@ -12875,22 +14630,46 @@ pub(super) fn populate_short_forced_leaves(plan: &mut NativePlanV1<'_>) -> Resul
 /// Proposed one-argument Call template for the deliberately started short RHS.
 /// Its call-result color is designated for the callee, but no carrier result
 /// generation exists unless the callee's successful Return reserves it.
-pub(super) fn populate_short_forced_call(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+pub(super) fn populate_short_forced_call(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
+    use crate::{
+        ast::BinaryOp,
+        hir::{ExprKind, ExprType},
+    };
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     let geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
     super::validate::short_forced_rhs_geometry(plan, &geometry)?;
-    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
-        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function.0 == 4
+            && matches!(
+                op.expression.as_ref().map(|e| &e.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                })
+            )
+    });
     let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if ands.next().is_some() { return Err(relation_error()); }
-    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
-    let call = *plan.operations[equality].children.first().ok_or_else(relation_error)?;
+    if ands.next().is_some() {
+        return Err(relation_error());
+    }
+    let equality = *plan.operations[and]
+        .children
+        .get(1)
+        .ok_or_else(relation_error)?;
+    let call = *plan.operations[equality]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let op = plan.operations.get(call).ok_or_else(relation_error)?;
-    if op.facts.is_some() || op.children.len() != 1 || !matches!(op.expression.as_ref(), Some(expr)
+    if op.facts.is_some()
+        || op.children.len() != 1
+        || !matches!(op.expression.as_ref(), Some(expr)
         if expr.ty == ExprType::Range(crate::hir::RangeTypeId(0)) &&
-            matches!(&expr.kind, ExprKind::Call { function, arguments } if function.0 == 1 && arguments.len() == 1)) {
+            matches!(&expr.kind, ExprKind::Call { function, arguments } if function.0 == 1 && arguments.len() == 1))
+    {
         return Err(relation_error());
     }
     let argument = op.children[0];
@@ -12898,129 +14677,363 @@ pub(super) fn populate_short_forced_call(plan: &mut NativePlanV1<'_>) -> Result<
     let incoming = operand_relationship(plan, equality, 0)?;
     let argument_rel = operand_relationship(plan, call, 0)?;
     let callee = contained_relationship(plan, call, call, step_entry, None)?;
-    if incoming.operation as usize != call || argument_rel.operation as usize != argument ||
-        !relationship_matches(plan, callee) { return Err(relation_error()); }
+    if incoming.operation as usize != call
+        || argument_rel.operation as usize != argument
+        || !relationship_matches(plan, callee)
+    {
+        return Err(relation_error());
+    }
     let color = short_color(plan, call, super::liveness::SiteRole::CallResult)?;
     let call_id = u32::try_from(call).map_err(|_| relation_error())?;
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: call, role: SlotRole::CallResult, subject: call_id,
-        owner_function: op.function, value_kind: SlotValueKind::Range, nominal_type: 0,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color, exits: Vec::new() });
-    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: call,
+        role: SlotRole::CallResult,
+        subject: call_id,
+        owner_function: op.function,
+        value_kind: SlotValueKind::Range,
+        nominal_type: 0,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color,
+        exits: Vec::new(),
+    });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(7)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
             Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
-            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
-        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
-    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
-    let mut arg_suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(argument_rel.operation))),
-        pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(1)));
-    arg_suspend.child = Some(argument); arg_suspend.suspension_reason = Some(SuspensionReason::Child); template.push(arg_suspend);
-    let mut call_suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(callee.operation))),
-        pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(2)));
-    call_suspend.child = Some(step_entry); call_suspend.suspension_reason = Some(SuspensionReason::Call); template.push(call_suspend);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    template.push(complete); finish_template(&mut template);
-    plan.operations[call].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 3,
-        continuation: Some(equality), slots, template, responsibility: Responsibility::Generated });
+            Box::new(EventOperand::Constant(u64::from(
+                incoming.parent_operand_arity,
+            ))),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    template.push(depth);
+    let mut task = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    task.cut = Some(CutKind::LogicalStorage);
+    task.growth_component = Some(0);
+    template.push(task);
+    let mut arg_suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(argument_rel.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(call_id)),
+            EventOperand::Constant(1),
+        ),
+    );
+    arg_suspend.child = Some(argument);
+    arg_suspend.suspension_reason = Some(SuspensionReason::Child);
+    template.push(arg_suspend);
+    let mut call_suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(callee.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(call_id)),
+            EventOperand::Constant(2),
+        ),
+    );
+    call_suspend.child = Some(step_entry);
+    call_suspend.suspension_reason = Some(SuspensionReason::Call);
+    template.push(call_suspend);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    plan.operations[call].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 3,
+        continuation: Some(equality),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
 /// Proposed one-parameter Step entry for the unlawful short-RHS control.
 /// The call-result index is designated here; the carrier result generation is
 /// reserved only by a successful Return, which this fault case never reaches.
-pub(super) fn populate_short_forced_step_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+pub(super) fn populate_short_forced_step_entry(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     use crate::{ast::BinaryOp, hir::ExprKind};
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     let geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
     super::validate::short_forced_rhs_geometry(plan, &geometry)?;
-    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
-        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function.0 == 4
+            && matches!(
+                op.expression.as_ref().map(|e| &e.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                })
+            )
+    });
     let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if ands.next().is_some() { return Err(relation_error()); }
-    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
-    let call = *plan.operations[equality].children.first().ok_or_else(relation_error)?;
-    let argument = *plan.operations[call].children.first().ok_or_else(relation_error)?;
+    if ands.next().is_some() {
+        return Err(relation_error());
+    }
+    let equality = *plan.operations[and]
+        .children
+        .get(1)
+        .ok_or_else(relation_error)?;
+    let call = *plan.operations[equality]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
+    let argument = *plan.operations[call]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let entry = entry_operation(plan, crate::hir::FunctionId(1))?;
-    if plan.operations[entry].facts.is_some() { return Err(relation_error()); }
+    if plan.operations[entry].facts.is_some() {
+        return Err(relation_error());
+    }
     let incoming = contained_relationship(plan, call, call, entry, None)?;
-    if !relationship_matches(plan, incoming) { return Err(relation_error()); }
-    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 1 && op.role == PlanRole::Terminator);
+    if !relationship_matches(plan, incoming) {
+        return Err(relation_error());
+    }
+    let mut returns = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.function.0 == 1 && op.role == PlanRole::Terminator);
     let step_return = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if returns.next().is_some() { return Err(relation_error()); }
-    let binary = *plan.operations[step_return].children.first().ok_or_else(relation_error)?;
+    if returns.next().is_some() {
+        return Err(relation_error());
+    }
+    let binary = *plan.operations[step_return]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let result_color = short_color(plan, call, super::liveness::SiteRole::CallResult)?;
     let arg_color = short_color(plan, argument, super::liveness::SiteRole::CallArgument)?;
     let param_color = short_color(plan, entry, super::liveness::SiteRole::Parameter)?;
-    if arg_color == param_color || result_color == param_color { return Err(relation_error()); }
-    let mut exits = Vec::new(); exits.try_reserve_exact(2).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::Normal, operation: step_return, kind: LifetimeExitKind::Vacant });
-    exits.push(LifetimeExit { path: LifetimePath::ForcedRhsControl, operation: binary, kind: LifetimeExitKind::RetainedAtTerminal });
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: entry, role: SlotRole::Parameter, subject: 0,
-        owner_function: crate::hir::FunctionId(1), value_kind: SlotValueKind::Range,
-        nominal_type: 0, activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: param_color, exits });
+    if arg_color == param_color || result_color == param_color {
+        return Err(relation_error());
+    }
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(2).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit {
+        path: LifetimePath::Normal,
+        operation: step_return,
+        kind: LifetimeExitKind::Vacant,
+    });
+    exits.push(LifetimeExit {
+        path: LifetimePath::ForcedRhsControl,
+        operation: binary,
+        kind: LifetimeExitKind::RetainedAtTerminal,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: entry,
+        role: SlotRole::Parameter,
+        subject: 0,
+        owner_function: crate::hir::FunctionId(1),
+        value_kind: SlotValueKind::Range,
+        nominal_type: 0,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: param_color,
+        exits,
+    });
     let call_id = u32::try_from(call).map_err(|_| relation_error())?;
-    let mut template = Vec::new(); template.try_reserve_exact(9).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
-        EventOperand::PriorCallDepth, EventOperand::CallDepth);
-    depth.cut = Some(CutKind::CallDepth); template.push(depth);
-    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(call_id))),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(call_id))),
-            Box::new(EventOperand::Constant(1)), Box::new(EventOperand::Constant(u64::from(result_color))))));
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(9)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(2),
+        EventOperand::PriorCallDepth,
+        EventOperand::CallDepth,
+    );
+    depth.cut = Some(CutKind::CallDepth);
+    template.push(depth);
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    template.push(template_base(
+        EventKind::ActivationEnter,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(call_id)),
+        ),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::Constant(u64::from(call_id))),
+            Box::new(EventOperand::Constant(1)),
+            Box::new(EventOperand::Constant(u64::from(result_color))),
+        ),
+    ));
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(param_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(param_color)),
-            Box::new(EventOperand::Constant(1)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(0), EventOperand::Constant(0)));
-    reserve.destination_slot = Some(param_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(param_color)),
+            Box::new(EventOperand::Constant(1)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(EventOperand::Constant(0), EventOperand::Constant(0)),
+    );
+    reserve.destination_slot = Some(param_color);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
+    let mut transfer = template_base(
+        EventKind::SlotTransfer,
+        EventCondition::OnCopy,
         EventOperand::Constant(u64::from(arg_color) | (u64::from(param_color) << 16)),
-        pack32(EventOperand::SlotGeneration(arg_color), EventOperand::SlotGeneration(param_color)),
-        pack32(EventOperand::ActivationId, EventOperand::Constant(1)));
-    transfer.source_slot = Some(arg_color); transfer.destination_slot = Some(param_color);
-    transfer.transfer = Some(Transfer::Copy); template.push(transfer);
-    let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnCopy,
-        EventOperand::Constant(u64::from(arg_color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-    vacate.source_slot = Some(arg_color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(call_id))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
-        target: CompletionTarget::ResumeParent { parent_operation: call_id } });
-    template.push(complete); finish_template(&mut template);
-    for step in &mut template[..5] { step.activation = EventOperand::ParentActivationId; }
+        pack32(
+            EventOperand::SlotGeneration(arg_color),
+            EventOperand::SlotGeneration(param_color),
+        ),
+        pack32(EventOperand::ActivationId, EventOperand::Constant(1)),
+    );
+    transfer.source_slot = Some(arg_color);
+    transfer.destination_slot = Some(param_color);
+    transfer.transfer = Some(Transfer::Copy);
+    template.push(transfer);
+    let mut vacate = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(arg_color) | (4_u64 << 16)),
+        EventOperand::Constant(0),
+        EventOperand::Constant(0),
+    );
+    vacate.source_slot = Some(arg_color);
+    vacate.slot_action = Some(SlotAction::Vacate);
+    template.push(vacate);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result_color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(call_id)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: call_id,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    for step in &mut template[..5] {
+        step.activation = EventOperand::ParentActivationId;
+    }
     template[7].activation = EventOperand::ParentActivationId; // caller argument vacancy
-    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: Some(call), slots, template, responsibility: Responsibility::Generated });
+    plan.operations[entry].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(call),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -13028,31 +15041,70 @@ pub(super) fn populate_short_forced_step_entry(plan: &mut NativePlanV1<'_>) -> R
 /// Both normal and trap branches are represented, but the exact control's
 /// approved operands produce the trap. The wide operand comes from actual
 /// generated i128 arithmetic, not the ledger or a peer engine.
-pub(super) fn populate_short_forced_step_binary(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+pub(super) fn populate_short_forced_step_binary(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
+    use crate::{
+        ast::BinaryOp,
+        hir::{ExprKind, ExprType},
+    };
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     let geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
     super::validate::short_forced_rhs_geometry(plan, &geometry)?;
-    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
-        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function.0 == 4
+            && matches!(
+                op.expression.as_ref().map(|e| &e.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                })
+            )
+    });
     let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if ands.next().is_some() { return Err(relation_error()); }
-    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
-    let call = *plan.operations[equality].children.first().ok_or_else(relation_error)?;
-    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 1 && op.role == PlanRole::Terminator);
+    if ands.next().is_some() {
+        return Err(relation_error());
+    }
+    let equality = *plan.operations[and]
+        .children
+        .get(1)
+        .ok_or_else(relation_error)?;
+    let call = *plan.operations[equality]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
+    let mut returns = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.function.0 == 1 && op.role == PlanRole::Terminator);
     let step_return = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if returns.next().is_some() { return Err(relation_error()); }
-    let binary = *plan.operations[step_return].children.first().ok_or_else(relation_error)?;
+    if returns.next().is_some() {
+        return Err(relation_error());
+    }
+    let binary = *plan.operations[step_return]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let op = plan.operations.get(binary).ok_or_else(relation_error)?;
-    if op.facts.is_some() || op.children.len() != 2 || !matches!(op.expression.as_ref(), Some(expr)
+    if op.facts.is_some()
+        || op.children.len() != 2
+        || !matches!(op.expression.as_ref(), Some(expr)
         if expr.ty == ExprType::Range(crate::hir::RangeTypeId(0)) && matches!(&expr.kind,
-            ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(relation_error()); }
-    let left = op.children[0]; let right = op.children[1];
+            ExprKind::Binary { op: BinaryOp::Subtract, .. }))
+    {
+        return Err(relation_error());
+    }
+    let left = op.children[0];
+    let right = op.children[1];
     let incoming = operand_relationship(plan, step_return, 0)?;
     let left_rel = operand_relationship(plan, binary, 0)?;
     let right_rel = operand_relationship(plan, binary, 1)?;
-    if incoming.operation as usize != binary || left_rel.operation as usize != left || right_rel.operation as usize != right {
+    if incoming.operation as usize != binary
+        || left_rel.operation as usize != left
+        || right_rel.operation as usize != right
+    {
         return Err(relation_error());
     }
     let left_color = short_color(plan, left, super::liveness::SiteRole::Expression)?;
@@ -13063,272 +15115,736 @@ pub(super) fn populate_short_forced_step_binary(plan: &mut NativePlanV1<'_>) -> 
         return Err(relation_error());
     }
     let binary_id = u32::try_from(binary).map_err(|_| relation_error())?;
-    let mut result_exits = Vec::new(); result_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    result_exits.push(LifetimeExit { path: LifetimePath::Normal, operation: step_return, kind: LifetimeExitKind::Vacant });
-    let mut trap_exits = Vec::new(); trap_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    trap_exits.push(LifetimeExit { path: LifetimePath::ForcedRhsControl, operation: binary, kind: LifetimeExitKind::RetainedAtTerminal });
-    let mut slots = Vec::new(); slots.try_reserve_exact(2).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: binary, role: SlotRole::Expression, subject: binary_id,
-        owner_function: op.function, value_kind: SlotValueKind::Range, nominal_type: 0,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: result_color, exits: result_exits });
-    slots.push(SlotSite { operation: binary, role: SlotRole::TrapOperand, subject: binary_id,
-        owner_function: op.function, value_kind: SlotValueKind::WideSigned, nominal_type: 0,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: trap_color, exits: trap_exits });
-    let mut template = Vec::new(); template.try_reserve_exact(21).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+    let mut result_exits = Vec::new();
+    result_exits
+        .try_reserve_exact(1)
+        .map_err(|_| relation_error())?;
+    result_exits.push(LifetimeExit {
+        path: LifetimePath::Normal,
+        operation: step_return,
+        kind: LifetimeExitKind::Vacant,
+    });
+    let mut trap_exits = Vec::new();
+    trap_exits
+        .try_reserve_exact(1)
+        .map_err(|_| relation_error())?;
+    trap_exits.push(LifetimeExit {
+        path: LifetimePath::ForcedRhsControl,
+        operation: binary,
+        kind: LifetimeExitKind::RetainedAtTerminal,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(2).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: binary,
+        role: SlotRole::Expression,
+        subject: binary_id,
+        owner_function: op.function,
+        value_kind: SlotValueKind::Range,
+        nominal_type: 0,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: result_color,
+        exits: result_exits,
+    });
+    slots.push(SlotSite {
+        operation: binary,
+        role: SlotRole::TrapOperand,
+        subject: binary_id,
+        owner_function: op.function,
+        value_kind: SlotValueKind::WideSigned,
+        nominal_type: 0,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: trap_color,
+        exits: trap_exits,
+    });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(21)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
             Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
-            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
-        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+            Box::new(EventOperand::Constant(u64::from(
+                incoming.parent_operand_arity,
+            ))),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    template.push(depth);
     for _ in 0..2 {
-        let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-            EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-        task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+        let mut task = template_base(
+            EventKind::Cut,
+            EventCondition::OnGrowth,
+            EventOperand::Constant(4),
+            EventOperand::CurrentStorage,
+            EventOperand::AttemptedStorage,
+        );
+        task.cut = Some(CutKind::LogicalStorage);
+        task.growth_component = Some(0);
+        template.push(task);
     }
     for (child, relation) in [(left, left_rel), (right, right_rel)] {
-        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
-            pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(1)));
-        suspend.child = Some(child); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+        let mut suspend = template_base(
+            EventKind::OpSuspend,
+            EventCondition::OnSuccess,
+            EventOperand::WorkId,
+            pack32(
+                EventOperand::ChildWorkId,
+                EventOperand::Constant(u64::from(relation.operation)),
+            ),
+            pack32(
+                EventOperand::Constant(u64::from(binary_id)),
+                EventOperand::Constant(1),
+            ),
+        );
+        suspend.child = Some(child);
+        suspend.suspension_reason = Some(SuspensionReason::Child);
+        template.push(suspend);
     }
-    let mut trap_reserve = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
+    let mut trap_reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnTrap,
         EventOperand::Constant(u64::from(trap_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(trap_color)),
-            Box::new(EventOperand::Constant(8)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(0)));
-    trap_reserve.destination_slot = Some(trap_color); trap_reserve.slot_action = Some(SlotAction::Reserve); template.push(trap_reserve);
-    let mut trap_available = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
-        EventOperand::Constant(u64::from(trap_color) | (3_u64 << 16)), EventOperand::TrapLow, EventOperand::TrapHigh);
-    trap_available.destination_slot = Some(trap_color); trap_available.slot_action = Some(SlotAction::Available); template.push(trap_available);
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(trap_color)),
+            Box::new(EventOperand::Constant(8)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(binary_id)),
+            EventOperand::Constant(0),
+        ),
+    );
+    trap_reserve.destination_slot = Some(trap_color);
+    trap_reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(trap_reserve);
+    let mut trap_available = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_color) | (3_u64 << 16)),
+        EventOperand::TrapLow,
+        EventOperand::TrapHigh,
+    );
+    trap_available.destination_slot = Some(trap_color);
+    trap_available.slot_action = Some(SlotAction::Available);
+    template.push(trap_available);
     // Machine binary consumption pops right before left; EV2 preserves both
     // distinct vacancies in that order on the trap path.
     for color in [right_color, left_color] {
-        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
-            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+        let mut vacate = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnTrap,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacate.source_slot = Some(color);
+        vacate.slot_action = Some(SlotAction::Vacate);
+        template.push(vacate);
     }
-    let mut trap = template_base(EventKind::RangeTrap, EventCondition::OnTrap,
-        EventOperand::Constant(u64::from(trap_color)), EventOperand::TrapLow, EventOperand::TrapHigh);
-    trap.source_slot = Some(trap_color); template.push(trap);
-    for (activation, ancestor) in [(EventOperand::ActivationId, step_return), (EventOperand::ParentActivationId, call)] {
-        template.push(template_base(EventKind::ActivationLeave, EventCondition::OnTrap, activation,
-            pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(ancestor as u64)),
-            pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(2))));
+    let mut trap = template_base(
+        EventKind::RangeTrap,
+        EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_color)),
+        EventOperand::TrapLow,
+        EventOperand::TrapHigh,
+    );
+    trap.source_slot = Some(trap_color);
+    template.push(trap);
+    for (activation, ancestor) in [
+        (EventOperand::ActivationId, step_return),
+        (EventOperand::ParentActivationId, call),
+    ] {
+        template.push(template_base(
+            EventKind::ActivationLeave,
+            EventCondition::OnTrap,
+            activation,
+            pack32(
+                EventOperand::Constant(u64::from(binary_id)),
+                EventOperand::Constant(ancestor as u64),
+            ),
+            pack32(
+                EventOperand::Constant(u64::from(NO_OPERATION)),
+                EventOperand::Constant(2),
+            ),
+        ));
     }
-    template.push(template_base(EventKind::Terminal, EventCondition::OnTrap, EventOperand::Constant(3),
-        EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    template.push(template_base(
+        EventKind::Terminal,
+        EventCondition::OnTrap,
+        EventOperand::Constant(3),
+        EventOperand::CurrentFuel,
+        EventOperand::StorageHighWater,
+    ));
     let trap_terminal = template.len() - 1;
     for color in [right_color, left_color] {
-        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+        let mut vacate = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacate.source_slot = Some(color);
+        vacate.slot_action = Some(SlotAction::Vacate);
+        template.push(vacate);
     }
-    let mut result_cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    result_cut.cut = Some(CutKind::LogicalStorage); template.push(result_cut);
-    let mut result_reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut result_cut = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    result_cut.cut = Some(CutKind::LogicalStorage);
+    template.push(result_cut);
+    let mut result_reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
-            Box::new(EventOperand::Constant(3)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(0)));
-    result_reserve.destination_slot = Some(result_color); result_reserve.slot_action = Some(SlotAction::Reserve); template.push(result_reserve);
-    let mut result_available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-        EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)), EventOperand::ComputedLow, EventOperand::Constant(0));
-    result_available.destination_slot = Some(result_color); result_available.slot_action = Some(SlotAction::Available); template.push(result_available);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    template.push(complete); finish_template(&mut template);
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(3)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(binary_id)),
+            EventOperand::Constant(0),
+        ),
+    );
+    result_reserve.destination_slot = Some(result_color);
+    result_reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(result_reserve);
+    let mut result_available = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)),
+        EventOperand::ComputedLow,
+        EventOperand::Constant(0),
+    );
+    result_available.destination_slot = Some(result_color);
+    result_available.slot_action = Some(SlotAction::Available);
+    template.push(result_available);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result_color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
     template[trap_terminal].success_target = ExitTarget::TrapUnwind;
     template[trap_terminal].failure_target = ExitTarget::TrapUnwind;
     template[12].activation = EventOperand::ParentActivationId; // Step leave's parent
     template[13].activation = EventOperand::Constant(0); // root leave's parent
-    plan.operations[binary].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
-        continuation: Some(step_return), slots, template, responsibility: Responsibility::Generated });
+    plan.operations[binary].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 1,
+        continuation: Some(step_return),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
 /// Proposed Step Return template. In the designated forced-RHS row the
 /// subtraction traps, so this work remains suspended and emits no completion;
 /// the successful branch is retained to lower the original MIR faithfully.
-pub(super) fn populate_short_forced_step_return(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+pub(super) fn populate_short_forced_step_return(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     use crate::{ast::BinaryOp, hir::ExprKind};
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     let geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
     super::validate::short_forced_rhs_geometry(plan, &geometry)?;
-    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
-        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function.0 == 4
+            && matches!(
+                op.expression.as_ref().map(|e| &e.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                })
+            )
+    });
     let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if ands.next().is_some() { return Err(relation_error()); }
-    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
-    let call = *plan.operations[equality].children.first().ok_or_else(relation_error)?;
+    if ands.next().is_some() {
+        return Err(relation_error());
+    }
+    let equality = *plan.operations[and]
+        .children
+        .get(1)
+        .ok_or_else(relation_error)?;
+    let call = *plan.operations[equality]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let step_entry = entry_operation(plan, crate::hir::FunctionId(1))?;
-    let function = plan.functions.iter().find(|f| f.id.0 == 1).ok_or_else(relation_error)?;
+    let function = plan
+        .functions
+        .iter()
+        .find(|f| f.id.0 == 1)
+        .ok_or_else(relation_error)?;
     let ret = block_first(plan, function.id, function.entry)?;
-    if plan.operations[ret].role != PlanRole::Terminator || plan.operations[ret].facts.is_some() ||
-        plan.operations[ret].children.len() != 1 { return Err(relation_error()); }
+    if plan.operations[ret].role != PlanRole::Terminator
+        || plan.operations[ret].facts.is_some()
+        || plan.operations[ret].children.len() != 1
+    {
+        return Err(relation_error());
+    }
     let binary = plan.operations[ret].children[0];
     let incoming = contained_relationship(plan, step_entry, step_entry, ret, None)?;
     let operand = operand_relationship(plan, ret, 0)?;
-    if !relationship_matches(plan, incoming) || operand.operation as usize != binary { return Err(relation_error()); }
+    if !relationship_matches(plan, incoming) || operand.operation as usize != binary {
+        return Err(relation_error());
+    }
     let source_color = short_color(plan, binary, super::liveness::SiteRole::Expression)?;
     let result_color = short_color(plan, call, super::liveness::SiteRole::CallResult)?;
     let parameter_color = short_color(plan, step_entry, super::liveness::SiteRole::Parameter)?;
-    if source_color == result_color || parameter_color == result_color { return Err(relation_error()); }
+    if source_color == result_color || parameter_color == result_color {
+        return Err(relation_error());
+    }
     let ret_id = u32::try_from(ret).map_err(|_| relation_error())?;
     let call_id = u32::try_from(call).map_err(|_| relation_error())?;
-    let mut template = Vec::new(); template.try_reserve_exact(11).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(operand.operation))),
-        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(1)));
-    suspend.child = Some(binary); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
-    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(11)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut task = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    task.cut = Some(CutKind::LogicalStorage);
+    task.growth_component = Some(0);
+    template.push(task);
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(operand.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(ret_id)),
+            EventOperand::Constant(1),
+        ),
+    );
+    suspend.child = Some(binary);
+    suspend.suspension_reason = Some(SuspensionReason::Child);
+    template.push(suspend);
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
-            Box::new(EventOperand::Constant(6)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(0)));
-    reserve.destination_slot = Some(result_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(6)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(call_id)),
+            EventOperand::Constant(0),
+        ),
+    );
+    reserve.destination_slot = Some(result_color);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
+    let mut transfer = template_base(
+        EventKind::SlotTransfer,
+        EventCondition::OnCopy,
         EventOperand::Constant(u64::from(source_color) | (u64::from(result_color) << 16)),
-        pack32(EventOperand::SlotGeneration(source_color), EventOperand::SlotGeneration(result_color)),
-        pack32(EventOperand::ParentActivationId, EventOperand::Constant(1)));
-    transfer.source_slot = Some(source_color); transfer.destination_slot = Some(result_color);
-    transfer.transfer = Some(Transfer::Copy); template.push(transfer);
+        pack32(
+            EventOperand::SlotGeneration(source_color),
+            EventOperand::SlotGeneration(result_color),
+        ),
+        pack32(EventOperand::ParentActivationId, EventOperand::Constant(1)),
+    );
+    transfer.source_slot = Some(source_color);
+    transfer.destination_slot = Some(result_color);
+    transfer.transfer = Some(Transfer::Copy);
+    template.push(transfer);
     for color in [source_color, parameter_color] {
-        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+        let mut vacate = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacate.source_slot = Some(color);
+        vacate.slot_action = Some(SlotAction::Vacate);
+        template.push(vacate);
     }
-    template.push(template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(u64::from(call_id))),
-        pack32(EventOperand::Constant(u64::from(result_color)), EventOperand::Constant(1))));
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    template.push(complete); finish_template(&mut template);
+    template.push(template_base(
+        EventKind::ActivationLeave,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(u64::from(ret_id)),
+            EventOperand::Constant(u64::from(call_id)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(result_color)),
+            EventOperand::Constant(1),
+        ),
+    ));
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result_color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
     template[5].activation = EventOperand::ParentActivationId; // caller's result generation
     template[9].activation = EventOperand::ParentActivationId; // Step leave's parent
-    plan.operations[ret].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: Some(step_entry), slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    plan.operations[ret].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(step_entry),
+        slots: Vec::new(),
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
 /// Proposed structural templates for the direct RHS equality and its nested
 /// zero. The required fault control reaches the equality but its Step call
 /// traps before zero is reached; normal `short` reaches neither operation.
-pub(super) fn populate_short_forced_equality(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+pub(super) fn populate_short_forced_equality(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
+    use crate::{
+        ast::BinaryOp,
+        hir::{ExprKind, ExprType},
+    };
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     let geometry = super::geometry::short_forced_rhs(plan).map_err(|_| relation_error())?;
     super::validate::short_forced_rhs_geometry(plan, &geometry)?;
-    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 4 &&
-        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function.0 == 4
+            && matches!(
+                op.expression.as_ref().map(|e| &e.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                })
+            )
+    });
     let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if ands.next().is_some() { return Err(relation_error()); }
-    let equality = *plan.operations[and].children.get(1).ok_or_else(relation_error)?;
-    let op = plan.operations.get(equality).ok_or_else(relation_error)?;
-    if op.facts.is_some() || op.children.len() != 2 || !matches!(op.expression.as_ref(), Some(expr)
-        if expr.ty == ExprType::Bool && matches!(&expr.kind, ExprKind::Binary { op: BinaryOp::Equal, .. })) {
+    if ands.next().is_some() {
         return Err(relation_error());
     }
-    let call = op.children[0]; let zero = op.children[1];
-    if plan.operations[zero].facts.is_some() || !matches!(plan.operations[zero].expression.as_ref(), Some(expr)
-        if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(0))) { return Err(relation_error()); }
+    let equality = *plan.operations[and]
+        .children
+        .get(1)
+        .ok_or_else(relation_error)?;
+    let op = plan.operations.get(equality).ok_or_else(relation_error)?;
+    if op.facts.is_some()
+        || op.children.len() != 2
+        || !matches!(op.expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Bool && matches!(&expr.kind, ExprKind::Binary { op: BinaryOp::Equal, .. }))
+    {
+        return Err(relation_error());
+    }
+    let call = op.children[0];
+    let zero = op.children[1];
+    if plan.operations[zero].facts.is_some()
+        || !matches!(plan.operations[zero].expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(0)))
+    {
+        return Err(relation_error());
+    }
     let incoming = operand_relationship(plan, and, 1)?;
     let left = operand_relationship(plan, equality, 0)?;
     let right = operand_relationship(plan, equality, 1)?;
-    if incoming.operation as usize != equality || left.operation as usize != call || right.operation as usize != zero {
+    if incoming.operation as usize != equality
+        || left.operation as usize != call
+        || right.operation as usize != zero
+    {
         return Err(relation_error());
     }
     let left_color = short_color(plan, call, super::liveness::SiteRole::CallResult)?;
     let right_color = short_color(plan, zero, super::liveness::SiteRole::Expression)?;
     let result_color = short_color(plan, equality, super::liveness::SiteRole::Expression)?;
-    if left_color == right_color { return Err(relation_error()); }
-    let zero_facts = scalar_leaf_template(plan, zero, SlotRole::Expression, right_color, 0xffff_fffd,
-        3, equality, equality, LifetimePath::ForcedRhsControl, Some(0), None)?;
+    if left_color == right_color {
+        return Err(relation_error());
+    }
+    let zero_facts = scalar_leaf_template(
+        plan,
+        zero,
+        SlotRole::Expression,
+        right_color,
+        0xffff_fffd,
+        3,
+        equality,
+        equality,
+        LifetimePath::ForcedRhsControl,
+        Some(0),
+        None,
+    )?;
     let eq_id = u32::try_from(equality).map_err(|_| relation_error())?;
-    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::ForcedRhsControl, operation: and, kind: LifetimeExitKind::Vacant });
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: equality, role: SlotRole::Expression, subject: eq_id,
-        owner_function: op.function, value_kind: SlotValueKind::Bool, nominal_type: 0xffff_fffe,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: result_color, exits });
-    let mut template = Vec::new(); template.try_reserve_exact(13).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit {
+        path: LifetimePath::ForcedRhsControl,
+        operation: and,
+        kind: LifetimeExitKind::Vacant,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: equality,
+        role: SlotRole::Expression,
+        subject: eq_id,
+        owner_function: op.function,
+        value_kind: SlotValueKind::Bool,
+        nominal_type: 0xffff_fffe,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: result_color,
+        exits,
+    });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(13)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
             Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
-            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
-        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+            Box::new(EventOperand::Constant(u64::from(
+                incoming.parent_operand_arity,
+            ))),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    template.push(depth);
     for _ in 0..2 {
-        let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-            EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-        task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+        let mut task = template_base(
+            EventKind::Cut,
+            EventCondition::OnGrowth,
+            EventOperand::Constant(4),
+            EventOperand::CurrentStorage,
+            EventOperand::AttemptedStorage,
+        );
+        task.cut = Some(CutKind::LogicalStorage);
+        task.growth_component = Some(0);
+        template.push(task);
     }
     for (child, relation) in [(call, left), (zero, right)] {
-        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
-            pack32(EventOperand::Constant(u64::from(eq_id)), EventOperand::Constant(1)));
-        suspend.child = Some(child); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+        let mut suspend = template_base(
+            EventKind::OpSuspend,
+            EventCondition::OnSuccess,
+            EventOperand::WorkId,
+            pack32(
+                EventOperand::ChildWorkId,
+                EventOperand::Constant(u64::from(relation.operation)),
+            ),
+            pack32(
+                EventOperand::Constant(u64::from(eq_id)),
+                EventOperand::Constant(1),
+            ),
+        );
+        suspend.child = Some(child);
+        suspend.suspension_reason = Some(SuspensionReason::Child);
+        template.push(suspend);
     }
     for color in [right_color, left_color] {
-        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+        let mut vacate = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacate.source_slot = Some(color);
+        vacate.slot_action = Some(SlotAction::Vacate);
+        template.push(vacate);
     }
-    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
-            Box::new(EventOperand::Constant(3)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(eq_id)), EventOperand::Constant(0xffff_fffe)));
-    reserve.destination_slot = Some(result_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-        EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)), EventOperand::ComputedLow, EventOperand::Constant(0));
-    available.destination_slot = Some(result_color); available.slot_action = Some(SlotAction::Available); template.push(available);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    template.push(complete); finish_template(&mut template);
-    let facts = OperationFacts { fuel_charge: 1, structural_depth: 2,
-        continuation: Some(and), slots, template, responsibility: Responsibility::Generated };
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(3)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(eq_id)),
+            EventOperand::Constant(0xffff_fffe),
+        ),
+    );
+    reserve.destination_slot = Some(result_color);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
+    let mut available = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)),
+        EventOperand::ComputedLow,
+        EventOperand::Constant(0),
+    );
+    available.destination_slot = Some(result_color);
+    available.slot_action = Some(SlotAction::Available);
+    template.push(available);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result_color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    let facts = OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 2,
+        continuation: Some(and),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    };
     plan.operations[zero].facts = Some(zero_facts);
     plan.operations[equality].facts = Some(facts);
     Ok(())
@@ -13337,50 +15853,139 @@ pub(super) fn populate_short_forced_equality(plan: &mut NativePlanV1<'_>) -> Res
 /// Propose the three required short-lhs first-failure suffixes. Each retains
 /// the actual meter operands and one live root activation; planned suffixes
 /// neither alter semantic execution nor authorize incomplete operation paths.
-pub(super) fn populate_short_neighbor_suffixes(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+pub(super) fn populate_short_neighbor_suffixes(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     use crate::{ast::BinaryOp, hir::ExprKind};
-    if !plan.limit_suffixes.is_empty() { return Err(relation_error()); }
+    if !plan.limit_suffixes.is_empty() {
+        return Err(relation_error());
+    }
     super::validate::short_template_linkage(plan)?;
     let scenarios = super::geometry::short_scenarios(plan).map_err(|_| relation_error())?;
     super::validate::short_scenarios(plan, &scenarios)?;
-    let nominal = scenarios.iter().find(|row| row.case == super::geometry::ShortCase::Nominal)
+    let nominal = scenarios
+        .iter()
+        .find(|row| row.case == super::geometry::ShortCase::Nominal)
         .ok_or_else(relation_error)?;
-    if plan.geometry != nominal.cuts { return Err(relation_error()); }
-    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| op.function == plan.root &&
-        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::And, .. })));
+    if plan.geometry != nominal.cuts {
+        return Err(relation_error());
+    }
+    let mut ands = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function == plan.root
+            && matches!(
+                op.expression.as_ref().map(|e| &e.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                })
+            )
+    });
     let and = ands.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if ands.next().is_some() { return Err(relation_error()); }
-    let lhs = *plan.operations[and].children.first().ok_or_else(relation_error)?;
+    if ands.next().is_some() {
+        return Err(relation_error());
+    }
+    let lhs = *plan.operations[and]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let lhs_id = u32::try_from(lhs).map_err(|_| relation_error())?;
     let and_id = u32::try_from(and).map_err(|_| relation_error())?;
     let input = [
-        (CutKind::Fuel, None, 4_u32, EventOperand::CurrentFuel, EventOperand::AttemptedFuel),
-        (CutKind::ExpressionDepth, None, 6_u32, EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth),
-        (CutKind::LogicalStorage, Some(0_u16), 7_u32, EventOperand::CurrentStorage, EventOperand::AttemptedStorage),
+        (
+            CutKind::Fuel,
+            None,
+            4_u32,
+            EventOperand::CurrentFuel,
+            EventOperand::AttemptedFuel,
+        ),
+        (
+            CutKind::ExpressionDepth,
+            None,
+            6_u32,
+            EventOperand::PriorExpressionDepth,
+            EventOperand::ExpressionDepth,
+        ),
+        (
+            CutKind::LogicalStorage,
+            Some(0_u16),
+            7_u32,
+            EventOperand::CurrentStorage,
+            EventOperand::AttemptedStorage,
+        ),
     ];
-    let mut suffixes = Vec::new(); suffixes.try_reserve_exact(input.len()).map_err(|_| relation_error())?;
+    let mut suffixes = Vec::new();
+    suffixes
+        .try_reserve_exact(input.len())
+        .map_err(|_| relation_error())?;
     for (cut, storage_ordinal, primary, before, after) in input {
-        let cut_tag = match cut { CutKind::Fuel => 1, CutKind::CallDepth => 2,
-            CutKind::ExpressionDepth => 3, CutKind::LogicalStorage => 4 };
-        let mut steps = Vec::new(); steps.try_reserve_exact(3).map_err(|_| relation_error())?;
-        let mut stopped = template_base(EventKind::LimitStop, EventCondition::OnFailure,
-            EventOperand::Constant(cut_tag), before, after);
-        stopped.cut = Some(cut); steps.push(stopped);
-        steps.push(template_base(EventKind::ActivationLeave, EventCondition::OnFailure, EventOperand::ActivationId,
-            pack32(EventOperand::Constant(u64::from(lhs_id)), EventOperand::Constant(u64::from(and_id))),
-            pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(3))));
-        steps.push(template_base(EventKind::Terminal, EventCondition::OnFailure, EventOperand::Constant(u64::from(primary)),
-            EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+        let cut_tag = match cut {
+            CutKind::Fuel => 1,
+            CutKind::CallDepth => 2,
+            CutKind::ExpressionDepth => 3,
+            CutKind::LogicalStorage => 4,
+        };
+        let mut steps = Vec::new();
+        steps.try_reserve_exact(3).map_err(|_| relation_error())?;
+        let mut stopped = template_base(
+            EventKind::LimitStop,
+            EventCondition::OnFailure,
+            EventOperand::Constant(cut_tag),
+            before,
+            after,
+        );
+        stopped.cut = Some(cut);
+        steps.push(stopped);
+        steps.push(template_base(
+            EventKind::ActivationLeave,
+            EventCondition::OnFailure,
+            EventOperand::ActivationId,
+            pack32(
+                EventOperand::Constant(u64::from(lhs_id)),
+                EventOperand::Constant(u64::from(and_id)),
+            ),
+            pack32(
+                EventOperand::Constant(u64::from(NO_OPERATION)),
+                EventOperand::Constant(3),
+            ),
+        ));
+        steps.push(template_base(
+            EventKind::Terminal,
+            EventCondition::OnFailure,
+            EventOperand::Constant(u64::from(primary)),
+            EventOperand::CurrentFuel,
+            EventOperand::StorageHighWater,
+        ));
         steps[1].activation = EventOperand::Constant(0); // root LEAVE's parent
         steps[0].success_target = ExitTarget::Continue(1);
         steps[1].success_target = ExitTarget::Continue(2);
         steps[2].success_target = ExitTarget::LimitUnwind;
-        for step in &mut steps { step.failure_target = ExitTarget::LimitUnwind; }
-        let template = &plan.operations[lhs].facts.as_ref().ok_or_else(relation_error)?.template;
-        let mut sites = template.iter().enumerate().filter(|(_, step)| step.kind == EventKind::Cut && step.cut == Some(cut));
-        let cut_template_index = sites.next().map(|(index, _)| index).ok_or_else(relation_error)?;
-        if sites.next().is_some() { return Err(relation_error()); }
-        suffixes.push(LimitSuffix { operation: lhs, cut, cut_template_index, storage_ordinal, primary, steps });
+        for step in &mut steps {
+            step.failure_target = ExitTarget::LimitUnwind;
+        }
+        let template = &plan.operations[lhs]
+            .facts
+            .as_ref()
+            .ok_or_else(relation_error)?
+            .template;
+        let mut sites = template
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.kind == EventKind::Cut && step.cut == Some(cut));
+        let cut_template_index = sites
+            .next()
+            .map(|(index, _)| index)
+            .ok_or_else(relation_error)?;
+        if sites.next().is_some() {
+            return Err(relation_error());
+        }
+        suffixes.push(LimitSuffix {
+            operation: lhs,
+            cut,
+            cut_template_index,
+            storage_ordinal,
+            primary,
+            steps,
+        });
     }
     plan.limit_suffixes = suffixes;
     Ok(())
@@ -13390,16 +15995,23 @@ pub(super) fn populate_short_neighbor_suffixes(plan: &mut NativePlanV1<'_>) -> R
 /// activation leaves are derived from static FA3 ancestry and whether the cut
 /// precedes activation entry; actual failed cuts and dynamic work/activation
 /// IDs must still be independently validated from each invocation's history.
-pub(super) fn populate_short_all_suffixes(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+pub(super) fn populate_short_all_suffixes(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     super::validate::short_limit_suffixes(plan)?;
-    if plan.root.0 != 4 { return Err(relation_error()); }
+    if plan.root.0 != 4 {
+        return Err(relation_error());
+    }
     populate_two_frame_suffixes(plan, crate::hir::FunctionId(1))
 }
 
 /// Shared bounded derivation for a proven two-function, nonrecursive root.
 /// Callers must first validate the particular original-MIR closure and all
 /// event templates; this helper does not prove those prerequisites itself.
-fn populate_two_frame_suffixes(plan: &mut NativePlanV1<'_>, callee: FunctionId) -> Result<(), ExecutionError> {
+fn populate_two_frame_suffixes(
+    plan: &mut NativePlanV1<'_>,
+    callee: FunctionId,
+) -> Result<(), ExecutionError> {
     super::validate::relationships(plan)?;
     if plan.functions.len() != 2 || plan.operations.len() > 64 || callee == plan.root {
         return Err(relation_error());
@@ -13409,83 +16021,195 @@ fn populate_two_frame_suffixes(plan: &mut NativePlanV1<'_>, callee: FunctionId) 
     let mut count = 0usize;
     for operation in &plan.operations {
         let facts = operation.facts.as_ref().ok_or_else(relation_error)?;
-        count = count.checked_add(facts.template.iter().filter(|step| step.kind == EventKind::Cut).count())
+        count = count
+            .checked_add(
+                facts
+                    .template
+                    .iter()
+                    .filter(|step| step.kind == EventKind::Cut)
+                    .count(),
+            )
             .ok_or_else(relation_error)?;
     }
-    if count == 0 || count > 16_384 { return Err(relation_error()); }
-    let mut result = Vec::new(); result.try_reserve_exact(count).map_err(|_| relation_error())?;
+    if count == 0 || count > 16_384 {
+        return Err(relation_error());
+    }
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(count)
+        .map_err(|_| relation_error())?;
     for (operation, op) in plan.operations.iter().enumerate() {
         let facts = op.facts.as_ref().ok_or_else(relation_error)?;
         let enter_index = if op.role == PlanRole::Entry {
-            let mut positions = facts.template.iter().enumerate().filter(|(_, step)| step.kind == EventKind::ActivationEnter);
-            let first = positions.next().map(|(index, _)| index).ok_or_else(relation_error)?;
-            if positions.next().is_some() { return Err(relation_error()); }
+            let mut positions = facts
+                .template
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| step.kind == EventKind::ActivationEnter);
+            let first = positions
+                .next()
+                .map(|(index, _)| index)
+                .ok_or_else(relation_error)?;
+            if positions.next().is_some() {
+                return Err(relation_error());
+            }
             Some(first)
-        } else { None };
+        } else {
+            None
+        };
         let mut ancestors = [usize::MAX; 64];
         let mut ancestor_count = 0usize;
         let mut cursor = operation;
         loop {
-            let mut rows = plan.relationships.iter().filter(|row| row.operation as usize == cursor);
+            let mut rows = plan
+                .relationships
+                .iter()
+                .filter(|row| row.operation as usize == cursor);
             let first = *rows.next().ok_or_else(relation_error)?;
-            if rows.any(|row| row.parent_operation != first.parent_operation) { return Err(relation_error()); }
-            if first.parent_operation == NO_OPERATION { break; }
+            if rows.any(|row| row.parent_operation != first.parent_operation) {
+                return Err(relation_error());
+            }
+            if first.parent_operation == NO_OPERATION {
+                break;
+            }
             let parent = first.parent_operation as usize;
             if ancestor_count >= ancestors.len() || ancestors[..ancestor_count].contains(&parent) {
                 return Err(relation_error());
             }
-            ancestors[ancestor_count] = parent; ancestor_count += 1; cursor = parent;
+            ancestors[ancestor_count] = parent;
+            ancestor_count += 1;
+            cursor = parent;
         }
-        if cursor != root_entry { return Err(relation_error()); }
-        for (site, cut_step) in facts.template.iter().enumerate().filter(|(_, step)| step.kind == EventKind::Cut) {
+        if cursor != root_entry {
+            return Err(relation_error());
+        }
+        for (site, cut_step) in facts
+            .template
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.kind == EventKind::Cut)
+        {
             let cut = cut_step.cut.ok_or_else(relation_error)?;
             let (tag, primary, before, after) = match cut {
-                CutKind::Fuel => (1_u64, 4_u32, EventOperand::CurrentFuel, EventOperand::AttemptedFuel),
+                CutKind::Fuel => (
+                    1_u64,
+                    4_u32,
+                    EventOperand::CurrentFuel,
+                    EventOperand::AttemptedFuel,
+                ),
                 CutKind::CallDepth => (2, 5, EventOperand::PriorCallDepth, EventOperand::CallDepth),
-                CutKind::ExpressionDepth => (3, 6, EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth),
-                CutKind::LogicalStorage => (4, 7, EventOperand::CurrentStorage, EventOperand::AttemptedStorage),
+                CutKind::ExpressionDepth => (
+                    3,
+                    6,
+                    EventOperand::PriorExpressionDepth,
+                    EventOperand::ExpressionDepth,
+                ),
+                CutKind::LogicalStorage => (
+                    4,
+                    7,
+                    EventOperand::CurrentStorage,
+                    EventOperand::AttemptedStorage,
+                ),
             };
             let before_enter = enter_index.is_some_and(|position| site < position);
             let in_root = op.function == plan.root;
             let in_step = op.function == callee;
-            if !in_root && !in_step { return Err(relation_error()); }
+            if !in_root && !in_step {
+                return Err(relation_error());
+            }
             let root_live = !(operation == root_entry && before_enter);
             let step_live = in_step && !(operation == step_entry && before_enter);
-            let mut steps = Vec::new(); steps.try_reserve_exact(4).map_err(|_| relation_error())?;
-            let mut stop = template_base(EventKind::LimitStop, EventCondition::OnFailure,
-                EventOperand::Constant(tag), before, after);
-            if operation == root_entry && before_enter { stop.activation = EventOperand::Constant(0); }
-            if operation == step_entry && before_enter { stop.activation = EventOperand::ParentActivationId; }
-            stop.cut = Some(cut); steps.push(stop);
+            let mut steps = Vec::new();
+            steps.try_reserve_exact(4).map_err(|_| relation_error())?;
+            let mut stop = template_base(
+                EventKind::LimitStop,
+                EventCondition::OnFailure,
+                EventOperand::Constant(tag),
+                before,
+                after,
+            );
+            if operation == root_entry && before_enter {
+                stop.activation = EventOperand::Constant(0);
+            }
+            if operation == step_entry && before_enter {
+                stop.activation = EventOperand::ParentActivationId;
+            }
+            stop.cut = Some(cut);
+            steps.push(stop);
             if step_live {
-                let ancestor = ancestors[..ancestor_count].iter().copied()
+                let ancestor = ancestors[..ancestor_count]
+                    .iter()
+                    .copied()
                     .find(|index| plan.operations[*index].function == op.function)
-                    .map(|index| u32::try_from(index).map_err(|_| relation_error())).transpose()?.unwrap_or(NO_OPERATION);
-                let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnFailure, EventOperand::ActivationId,
-                    pack32(EventOperand::Constant(operation as u64), EventOperand::Constant(u64::from(ancestor))),
-                    pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(3)));
+                    .map(|index| u32::try_from(index).map_err(|_| relation_error()))
+                    .transpose()?
+                    .unwrap_or(NO_OPERATION);
+                let mut leave = template_base(
+                    EventKind::ActivationLeave,
+                    EventCondition::OnFailure,
+                    EventOperand::ActivationId,
+                    pack32(
+                        EventOperand::Constant(operation as u64),
+                        EventOperand::Constant(u64::from(ancestor)),
+                    ),
+                    pack32(
+                        EventOperand::Constant(u64::from(NO_OPERATION)),
+                        EventOperand::Constant(3),
+                    ),
+                );
                 leave.activation = EventOperand::ParentActivationId;
                 steps.push(leave);
             }
             if root_live {
-                let ancestor = ancestors[..ancestor_count].iter().copied()
+                let ancestor = ancestors[..ancestor_count]
+                    .iter()
+                    .copied()
                     .find(|index| plan.operations[*index].function == plan.root)
-                    .map(|index| u32::try_from(index).map_err(|_| relation_error())).transpose()?.unwrap_or(NO_OPERATION);
-                let leaving = if in_step { EventOperand::ParentActivationId } else { EventOperand::ActivationId };
-                let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnFailure, leaving,
-                    pack32(EventOperand::Constant(operation as u64), EventOperand::Constant(u64::from(ancestor))),
-                    pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(3)));
+                    .map(|index| u32::try_from(index).map_err(|_| relation_error()))
+                    .transpose()?
+                    .unwrap_or(NO_OPERATION);
+                let leaving = if in_step {
+                    EventOperand::ParentActivationId
+                } else {
+                    EventOperand::ActivationId
+                };
+                let mut leave = template_base(
+                    EventKind::ActivationLeave,
+                    EventCondition::OnFailure,
+                    leaving,
+                    pack32(
+                        EventOperand::Constant(operation as u64),
+                        EventOperand::Constant(u64::from(ancestor)),
+                    ),
+                    pack32(
+                        EventOperand::Constant(u64::from(NO_OPERATION)),
+                        EventOperand::Constant(3),
+                    ),
+                );
                 leave.activation = EventOperand::Constant(0);
                 steps.push(leave);
             }
-            let mut terminal = template_base(EventKind::Terminal, EventCondition::OnFailure, EventOperand::Constant(u64::from(primary)),
-                EventOperand::CurrentFuel, EventOperand::StorageHighWater);
-            if operation == root_entry && before_enter { terminal.activation = EventOperand::Constant(0); }
-            if operation == step_entry && before_enter { terminal.activation = EventOperand::ParentActivationId; }
+            let mut terminal = template_base(
+                EventKind::Terminal,
+                EventCondition::OnFailure,
+                EventOperand::Constant(u64::from(primary)),
+                EventOperand::CurrentFuel,
+                EventOperand::StorageHighWater,
+            );
+            if operation == root_entry && before_enter {
+                terminal.activation = EventOperand::Constant(0);
+            }
+            if operation == step_entry && before_enter {
+                terminal.activation = EventOperand::ParentActivationId;
+            }
             steps.push(terminal);
             let length = steps.len();
             for (index, step) in steps.iter_mut().enumerate() {
-                step.success_target = if index + 1 < length { ExitTarget::Continue(index + 1) } else { ExitTarget::LimitUnwind };
+                step.success_target = if index + 1 < length {
+                    ExitTarget::Continue(index + 1)
+                } else {
+                    ExitTarget::LimitUnwind
+                };
                 step.failure_target = ExitTarget::LimitUnwind;
             }
             let storage_ordinal = if cut == CutKind::LogicalStorage {
@@ -13497,12 +16221,27 @@ fn populate_two_frame_suffixes(plan: &mut NativePlanV1<'_>, callee: FunctionId) 
                         optional |= step.condition == EventCondition::OnGrowth;
                     }
                 }
-                if optional { None } else { Some(u16::try_from(previous).map_err(|_| relation_error())?) }
-            } else { None };
-            result.push(LimitSuffix { operation, cut, cut_template_index: site, storage_ordinal, primary, steps });
+                if optional {
+                    None
+                } else {
+                    Some(u16::try_from(previous).map_err(|_| relation_error())?)
+                }
+            } else {
+                None
+            };
+            result.push(LimitSuffix {
+                operation,
+                cut,
+                cut_template_index: site,
+                storage_ordinal,
+                primary,
+                steps,
+            });
         }
     }
-    if result.len() != count { return Err(relation_error()); }
+    if result.len() != count {
+        return Err(relation_error());
+    }
     plan.limit_suffixes = result;
     Ok(())
 }
@@ -13513,8 +16252,11 @@ fn populate_two_frame_suffixes(plan: &mut NativePlanV1<'_>, callee: FunctionId) 
 /// generated-responsibility, association and seal proofs must all succeed
 /// independently before any emitter may consume a ValidatedPlan.
 pub(super) fn populate_short_proposal(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    if plan.root.0 != 4 || plan.operations.iter().any(|op| op.facts.is_some()) ||
-        !plan.geometry.is_empty() || !plan.limit_suffixes.is_empty() {
+    if plan.root.0 != 4
+        || plan.operations.iter().any(|op| op.facts.is_some())
+        || !plan.geometry.is_empty()
+        || !plan.limit_suffixes.is_empty()
+    {
         return Err(relation_error());
     }
     populate_short_root_entry(plan)?;
@@ -13538,14 +16280,29 @@ pub(super) fn populate_short_proposal(plan: &mut NativePlanV1<'_>) -> Result<(),
     Ok(())
 }
 
-fn wide_color_at(plan: &NativePlanV1<'_>, operation: usize, within: u16, role: super::liveness::SiteRole)
-    -> Result<u16, ExecutionError>
-{
+fn wide_color_at(
+    plan: &NativePlanV1<'_>,
+    operation: usize,
+    within: u16,
+    role: super::liveness::SiteRole,
+) -> Result<u16, ExecutionError> {
     let proof = super::liveness::validate_wide_liveness(plan).map_err(|_| relation_error())?;
-    let mut sites = proof.sites().iter().zip(proof.colors()).filter(|(site, _)|
-        site.key.operation as usize == operation && site.key.within_operation == within && site.role == role);
-    let color = *sites.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-    if sites.next().is_some() { return Err(relation_error()); }
+    let mut sites = proof
+        .sites()
+        .iter()
+        .zip(proof.colors())
+        .filter(|(site, _)| {
+            site.key.operation as usize == operation
+                && site.key.within_operation == within
+                && site.role == role
+        });
+    let color = *sites
+        .next()
+        .map(|(_, color)| color)
+        .ok_or_else(relation_error)?;
+    if sites.next().is_some() {
+        return Err(relation_error());
+    }
     Ok(color)
 }
 
@@ -13555,88 +16312,240 @@ pub(super) fn populate_wide_root_entry(plan: &mut NativePlanV1<'_>) -> Result<()
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    if plan.root.0 != 6 { return Err(relation_error()); }
-    let root = root_relationship(plan)?;
-    let entry = root.operation as usize;
-    if plan.operations[entry].facts.is_some() { return Err(relation_error()); }
-    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
-    super::validate::wide_neighbors(plan, 952, &book, published)?;
-    if !published || book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Frame).count() != 1 ||
-        book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Task &&
-            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 {
+    if plan.root.0 != 6 {
         return Err(relation_error());
     }
-    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
-        EventOperand::PriorCallDepth, EventOperand::CallDepth);
-    depth.cut = Some(CutKind::CallDepth); template.push(depth);
-    let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
-    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(plan.root.0 as u64), EventOperand::Constant(u64::from(NO_OPERATION))),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
-            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))))));
-    let mut drive = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    drive.cut = Some(CutKind::LogicalStorage); drive.growth_component = Some(0); template.push(drive);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(4), EventOperand::Constant(u64::from(NO_OPERATION))),
-        pack32(EventOperand::Constant(0), EventOperand::Constant(u64::from(NO_OPERATION))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Terminal, result_slot: None,
-        target: CompletionTarget::NoSuccessor });
-    template.push(complete); finish_template(&mut template);
-    for step in &mut template[..5] { step.activation = EventOperand::Constant(0); }
-    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: None, slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    let root = root_relationship(plan)?;
+    let entry = root.operation as usize;
+    if plan.operations[entry].facts.is_some() {
+        return Err(relation_error());
+    }
+    let (book, published) =
+        super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    super::validate::wide_neighbors(plan, 952, &book, published)?;
+    if !published
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| cut.operation == entry && cut.publication == Publication::Frame)
+            .count()
+            != 1
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == entry
+                    && cut.publication == Publication::Task
+                    && cut.components.len() == 1
+                    && cut.components[0].vector == GeometryVector::Tasks
+                    && cut.components[0].grows
+            })
+            .count()
+            != 1
+    {
+        return Err(relation_error());
+    }
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(7)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(2),
+        EventOperand::PriorCallDepth,
+        EventOperand::CallDepth,
+    );
+    depth.cut = Some(CutKind::CallDepth);
+    template.push(depth);
+    let mut frame = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    frame.cut = Some(CutKind::LogicalStorage);
+    template.push(frame);
+    template.push(template_base(
+        EventKind::ActivationEnter,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(plan.root.0 as u64),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
+            Box::new(EventOperand::Constant(0)),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+        ),
+    ));
+    let mut drive = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    drive.cut = Some(CutKind::LogicalStorage);
+    drive.growth_component = Some(0);
+    template.push(drive);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(4),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        pack32(
+            EventOperand::Constant(0),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Terminal,
+        result_slot: None,
+        target: CompletionTarget::NoSuccessor,
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    for step in &mut template[..5] {
+        step.activation = EventOperand::Constant(0);
+    }
+    plan.operations[entry].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: None,
+        slots: Vec::new(),
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
 /// Derive the seed's formed MIN literal and the root Binary's raw 1 literal.
 /// The latter's publication cut distinguishes the fixed 951/952 neighbors.
 pub(super) fn populate_wide_literals(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+    use crate::{
+        ast::BinaryOp,
+        hir::{ExprKind, ExprType},
+    };
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
-    if plan.root.0 != 6 { return Err(relation_error()); }
-    let (lower, lower_published) = super::geometry::wide_neighbors(plan, 951).map_err(|_| relation_error())?;
-    let (upper, upper_published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    if plan.root.0 != 6 {
+        return Err(relation_error());
+    }
+    let (lower, lower_published) =
+        super::geometry::wide_neighbors(plan, 951).map_err(|_| relation_error())?;
+    let (upper, upper_published) =
+        super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
     super::validate::wide_neighbors(plan, 951, &lower, lower_published)?;
     super::validate::wide_neighbors(plan, 952, &upper, upper_published)?;
-    if lower_published || !upper_published || lower.current() != 904 || upper.current() != 952 { return Err(relation_error()); }
-    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 6 && op.role == PlanRole::Terminator);
+    if lower_published || !upper_published || lower.current() != 904 || upper.current() != 952 {
+        return Err(relation_error());
+    }
+    let mut returns = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.function.0 == 6 && op.role == PlanRole::Terminator);
     let root_return = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if returns.next().is_some() { return Err(relation_error()); }
-    let binary = *plan.operations[root_return].children.first().ok_or_else(relation_error)?;
+    if returns.next().is_some() {
+        return Err(relation_error());
+    }
+    let binary = *plan.operations[root_return]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let binary_op = plan.operations.get(binary).ok_or_else(relation_error)?;
-    if binary_op.children.len() != 2 || !matches!(binary_op.expression.as_ref().map(|e| &e.kind),
-        Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(relation_error()); }
+    if binary_op.children.len() != 2
+        || !matches!(
+            binary_op.expression.as_ref().map(|e| &e.kind),
+            Some(ExprKind::Binary {
+                op: BinaryOp::Subtract,
+                ..
+            })
+        )
+    {
+        return Err(relation_error());
+    }
     let raw = binary_op.children[1];
-    let mut seeds = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 5 && op.role == PlanRole::Terminator);
+    let mut seeds = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.function.0 == 5 && op.role == PlanRole::Terminator);
     let seed_return = seeds.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if seeds.next().is_some() { return Err(relation_error()); }
-    let formed = *plan.operations[seed_return].children.first().ok_or_else(relation_error)?;
-    if plan.operations[raw].facts.is_some() || plan.operations[formed].facts.is_some() ||
-        !matches!(plan.operations[raw].expression.as_ref(), Some(expr)
-            if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(1))) ||
-        !matches!(plan.operations[formed].expression.as_ref(), Some(expr)
+    if seeds.next().is_some() {
+        return Err(relation_error());
+    }
+    let formed = *plan.operations[seed_return]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
+    if plan.operations[raw].facts.is_some()
+        || plan.operations[formed].facts.is_some()
+        || !matches!(plan.operations[raw].expression.as_ref(), Some(expr)
+            if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(1)))
+        || !matches!(plan.operations[formed].expression.as_ref(), Some(expr)
             if expr.ty == ExprType::Range(crate::hir::RangeTypeId(2)) &&
-                matches!(&expr.kind, ExprKind::FormedRangeLiteral(value) if *value == i64::MIN)) {
+                matches!(&expr.kind, ExprKind::FormedRangeLiteral(value) if *value == i64::MIN))
+    {
         return Err(relation_error());
     }
     let raw_color = wide_color_at(plan, raw, 0, super::liveness::SiteRole::Expression)?;
     let formed_color = wide_color_at(plan, formed, 0, super::liveness::SiteRole::Expression)?;
-    let raw_facts = scalar_leaf_template(plan, raw, SlotRole::Expression, raw_color, 0xffff_fffd,
-        2, binary, binary, LifetimePath::RangeTrap, Some(1), None)?;
-    let formed_facts = scalar_leaf_template(plan, formed, SlotRole::Expression, formed_color, 2,
-        1, seed_return, seed_return, LifetimePath::RangeTrap, Some(i64::MIN), None)?;
+    let raw_facts = scalar_leaf_template(
+        plan,
+        raw,
+        SlotRole::Expression,
+        raw_color,
+        0xffff_fffd,
+        2,
+        binary,
+        binary,
+        LifetimePath::RangeTrap,
+        Some(1),
+        None,
+    )?;
+    let formed_facts = scalar_leaf_template(
+        plan,
+        formed,
+        SlotRole::Expression,
+        formed_color,
+        2,
+        1,
+        seed_return,
+        seed_return,
+        LifetimePath::RangeTrap,
+        Some(i64::MIN),
+        None,
+    )?;
     plan.operations[raw].facts = Some(raw_facts);
     plan.operations[formed].facts = Some(formed_facts);
     Ok(())
@@ -13645,63 +16554,166 @@ pub(super) fn populate_wide_literals(plan: &mut NativePlanV1<'_>) -> Result<(), 
 /// Derive the zero-argument wide_seed Call. Its result color is designated
 /// while the callee runs; the Return owns the actual result reservation.
 pub(super) fn populate_wide_call(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+    use crate::{
+        ast::BinaryOp,
+        hir::{ExprKind, ExprType},
+    };
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
-    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    let (book, published) =
+        super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
     super::validate::wide_neighbors(plan, 952, &book, published)?;
-    if plan.root.0 != 6 || !published { return Err(relation_error()); }
-    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 6 && op.role == PlanRole::Terminator);
+    if plan.root.0 != 6 || !published {
+        return Err(relation_error());
+    }
+    let mut returns = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.function.0 == 6 && op.role == PlanRole::Terminator);
     let ret = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if returns.next().is_some() { return Err(relation_error()); }
-    let binary = *plan.operations[ret].children.first().ok_or_else(relation_error)?;
+    if returns.next().is_some() {
+        return Err(relation_error());
+    }
+    let binary = *plan.operations[ret]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let binary_op = plan.operations.get(binary).ok_or_else(relation_error)?;
-    if binary_op.children.len() != 2 || !matches!(binary_op.expression.as_ref().map(|e| &e.kind),
-        Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(relation_error()); }
+    if binary_op.children.len() != 2
+        || !matches!(
+            binary_op.expression.as_ref().map(|e| &e.kind),
+            Some(ExprKind::Binary {
+                op: BinaryOp::Subtract,
+                ..
+            })
+        )
+    {
+        return Err(relation_error());
+    }
     let call = binary_op.children[0];
     let op = plan.operations.get(call).ok_or_else(relation_error)?;
-    if op.facts.is_some() || !op.children.is_empty() || !matches!(op.expression.as_ref(), Some(expr)
+    if op.facts.is_some()
+        || !op.children.is_empty()
+        || !matches!(op.expression.as_ref(), Some(expr)
         if expr.ty == ExprType::Range(crate::hir::RangeTypeId(2)) &&
-            matches!(&expr.kind, ExprKind::Call { function, arguments } if function.0 == 5 && arguments.is_empty())) {
+            matches!(&expr.kind, ExprKind::Call { function, arguments } if function.0 == 5 && arguments.is_empty()))
+    {
         return Err(relation_error());
     }
     let entry = entry_operation(plan, crate::hir::FunctionId(5))?;
     let incoming = operand_relationship(plan, binary, 0)?;
     let callee = contained_relationship(plan, call, call, entry, None)?;
-    if incoming.operation as usize != call || !relationship_matches(plan, callee) { return Err(relation_error()); }
+    if incoming.operation as usize != call || !relationship_matches(plan, callee) {
+        return Err(relation_error());
+    }
     let color = wide_color_at(plan, call, 0, super::liveness::SiteRole::CallResult)?;
     let call_id = u32::try_from(call).map_err(|_| relation_error())?;
-    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: binary, kind: LifetimeExitKind::Vacant });
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: call, role: SlotRole::CallResult, subject: call_id,
-        owner_function: op.function, value_kind: SlotValueKind::Range, nominal_type: 2,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color, exits });
-    let mut template = Vec::new(); template.try_reserve_exact(5).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit {
+        path: LifetimePath::RangeTrap,
+        operation: binary,
+        kind: LifetimeExitKind::Vacant,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: call,
+        role: SlotRole::CallResult,
+        subject: call_id,
+        owner_function: op.function,
+        value_kind: SlotValueKind::Range,
+        nominal_type: 2,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color,
+        exits,
+    });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(5)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
             Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
-            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
-        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(callee.operation))),
-        pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(2)));
-    suspend.child = Some(entry); suspend.suspension_reason = Some(SuspensionReason::Call); template.push(suspend);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    template.push(complete); finish_template(&mut template);
-    plan.operations[call].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 2,
-        continuation: Some(binary), slots, template, responsibility: Responsibility::Generated });
+            Box::new(EventOperand::Constant(u64::from(
+                incoming.parent_operand_arity,
+            ))),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    template.push(depth);
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(callee.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(call_id)),
+            EventOperand::Constant(2),
+        ),
+    );
+    suspend.child = Some(entry);
+    suspend.suspension_reason = Some(SuspensionReason::Call);
+    template.push(suspend);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    plan.operations[call].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 2,
+        continuation: Some(binary),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -13711,50 +16723,138 @@ pub(super) fn populate_wide_seed_entry(plan: &mut NativePlanV1<'_>) -> Result<()
     use crate::{ast::BinaryOp, hir::ExprKind};
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
-    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    let (book, published) =
+        super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
     super::validate::wide_neighbors(plan, 952, &book, published)?;
-    if plan.root.0 != 6 || !published { return Err(relation_error()); }
-    let mut binaries = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 6 &&
-        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })));
+    if plan.root.0 != 6 || !published {
+        return Err(relation_error());
+    }
+    let mut binaries = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function.0 == 6
+            && matches!(
+                op.expression.as_ref().map(|e| &e.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::Subtract,
+                    ..
+                })
+            )
+    });
     let binary = binaries.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if binaries.next().is_some() { return Err(relation_error()); }
-    let call = *plan.operations[binary].children.first().ok_or_else(relation_error)?;
+    if binaries.next().is_some() {
+        return Err(relation_error());
+    }
+    let call = *plan.operations[binary]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let entry = entry_operation(plan, crate::hir::FunctionId(5))?;
-    if plan.operations[entry].facts.is_some() { return Err(relation_error()); }
+    if plan.operations[entry].facts.is_some() {
+        return Err(relation_error());
+    }
     let incoming = contained_relationship(plan, call, call, entry, None)?;
-    if !relationship_matches(plan, incoming) || book.rows().iter().any(|cut|
-        cut.operation == entry && cut.publication == Publication::Task && cut.components.iter().any(|part| part.grows)) {
+    if !relationship_matches(plan, incoming)
+        || book.rows().iter().any(|cut| {
+            cut.operation == entry
+                && cut.publication == Publication::Task
+                && cut.components.iter().any(|part| part.grows)
+        })
+    {
         return Err(relation_error());
     }
     let result_color = wide_color_at(plan, call, 0, super::liveness::SiteRole::CallResult)?;
     let call_id = u32::try_from(call).map_err(|_| relation_error())?;
-    let mut template = Vec::new(); template.try_reserve_exact(6).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
-        EventOperand::PriorCallDepth, EventOperand::CallDepth);
-    depth.cut = Some(CutKind::CallDepth); template.push(depth);
-    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(5), EventOperand::Constant(u64::from(call_id))),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(call_id))),
-            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(result_color))))));
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(call_id))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
-        target: CompletionTarget::ResumeParent { parent_operation: call_id } });
-    template.push(complete); finish_template(&mut template);
-    for step in &mut template[..5] { step.activation = EventOperand::ParentActivationId; }
-    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: Some(call), slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(6)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(2),
+        EventOperand::PriorCallDepth,
+        EventOperand::CallDepth,
+    );
+    depth.cut = Some(CutKind::CallDepth);
+    template.push(depth);
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    template.push(template_base(
+        EventKind::ActivationEnter,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(5),
+            EventOperand::Constant(u64::from(call_id)),
+        ),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::Constant(u64::from(call_id))),
+            Box::new(EventOperand::Constant(0)),
+            Box::new(EventOperand::Constant(u64::from(result_color))),
+        ),
+    ));
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result_color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(call_id)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: call_id,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    for step in &mut template[..5] {
+        step.activation = EventOperand::ParentActivationId;
+    }
+    plan.operations[entry].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(call),
+        slots: Vec::new(),
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -13764,74 +16864,205 @@ pub(super) fn populate_wide_seed_return(plan: &mut NativePlanV1<'_>) -> Result<(
     use crate::{ast::BinaryOp, hir::ExprKind};
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
-    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    let (book, published) =
+        super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
     super::validate::wide_neighbors(plan, 952, &book, published)?;
-    if plan.root.0 != 6 || !published { return Err(relation_error()); }
-    let mut binaries = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 6 &&
-        matches!(op.expression.as_ref().map(|e| &e.kind), Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })));
+    if plan.root.0 != 6 || !published {
+        return Err(relation_error());
+    }
+    let mut binaries = plan.operations.iter().enumerate().filter(|(_, op)| {
+        op.function.0 == 6
+            && matches!(
+                op.expression.as_ref().map(|e| &e.kind),
+                Some(ExprKind::Binary {
+                    op: BinaryOp::Subtract,
+                    ..
+                })
+            )
+    });
     let binary = binaries.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if binaries.next().is_some() { return Err(relation_error()); }
-    let call = *plan.operations[binary].children.first().ok_or_else(relation_error)?;
+    if binaries.next().is_some() {
+        return Err(relation_error());
+    }
+    let call = *plan.operations[binary]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let entry = entry_operation(plan, crate::hir::FunctionId(5))?;
-    let function = plan.functions.iter().find(|f| f.id.0 == 5).ok_or_else(relation_error)?;
+    let function = plan
+        .functions
+        .iter()
+        .find(|f| f.id.0 == 5)
+        .ok_or_else(relation_error)?;
     let ret = block_first(plan, function.id, function.entry)?;
-    if plan.operations[ret].role != PlanRole::Terminator || plan.operations[ret].facts.is_some() ||
-        plan.operations[ret].children.len() != 1 { return Err(relation_error()); }
+    if plan.operations[ret].role != PlanRole::Terminator
+        || plan.operations[ret].facts.is_some()
+        || plan.operations[ret].children.len() != 1
+    {
+        return Err(relation_error());
+    }
     let formed = plan.operations[ret].children[0];
     let incoming = contained_relationship(plan, entry, entry, ret, None)?;
     let operand = operand_relationship(plan, ret, 0)?;
-    if !relationship_matches(plan, incoming) || operand.operation as usize != formed { return Err(relation_error()); }
+    if !relationship_matches(plan, incoming) || operand.operation as usize != formed {
+        return Err(relation_error());
+    }
     let source_color = wide_color_at(plan, formed, 0, super::liveness::SiteRole::Expression)?;
     let result_color = wide_color_at(plan, call, 0, super::liveness::SiteRole::CallResult)?;
-    if source_color == result_color { return Err(relation_error()); }
+    if source_color == result_color {
+        return Err(relation_error());
+    }
     let ret_id = u32::try_from(ret).map_err(|_| relation_error())?;
     let call_id = u32::try_from(call).map_err(|_| relation_error())?;
-    let mut template = Vec::new(); template.try_reserve_exact(10).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(operand.operation))),
-        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(1)));
-    suspend.child = Some(formed); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
-    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(10)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut task = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    task.cut = Some(CutKind::LogicalStorage);
+    task.growth_component = Some(0);
+    template.push(task);
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(operand.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(ret_id)),
+            EventOperand::Constant(1),
+        ),
+    );
+    suspend.child = Some(formed);
+    suspend.suspension_reason = Some(SuspensionReason::Child);
+    template.push(suspend);
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
-            Box::new(EventOperand::Constant(6)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(2)));
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(6)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(call_id)),
+            EventOperand::Constant(2),
+        ),
+    );
     reserve.activation = EventOperand::ParentActivationId;
-    reserve.destination_slot = Some(result_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+    reserve.destination_slot = Some(result_color);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
+    let mut transfer = template_base(
+        EventKind::SlotTransfer,
+        EventCondition::OnCopy,
         EventOperand::Constant(u64::from(source_color) | (u64::from(result_color) << 16)),
-        pack32(EventOperand::SlotGeneration(source_color), EventOperand::SlotGeneration(result_color)),
-        pack32(EventOperand::ParentActivationId, EventOperand::Constant(1)));
-    transfer.source_slot = Some(source_color); transfer.destination_slot = Some(result_color);
-    transfer.transfer = Some(Transfer::Copy); template.push(transfer);
-    let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnCopy,
-        EventOperand::Constant(u64::from(source_color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-    vacate.source_slot = Some(source_color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
-    let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(u64::from(call_id))),
-        pack32(EventOperand::Constant(u64::from(result_color)), EventOperand::Constant(1)));
-    leave.activation = EventOperand::ParentActivationId; template.push(leave);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    template.push(complete); finish_template(&mut template);
-    plan.operations[ret].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: Some(entry), slots: Vec::new(), template, responsibility: Responsibility::Generated });
+        pack32(
+            EventOperand::SlotGeneration(source_color),
+            EventOperand::SlotGeneration(result_color),
+        ),
+        pack32(EventOperand::ParentActivationId, EventOperand::Constant(1)),
+    );
+    transfer.source_slot = Some(source_color);
+    transfer.destination_slot = Some(result_color);
+    transfer.transfer = Some(Transfer::Copy);
+    template.push(transfer);
+    let mut vacate = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(source_color) | (4_u64 << 16)),
+        EventOperand::Constant(0),
+        EventOperand::Constant(0),
+    );
+    vacate.source_slot = Some(source_color);
+    vacate.slot_action = Some(SlotAction::Vacate);
+    template.push(vacate);
+    let mut leave = template_base(
+        EventKind::ActivationLeave,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(u64::from(ret_id)),
+            EventOperand::Constant(u64::from(call_id)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(result_color)),
+            EventOperand::Constant(1),
+        ),
+    );
+    leave.activation = EventOperand::ParentActivationId;
+    template.push(leave);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result_color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    plan.operations[ret].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(entry),
+        slots: Vec::new(),
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -13841,82 +17072,235 @@ pub(super) fn populate_wide_root_return(plan: &mut NativePlanV1<'_>) -> Result<(
     use crate::{ast::BinaryOp, hir::ExprKind};
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
-    let (book, published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    let (book, published) =
+        super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
     super::validate::wide_neighbors(plan, 952, &book, published)?;
-    if plan.root.0 != 6 || !published { return Err(relation_error()); }
+    if plan.root.0 != 6 || !published {
+        return Err(relation_error());
+    }
     let entry = entry_operation(plan, plan.root)?;
-    let function = plan.functions.iter().find(|f| f.id == plan.root).ok_or_else(relation_error)?;
+    let function = plan
+        .functions
+        .iter()
+        .find(|f| f.id == plan.root)
+        .ok_or_else(relation_error)?;
     let ret = block_first(plan, function.id, function.entry)?;
-    if plan.operations[ret].role != PlanRole::Terminator || plan.operations[ret].facts.is_some() ||
-        plan.operations[ret].children.len() != 1 { return Err(relation_error()); }
+    if plan.operations[ret].role != PlanRole::Terminator
+        || plan.operations[ret].facts.is_some()
+        || plan.operations[ret].children.len() != 1
+    {
+        return Err(relation_error());
+    }
     let binary = plan.operations[ret].children[0];
-    if !matches!(plan.operations.get(binary).and_then(|op| op.expression.as_ref()).map(|e| &e.kind),
-        Some(ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(relation_error()); }
+    if !matches!(
+        plan.operations
+            .get(binary)
+            .and_then(|op| op.expression.as_ref())
+            .map(|e| &e.kind),
+        Some(ExprKind::Binary {
+            op: BinaryOp::Subtract,
+            ..
+        })
+    ) {
+        return Err(relation_error());
+    }
     let incoming = contained_relationship(plan, entry, entry, ret, None)?;
     let operand = operand_relationship(plan, ret, 0)?;
-    if !relationship_matches(plan, incoming) || operand.operation as usize != binary { return Err(relation_error()); }
+    if !relationship_matches(plan, incoming) || operand.operation as usize != binary {
+        return Err(relation_error());
+    }
     let source_color = wide_color_at(plan, binary, 0, super::liveness::SiteRole::Expression)?;
     let delivery_color = wide_color_at(plan, ret, 0, super::liveness::SiteRole::ReturnDelivery)?;
-    if source_color == delivery_color { return Err(relation_error()); }
+    if source_color == delivery_color {
+        return Err(relation_error());
+    }
     let ret_id = u32::try_from(ret).map_err(|_| relation_error())?;
-    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::Normal, operation: ret, kind: LifetimeExitKind::RetainedAtTerminal });
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: ret, role: SlotRole::ReturnDelivery, subject: ret_id,
-        owner_function: plan.root, value_kind: SlotValueKind::Range, nominal_type: 2,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: delivery_color, exits });
-    let mut template = Vec::new(); template.try_reserve_exact(12).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(operand.operation))),
-        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(1)));
-    suspend.child = Some(binary); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
-    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit {
+        path: LifetimePath::Normal,
+        operation: ret,
+        kind: LifetimeExitKind::RetainedAtTerminal,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: ret,
+        role: SlotRole::ReturnDelivery,
+        subject: ret_id,
+        owner_function: plan.root,
+        value_kind: SlotValueKind::Range,
+        nominal_type: 2,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: delivery_color,
+        exits,
+    });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(12)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut task = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    task.cut = Some(CutKind::LogicalStorage);
+    task.growth_component = Some(0);
+    template.push(task);
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(operand.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(ret_id)),
+            EventOperand::Constant(1),
+        ),
+    );
+    suspend.child = Some(binary);
+    suspend.suspension_reason = Some(SuspensionReason::Child);
+    template.push(suspend);
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(delivery_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(delivery_color)),
-            Box::new(EventOperand::Constant(7)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(2)));
-    reserve.destination_slot = Some(delivery_color); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(delivery_color)),
+            Box::new(EventOperand::Constant(7)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(ret_id)),
+            EventOperand::Constant(2),
+        ),
+    );
+    reserve.destination_slot = Some(delivery_color);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
+    let mut transfer = template_base(
+        EventKind::SlotTransfer,
+        EventCondition::OnCopy,
         EventOperand::Constant(u64::from(source_color) | (u64::from(delivery_color) << 16)),
-        pack32(EventOperand::SlotGeneration(source_color), EventOperand::SlotGeneration(delivery_color)),
-        pack32(EventOperand::ActivationId, EventOperand::Constant(1)));
-    transfer.source_slot = Some(source_color); transfer.destination_slot = Some(delivery_color);
-    transfer.transfer = Some(Transfer::Copy); template.push(transfer);
-    let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnCopy,
-        EventOperand::Constant(u64::from(source_color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-    vacate.source_slot = Some(source_color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
-    let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(u64::from(ret_id)), EventOperand::Constant(u64::from(NO_OPERATION))),
-        pack32(EventOperand::Constant(u64::from(delivery_color)), EventOperand::Constant(1)));
-    leave.activation = EventOperand::Constant(0); template.push(leave);
-    template.push(template_base(EventKind::ReturnDeliver, EventCondition::OnSuccess,
-        EventOperand::Constant(u64::from(delivery_color)), EventOperand::ValueBits { slot: delivery_color, half: 0 },
-        EventOperand::Constant(0)));
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(delivery_color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(delivery_color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
+        pack32(
+            EventOperand::SlotGeneration(source_color),
+            EventOperand::SlotGeneration(delivery_color),
+        ),
+        pack32(EventOperand::ActivationId, EventOperand::Constant(1)),
+    );
+    transfer.source_slot = Some(source_color);
+    transfer.destination_slot = Some(delivery_color);
+    transfer.transfer = Some(Transfer::Copy);
+    template.push(transfer);
+    let mut vacate = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(source_color) | (4_u64 << 16)),
+        EventOperand::Constant(0),
+        EventOperand::Constant(0),
+    );
+    vacate.source_slot = Some(source_color);
+    vacate.slot_action = Some(SlotAction::Vacate);
+    template.push(vacate);
+    let mut leave = template_base(
+        EventKind::ActivationLeave,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(u64::from(ret_id)),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(delivery_color)),
+            EventOperand::Constant(1),
+        ),
+    );
+    leave.activation = EventOperand::Constant(0);
+    template.push(leave);
+    template.push(template_base(
+        EventKind::ReturnDeliver,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(delivery_color)),
+        EventOperand::ValueBits {
+            slot: delivery_color,
+            half: 0,
+        },
+        EventOperand::Constant(0),
+    ));
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(delivery_color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(delivery_color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
     template.push(complete);
-    template.push(template_base(EventKind::Terminal, EventCondition::OnSuccess, EventOperand::Constant(2),
-        EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    template.push(template_base(
+        EventKind::Terminal,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(2),
+        EventOperand::CurrentFuel,
+        EventOperand::StorageHighWater,
+    ));
     finish_template(&mut template);
-    plan.operations[ret].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: Some(entry), slots, template, responsibility: Responsibility::Generated });
+    plan.operations[ret].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(entry),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -13924,124 +17308,329 @@ pub(super) fn populate_wide_root_return(plan: &mut NativePlanV1<'_>) -> Result<(
 /// 951 prefix suspends after both child relations and never emits completion;
 /// the 952 path resumes and emits exactly the one-activation trap suffix.
 pub(super) fn populate_wide_binary(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType}};
+    use crate::{
+        ast::BinaryOp,
+        hir::{ExprKind, ExprType},
+    };
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
-    let (lower, lower_published) = super::geometry::wide_neighbors(plan, 951).map_err(|_| relation_error())?;
-    let (upper, upper_published) = super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
+    let (lower, lower_published) =
+        super::geometry::wide_neighbors(plan, 951).map_err(|_| relation_error())?;
+    let (upper, upper_published) =
+        super::geometry::wide_neighbors(plan, 952).map_err(|_| relation_error())?;
     super::validate::wide_neighbors(plan, 951, &lower, lower_published)?;
     super::validate::wide_neighbors(plan, 952, &upper, upper_published)?;
-    if plan.root.0 != 6 || lower_published || !upper_published || lower.current() != 904 || upper.current() != 952 {
+    if plan.root.0 != 6
+        || lower_published
+        || !upper_published
+        || lower.current() != 904
+        || upper.current() != 952
+    {
         return Err(relation_error());
     }
-    let mut returns = plan.operations.iter().enumerate().filter(|(_, op)| op.function.0 == 6 && op.role == PlanRole::Terminator);
+    let mut returns = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.function.0 == 6 && op.role == PlanRole::Terminator);
     let ret = returns.next().map(|(i, _)| i).ok_or_else(relation_error)?;
-    if returns.next().is_some() { return Err(relation_error()); }
-    let binary = *plan.operations[ret].children.first().ok_or_else(relation_error)?;
+    if returns.next().is_some() {
+        return Err(relation_error());
+    }
+    let binary = *plan.operations[ret]
+        .children
+        .first()
+        .ok_or_else(relation_error)?;
     let op = plan.operations.get(binary).ok_or_else(relation_error)?;
-    if op.facts.is_some() || op.children.len() != 2 || !matches!(op.expression.as_ref(), Some(expr)
+    if op.facts.is_some()
+        || op.children.len() != 2
+        || !matches!(op.expression.as_ref(), Some(expr)
         if expr.ty == ExprType::Range(crate::hir::RangeTypeId(2)) && matches!(&expr.kind,
-            ExprKind::Binary { op: BinaryOp::Subtract, .. })) { return Err(relation_error()); }
-    let left = op.children[0]; let right = op.children[1];
+            ExprKind::Binary { op: BinaryOp::Subtract, .. }))
+    {
+        return Err(relation_error());
+    }
+    let left = op.children[0];
+    let right = op.children[1];
     let incoming = operand_relationship(plan, ret, 0)?;
     let left_rel = operand_relationship(plan, binary, 0)?;
     let right_rel = operand_relationship(plan, binary, 1)?;
-    if incoming.operation as usize != binary || left_rel.operation as usize != left || right_rel.operation as usize != right {
+    if incoming.operation as usize != binary
+        || left_rel.operation as usize != left
+        || right_rel.operation as usize != right
+    {
         return Err(relation_error());
     }
     let left_color = wide_color_at(plan, left, 0, super::liveness::SiteRole::CallResult)?;
     let right_color = wide_color_at(plan, right, 0, super::liveness::SiteRole::Expression)?;
     let result_color = wide_color_at(plan, binary, 0, super::liveness::SiteRole::Expression)?;
     let trap_color = wide_color_at(plan, binary, 1, super::liveness::SiteRole::TrapOperand)?;
-    if left_color == right_color || trap_color == left_color || trap_color == right_color { return Err(relation_error()); }
+    if left_color == right_color || trap_color == left_color || trap_color == right_color {
+        return Err(relation_error());
+    }
     let binary_id = u32::try_from(binary).map_err(|_| relation_error())?;
-    let mut result_exits = Vec::new(); result_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    result_exits.push(LifetimeExit { path: LifetimePath::Normal, operation: ret, kind: LifetimeExitKind::Vacant });
-    let mut trap_exits = Vec::new(); trap_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    trap_exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: binary, kind: LifetimeExitKind::RetainedAtTerminal });
-    let mut slots = Vec::new(); slots.try_reserve_exact(2).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: binary, role: SlotRole::Expression, subject: binary_id,
-        owner_function: op.function, value_kind: SlotValueKind::Range, nominal_type: 2,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: result_color, exits: result_exits });
-    slots.push(SlotSite { operation: binary, role: SlotRole::TrapOperand, subject: binary_id,
-        owner_function: op.function, value_kind: SlotValueKind::WideSigned, nominal_type: 2,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: trap_color, exits: trap_exits });
-    let mut template = Vec::new(); template.try_reserve_exact(20).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+    let mut result_exits = Vec::new();
+    result_exits
+        .try_reserve_exact(1)
+        .map_err(|_| relation_error())?;
+    result_exits.push(LifetimeExit {
+        path: LifetimePath::Normal,
+        operation: ret,
+        kind: LifetimeExitKind::Vacant,
+    });
+    let mut trap_exits = Vec::new();
+    trap_exits
+        .try_reserve_exact(1)
+        .map_err(|_| relation_error())?;
+    trap_exits.push(LifetimeExit {
+        path: LifetimePath::RangeTrap,
+        operation: binary,
+        kind: LifetimeExitKind::RetainedAtTerminal,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(2).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: binary,
+        role: SlotRole::Expression,
+        subject: binary_id,
+        owner_function: op.function,
+        value_kind: SlotValueKind::Range,
+        nominal_type: 2,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: result_color,
+        exits: result_exits,
+    });
+    slots.push(SlotSite {
+        operation: binary,
+        role: SlotRole::TrapOperand,
+        subject: binary_id,
+        owner_function: op.function,
+        value_kind: SlotValueKind::WideSigned,
+        nominal_type: 2,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: trap_color,
+        exits: trap_exits,
+    });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(20)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
             Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
-            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
-        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
+            Box::new(EventOperand::Constant(u64::from(
+                incoming.parent_operand_arity,
+            ))),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    template.push(depth);
     for _ in 0..2 {
-        let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-            EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-        task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+        let mut task = template_base(
+            EventKind::Cut,
+            EventCondition::OnGrowth,
+            EventOperand::Constant(4),
+            EventOperand::CurrentStorage,
+            EventOperand::AttemptedStorage,
+        );
+        task.cut = Some(CutKind::LogicalStorage);
+        task.growth_component = Some(0);
+        template.push(task);
     }
     for (child, relation) in [(left, left_rel), (right, right_rel)] {
-        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
-            pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(1)));
-        suspend.child = Some(child); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+        let mut suspend = template_base(
+            EventKind::OpSuspend,
+            EventCondition::OnSuccess,
+            EventOperand::WorkId,
+            pack32(
+                EventOperand::ChildWorkId,
+                EventOperand::Constant(u64::from(relation.operation)),
+            ),
+            pack32(
+                EventOperand::Constant(u64::from(binary_id)),
+                EventOperand::Constant(1),
+            ),
+        );
+        suspend.child = Some(child);
+        suspend.suspension_reason = Some(SuspensionReason::Child);
+        template.push(suspend);
     }
-    let mut reserve_trap = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
+    let mut reserve_trap = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnTrap,
         EventOperand::Constant(u64::from(trap_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(trap_color)),
-            Box::new(EventOperand::Constant(8)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(2)));
-    reserve_trap.destination_slot = Some(trap_color); reserve_trap.slot_action = Some(SlotAction::Reserve); template.push(reserve_trap);
-    let mut trap_value = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
-        EventOperand::Constant(u64::from(trap_color) | (3_u64 << 16)), EventOperand::TrapLow, EventOperand::TrapHigh);
-    trap_value.destination_slot = Some(trap_color); trap_value.slot_action = Some(SlotAction::Available); template.push(trap_value);
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(trap_color)),
+            Box::new(EventOperand::Constant(8)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(binary_id)),
+            EventOperand::Constant(2),
+        ),
+    );
+    reserve_trap.destination_slot = Some(trap_color);
+    reserve_trap.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve_trap);
+    let mut trap_value = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_color) | (3_u64 << 16)),
+        EventOperand::TrapLow,
+        EventOperand::TrapHigh,
+    );
+    trap_value.destination_slot = Some(trap_color);
+    trap_value.slot_action = Some(SlotAction::Available);
+    template.push(trap_value);
     for color in [right_color, left_color] {
-        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnTrap,
-            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+        let mut vacate = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnTrap,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacate.source_slot = Some(color);
+        vacate.slot_action = Some(SlotAction::Vacate);
+        template.push(vacate);
     }
-    let mut trap = template_base(EventKind::RangeTrap, EventCondition::OnTrap,
-        EventOperand::Constant(u64::from(trap_color)), EventOperand::TrapLow, EventOperand::TrapHigh);
-    trap.source_slot = Some(trap_color); template.push(trap);
-    template.push(template_base(EventKind::ActivationLeave, EventCondition::OnTrap, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(ret as u64)),
-        pack32(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(2))));
-    template.push(template_base(EventKind::Terminal, EventCondition::OnTrap, EventOperand::Constant(3),
-        EventOperand::CurrentFuel, EventOperand::StorageHighWater));
+    let mut trap = template_base(
+        EventKind::RangeTrap,
+        EventCondition::OnTrap,
+        EventOperand::Constant(u64::from(trap_color)),
+        EventOperand::TrapLow,
+        EventOperand::TrapHigh,
+    );
+    trap.source_slot = Some(trap_color);
+    template.push(trap);
+    template.push(template_base(
+        EventKind::ActivationLeave,
+        EventCondition::OnTrap,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(u64::from(binary_id)),
+            EventOperand::Constant(ret as u64),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+            EventOperand::Constant(2),
+        ),
+    ));
+    template.push(template_base(
+        EventKind::Terminal,
+        EventCondition::OnTrap,
+        EventOperand::Constant(3),
+        EventOperand::CurrentFuel,
+        EventOperand::StorageHighWater,
+    ));
     let trap_terminal = template.len() - 1;
     for color in [right_color, left_color] {
-        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-            EventOperand::Constant(u64::from(color) | (4_u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-        vacate.source_slot = Some(color); vacate.slot_action = Some(SlotAction::Vacate); template.push(vacate);
+        let mut vacate = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (4_u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacate.source_slot = Some(color);
+        vacate.slot_action = Some(SlotAction::Vacate);
+        template.push(vacate);
     }
-    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    let mut reserve_result = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    let mut reserve_result = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(result_color) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result_color)),
-            Box::new(EventOperand::Constant(3)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(binary_id)), EventOperand::Constant(2)));
-    reserve_result.destination_slot = Some(result_color); reserve_result.slot_action = Some(SlotAction::Reserve); template.push(reserve_result);
-    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-        EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)), EventOperand::ComputedLow, EventOperand::Constant(0));
-    available.destination_slot = Some(result_color); available.slot_action = Some(SlotAction::Available); template.push(available);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result_color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result_color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    template.push(complete); finish_template(&mut template);
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(result_color)),
+            Box::new(EventOperand::Constant(3)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(binary_id)),
+            EventOperand::Constant(2),
+        ),
+    );
+    reserve_result.destination_slot = Some(result_color);
+    reserve_result.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve_result);
+    let mut available = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result_color) | (3_u64 << 16)),
+        EventOperand::ComputedLow,
+        EventOperand::Constant(0),
+    );
+    available.destination_slot = Some(result_color);
+    available.slot_action = Some(SlotAction::Available);
+    template.push(available);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result_color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result_color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
     template[trap_terminal].success_target = ExitTarget::TrapUnwind;
     template[trap_terminal].failure_target = ExitTarget::TrapUnwind;
     template[12].activation = EventOperand::Constant(0); // root LEAVE's parent
-    plan.operations[binary].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
-        continuation: Some(ret), slots, template, responsibility: Responsibility::Generated });
+    plan.operations[binary].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 1,
+        continuation: Some(ret),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -14049,8 +17638,13 @@ pub(super) fn populate_wide_binary(plan: &mut NativePlanV1<'_>) -> Result<(), Ex
 /// 951/952 geometry. This remains non-authorizing until complete independently
 /// validated occurrence, slot, suffix and association proofs exist.
 pub(super) fn populate_wide_proposal(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    if plan.root.0 != 6 || plan.operations.iter().any(|op| op.facts.is_some()) ||
-        !plan.geometry.is_empty() || !plan.limit_suffixes.is_empty() { return Err(relation_error()); }
+    if plan.root.0 != 6
+        || plan.operations.iter().any(|op| op.facts.is_some())
+        || !plan.geometry.is_empty()
+        || !plan.limit_suffixes.is_empty()
+    {
+        return Err(relation_error());
+    }
     populate_wide_root_entry(plan)?;
     populate_wide_root_return(plan)?;
     populate_wide_binary(plan)?;
@@ -14093,22 +17687,46 @@ pub(super) struct TrapStructure {
 /// seed prefix. This is not a validated plan: the remaining operations,
 /// configured-limit paths, occurrences, liveness and independent full-plan
 /// proof must be completed before emission may be authorized.
-pub(super) fn populate_compute_root_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+pub(super) fn populate_compute_root_entry(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     let shape = super::compute_plan::structure(plan).map_err(|_| relation_error())?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
     let root = root_relationship(plan)?;
     let entry = root.operation as usize;
-    if entry != shape.root_entry || root.parent_operation != NO_OPERATION || plan.operations[entry].facts.is_some() {
+    if entry != shape.root_entry
+        || root.parent_operation != NO_OPERATION
+        || plan.operations[entry].facts.is_some()
+    {
         return Err(relation_error());
     }
     let book = super::compute_plan::seed_prefix_geometry(plan).map_err(|_| relation_error())?;
-    if book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Frame).count() != 1 ||
-        book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Task &&
-            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 {
+    if book
+        .rows()
+        .iter()
+        .filter(|cut| cut.operation == entry && cut.publication == Publication::Frame)
+        .count()
+        != 1
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == entry
+                    && cut.publication == Publication::Task
+                    && cut.components.len() == 1
+                    && cut.components[0].vector == GeometryVector::Tasks
+                    && cut.components[0].grows
+            })
+            .count()
+            != 1
+    {
         return Err(relation_error());
     }
-    plan.operations[entry].facts = Some(compute_root_entry_facts(plan.root, &mut TemplateAssembly::Retained)?);
+    plan.operations[entry].facts = Some(compute_root_entry_facts(
+        plan.root,
+        &mut TemplateAssembly::Retained,
+    )?);
     Ok(())
 }
 
@@ -14118,45 +17736,111 @@ fn compute_root_entry_facts(
 ) -> Result<OperationFacts, ExecutionError> {
     let mut template = assembly.rows(7)?;
     assembly.work(1)?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
     assembly.work(1)?;
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        assembly.triple(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(NO_OPERAND)),
-            EventOperand::Constant(0))?,
-        assembly.pair(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)?));
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        assembly.triple(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(NO_OPERAND)),
+            EventOperand::Constant(0),
+        )?,
+        assembly.pair(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        )?,
+    ));
     assembly.work(1)?;
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
-        EventOperand::PriorCallDepth, EventOperand::CallDepth);
-    depth.cut = Some(CutKind::CallDepth); template.push(depth);
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(2),
+        EventOperand::PriorCallDepth,
+        EventOperand::CallDepth,
+    );
+    depth.cut = Some(CutKind::CallDepth);
+    template.push(depth);
     assembly.work(1)?;
-    let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
+    let mut frame = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    frame.cut = Some(CutKind::LogicalStorage);
+    template.push(frame);
     assembly.work(1)?;
-    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
-        assembly.pair(EventOperand::Constant(root.0 as u64), EventOperand::Constant(u64::from(NO_OPERATION)))?,
-        assembly.triple(EventOperand::Constant(u64::from(NO_OPERATION)), EventOperand::Constant(0),
-            EventOperand::Constant(u64::from(NO_OPERAND)))?));
+    template.push(template_base(
+        EventKind::ActivationEnter,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        assembly.pair(
+            EventOperand::Constant(root.0 as u64),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        )?,
+        assembly.triple(
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(u64::from(NO_OPERAND)),
+        )?,
+    ));
     assembly.work(1)?;
-    let mut drive = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    drive.cut = Some(CutKind::LogicalStorage); drive.growth_component = Some(0); template.push(drive);
+    let mut drive = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    drive.cut = Some(CutKind::LogicalStorage);
+    drive.growth_component = Some(0);
+    template.push(drive);
     assembly.work(1)?;
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        assembly.pair(EventOperand::Constant(4), EventOperand::Constant(u64::from(NO_OPERATION)))?,
-        assembly.pair(EventOperand::Constant(0), EventOperand::Constant(u64::from(NO_OPERATION)))?);
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Terminal, result_slot: None,
-        target: CompletionTarget::NoSuccessor });
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        assembly.pair(
+            EventOperand::Constant(4),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        )?,
+        assembly.pair(
+            EventOperand::Constant(0),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        )?,
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Terminal,
+        result_slot: None,
+        target: CompletionTarget::NoSuccessor,
+    });
     template.push(complete);
     assembly.work(template.len() + 1)?;
     finish_template(&mut template);
     assembly.work(5)?;
-    for step in &mut template[..5] { step.activation = EventOperand::Constant(0); }
+    for step in &mut template[..5] {
+        step.activation = EventOperand::Constant(0);
+    }
     assembly.work(1)?;
-    Ok(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: None, slots: Vec::new(), template, responsibility: Responsibility::Generated })
+    Ok(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: None,
+        slots: Vec::new(),
+        template,
+        responsibility: Responsibility::Generated,
+    })
 }
 
 /// Construct only compute's root Entry and four Gotos on the already checked
@@ -14176,10 +17860,13 @@ pub(super) fn populate_compute_control_accounted<'a, 's>(
     attempt.require_executable(original.executable)?;
     cleanup.require_attempt(attempt)?;
     attempt.work(1)?;
-    if plan.root != ROOT || original.entry() != ROOT || attempt.root() != ROOT
+    if plan.root != ROOT
+        || original.entry() != ROOT
+        || attempt.root() != ROOT
         || !std::ptr::eq(plan.executable, original.executable)
         || !std::ptr::eq(plan.fixture, attempt.fixture())
-        || !plan.geometry.is_empty() || plan.limit_suffixes.capacity() != 0
+        || !plan.geometry.is_empty()
+        || plan.limit_suffixes.capacity() != 0
         || plan.qualified_next_let.is_some()
     {
         return Err(relation_error());
@@ -14190,14 +17877,26 @@ pub(super) fn populate_compute_control_accounted<'a, 's>(
     assembly.work(2)?;
     let function_span = original.executable.program.function(ROOT).span();
     let first = plan.operations.first().ok_or_else(relation_error)?;
-    if (first.function, first.block, first.role, first.statement, first.origin)
-        != (ROOT, source.entry(), PlanRole::Entry, usize::MAX, function_span)
-    {
+    if (
+        first.function,
+        first.block,
+        first.role,
+        first.statement,
+        first.origin,
+    ) != (
+        ROOT,
+        source.entry(),
+        PlanRole::Entry,
+        usize::MAX,
+        function_span,
+    ) {
         return Err(relation_error());
     }
     for (index, row) in plan.operations.iter().enumerate() {
         assembly.work(1)?;
-        if row.facts.is_some() || (index != 0 && row.role == PlanRole::Entry && row.function == ROOT) {
+        if row.facts.is_some()
+            || (index != 0 && row.role == PlanRole::Entry && row.function == ROOT)
+        {
             return Err(relation_error());
         }
     }
@@ -14207,19 +17906,37 @@ pub(super) fn populate_compute_control_accounted<'a, 's>(
     let frame = u64::try_from(frame).map_err(|_| relation_error())?;
     let task = u64::try_from(task).map_err(|_| relation_error())?;
     let queued = frame.checked_add(task).ok_or_else(relation_error)?;
-    if frame == 0 || task == 0 { return Err(relation_error()); }
+    if frame == 0 || task == 0 {
+        return Err(relation_error());
+    }
     let expected = [
-        (NextGate::Fuel, CutSite::Charge, 0, original.schema().fuel_unit()),
+        (
+            NextGate::Fuel,
+            CutSite::Charge,
+            0,
+            original.schema().fuel_unit(),
+        ),
         (NextGate::CallDepth, CutSite::Depth, 0, 1),
         (NextGate::Storage, CutSite::Frame, 0, frame),
         (NextGate::Storage, CutSite::Queue, frame, queued),
     ];
-    let origin = Origin { kind: crate::mir::OriginKind::FunctionBoundary, span: function_span };
+    let origin = Origin {
+        kind: crate::mir::OriginKind::FunctionBoundary,
+        span: function_span,
+    };
     for (index, (kind, site, before, prospective)) in expected.into_iter().enumerate() {
         assembly.work(1)?;
         let cut = cuts.get(index).ok_or_else(relation_error)?;
-        if (cut.operation, cut.occurrence, cut.kind, cut.site, cut.before, cut.prospective, cut.origin, cut.expression)
-            != (0, 0, kind, site, before, prospective, origin, None)
+        if (
+            cut.operation,
+            cut.occurrence,
+            cut.kind,
+            cut.site,
+            cut.before,
+            cut.prospective,
+            cut.origin,
+            cut.expression,
+        ) != (0, 0, kind, site, before, prospective, origin, None)
         {
             return Err(relation_error());
         }
@@ -14228,7 +17945,13 @@ pub(super) fn populate_compute_control_accounted<'a, 's>(
     let root = compute_root_entry_facts(ROOT, &mut assembly)?;
     super::validate::root_entry_facts(ROOT, &root, |work| assembly.work(work))?;
     let (gotos, suffixes) = compute_operation_facts::construct(plan, original, &mut assembly)?;
-    compute_operation_facts::check_accounted_cuts(plan, original, &gotos, &cuts[expected.len()..], &assembly)?;
+    compute_operation_facts::check_accounted_cuts(
+        plan,
+        original,
+        &gotos,
+        &cuts[expected.len()..],
+        &assembly,
+    )?;
     assembly.work(6)?;
     plan.operations[0].facts = Some(root);
     for (operation, facts) in gotos {
@@ -14248,8 +17971,8 @@ fn construct_compute_seed_accounted<'a, 's>(
     cuts: &[super::accounted_compute_cut_ledger::ComputeCut],
     fault: &mut impl FnMut(CandidateFault<'_>),
 ) -> Result<(), ExecutionError> {
-    use super::{compute_join_budget::with_budget, compute_limit_frontier, compute_plan};
     use super::events::compute_seed_hold;
+    use super::{compute_join_budget::with_budget, compute_limit_frontier, compute_plan};
 
     let attempt = admitted.attempt();
     let original = admitted.contract();
@@ -14259,53 +17982,86 @@ fn construct_compute_seed_accounted<'a, 's>(
     // with the enclosing cleanup owner that also owns the checked plan.
     unsafe {
         with_budget(attempt, |budget| {
-            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::Source));
+            fault(CandidateFault::ComputeSeedAssembly(
+                ComputeSeedAssembly::Source,
+            ));
             let work = |units| budget.work(units);
             let shape = compute_plan::structure_from_source(plan, &work)?;
             let seed_source = compute_seed_hold::prepare_accounted(plan, original, budget)?;
 
-            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::Geometry));
-            let geometry = compute_plan::construct_seed_geometry_accounted(
-                plan, &shape, attempt, cleanup,
-            )?;
+            fault(CandidateFault::ComputeSeedAssembly(
+                ComputeSeedAssembly::Geometry,
+            ));
+            let geometry =
+                compute_plan::construct_seed_geometry_accounted(plan, &shape, attempt, cleanup)?;
             let mut proposed_storage = geometry.iter();
             for cut in cuts {
                 budget.work(1)?;
                 if cut.kind != super::accounted_machine_next::NextGate::Storage {
                     continue;
                 }
-                let Some(row) = proposed_storage.next() else { break };
-                let operation = plan.operations.get(row.operation).ok_or_else(relation_error)?;
+                let Some(row) = proposed_storage.next() else {
+                    break;
+                };
+                let operation = plan
+                    .operations
+                    .get(row.operation)
+                    .ok_or_else(relation_error)?;
                 let site = compute_limit_frontier::geometry_site(
-                    row.publication, operation.role, row.cut_ordinal,
+                    row.publication,
+                    operation.role,
+                    row.cut_ordinal,
                 );
-                if cut.operation as usize != row.operation || cut.site != site
+                if cut.operation as usize != row.operation
+                    || cut.site != site
                     || (cut.before, cut.prospective) != (row.current_bytes, row.prospective_bytes)
-                    || row.occurrence != 1 || !row.succeeded
+                    || row.occurrence != 1
+                    || !row.succeeded
                     || row.retained != (row.publication != Publication::PublicField)
                 {
                     return Err(ExecutionError::integrity("N1 accounted seed geometry cut"));
                 }
             }
             if proposed_storage.next().is_some() {
-                return Err(ExecutionError::integrity("N1 incomplete seed geometry cuts"));
+                return Err(ExecutionError::integrity(
+                    "N1 incomplete seed geometry cuts",
+                ));
             }
             let mut assembly = TemplateAssembly::Accounted { attempt, cleanup };
-            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::InitialLet));
+            fault(CandidateFault::ComputeSeedAssembly(
+                ComputeSeedAssembly::InitialLet,
+            ));
             let initial = compute_initial_let::construct_accounted(
-                plan, original, &shape, &geometry, cuts, &mut assembly,
+                plan,
+                original,
+                &shape,
+                &geometry,
+                cuts,
+                &mut assembly,
             )?;
-            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::SeedFacts));
+            fault(CandidateFault::ComputeSeedAssembly(
+                ComputeSeedAssembly::SeedFacts,
+            ));
             budget.work(5)?;
             let seed = compute_seed_operations::propose_accounted(
-                plan, original, &mut assembly, seed_source.colors(), &geometry,
+                plan,
+                original,
+                &mut assembly,
+                seed_source.colors(),
+                &geometry,
             )?;
-            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::Suffixes));
+            fault(CandidateFault::ComputeSeedAssembly(
+                ComputeSeedAssembly::Suffixes,
+            ));
             let root = compute_limit_frontier::construct_root_suffixes_accounted(
-                plan, &shape, &mut assembly,
+                plan,
+                &shape,
+                &mut assembly,
             )?;
-            let capacity = root.len() + plan.limit_suffixes.len()
-                + initial.suffixes.len() + seed.suffixes.len();
+            let capacity = root.len()
+                + plan.limit_suffixes.len()
+                + initial.suffixes.len()
+                + seed.suffixes.len();
             let mut suffixes = assembly.rows(capacity)?;
             for suffix in std::mem::take(&mut plan.limit_suffixes)
                 .into_iter()
@@ -14326,7 +18082,10 @@ fn construct_compute_seed_accounted<'a, 's>(
             }
             for (operation, facts) in initial.facts.into_iter().chain(seed.facts) {
                 assembly.work(1)?;
-                let row = plan.operations.get_mut(operation).ok_or_else(relation_error)?;
+                let row = plan
+                    .operations
+                    .get_mut(operation)
+                    .ok_or_else(relation_error)?;
                 if row.facts.is_some() {
                     return Err(relation_error());
                 }
@@ -14334,7 +18093,9 @@ fn construct_compute_seed_accounted<'a, 's>(
             }
             for suffix in &suffixes {
                 assembly.work(1)?;
-                let cut = plan.operations.get(suffix.operation)
+                let cut = plan
+                    .operations
+                    .get(suffix.operation)
                     .and_then(|op| op.facts.as_ref())
                     .and_then(|facts| facts.template.get(suffix.cut_template_index))
                     .and_then(|step| step.cut);
@@ -14345,15 +18106,22 @@ fn construct_compute_seed_accounted<'a, 's>(
             assembly.work(2)?;
             plan.limit_suffixes = suffixes;
             plan.geometry = geometry;
-            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::InstalledEvidence));
+            fault(CandidateFault::ComputeSeedAssembly(
+                ComputeSeedAssembly::InstalledEvidence,
+            ));
             let returned = super::validate::unique_source_operation(plan, &work, |operation| {
                 work(operation.children.len())?;
-                Ok(operation.function == plan.operations[shape.seed_entry].function
-                    && operation.role == PlanRole::Terminator
-                    && operation.children.as_slice() == [shape.record_build])
+                Ok(
+                    operation.function == plan.operations[shape.seed_entry].function
+                        && operation.role == PlanRole::Terminator
+                        && operation.children.as_slice() == [shape.record_build],
+                )
             })?;
-            let return_rows = &mut plan.operations[returned].facts
-                .as_mut().ok_or_else(relation_error)?.template;
+            let return_rows = &mut plan.operations[returned]
+                .facts
+                .as_mut()
+                .ok_or_else(relation_error)?
+                .template;
             for row in return_rows {
                 budget.work(1)?;
                 if row.kind == EventKind::SlotTransfer {
@@ -14361,8 +18129,16 @@ fn construct_compute_seed_accounted<'a, 's>(
                     fault(CandidateFault::ComputeSeedTransferDestination(slot));
                 }
             }
-            compute_seed_hold::check_accounted(&seed_source, plan, &plan.geometry, budget, attempt)?;
-            fault(CandidateFault::ComputeSeedAssembly(ComputeSeedAssembly::Complete));
+            compute_seed_hold::check_accounted(
+                &seed_source,
+                plan,
+                &plan.geometry,
+                budget,
+                attempt,
+            )?;
+            fault(CandidateFault::ComputeSeedAssembly(
+                ComputeSeedAssembly::Complete,
+            ));
             Ok(())
         })
     }
@@ -14392,16 +18168,25 @@ fn construct_compute_loop_accounted<'a, 's>(
     // accounted structural scope destroys them, including on rejection.
     unsafe {
         with_budget(attempt, |budget| {
-            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Source));
+            fault(CandidateFault::ComputeLoopAssembly(
+                ComputeLoopAssembly::Source,
+            ));
             let source = budget.boxed(compute_loop_colors::prepare_accounted(
                 plan, original, budget,
             )?)?;
             let comparisons = compute_loop_branches::source_accounted(
-                plan, original, &source.shape, &TemplateAssembly::Accounted { attempt, cleanup },
+                plan,
+                original,
+                &source.shape,
+                &TemplateAssembly::Accounted { attempt, cleanup },
             )?;
-            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Geometry));
+            fault(CandidateFault::ComputeLoopAssembly(
+                ComputeLoopAssembly::Geometry,
+            ));
             let mut constrain_geometry = false;
-            fault(CandidateFault::ComputeLoopGeometryStorage(&mut constrain_geometry));
+            fault(CandidateFault::ComputeLoopGeometryStorage(
+                &mut constrain_geometry,
+            ));
             let geometry = {
                 let _reservation = if constrain_geometry {
                     // The control leaves the loop history and cursor funded
@@ -14409,35 +18194,65 @@ fn construct_compute_loop_accounted<'a, 's>(
                     use std::mem::size_of;
                     let room = compute_plan::LOOP_BRANCH_GEOMETRY_ROWS * size_of::<GeometryCut>()
                         + size_of::<super::geometry::GeometryCursor>()
-                        + size_of::<ReserveComponent>() - 1;
-                    let spare = attempt.remaining().1.checked_sub(room).ok_or_else(relation_error)?;
+                        + size_of::<ReserveComponent>()
+                        - 1;
+                    let spare = attempt
+                        .remaining()
+                        .1
+                        .checked_sub(room)
+                        .ok_or_else(relation_error)?;
                     Some(budget.buffer::<u8>(spare)?)
                 } else {
                     None
                 };
                 compute_plan::construct_loop_geometry_accounted(
-                    plan, &source.shape, &source.iterations, attempt, cleanup,
+                    plan,
+                    &source.shape,
+                    &source.iterations,
+                    attempt,
+                    cleanup,
                 )?
             };
 
             let mut assembly = TemplateAssembly::Accounted { attempt, cleanup };
             compute_loop_branches::check_geometry_accounted(
-                plan, &comparisons, &source.iterations, &geometry, cuts, &assembly,
+                plan,
+                &comparisons,
+                &source.iterations,
+                &geometry,
+                cuts,
+                &assembly,
             )?;
 
-            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Facts));
+            fault(CandidateFault::ComputeLoopAssembly(
+                ComputeLoopAssembly::Facts,
+            ));
             let branch = compute_loop_branches::propose_accounted(
-                plan, comparisons, &source.colors, &mut assembly,
+                plan,
+                comparisons,
+                &source.colors,
+                &mut assembly,
             )?;
-            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Install));
+            fault(CandidateFault::ComputeLoopAssembly(
+                ComputeLoopAssembly::Install,
+            ));
             install_compute_loop_facts(
-                plan, branch.facts, branch.suffixes, geometry, budget, &mut assembly,
+                plan,
+                branch.facts,
+                branch.suffixes,
+                geometry,
+                budget,
+                &mut assembly,
             )?;
 
-            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::InstalledEvidence));
+            fault(CandidateFault::ComputeLoopAssembly(
+                ComputeLoopAssembly::InstalledEvidence,
+            ));
             budget.work(1)?;
             let header = source.shape.branches[0];
-            let false_completion = plan.operations.get_mut(header)
+            let false_completion = plan
+                .operations
+                .get_mut(header)
                 .and_then(|operation| operation.facts.as_mut())
                 .and_then(|facts| facts.template.get_mut(7))
                 .ok_or_else(relation_error)?;
@@ -14449,17 +18264,27 @@ fn construct_compute_loop_accounted<'a, 's>(
             };
             fault(CandidateFault::ComputeBranchSuccessorOperand(successor));
             compute_loop_branches::check_installed_accounted(
-                plan, &comparisons, &source.colors, &assembly,
+                plan,
+                &comparisons,
+                &source.colors,
+                &assembly,
             )?;
             source.check_installed_colors(plan, budget)?;
             budget.work(plan.operations.len())?;
-            if plan.operations.iter().filter(|operation| operation.facts.is_some()).count() != 20
+            if plan
+                .operations
+                .iter()
+                .filter(|operation| operation.facts.is_some())
+                .count()
+                != 20
                 || plan.limit_suffixes.len() != 59
                 || plan.geometry.len() != 15 + compute_plan::LOOP_BRANCH_GEOMETRY_ROWS
             {
                 return Err(relation_error());
             }
-            fault(CandidateFault::ComputeLoopAssembly(ComputeLoopAssembly::Complete));
+            fault(CandidateFault::ComputeLoopAssembly(
+                ComputeLoopAssembly::Complete,
+            ));
             if matches!(
                 end,
                 ComputeFactsEnd::Assignment
@@ -14487,7 +18312,14 @@ fn construct_compute_loop_accounted<'a, 's>(
                         | ComputeFactsEnd::DictionaryValidated
                 ) {
                     construct_compute_step_accounted(
-                        plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
+                        plan,
+                        admitted,
+                        cleanup,
+                        evidence,
+                        &source,
+                        &assignments,
+                        budget,
+                        fault,
                     )?;
                 }
                 if matches!(
@@ -14501,7 +18333,14 @@ fn construct_compute_loop_accounted<'a, 's>(
                         | ComputeFactsEnd::DictionaryValidated
                 ) {
                     construct_compute_exit_accounted(
-                        plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
+                        plan,
+                        admitted,
+                        cleanup,
+                        evidence,
+                        &source,
+                        &assignments,
+                        budget,
+                        fault,
                     )?;
                 }
                 if matches!(
@@ -14514,7 +18353,14 @@ fn construct_compute_loop_accounted<'a, 's>(
                         | ComputeFactsEnd::DictionaryValidated
                 ) {
                     construct_compute_caller_accounted(
-                        plan, admitted, cleanup, evidence, &source, &assignments, budget, fault,
+                        plan,
+                        admitted,
+                        cleanup,
+                        evidence,
+                        &source,
+                        &assignments,
+                        budget,
+                        fault,
                     )?;
                 }
                 if matches!(
@@ -15131,7 +18977,9 @@ fn construct_compute_schedule_accounted<'a, 's>(
         )?;
         if let Some(origin) = origin {
             let changed = validation_controls::altered(control, encoded.bytes(), budget)?;
-            let bytes = changed.as_ref().map_or(encoded.bytes(), |bytes| bytes.as_slice());
+            let bytes = changed
+                .as_ref()
+                .map_or(encoded.bytes(), |bytes| bytes.as_slice());
 
             phase("p2/parse", attempt);
             let _parser_constraint = (control == Control::ParserAllocation)
@@ -15264,189 +19112,534 @@ pub(super) fn populate_trap_root_entry(plan: &mut NativePlanV1<'_>) -> Result<()
     super::validate::edges(plan)?;
     let root = root_relationship(plan)?;
     let entry = root.operation as usize;
-    if entry != shape.root_entry || plan.operations[entry].facts.is_some() { return Err(relation_error()); }
-    let (lower, lower_completed) = super::geometry::trap_neighbors(plan, 1_263).map_err(|_| relation_error())?;
-    super::validate::trap_neighbors(plan, 1_263, &lower, lower_completed)?;
-    let (book, reached_trap) = super::geometry::trap_neighbors(plan, 1_264).map_err(|_| relation_error())?;
-    super::validate::trap_neighbors(plan, 1_264, &book, reached_trap)?;
-    if !reached_trap || book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Frame).count() != 1 ||
-        book.rows().iter().filter(|cut| cut.operation == entry && cut.publication == Publication::Task &&
-            cut.components.len() == 1 && cut.components[0].vector == GeometryVector::Tasks && cut.components[0].grows).count() != 1 {
+    if entry != shape.root_entry || plan.operations[entry].facts.is_some() {
         return Err(relation_error());
     }
-    let mut template = Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
-        EventOperand::PriorCallDepth, EventOperand::CallDepth);
-    depth.cut = Some(CutKind::CallDepth); template.push(depth);
-    let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
-    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(plan.root.0 as u64), EventOperand::Constant(u64::from(NO_OPERATION))),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
-            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))))));
-    let mut drive = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    drive.cut = Some(CutKind::LogicalStorage); drive.growth_component = Some(0); template.push(drive);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(4), EventOperand::Constant(u64::from(NO_OPERATION))),
-        pack32(EventOperand::Constant(0), EventOperand::Constant(u64::from(NO_OPERATION))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Terminal, result_slot: None,
-        target: CompletionTarget::NoSuccessor });
-    template.push(complete); finish_template(&mut template);
-    for step in &mut template[..5] { step.activation = EventOperand::Constant(0); }
-    plan.operations[entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: None, slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    let (lower, lower_completed) =
+        super::geometry::trap_neighbors(plan, 1_263).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1_263, &lower, lower_completed)?;
+    let (book, reached_trap) =
+        super::geometry::trap_neighbors(plan, 1_264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1_264, &book, reached_trap)?;
+    if !reached_trap
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| cut.operation == entry && cut.publication == Publication::Frame)
+            .count()
+            != 1
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == entry
+                    && cut.publication == Publication::Task
+                    && cut.components.len() == 1
+                    && cut.components[0].vector == GeometryVector::Tasks
+                    && cut.components[0].grows
+            })
+            .count()
+            != 1
+    {
+        return Err(relation_error());
+    }
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(7)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(2),
+        EventOperand::PriorCallDepth,
+        EventOperand::CallDepth,
+    );
+    depth.cut = Some(CutKind::CallDepth);
+    template.push(depth);
+    let mut frame = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    frame.cut = Some(CutKind::LogicalStorage);
+    template.push(frame);
+    template.push(template_base(
+        EventKind::ActivationEnter,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(plan.root.0 as u64),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::Constant(u64::from(NO_OPERATION))),
+            Box::new(EventOperand::Constant(0)),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+        ),
+    ));
+    let mut drive = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    drive.cut = Some(CutKind::LogicalStorage);
+    drive.growth_component = Some(0);
+    template.push(drive);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(4),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        pack32(
+            EventOperand::Constant(0),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Terminal,
+        result_slot: None,
+        target: CompletionTarget::NoSuccessor,
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    for step in &mut template[..5] {
+        step.activation = EventOperand::Constant(0);
+    }
+    plan.operations[entry].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: None,
+        slots: Vec::new(),
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
 /// Nominal trap field assignment and its literal RHS, without an all-path
 /// plan seal. The field write consumes the still-live RHS bits directly.
 pub(super) fn populate_trap_assignment(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use crate::{hir::{ExprKind, ExprType, RangeTypeId}, mir::Statement};
+    use crate::{
+        hir::{ExprKind, ExprType, RangeTypeId},
+        mir::Statement,
+    };
     let shape = trap_structure(plan)?;
-    super::validate::relationships(plan)?; super::validate::edges(plan)?;
-    let op = plan.operations.get(shape.assignment).ok_or_else(relation_error)?;
-    let rhs = plan.operations.get(shape.assigned_value).ok_or_else(relation_error)?;
-    if op.facts.is_some() || rhs.facts.is_some() || !rhs.children.is_empty() || !matches!(rhs.expression.as_ref(), Some(expr)
-        if expr.ty == ExprType::Range(RangeTypeId(0)) && matches!(&expr.kind, ExprKind::FormedRangeLiteral(11))) {
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let op = plan
+        .operations
+        .get(shape.assignment)
+        .ok_or_else(relation_error)?;
+    let rhs = plan
+        .operations
+        .get(shape.assigned_value)
+        .ok_or_else(relation_error)?;
+    if op.facts.is_some()
+        || rhs.facts.is_some()
+        || !rhs.children.is_empty()
+        || !matches!(rhs.expression.as_ref(), Some(expr)
+        if expr.ty == ExprType::Range(RangeTypeId(0)) && matches!(&expr.kind, ExprKind::FormedRangeLiteral(11)))
+    {
         return Err(relation_error());
     }
     let block = plan.executable.function(op.function)?.block(op.block);
-    let Statement::CopyFieldAssign { owner, record, field, value, .. } = block.statements().get(op.statement).ok_or_else(relation_error)?
-        else { return Err(relation_error()); };
-    let Statement::Let { local, .. } = block.statements().first().ok_or_else(relation_error)? else { return Err(relation_error()); };
-    if owner != local || record.0 != 0 || field.0 != 0 || rhs.expression.as_ref() != Some(value) { return Err(relation_error()); }
-    let incoming = contained_relationship(plan,shape.root_entry,shape.initial_let,shape.assignment,None)?;
-    let next = contained_relationship(plan,shape.root_entry,shape.assignment,shape.root_return,None)?;
-    let child = operand_relationship(plan,shape.assignment,0)?;
-    if child.operation as usize != shape.assigned_value || [incoming,next,child].iter().any(|row| !relationship_matches(plan,*row)) {
+    let Statement::CopyFieldAssign {
+        owner,
+        record,
+        field,
+        value,
+        ..
+    } = block
+        .statements()
+        .get(op.statement)
+        .ok_or_else(relation_error)?
+    else {
+        return Err(relation_error());
+    };
+    let Statement::Let { local, .. } = block.statements().first().ok_or_else(relation_error)?
+    else {
+        return Err(relation_error());
+    };
+    if owner != local || record.0 != 0 || field.0 != 0 || rhs.expression.as_ref() != Some(value) {
         return Err(relation_error());
     }
-    let (book, terminal) = super::geometry::trap_neighbors(plan,1264).map_err(|_| relation_error())?;
-    super::validate::trap_neighbors(plan,1264,&book,terminal)?;
-    if !terminal || book.rows().iter().any(|cut| cut.operation == shape.assignment && cut.publication == Publication::Task)
-        || book.rows().iter().filter(|cut| cut.operation == shape.assignment && cut.publication == Publication::LookupOnly).count()!=1
-        || book.rows().iter().filter(|cut| cut.operation == shape.assigned_value && cut.publication == Publication::Value).count()!=1
-    { return Err(relation_error()); }
-    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
-    let mut keys=Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    let incoming = contained_relationship(
+        plan,
+        shape.root_entry,
+        shape.initial_let,
+        shape.assignment,
+        None,
+    )?;
+    let next = contained_relationship(
+        plan,
+        shape.root_entry,
+        shape.assignment,
+        shape.root_return,
+        None,
+    )?;
+    let child = operand_relationship(plan, shape.assignment, 0)?;
+    if child.operation as usize != shape.assigned_value
+        || [incoming, next, child]
+            .iter()
+            .any(|row| !relationship_matches(plan, *row))
+    {
+        return Err(relation_error());
+    }
+    let (book, terminal) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal
+        || book
+            .rows()
+            .iter()
+            .any(|cut| cut.operation == shape.assignment && cut.publication == Publication::Task)
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.assignment && cut.publication == Publication::LookupOnly
+            })
+            .count()
+            != 1
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.assigned_value && cut.publication == Publication::Value
+            })
+            .count()
+            != 1
+    {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan)
+        .map_err(|_| relation_error())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(sites.len())
+        .map_err(|_| relation_error())?;
     keys.extend(sites.iter().map(|site| site.key));
-    let colors=super::liveness::color(&keys,&edges).map_err(|_| relation_error())?;
-    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
-    let color = |operation,role| -> Result<u16,ExecutionError> {
-        let mut rows=sites.iter().zip(&colors).filter(|(site,_)| site.key.operation as usize == operation
-            && site.key.within_operation == 0 && site.role == role);
-        let color=*rows.next().map(|(_,color)| color).ok_or_else(relation_error)?;
-        if rows.next().is_some() { return Err(relation_error()); } Ok(color)
+    let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors)
+        .map_err(|_| relation_error())?;
+    let color = |operation, role| -> Result<u16, ExecutionError> {
+        let mut rows = sites.iter().zip(&colors).filter(|(site, _)| {
+            site.key.operation as usize == operation
+                && site.key.within_operation == 0
+                && site.role == role
+        });
+        let color = *rows
+            .next()
+            .map(|(_, color)| color)
+            .ok_or_else(relation_error)?;
+        if rows.next().is_some() {
+            return Err(relation_error());
+        }
+        Ok(color)
     };
-    let owner_color=color(shape.initial_let,super::liveness::SiteRole::Local)?;
-    let rhs_color=color(shape.assigned_value,super::liveness::SiteRole::Expression)?;
-    if owner_color==rhs_color { return Err(relation_error()); }
-    let rhs_facts=scalar_leaf_template(plan,shape.assigned_value,SlotRole::Expression,rhs_color,0,1,
-        shape.assignment,shape.assignment,LifetimePath::RangeTrap,Some(11),None)?;
-    let number=u32::try_from(shape.assignment).map_err(|_| relation_error())?;
-    let mut template=Vec::new(); template.try_reserve_exact(7).map_err(|_| relation_error())?;
-    let mut fuel=template_base(EventKind::Cut,EventCondition::Always,EventOperand::Constant(1),EventOperand::CurrentFuel,EventOperand::AttemptedFuel);
-    fuel.cut=Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached,EventCondition::Always,EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation,EventOperand::ProducerOperation)));
-    let mut suspend=template_base(EventKind::OpSuspend,EventCondition::OnSuccess,EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId,EventOperand::Constant(u64::from(child.operation))),
-        pack32(EventOperand::Constant(u64::from(number)),EventOperand::Constant(1)));
-    suspend.child=Some(shape.assigned_value); suspend.suspension_reason=Some(SuspensionReason::Child); template.push(suspend);
-    let mut lookup=template_base(EventKind::Cut,EventCondition::OnSuccess,EventOperand::Constant(4),EventOperand::CurrentStorage,EventOperand::AttemptedStorage);
-    lookup.cut=Some(CutKind::LogicalStorage); template.push(lookup);
-    let mut write=template_base(EventKind::SlotWrite,EventCondition::OnSuccess,
-        EventOperand::Constant(u64::from(owner_color)|(3u64<<16)),EventOperand::ValueBits { slot:rhs_color,half:0 },
-        EventOperand::ValueBits { slot:owner_color,half:1 });
-    write.source_slot=Some(rhs_color); write.destination_slot=Some(owner_color); write.slot_action=Some(SlotAction::InPlaceMutation);
-    write.mask_before=3; write.mask_after=3; write.detail=0; template.push(write);
-    let mut vacate=template_base(EventKind::SlotWrite,EventCondition::OnSuccess,
-        EventOperand::Constant(u64::from(rhs_color)|(4u64<<16)),EventOperand::Constant(0),EventOperand::Constant(0));
-    vacate.source_slot=Some(rhs_color); vacate.slot_action=Some(SlotAction::Vacate); template.push(vacate);
-    let mut complete=template_base(EventKind::OpComplete,EventCondition::OnSuccess,EventOperand::WorkId,
-        pack32(EventOperand::Constant(3),EventOperand::Constant(u64::from(NO_OPERATION))),
-        pack32(EventOperand::NextWorkId,EventOperand::Constant(u64::from(next.operation))));
-    complete.completion=Some(Completion { disposition:CompletionDisposition::NoValue,result_slot:None,target:CompletionTarget::Fresh { relationship:next } });
-    template.push(complete); finish_template(&mut template);
-    plan.operations[shape.assigned_value].facts=Some(rhs_facts);
-    plan.operations[shape.assignment].facts=Some(OperationFacts { fuel_charge:1,structural_depth:0,
-        continuation:Some(shape.root_entry),slots:Vec::new(),template,responsibility:Responsibility::Generated });
+    let owner_color = color(shape.initial_let, super::liveness::SiteRole::Local)?;
+    let rhs_color = color(shape.assigned_value, super::liveness::SiteRole::Expression)?;
+    if owner_color == rhs_color {
+        return Err(relation_error());
+    }
+    let rhs_facts = scalar_leaf_template(
+        plan,
+        shape.assigned_value,
+        SlotRole::Expression,
+        rhs_color,
+        0,
+        1,
+        shape.assignment,
+        shape.assignment,
+        LifetimePath::RangeTrap,
+        Some(11),
+        None,
+    )?;
+    let number = u32::try_from(shape.assignment).map_err(|_| relation_error())?;
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(7)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(child.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(number)),
+            EventOperand::Constant(1),
+        ),
+    );
+    suspend.child = Some(shape.assigned_value);
+    suspend.suspension_reason = Some(SuspensionReason::Child);
+    template.push(suspend);
+    let mut lookup = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    lookup.cut = Some(CutKind::LogicalStorage);
+    template.push(lookup);
+    let mut write = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(owner_color) | (3u64 << 16)),
+        EventOperand::ValueBits {
+            slot: rhs_color,
+            half: 0,
+        },
+        EventOperand::ValueBits {
+            slot: owner_color,
+            half: 1,
+        },
+    );
+    write.source_slot = Some(rhs_color);
+    write.destination_slot = Some(owner_color);
+    write.slot_action = Some(SlotAction::InPlaceMutation);
+    write.mask_before = 3;
+    write.mask_after = 3;
+    write.detail = 0;
+    template.push(write);
+    let mut vacate = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(rhs_color) | (4u64 << 16)),
+        EventOperand::Constant(0),
+        EventOperand::Constant(0),
+    );
+    vacate.source_slot = Some(rhs_color);
+    vacate.slot_action = Some(SlotAction::Vacate);
+    template.push(vacate);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(3),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        pack32(
+            EventOperand::NextWorkId,
+            EventOperand::Constant(u64::from(next.operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::NoValue,
+        result_slot: None,
+        target: CompletionTarget::Fresh { relationship: next },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    plan.operations[shape.assigned_value].facts = Some(rhs_facts);
+    plan.operations[shape.assignment].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(shape.root_entry),
+        slots: Vec::new(),
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
 /// Propose the three scalar leaves reached after the root's assignment in
 /// the nominal `trap` trace. This is not an all-path lifetime proof, an
 /// independent template validator, or permission to emit native code.
-pub(super) fn populate_trap_nominal_leaves(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType, RangeTypeId}};
+pub(super) fn populate_trap_nominal_leaves(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
+    use crate::{
+        ast::BinaryOp,
+        hir::{ExprKind, ExprType, RangeTypeId},
+    };
     let shape = trap_structure(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
     let argument = shape.call_argument;
-    let binary = plan.operations.get(shape.step_binary).ok_or_else(relation_error)?;
-    let [parameter, raw] = binary.children.as_slice() else { return Err(relation_error()); };
+    let binary = plan
+        .operations
+        .get(shape.step_binary)
+        .ok_or_else(relation_error)?;
+    let [parameter, raw] = binary.children.as_slice() else {
+        return Err(relation_error());
+    };
     let (parameter, raw) = (*parameter, *raw);
-    if !matches!(binary.expression.as_ref().map(|expr| &expr.kind),
-        Some(ExprKind::Binary { op: BinaryOp::Subtract, .. }))
-        || !matches!(plan.operations.get(argument).and_then(|op| op.expression.as_ref()), Some(expr)
+    if !matches!(
+        binary.expression.as_ref().map(|expr| &expr.kind),
+        Some(ExprKind::Binary {
+            op: BinaryOp::Subtract,
+            ..
+        })
+    ) || !matches!(plan.operations.get(argument).and_then(|op| op.expression.as_ref()), Some(expr)
             if expr.ty == ExprType::Range(RangeTypeId(0)) && matches!(&expr.kind, ExprKind::FormedRangeLiteral(999)))
         || !matches!(plan.operations.get(parameter).and_then(|op| op.expression.as_ref()), Some(expr)
             if expr.ty == ExprType::Range(RangeTypeId(0)) && matches!(&expr.kind, ExprKind::Parameter(id) if id.0 == 0))
         || !matches!(plan.operations.get(raw).and_then(|op| op.expression.as_ref()), Some(expr)
             if expr.ty == ExprType::IntegerLiteral && matches!(&expr.kind, ExprKind::IntegerLiteral(-3)))
-        || [argument, parameter, raw].iter().any(|&index|
-            plan.operations.get(index).map_or(true, |op| op.facts.is_some() || !op.children.is_empty()))
-    { return Err(relation_error()); }
+        || [argument, parameter, raw].iter().any(|&index| {
+            plan.operations
+                .get(index)
+                .map_or(true, |op| op.facts.is_some() || !op.children.is_empty())
+        })
+    {
+        return Err(relation_error());
+    }
     let argument_rel = operand_relationship(plan, shape.step_call, 0)?;
     let left_rel = operand_relationship(plan, shape.step_binary, 0)?;
     let right_rel = operand_relationship(plan, shape.step_binary, 1)?;
-    if argument_rel.operation as usize != argument || left_rel.operation as usize != parameter
+    if argument_rel.operation as usize != argument
+        || left_rel.operation as usize != parameter
         || right_rel.operation as usize != raw
-        || [argument_rel, left_rel, right_rel].iter().any(|row| !relationship_matches(plan, *row))
-    { return Err(relation_error()); }
-    let (book, reaches_trap) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+        || [argument_rel, left_rel, right_rel]
+            .iter()
+            .any(|row| !relationship_matches(plan, *row))
+    {
+        return Err(relation_error());
+    }
+    let (book, reaches_trap) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
     super::validate::trap_neighbors(plan, 1264, &book, reaches_trap)?;
-    if !reaches_trap || [argument, parameter, raw].iter().any(|&operation|
-        book.rows().iter().filter(|cut| cut.operation == operation && cut.publication == Publication::Value).count() != 1)
-    { return Err(relation_error()); }
-    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
-    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    if !reaches_trap
+        || [argument, parameter, raw].iter().any(|&operation| {
+            book.rows()
+                .iter()
+                .filter(|cut| cut.operation == operation && cut.publication == Publication::Value)
+                .count()
+                != 1
+        })
+    {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan)
+        .map_err(|_| relation_error())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(sites.len())
+        .map_err(|_| relation_error())?;
     keys.extend(sites.iter().map(|site| site.key));
     let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
     super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors)
         .map_err(|_| relation_error())?;
     let color = |operation, role| -> Result<u16, ExecutionError> {
-        let mut found = sites.iter().zip(&colors).filter(|(site, _)|
-            site.key.operation as usize == operation && site.key.within_operation == 0 && site.role == role);
-        let selected = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-        if found.next().is_some() { return Err(relation_error()); }
+        let mut found = sites.iter().zip(&colors).filter(|(site, _)| {
+            site.key.operation as usize == operation
+                && site.key.within_operation == 0
+                && site.role == role
+        });
+        let selected = *found
+            .next()
+            .map(|(_, color)| color)
+            .ok_or_else(relation_error)?;
+        if found.next().is_some() {
+            return Err(relation_error());
+        }
         Ok(selected)
     };
     let argument_color = color(argument, super::liveness::SiteRole::CallArgument)?;
     let parameter_color = color(shape.step_entry, super::liveness::SiteRole::Parameter)?;
     let read_color = color(parameter, super::liveness::SiteRole::Expression)?;
     let raw_color = color(raw, super::liveness::SiteRole::Expression)?;
-    if argument_color == parameter_color || parameter_color == read_color || read_color == raw_color {
+    if argument_color == parameter_color || parameter_color == read_color || read_color == raw_color
+    {
         return Err(relation_error());
     }
     // The literal, the actual parameter Copy and the raw signed operand are
     // each published once. The parameter itself remains live at the trap.
-    let arg_facts = scalar_leaf_template(plan, argument, SlotRole::CallArgument, argument_color,
-        0, 2, shape.step_call, shape.step_entry, LifetimePath::RangeTrap, Some(999), None)?;
-    let read_facts = scalar_leaf_template(plan, parameter, SlotRole::Expression, read_color,
-        0, 2, shape.step_binary, shape.step_binary, LifetimePath::RangeTrap, None, Some(parameter_color))?;
-    let raw_facts = scalar_leaf_template(plan, raw, SlotRole::Expression, raw_color,
-        0xffff_fffd, 2, shape.step_binary, shape.step_binary, LifetimePath::RangeTrap, Some(-3), None)?;
+    let arg_facts = scalar_leaf_template(
+        plan,
+        argument,
+        SlotRole::CallArgument,
+        argument_color,
+        0,
+        2,
+        shape.step_call,
+        shape.step_entry,
+        LifetimePath::RangeTrap,
+        Some(999),
+        None,
+    )?;
+    let read_facts = scalar_leaf_template(
+        plan,
+        parameter,
+        SlotRole::Expression,
+        read_color,
+        0,
+        2,
+        shape.step_binary,
+        shape.step_binary,
+        LifetimePath::RangeTrap,
+        None,
+        Some(parameter_color),
+    )?;
+    let raw_facts = scalar_leaf_template(
+        plan,
+        raw,
+        SlotRole::Expression,
+        raw_color,
+        0xffff_fffd,
+        2,
+        shape.step_binary,
+        shape.step_binary,
+        LifetimePath::RangeTrap,
+        Some(-3),
+        None,
+    )?;
     plan.operations[argument].facts = Some(arg_facts);
     plan.operations[parameter].facts = Some(read_facts);
     plan.operations[raw].facts = Some(raw_facts);
@@ -15457,119 +19650,368 @@ pub(super) fn populate_trap_nominal_leaves(plan: &mut NativePlanV1<'_>) -> Resul
 /// The successful-return completion templates are conditional: in the
 /// nominal trap these operations remain on the abandoned terminal chain.
 /// This source-derived fragment is not an all-path proof or a plan seal.
-pub(super) fn populate_trap_step_call_and_entry(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
-    use crate::hir::{ExprKind, ExprType, RangeTypeId, ParameterType, ValueType};
+pub(super) fn populate_trap_step_call_and_entry(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
+    use crate::hir::{ExprKind, ExprType, ParameterType, RangeTypeId, ValueType};
     let shape = trap_structure(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    let call = plan.operations.get(shape.step_call).ok_or_else(relation_error)?;
-    let entry = plan.operations.get(shape.step_entry).ok_or_else(relation_error)?;
-    if call.facts.is_some() || entry.facts.is_some() || call.children.as_slice() != [shape.call_argument]
+    let call = plan
+        .operations
+        .get(shape.step_call)
+        .ok_or_else(relation_error)?;
+    let entry = plan
+        .operations
+        .get(shape.step_entry)
+        .ok_or_else(relation_error)?;
+    if call.facts.is_some()
+        || entry.facts.is_some()
+        || call.children.as_slice() != [shape.call_argument]
         || !matches!(call.expression.as_ref(), Some(expr) if expr.ty == ExprType::Range(RangeTypeId(0))
             && matches!(&expr.kind, ExprKind::Call { function, arguments } if function.0 == 1 && arguments.len() == 1
                 && plan.operations.get(shape.call_argument).and_then(|op| op.expression.as_ref()) == arguments.first()))
-        || entry.function.0 != 1 || entry.role != PlanRole::Entry { return Err(relation_error()); }
-    let parameter = plan.executable.program.parameters().first().ok_or_else(relation_error)?;
-    if parameter.id.0 != 0 || parameter.function != entry.function
-        || parameter.ty != ParameterType::Value(ValueType::Range(RangeTypeId(0))) { return Err(relation_error()); }
-    let incoming = operand_relationship(plan, shape.root_return, 0)?;
-    let argument = operand_relationship(plan, shape.step_call, 0)?;
-    let callee = contained_relationship(plan, shape.step_call, shape.step_call, shape.step_entry, None)?;
-    if incoming.operation as usize != shape.step_call || argument.operation as usize != shape.call_argument
-        || [incoming, argument, callee].iter().any(|row| !relationship_matches(plan, *row)) { return Err(relation_error()); }
-    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
-    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
-    if !terminal || book.rows().iter().any(|cut| (cut.operation == shape.step_call || cut.operation == shape.step_entry)
-            && cut.publication == Publication::Task)
-        || book.rows().iter().filter(|cut| cut.operation == shape.step_entry && cut.publication == Publication::Frame).count() != 1 {
+        || entry.function.0 != 1
+        || entry.role != PlanRole::Entry
+    {
         return Err(relation_error());
     }
-    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
-    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    let parameter = plan
+        .executable
+        .program
+        .parameters()
+        .first()
+        .ok_or_else(relation_error)?;
+    if parameter.id.0 != 0
+        || parameter.function != entry.function
+        || parameter.ty != ParameterType::Value(ValueType::Range(RangeTypeId(0)))
+    {
+        return Err(relation_error());
+    }
+    let incoming = operand_relationship(plan, shape.root_return, 0)?;
+    let argument = operand_relationship(plan, shape.step_call, 0)?;
+    let callee = contained_relationship(
+        plan,
+        shape.step_call,
+        shape.step_call,
+        shape.step_entry,
+        None,
+    )?;
+    if incoming.operation as usize != shape.step_call
+        || argument.operation as usize != shape.call_argument
+        || [incoming, argument, callee]
+            .iter()
+            .any(|row| !relationship_matches(plan, *row))
+    {
+        return Err(relation_error());
+    }
+    let (book, terminal) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal
+        || book.rows().iter().any(|cut| {
+            (cut.operation == shape.step_call || cut.operation == shape.step_entry)
+                && cut.publication == Publication::Task
+        })
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.step_entry && cut.publication == Publication::Frame
+            })
+            .count()
+            != 1
+    {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan)
+        .map_err(|_| relation_error())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(sites.len())
+        .map_err(|_| relation_error())?;
     keys.extend(sites.iter().map(|site| site.key));
     let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
-    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors)
+        .map_err(|_| relation_error())?;
     let color = |operation, role| -> Result<u16, ExecutionError> {
-        let mut found = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == operation
-            && site.key.within_operation == 0 && site.role == role);
-        let selected = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-        if found.next().is_some() { return Err(relation_error()); } Ok(selected)
+        let mut found = sites.iter().zip(&colors).filter(|(site, _)| {
+            site.key.operation as usize == operation
+                && site.key.within_operation == 0
+                && site.role == role
+        });
+        let selected = *found
+            .next()
+            .map(|(_, color)| color)
+            .ok_or_else(relation_error)?;
+        if found.next().is_some() {
+            return Err(relation_error());
+        }
+        Ok(selected)
     };
     let result = color(shape.step_call, super::liveness::SiteRole::CallResult)?;
     let arg = color(shape.call_argument, super::liveness::SiteRole::CallArgument)?;
     let param = color(shape.step_entry, super::liveness::SiteRole::Parameter)?;
-    if arg == param || result == param || result == arg { return Err(relation_error()); }
-    let call_id = u32::try_from(shape.step_call).map_err(|_| relation_error())?;
-    let mut call_slots = Vec::new(); call_slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    call_slots.push(SlotSite { operation: shape.step_call, role: SlotRole::CallResult, subject: call_id,
-        owner_function: call.function, value_kind: SlotValueKind::Range, nominal_type: 0,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: result, exits: Vec::new() });
-    let mut call_steps = Vec::new(); call_steps.try_reserve_exact(6).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); call_steps.push(fuel);
-    call_steps.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
-            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3), EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); call_steps.push(depth);
-    for (child, relation, reason, tag) in [(shape.call_argument, argument, SuspensionReason::Child, 1),
-        (shape.step_entry, callee, SuspensionReason::Call, 2)] {
-        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
-            pack32(EventOperand::Constant(u64::from(call_id)), EventOperand::Constant(tag)));
-        suspend.child = Some(child); suspend.suspension_reason = Some(reason); call_steps.push(suspend);
+    if arg == param || result == param || result == arg {
+        return Err(relation_error());
     }
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    call_steps.push(complete); finish_template(&mut call_steps);
-    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: shape.step_binary, kind: LifetimeExitKind::RetainedAtTerminal });
-    let mut param_slots = Vec::new(); param_slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    param_slots.push(SlotSite { operation: shape.step_entry, role: SlotRole::Parameter, subject: 0,
-        owner_function: entry.function, value_kind: SlotValueKind::Range, nominal_type: 0,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity, color: param, exits });
-    let mut steps = Vec::new(); steps.try_reserve_exact(9).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); steps.push(fuel);
-    steps.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2), EventOperand::PriorCallDepth, EventOperand::CallDepth);
-    depth.cut = Some(CutKind::CallDepth); steps.push(depth);
-    let mut storage = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); steps.push(storage);
-    steps.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(call_id))),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(call_id))), Box::new(EventOperand::Constant(1)), Box::new(EventOperand::Constant(u64::from(result))))));
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let call_id = u32::try_from(shape.step_call).map_err(|_| relation_error())?;
+    let mut call_slots = Vec::new();
+    call_slots
+        .try_reserve_exact(1)
+        .map_err(|_| relation_error())?;
+    call_slots.push(SlotSite {
+        operation: shape.step_call,
+        role: SlotRole::CallResult,
+        subject: call_id,
+        owner_function: call.function,
+        value_kind: SlotValueKind::Range,
+        nominal_type: 0,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: result,
+        exits: Vec::new(),
+    });
+    let mut call_steps = Vec::new();
+    call_steps
+        .try_reserve_exact(6)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    call_steps.push(fuel);
+    call_steps.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
+            Box::new(EventOperand::Constant(u64::from(
+                incoming.parent_operand_arity,
+            ))),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    call_steps.push(depth);
+    for (child, relation, reason, tag) in [
+        (shape.call_argument, argument, SuspensionReason::Child, 1),
+        (shape.step_entry, callee, SuspensionReason::Call, 2),
+    ] {
+        let mut suspend = template_base(
+            EventKind::OpSuspend,
+            EventCondition::OnSuccess,
+            EventOperand::WorkId,
+            pack32(
+                EventOperand::ChildWorkId,
+                EventOperand::Constant(u64::from(relation.operation)),
+            ),
+            pack32(
+                EventOperand::Constant(u64::from(call_id)),
+                EventOperand::Constant(tag),
+            ),
+        );
+        suspend.child = Some(child);
+        suspend.suspension_reason = Some(reason);
+        call_steps.push(suspend);
+    }
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    call_steps.push(complete);
+    finish_template(&mut call_steps);
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit {
+        path: LifetimePath::RangeTrap,
+        operation: shape.step_binary,
+        kind: LifetimeExitKind::RetainedAtTerminal,
+    });
+    let mut param_slots = Vec::new();
+    param_slots
+        .try_reserve_exact(1)
+        .map_err(|_| relation_error())?;
+    param_slots.push(SlotSite {
+        operation: shape.step_entry,
+        role: SlotRole::Parameter,
+        subject: 0,
+        owner_function: entry.function,
+        value_kind: SlotValueKind::Range,
+        nominal_type: 0,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: param,
+        exits,
+    });
+    let mut steps = Vec::new();
+    steps.try_reserve_exact(9).map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    steps.push(fuel);
+    steps.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(2),
+        EventOperand::PriorCallDepth,
+        EventOperand::CallDepth,
+    );
+    depth.cut = Some(CutKind::CallDepth);
+    steps.push(depth);
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    steps.push(storage);
+    steps.push(template_base(
+        EventKind::ActivationEnter,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(call_id)),
+        ),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::Constant(u64::from(call_id))),
+            Box::new(EventOperand::Constant(1)),
+            Box::new(EventOperand::Constant(u64::from(result))),
+        ),
+    ));
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(param) | (1u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(param)), Box::new(EventOperand::Constant(1)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(0), EventOperand::Constant(0)));
-    reserve.destination_slot = Some(param); reserve.slot_action = Some(SlotAction::Reserve); steps.push(reserve);
-    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(param)),
+            Box::new(EventOperand::Constant(1)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(EventOperand::Constant(0), EventOperand::Constant(0)),
+    );
+    reserve.destination_slot = Some(param);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    steps.push(reserve);
+    let mut transfer = template_base(
+        EventKind::SlotTransfer,
+        EventCondition::OnCopy,
         EventOperand::Constant(u64::from(arg) | (u64::from(param) << 16)),
-        pack32(EventOperand::SlotGeneration(arg), EventOperand::SlotGeneration(param)), pack32(EventOperand::ActivationId, EventOperand::Constant(1)));
-    transfer.source_slot = Some(arg); transfer.destination_slot = Some(param); transfer.transfer = Some(Transfer::Copy); steps.push(transfer);
-    let mut vacancy = template_base(EventKind::SlotWrite, EventCondition::OnCopy,
-        EventOperand::Constant(u64::from(arg) | (4u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-    vacancy.source_slot = Some(arg); vacancy.slot_action = Some(SlotAction::Vacate); steps.push(vacancy);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(call_id))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result),
-        target: CompletionTarget::ResumeParent { parent_operation: call_id } });
-    steps.push(complete); finish_template(&mut steps);
-    for step in &mut steps[..5] { step.activation = EventOperand::ParentActivationId; }
+        pack32(
+            EventOperand::SlotGeneration(arg),
+            EventOperand::SlotGeneration(param),
+        ),
+        pack32(EventOperand::ActivationId, EventOperand::Constant(1)),
+    );
+    transfer.source_slot = Some(arg);
+    transfer.destination_slot = Some(param);
+    transfer.transfer = Some(Transfer::Copy);
+    steps.push(transfer);
+    let mut vacancy = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(arg) | (4u64 << 16)),
+        EventOperand::Constant(0),
+        EventOperand::Constant(0),
+    );
+    vacancy.source_slot = Some(arg);
+    vacancy.slot_action = Some(SlotAction::Vacate);
+    steps.push(vacancy);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(call_id)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: call_id,
+        },
+    });
+    steps.push(complete);
+    finish_template(&mut steps);
+    for step in &mut steps[..5] {
+        step.activation = EventOperand::ParentActivationId;
+    }
     steps[7].activation = EventOperand::ParentActivationId;
-    plan.operations[shape.step_call].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
-        continuation: Some(shape.root_return), slots: call_slots, template: call_steps, responsibility: Responsibility::Generated });
-    plan.operations[shape.step_entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: Some(shape.step_call), slots: param_slots, template: steps, responsibility: Responsibility::Generated });
+    plan.operations[shape.step_call].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 1,
+        continuation: Some(shape.root_return),
+        slots: call_slots,
+        template: call_steps,
+        responsibility: Responsibility::Generated,
+    });
+    plan.operations[shape.step_entry].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(shape.step_call),
+        slots: param_slots,
+        template: steps,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -15579,80 +20021,253 @@ pub(super) fn populate_trap_step_call_and_entry(plan: &mut NativePlanV1<'_>) -> 
 pub(super) fn populate_trap_initial_let(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
     use crate::mir::Statement;
     let shape = trap_structure(plan)?;
-    super::validate::relationships(plan)?; super::validate::edges(plan)?;
-    let op = plan.operations.get(shape.initial_let).ok_or_else(relation_error)?;
-    if op.facts.is_some() { return Err(relation_error()); }
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let op = plan
+        .operations
+        .get(shape.initial_let)
+        .ok_or_else(relation_error)?;
+    if op.facts.is_some() {
+        return Err(relation_error());
+    }
     let block = plan.executable.function(op.function)?.block(op.block);
-    let Statement::Let { local, .. } = block.statements().get(op.statement).ok_or_else(relation_error)?
-        else { return Err(relation_error()); };
+    let Statement::Let { local, .. } = block
+        .statements()
+        .get(op.statement)
+        .ok_or_else(relation_error)?
+    else {
+        return Err(relation_error());
+    };
     let subject = u32::try_from(local.0).map_err(|_| relation_error())?;
     let number = u32::try_from(shape.initial_let).map_err(|_| relation_error())?;
     let child = operand_relationship(plan, shape.initial_let, 0)?;
-    let incoming = contained_relationship(plan, shape.root_entry, shape.root_entry, shape.initial_let, None)?;
-    let next = contained_relationship(plan, shape.root_entry, shape.initial_let, shape.assignment, None)?;
-    if child.operation as usize != shape.seed_call || !relationship_matches(plan, child)
-        || !relationship_matches(plan, incoming) || !relationship_matches(plan, next) { return Err(relation_error()); }
-    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    let incoming = contained_relationship(
+        plan,
+        shape.root_entry,
+        shape.root_entry,
+        shape.initial_let,
+        None,
+    )?;
+    let next = contained_relationship(
+        plan,
+        shape.root_entry,
+        shape.initial_let,
+        shape.assignment,
+        None,
+    )?;
+    if child.operation as usize != shape.seed_call
+        || !relationship_matches(plan, child)
+        || !relationship_matches(plan, incoming)
+        || !relationship_matches(plan, next)
+    {
+        return Err(relation_error());
+    }
+    let (book, terminal) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
     super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
-    if !terminal || book.rows().iter().filter(|cut| cut.operation == shape.initial_let && cut.publication == Publication::Task).count() != 2
-        || book.rows().iter().filter(|cut| cut.operation == shape.initial_let && cut.publication == Publication::FrameSlot).count() != 2
-    { return Err(relation_error()); }
-    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
-    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    if !terminal
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.initial_let && cut.publication == Publication::Task
+            })
+            .count()
+            != 2
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.initial_let && cut.publication == Publication::FrameSlot
+            })
+            .count()
+            != 2
+    {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan)
+        .map_err(|_| relation_error())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(sites.len())
+        .map_err(|_| relation_error())?;
     keys.extend(sites.iter().map(|site| site.key));
     let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
-    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors)
+        .map_err(|_| relation_error())?;
     let color = |operation, role| -> Result<u16, ExecutionError> {
-        let mut rows = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == operation
-            && site.key.within_operation == 0 && site.role == role);
-        let color = *rows.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-        if rows.next().is_some() { return Err(relation_error()); } Ok(color)
+        let mut rows = sites.iter().zip(&colors).filter(|(site, _)| {
+            site.key.operation as usize == operation
+                && site.key.within_operation == 0
+                && site.role == role
+        });
+        let color = *rows
+            .next()
+            .map(|(_, color)| color)
+            .ok_or_else(relation_error)?;
+        if rows.next().is_some() {
+            return Err(relation_error());
+        }
+        Ok(color)
     };
     let source = color(shape.seed_call, super::liveness::SiteRole::CallResult)?;
     let destination = color(shape.initial_let, super::liveness::SiteRole::Local)?;
-    if source == destination { return Err(relation_error()); }
-    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: shape.step_binary, kind: LifetimeExitKind::RetainedAtTerminal });
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: shape.initial_let, role: SlotRole::Local, subject, owner_function: op.function,
-        value_kind: SlotValueKind::State, nominal_type: 0x8000_0000, activation: ActivationSource::Current,
-        generation: GenerationRule::FirstForSemanticIdentity, color: destination, exits });
-    let mut template = Vec::new(); template.try_reserve_exact(10).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1), EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut lookup = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    lookup.cut = Some(CutKind::LogicalStorage); template.push(lookup);
-    for _ in 0..2 {
-        let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-        task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
+    if source == destination {
+        return Err(relation_error());
     }
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(child.operation))),
-        pack32(EventOperand::Constant(u64::from(number)), EventOperand::Constant(1)));
-    suspend.child = Some(shape.seed_call); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit {
+        path: LifetimePath::RangeTrap,
+        operation: shape.step_binary,
+        kind: LifetimeExitKind::RetainedAtTerminal,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: shape.initial_let,
+        role: SlotRole::Local,
+        subject,
+        owner_function: op.function,
+        value_kind: SlotValueKind::State,
+        nominal_type: 0x8000_0000,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: destination,
+        exits,
+    });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(10)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut lookup = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    lookup.cut = Some(CutKind::LogicalStorage);
+    template.push(lookup);
+    for _ in 0..2 {
+        let mut task = template_base(
+            EventKind::Cut,
+            EventCondition::OnGrowth,
+            EventOperand::Constant(4),
+            EventOperand::CurrentStorage,
+            EventOperand::AttemptedStorage,
+        );
+        task.cut = Some(CutKind::LogicalStorage);
+        task.growth_component = Some(0);
+        template.push(task);
+    }
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(child.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(number)),
+            EventOperand::Constant(1),
+        ),
+    );
+    suspend.child = Some(shape.seed_call);
+    suspend.suspension_reason = Some(SuspensionReason::Child);
+    template.push(suspend);
     // FA10: a denied binding-publication cut leaves the LOCAL generation absent.
-    let mut publish = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    publish.cut = Some(CutKind::LogicalStorage); template.push(publish);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-        EventOperand::Constant(u64::from(destination)|(1u64<<16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(destination)), Box::new(EventOperand::Constant(2)),Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(subject)), EventOperand::Constant(0x8000_0000)));
-    reserve.destination_slot = Some(destination); reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnMove,
-        EventOperand::Constant(u64::from(source)|(u64::from(destination)<<16)),
-        pack32(EventOperand::SlotGeneration(source),EventOperand::SlotGeneration(destination)),
-        pack32(EventOperand::ActivationId,EventOperand::Constant(2)));
-    transfer.source_slot = Some(source); transfer.destination_slot = Some(destination); transfer.transfer = Some(Transfer::Move); template.push(transfer);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(3),EventOperand::Constant(u64::from(NO_OPERATION))),
-        pack32(EventOperand::NextWorkId,EventOperand::Constant(u64::from(next.operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::NoValue, result_slot: None, target: CompletionTarget::Fresh { relationship: next } });
-    template.push(complete); finish_template(&mut template);
-    plan.operations[shape.initial_let].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: Some(shape.root_entry), slots, template, responsibility: Responsibility::Generated });
+    let mut publish = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    publish.cut = Some(CutKind::LogicalStorage);
+    template.push(publish);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(destination) | (1u64 << 16)),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(destination)),
+            Box::new(EventOperand::Constant(2)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(subject)),
+            EventOperand::Constant(0x8000_0000),
+        ),
+    );
+    reserve.destination_slot = Some(destination);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
+    let mut transfer = template_base(
+        EventKind::SlotTransfer,
+        EventCondition::OnMove,
+        EventOperand::Constant(u64::from(source) | (u64::from(destination) << 16)),
+        pack32(
+            EventOperand::SlotGeneration(source),
+            EventOperand::SlotGeneration(destination),
+        ),
+        pack32(EventOperand::ActivationId, EventOperand::Constant(2)),
+    );
+    transfer.source_slot = Some(source);
+    transfer.destination_slot = Some(destination);
+    transfer.transfer = Some(Transfer::Move);
+    template.push(transfer);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(3),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        pack32(
+            EventOperand::NextWorkId,
+            EventOperand::Constant(u64::from(next.operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::NoValue,
+        result_slot: None,
+        target: CompletionTarget::Fresh { relationship: next },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    plan.operations[shape.initial_let].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(shape.root_entry),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -15661,62 +20276,172 @@ pub(super) fn populate_trap_initial_let(plan: &mut NativePlanV1<'_>) -> Result<(
 pub(super) fn populate_trap_seed_call(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
     use crate::hir::{ExprKind, ExprType};
     let shape = trap_structure(plan)?;
-    super::validate::relationships(plan)?; super::validate::edges(plan)?;
-    let op = plan.operations.get(shape.seed_call).ok_or_else(relation_error)?;
-    if op.facts.is_some() || !op.children.is_empty() || !matches!(op.expression.as_ref(), Some(expr)
+    super::validate::relationships(plan)?;
+    super::validate::edges(plan)?;
+    let op = plan
+        .operations
+        .get(shape.seed_call)
+        .ok_or_else(relation_error)?;
+    if op.facts.is_some()
+        || !op.children.is_empty()
+        || !matches!(op.expression.as_ref(), Some(expr)
         if expr.ty == ExprType::Record(crate::hir::RecordId(0)) && matches!(&expr.kind,
-            ExprKind::Call { function, arguments } if function.0 == 0 && arguments.is_empty())) {
+            ExprKind::Call { function, arguments } if function.0 == 0 && arguments.is_empty()))
+    {
         return Err(relation_error());
     }
     let incoming = operand_relationship(plan, shape.initial_let, 0)?;
-    let callee = contained_relationship(plan, shape.seed_call, shape.seed_call, shape.seed_entry, None)?;
-    if incoming.operation as usize != shape.seed_call || !relationship_matches(plan, incoming)
-        || !relationship_matches(plan, callee) { return Err(relation_error()); }
-    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
-    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
-    if !terminal || book.rows().iter().any(|cut| cut.operation == shape.seed_call && cut.publication == Publication::Task) {
+    let callee = contained_relationship(
+        plan,
+        shape.seed_call,
+        shape.seed_call,
+        shape.seed_entry,
+        None,
+    )?;
+    if incoming.operation as usize != shape.seed_call
+        || !relationship_matches(plan, incoming)
+        || !relationship_matches(plan, callee)
+    {
         return Err(relation_error());
     }
-    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
-    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    let (book, terminal) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
+    if !terminal
+        || book
+            .rows()
+            .iter()
+            .any(|cut| cut.operation == shape.seed_call && cut.publication == Publication::Task)
+    {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan)
+        .map_err(|_| relation_error())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(sites.len())
+        .map_err(|_| relation_error())?;
     keys.extend(sites.iter().map(|site| site.key));
     let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
-    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
-    let mut found = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == shape.seed_call
-        && site.key.within_operation == 0 && site.role == super::liveness::SiteRole::CallResult);
-    let color = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-    if found.next().is_some() { return Err(relation_error()); }
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors)
+        .map_err(|_| relation_error())?;
+    let mut found = sites.iter().zip(&colors).filter(|(site, _)| {
+        site.key.operation as usize == shape.seed_call
+            && site.key.within_operation == 0
+            && site.role == super::liveness::SiteRole::CallResult
+    });
+    let color = *found
+        .next()
+        .map(|(_, color)| color)
+        .ok_or_else(relation_error)?;
+    if found.next().is_some() {
+        return Err(relation_error());
+    }
     let call = u32::try_from(shape.seed_call).map_err(|_| relation_error())?;
-    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: shape.initial_let, kind: LifetimeExitKind::Transferred });
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: shape.seed_call, role: SlotRole::CallResult, subject: call,
-        owner_function: op.function, value_kind: SlotValueKind::State, nominal_type: 0x8000_0000,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity, color, exits });
-    let mut template = Vec::new(); template.try_reserve_exact(5).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit {
+        path: LifetimePath::RangeTrap,
+        operation: shape.initial_let,
+        kind: LifetimeExitKind::Transferred,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: shape.seed_call,
+        role: SlotRole::CallResult,
+        subject: call,
+        owner_function: op.function,
+        value_kind: SlotValueKind::State,
+        nominal_type: 0x8000_0000,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color,
+        exits,
+    });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(5)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
             Box::new(EventOperand::Constant(u64::from(incoming.operand_ordinal))),
-            Box::new(EventOperand::Constant(u64::from(incoming.parent_operand_arity)))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
-        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); template.push(depth);
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(callee.operation))),
-        pack32(EventOperand::Constant(u64::from(call)), EventOperand::Constant(2)));
-    suspend.child = Some(shape.seed_entry); suspend.suspension_reason = Some(SuspensionReason::Call); template.push(suspend);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    template.push(complete); finish_template(&mut template);
-    plan.operations[shape.seed_call].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
-        continuation: Some(shape.initial_let), slots, template, responsibility: Responsibility::Generated });
+            Box::new(EventOperand::Constant(u64::from(
+                incoming.parent_operand_arity,
+            ))),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    template.push(depth);
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(callee.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(call)),
+            EventOperand::Constant(2),
+        ),
+    );
+    suspend.child = Some(shape.seed_entry);
+    suspend.suspension_reason = Some(SuspensionReason::Call);
+    template.push(suspend);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    plan.operations[shape.seed_call].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 1,
+        continuation: Some(shape.initial_let),
+        slots,
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -15727,51 +20452,148 @@ pub(super) fn populate_trap_seed_entry(plan: &mut NativePlanV1<'_>) -> Result<()
     let shape = trap_structure(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    let (book, reached_trap) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    let (book, reached_trap) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
     super::validate::trap_neighbors(plan, 1264, &book, reached_trap)?;
-    if !reached_trap || plan.operations[shape.seed_entry].facts.is_some() { return Err(relation_error()); }
-    let incoming = contained_relationship(plan, shape.seed_call, shape.seed_call, shape.seed_entry, None)?;
-    if !relationship_matches(plan, incoming) || book.rows().iter().filter(|cut|
-        cut.operation == shape.seed_entry && cut.publication == Publication::Frame).count() != 1
-        || book.rows().iter().any(|cut| cut.operation == shape.seed_entry && cut.publication == Publication::Task)
-    { return Err(relation_error()); }
-    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
-    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    if !reached_trap || plan.operations[shape.seed_entry].facts.is_some() {
+        return Err(relation_error());
+    }
+    let incoming = contained_relationship(
+        plan,
+        shape.seed_call,
+        shape.seed_call,
+        shape.seed_entry,
+        None,
+    )?;
+    if !relationship_matches(plan, incoming)
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.seed_entry && cut.publication == Publication::Frame
+            })
+            .count()
+            != 1
+        || book
+            .rows()
+            .iter()
+            .any(|cut| cut.operation == shape.seed_entry && cut.publication == Publication::Task)
+    {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan)
+        .map_err(|_| relation_error())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(sites.len())
+        .map_err(|_| relation_error())?;
     keys.extend(sites.iter().map(|site| site.key));
     let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
-    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
-    let mut found = sites.iter().zip(&colors).filter(|(site, _)|
-        site.key.operation as usize == shape.seed_call && site.role == super::liveness::SiteRole::CallResult);
-    let color = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-    if found.next().is_some() { return Err(relation_error()); }
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors)
+        .map_err(|_| relation_error())?;
+    let mut found = sites.iter().zip(&colors).filter(|(site, _)| {
+        site.key.operation as usize == shape.seed_call
+            && site.role == super::liveness::SiteRole::CallResult
+    });
+    let color = *found
+        .next()
+        .map(|(_, color)| color)
+        .ok_or_else(relation_error)?;
+    if found.next().is_some() {
+        return Err(relation_error());
+    }
     let call_id = u32::try_from(shape.seed_call).map_err(|_| relation_error())?;
-    let mut template = Vec::new(); template.try_reserve_exact(6).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(2),
-        EventOperand::PriorCallDepth, EventOperand::CallDepth);
-    depth.cut = Some(CutKind::CallDepth); template.push(depth);
-    let mut frame = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    frame.cut = Some(CutKind::LogicalStorage); template.push(frame);
-    template.push(template_base(EventKind::ActivationEnter, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(0), EventOperand::Constant(u64::from(call_id))),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::Constant(u64::from(call_id))),
-            Box::new(EventOperand::Constant(0)), Box::new(EventOperand::Constant(u64::from(color))))));
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(color))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(call_id))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(color),
-        target: CompletionTarget::ResumeParent { parent_operation: call_id } });
-    template.push(complete); finish_template(&mut template);
-    for step in &mut template[..5] { step.activation = EventOperand::ParentActivationId; }
-    plan.operations[shape.seed_entry].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: Some(shape.seed_call), slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(6)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(2),
+        EventOperand::PriorCallDepth,
+        EventOperand::CallDepth,
+    );
+    depth.cut = Some(CutKind::CallDepth);
+    template.push(depth);
+    let mut frame = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    frame.cut = Some(CutKind::LogicalStorage);
+    template.push(frame);
+    template.push(template_base(
+        EventKind::ActivationEnter,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(0),
+            EventOperand::Constant(u64::from(call_id)),
+        ),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::Constant(u64::from(call_id))),
+            Box::new(EventOperand::Constant(0)),
+            Box::new(EventOperand::Constant(u64::from(color))),
+        ),
+    ));
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(color)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(call_id)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(color),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: call_id,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    for step in &mut template[..5] {
+        step.activation = EventOperand::ParentActivationId;
+    }
+    plan.operations[shape.seed_entry].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(shape.seed_call),
+        slots: Vec::new(),
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -15783,75 +20605,211 @@ pub(super) fn populate_trap_seed_return(plan: &mut NativePlanV1<'_>) -> Result<(
     let shape = trap_structure(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    let (book, terminal) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
     super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
-    if !terminal || plan.operations[shape.seed_return].facts.is_some() { return Err(relation_error()); }
-    let incoming = contained_relationship(plan, shape.seed_entry, shape.seed_entry, shape.seed_return, None)?;
+    if !terminal || plan.operations[shape.seed_return].facts.is_some() {
+        return Err(relation_error());
+    }
+    let incoming = contained_relationship(
+        plan,
+        shape.seed_entry,
+        shape.seed_entry,
+        shape.seed_return,
+        None,
+    )?;
     let child = operand_relationship(plan, shape.seed_return, 0)?;
-    if !relationship_matches(plan, incoming) || !relationship_matches(plan, child)
+    if !relationship_matches(plan, incoming)
+        || !relationship_matches(plan, child)
         || child.operation as usize != shape.seed_record
-        || book.rows().iter().filter(|cut| cut.operation == shape.seed_return && cut.publication == Publication::Task).count() != 1
-        || book.rows().iter().filter(|cut| cut.operation == shape.seed_return && cut.publication == Publication::Value).count() != 1
-    { return Err(relation_error()); }
-    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
-    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.seed_return && cut.publication == Publication::Task
+            })
+            .count()
+            != 1
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.seed_return && cut.publication == Publication::Value
+            })
+            .count()
+            != 1
+    {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan)
+        .map_err(|_| relation_error())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(sites.len())
+        .map_err(|_| relation_error())?;
     keys.extend(sites.iter().map(|site| site.key));
     let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
-    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors)
+        .map_err(|_| relation_error())?;
     let color = |operation, role| -> Result<u16, ExecutionError> {
-        let mut rows = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == operation && site.role == role);
-        let found = *rows.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-        if rows.next().is_some() { return Err(relation_error()); }
+        let mut rows = sites
+            .iter()
+            .zip(&colors)
+            .filter(|(site, _)| site.key.operation as usize == operation && site.role == role);
+        let found = *rows
+            .next()
+            .map(|(_, color)| color)
+            .ok_or_else(relation_error)?;
+        if rows.next().is_some() {
+            return Err(relation_error());
+        }
         Ok(found)
     };
     let source = color(shape.seed_record, super::liveness::SiteRole::RecordBuild)?;
     let result = color(shape.seed_call, super::liveness::SiteRole::CallResult)?;
-    if source == result { return Err(relation_error()); }
+    if source == result {
+        return Err(relation_error());
+    }
     let ret = u32::try_from(shape.seed_return).map_err(|_| relation_error())?;
     let call = u32::try_from(shape.seed_call).map_err(|_| relation_error())?;
-    let mut template = Vec::new(); template.try_reserve_exact(9).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); template.push(fuel);
-    template.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId),
-            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))), Box::new(EventOperand::Constant(0))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut task = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    task.cut = Some(CutKind::LogicalStorage); task.growth_component = Some(0); template.push(task);
-    let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(child.operation))),
-        pack32(EventOperand::Constant(u64::from(ret)), EventOperand::Constant(1)));
-    suspend.child = Some(shape.seed_record); suspend.suspension_reason = Some(SuspensionReason::Child); template.push(suspend);
-    let mut storage = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    storage.cut = Some(CutKind::LogicalStorage); template.push(storage);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut template = Vec::new();
+    template
+        .try_reserve_exact(9)
+        .map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    template.push(fuel);
+    template.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(u64::from(NO_OPERAND))),
+            Box::new(EventOperand::Constant(0)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut task = template_base(
+        EventKind::Cut,
+        EventCondition::OnGrowth,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    task.cut = Some(CutKind::LogicalStorage);
+    task.growth_component = Some(0);
+    template.push(task);
+    let mut suspend = template_base(
+        EventKind::OpSuspend,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::ChildWorkId,
+            EventOperand::Constant(u64::from(child.operation)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(ret)),
+            EventOperand::Constant(1),
+        ),
+    );
+    suspend.child = Some(shape.seed_record);
+    suspend.suspension_reason = Some(SuspensionReason::Child);
+    template.push(suspend);
+    let mut storage = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    storage.cut = Some(CutKind::LogicalStorage);
+    template.push(storage);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(result) | (1_u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result)),
-            Box::new(EventOperand::Constant(6)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(call)), EventOperand::Constant(0x8000_0000)));
-    reserve.activation = EventOperand::ParentActivationId; reserve.destination_slot = Some(result);
-    reserve.slot_action = Some(SlotAction::Reserve); template.push(reserve);
-    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnMove,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(result)),
+            Box::new(EventOperand::Constant(6)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(call)),
+            EventOperand::Constant(0x8000_0000),
+        ),
+    );
+    reserve.activation = EventOperand::ParentActivationId;
+    reserve.destination_slot = Some(result);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    template.push(reserve);
+    let mut transfer = template_base(
+        EventKind::SlotTransfer,
+        EventCondition::OnMove,
         EventOperand::Constant(u64::from(source) | (u64::from(result) << 16)),
-        pack32(EventOperand::SlotGeneration(source), EventOperand::SlotGeneration(result)),
-        pack32(EventOperand::ParentActivationId, EventOperand::Constant(2)));
-    transfer.source_slot = Some(source); transfer.destination_slot = Some(result); transfer.transfer = Some(Transfer::Move);
+        pack32(
+            EventOperand::SlotGeneration(source),
+            EventOperand::SlotGeneration(result),
+        ),
+        pack32(EventOperand::ParentActivationId, EventOperand::Constant(2)),
+    );
+    transfer.source_slot = Some(source);
+    transfer.destination_slot = Some(result);
+    transfer.transfer = Some(Transfer::Move);
     template.push(transfer);
-    let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId,
-        pack32(EventOperand::Constant(u64::from(ret)), EventOperand::Constant(u64::from(call))),
-        pack32(EventOperand::Constant(u64::from(result)), EventOperand::Constant(1)));
-    leave.activation = EventOperand::ParentActivationId; template.push(leave);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(incoming.parent_operation))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result),
-        target: CompletionTarget::ResumeParent { parent_operation: incoming.parent_operation } });
-    template.push(complete); finish_template(&mut template);
-    plan.operations[shape.seed_return].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 0,
-        continuation: Some(shape.seed_entry), slots: Vec::new(), template, responsibility: Responsibility::Generated });
+    let mut leave = template_base(
+        EventKind::ActivationLeave,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(u64::from(ret)),
+            EventOperand::Constant(u64::from(call)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(result)),
+            EventOperand::Constant(1),
+        ),
+    );
+    leave.activation = EventOperand::ParentActivationId;
+    template.push(leave);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(incoming.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: incoming.parent_operation,
+        },
+    });
+    template.push(complete);
+    finish_template(&mut template);
+    plan.operations[shape.seed_return].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(shape.seed_entry),
+        slots: Vec::new(),
+        template,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -15862,44 +20820,102 @@ pub(super) fn populate_trap_seed_return(plan: &mut NativePlanV1<'_>) -> Result<(
 /// immediately followed by the vacancy of that exact source (FA6).
 /// Construct only the two nominal trap seed literals. This is a provisional
 /// fragment; nominal liveness is not the required complete all-path seal.
-pub(super) fn populate_trap_seed_literals_fa6(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+pub(super) fn populate_trap_seed_literals_fa6(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     use crate::hir::{ExprKind, ExprType, RangeTypeId};
     let shape = trap_structure(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    let record = plan.operations.get(shape.seed_record).ok_or_else(relation_error)?;
-    let [left, right] = record.children.as_slice() else { return Err(relation_error()); };
+    let record = plan
+        .operations
+        .get(shape.seed_record)
+        .ok_or_else(relation_error)?;
+    let [left, right] = record.children.as_slice() else {
+        return Err(relation_error());
+    };
     let children = [*left, *right];
-    let ExprKind::RecordConstruct { fields, .. } = &record.expression.as_ref().ok_or_else(relation_error)?.kind
-        else { return Err(relation_error()); };
-    if fields.len() != 2 || fields[0].field.0 != 1 || fields[1].field.0 != 0 { return Err(relation_error()); }
-    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    let ExprKind::RecordConstruct { fields, .. } =
+        &record.expression.as_ref().ok_or_else(relation_error)?.kind
+    else {
+        return Err(relation_error());
+    };
+    if fields.len() != 2 || fields[0].field.0 != 1 || fields[1].field.0 != 0 {
+        return Err(relation_error());
+    }
+    let (book, terminal) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
     super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
-    if !terminal { return Err(relation_error()); }
-    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
-    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    if !terminal {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan)
+        .map_err(|_| relation_error())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(sites.len())
+        .map_err(|_| relation_error())?;
     keys.extend(sites.iter().map(|site| site.key));
     let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
-    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
-    let mut results = Vec::new(); results.try_reserve_exact(2).map_err(|_| relation_error())?;
-    for (ordinal, (index, nominal, literal)) in [(children[0], 1u32, 64i64), (children[1], 0, 10)].into_iter().enumerate() {
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors)
+        .map_err(|_| relation_error())?;
+    let mut results = Vec::new();
+    results.try_reserve_exact(2).map_err(|_| relation_error())?;
+    for (ordinal, (index, nominal, literal)) in [(children[0], 1u32, 64i64), (children[1], 0, 10)]
+        .into_iter()
+        .enumerate()
+    {
         let op = plan.operations.get(index).ok_or_else(relation_error)?;
         let range_id = usize::try_from(nominal).map_err(|_| relation_error())?;
-        if op.facts.is_some() || !op.children.is_empty() || op.expression.as_ref() != Some(&fields[ordinal].value)
+        if op.facts.is_some()
+            || !op.children.is_empty()
+            || op.expression.as_ref() != Some(&fields[ordinal].value)
             || !matches!(op.expression.as_ref(), Some(expr) if expr.ty == ExprType::Range(RangeTypeId(range_id))
                 && matches!(&expr.kind, ExprKind::FormedRangeLiteral(value) if *value == literal))
-            || book.rows().iter().filter(|cut| cut.operation == index && cut.publication == Publication::Value).count() != 1
-        { return Err(relation_error()); }
+            || book
+                .rows()
+                .iter()
+                .filter(|cut| cut.operation == index && cut.publication == Publication::Value)
+                .count()
+                != 1
+        {
+            return Err(relation_error());
+        }
         let relation = operand_relationship(plan, shape.seed_record, ordinal)?;
-        if relation.operation as usize != index || !relationship_matches(plan, relation) { return Err(relation_error()); }
-        let mut found = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == index
-            && site.key.within_operation == 0 && site.role == super::liveness::SiteRole::Expression);
-        let color = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-        if found.next().is_some() { return Err(relation_error()); }
-        results.push((index, scalar_leaf_template(plan, index, SlotRole::Expression, color, nominal,
-            2, shape.seed_record, shape.seed_record, LifetimePath::RangeTrap, Some(literal), None)?));
+        if relation.operation as usize != index || !relationship_matches(plan, relation) {
+            return Err(relation_error());
+        }
+        let mut found = sites.iter().zip(&colors).filter(|(site, _)| {
+            site.key.operation as usize == index
+                && site.key.within_operation == 0
+                && site.role == super::liveness::SiteRole::Expression
+        });
+        let color = *found
+            .next()
+            .map(|(_, color)| color)
+            .ok_or_else(relation_error)?;
+        if found.next().is_some() {
+            return Err(relation_error());
+        }
+        results.push((
+            index,
+            scalar_leaf_template(
+                plan,
+                index,
+                SlotRole::Expression,
+                color,
+                nominal,
+                2,
+                shape.seed_record,
+                shape.seed_record,
+                LifetimePath::RangeTrap,
+                Some(literal),
+                None,
+            )?,
+        ));
     }
-    for (index, facts) in results { plan.operations[index].facts = Some(facts); }
+    for (index, facts) in results {
+        plan.operations[index].facts = Some(facts);
+    }
     Ok(())
 }
 
@@ -15908,113 +20924,330 @@ pub(super) fn populate_trap_seed_record(plan: &mut NativePlanV1<'_>) -> Result<(
     let shape = trap_structure(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
-    let record = plan.operations.get(shape.seed_record).ok_or_else(relation_error)?;
-    if record.facts.is_some() { return Err(relation_error()); }
-    let [left, x] = record.children.as_slice() else { return Err(relation_error()); };
+    let record = plan
+        .operations
+        .get(shape.seed_record)
+        .ok_or_else(relation_error)?;
+    if record.facts.is_some() {
+        return Err(relation_error());
+    }
+    let [left, x] = record.children.as_slice() else {
+        return Err(relation_error());
+    };
     let (left, x) = (*left, *x);
     let expression = record.expression.as_ref().ok_or_else(relation_error)?;
-    let ExprKind::RecordConstruct { record: record_id, fields } = &expression.kind else { return Err(relation_error()); };
-    if record_id.0 != 0 || fields.len() != 2 || fields[0].field.0 != 1 || fields[1].field.0 != 0
+    let ExprKind::RecordConstruct {
+        record: record_id,
+        fields,
+    } = &expression.kind
+    else {
+        return Err(relation_error());
+    };
+    if record_id.0 != 0
+        || fields.len() != 2
+        || fields[0].field.0 != 1
+        || fields[1].field.0 != 0
         || fields[0].value.ty != ExprType::Range(crate::hir::RangeTypeId(1))
         || fields[1].value.ty != ExprType::Range(crate::hir::RangeTypeId(0))
-        || plan.operations.get(left).and_then(|op| op.expression.as_ref()) != Some(&fields[0].value)
+        || plan
+            .operations
+            .get(left)
+            .and_then(|op| op.expression.as_ref())
+            != Some(&fields[0].value)
         || plan.operations.get(x).and_then(|op| op.expression.as_ref()) != Some(&fields[1].value)
-    { return Err(relation_error()); }
+    {
+        return Err(relation_error());
+    }
     let incoming = operand_relationship(plan, shape.seed_return, 0)?;
     let left_relation = operand_relationship(plan, shape.seed_record, 0)?;
     let x_relation = operand_relationship(plan, shape.seed_record, 1)?;
-    if incoming.operation as usize != shape.seed_record || left_relation.operation as usize != left
-        || x_relation.operation as usize != x || !relationship_matches(plan, incoming)
-        || !relationship_matches(plan, left_relation) || !relationship_matches(plan, x_relation)
-    { return Err(relation_error()); }
-    let (book, terminal) = super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
+    if incoming.operation as usize != shape.seed_record
+        || left_relation.operation as usize != left
+        || x_relation.operation as usize != x
+        || !relationship_matches(plan, incoming)
+        || !relationship_matches(plan, left_relation)
+        || !relationship_matches(plan, x_relation)
+    {
+        return Err(relation_error());
+    }
+    let (book, terminal) =
+        super::geometry::trap_neighbors(plan, 1264).map_err(|_| relation_error())?;
     super::validate::trap_neighbors(plan, 1264, &book, terminal)?;
-    if !terminal || book.rows().iter().filter(|cut| cut.operation == shape.seed_record && cut.publication == Publication::Task).count() != 2
-        || book.rows().iter().filter(|cut| cut.operation == shape.seed_record && cut.publication == Publication::PublicField).count() != 1
-        || book.rows().iter().filter(|cut| cut.operation == shape.seed_record && cut.publication == Publication::Value).count() != 1
-    { return Err(relation_error()); }
-    let (sites, edges) = super::liveness::trap_structural_success_interference(plan).map_err(|_| relation_error())?;
-    let mut keys = Vec::new(); keys.try_reserve_exact(sites.len()).map_err(|_| relation_error())?;
+    if !terminal
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.seed_record && cut.publication == Publication::Task
+            })
+            .count()
+            != 2
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.seed_record && cut.publication == Publication::PublicField
+            })
+            .count()
+            != 1
+        || book
+            .rows()
+            .iter()
+            .filter(|cut| {
+                cut.operation == shape.seed_record && cut.publication == Publication::Value
+            })
+            .count()
+            != 1
+    {
+        return Err(relation_error());
+    }
+    let (sites, edges) = super::liveness::trap_structural_success_interference(plan)
+        .map_err(|_| relation_error())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(sites.len())
+        .map_err(|_| relation_error())?;
     keys.extend(sites.iter().map(|site| site.key));
     let colors = super::liveness::color(&keys, &edges).map_err(|_| relation_error())?;
-    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors).map_err(|_| relation_error())?;
+    super::liveness::validate_trap_structural_colors(plan, &sites, &edges, &colors)
+        .map_err(|_| relation_error())?;
     let color = |operation, role| -> Result<u16, ExecutionError> {
-        let mut found = sites.iter().zip(&colors).filter(|(site, _)| site.key.operation as usize == operation && site.role == role);
-        let selected = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-        if found.next().is_some() { return Err(relation_error()); }
+        let mut found = sites
+            .iter()
+            .zip(&colors)
+            .filter(|(site, _)| site.key.operation as usize == operation && site.role == role);
+        let selected = *found
+            .next()
+            .map(|(_, color)| color)
+            .ok_or_else(relation_error)?;
+        if found.next().is_some() {
+            return Err(relation_error());
+        }
         Ok(selected)
     };
     let builder = color(shape.seed_record, super::liveness::SiteRole::RecordBuild)?;
     let left_color = color(left, super::liveness::SiteRole::Expression)?;
     let x_color = color(x, super::liveness::SiteRole::Expression)?;
-    if builder == left_color || builder == x_color || left_color == x_color { return Err(relation_error()); }
+    if builder == left_color || builder == x_color || left_color == x_color {
+        return Err(relation_error());
+    }
     let operation = u32::try_from(shape.seed_record).map_err(|_| relation_error())?;
     let parent = u32::try_from(shape.seed_return).map_err(|_| relation_error())?;
-    let mut exits = Vec::new(); exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    exits.push(LifetimeExit { path: LifetimePath::RangeTrap, operation: shape.seed_return, kind: LifetimeExitKind::Transferred });
-    let mut slots = Vec::new(); slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    slots.push(SlotSite { operation: shape.seed_record, role: SlotRole::RecordBuild, subject: operation,
-        owner_function: record.function, value_kind: SlotValueKind::State, nominal_type: 0x8000_0000,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity, color: builder, exits });
-    let mut steps = Vec::new(); steps.try_reserve_exact(16).map_err(|_| relation_error())?;
-    let mut fuel = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(1),
-        EventOperand::CurrentFuel, EventOperand::AttemptedFuel);
-    fuel.cut = Some(CutKind::Fuel); steps.push(fuel);
-    steps.push(template_base(EventKind::OpReached, EventCondition::Always, EventOperand::WorkId,
-        EventOperand::Pack32_16_16(Box::new(EventOperand::ParentWorkId), Box::new(EventOperand::Constant(0)),
-            Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::ContinuationOperation, EventOperand::ProducerOperation)));
-    let mut depth = template_base(EventKind::Cut, EventCondition::Always, EventOperand::Constant(3),
-        EventOperand::PriorExpressionDepth, EventOperand::ExpressionDepth);
-    depth.cut = Some(CutKind::ExpressionDepth); steps.push(depth);
+    let mut exits = Vec::new();
+    exits.try_reserve_exact(1).map_err(|_| relation_error())?;
+    exits.push(LifetimeExit {
+        path: LifetimePath::RangeTrap,
+        operation: shape.seed_return,
+        kind: LifetimeExitKind::Transferred,
+    });
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(1).map_err(|_| relation_error())?;
+    slots.push(SlotSite {
+        operation: shape.seed_record,
+        role: SlotRole::RecordBuild,
+        subject: operation,
+        owner_function: record.function,
+        value_kind: SlotValueKind::State,
+        nominal_type: 0x8000_0000,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: builder,
+        exits,
+    });
+    let mut steps = Vec::new();
+    steps.try_reserve_exact(16).map_err(|_| relation_error())?;
+    let mut fuel = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(1),
+        EventOperand::CurrentFuel,
+        EventOperand::AttemptedFuel,
+    );
+    fuel.cut = Some(CutKind::Fuel);
+    steps.push(fuel);
+    steps.push(template_base(
+        EventKind::OpReached,
+        EventCondition::Always,
+        EventOperand::WorkId,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::ParentWorkId),
+            Box::new(EventOperand::Constant(0)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::ContinuationOperation,
+            EventOperand::ProducerOperation,
+        ),
+    ));
+    let mut depth = template_base(
+        EventKind::Cut,
+        EventCondition::Always,
+        EventOperand::Constant(3),
+        EventOperand::PriorExpressionDepth,
+        EventOperand::ExpressionDepth,
+    );
+    depth.cut = Some(CutKind::ExpressionDepth);
+    steps.push(depth);
     for _ in 0..2 {
-        let mut cut = template_base(EventKind::Cut, EventCondition::OnGrowth, EventOperand::Constant(4),
-            EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-        cut.cut = Some(CutKind::LogicalStorage); cut.growth_component = Some(0); steps.push(cut);
+        let mut cut = template_base(
+            EventKind::Cut,
+            EventCondition::OnGrowth,
+            EventOperand::Constant(4),
+            EventOperand::CurrentStorage,
+            EventOperand::AttemptedStorage,
+        );
+        cut.cut = Some(CutKind::LogicalStorage);
+        cut.growth_component = Some(0);
+        steps.push(cut);
     }
     for (child, relation) in [(left, left_relation), (x, x_relation)] {
-        let mut suspend = template_base(EventKind::OpSuspend, EventCondition::OnSuccess, EventOperand::WorkId,
-            pack32(EventOperand::ChildWorkId, EventOperand::Constant(u64::from(relation.operation))),
-            pack32(EventOperand::Constant(u64::from(operation)), EventOperand::Constant(1)));
-        suspend.child = Some(child); suspend.suspension_reason = Some(SuspensionReason::Child); steps.push(suspend);
+        let mut suspend = template_base(
+            EventKind::OpSuspend,
+            EventCondition::OnSuccess,
+            EventOperand::WorkId,
+            pack32(
+                EventOperand::ChildWorkId,
+                EventOperand::Constant(u64::from(relation.operation)),
+            ),
+            pack32(
+                EventOperand::Constant(u64::from(operation)),
+                EventOperand::Constant(1),
+            ),
+        );
+        suspend.child = Some(child);
+        suspend.suspension_reason = Some(SuspensionReason::Child);
+        steps.push(suspend);
     }
-    let mut field_reserve = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    field_reserve.cut = Some(CutKind::LogicalStorage); steps.push(field_reserve);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut field_reserve = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    field_reserve.cut = Some(CutKind::LogicalStorage);
+    steps.push(field_reserve);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(builder) | (1u64 << 16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(builder)),
-            Box::new(EventOperand::Constant(4)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(operation)), EventOperand::Constant(0x8000_0000)));
-    reserve.destination_slot = Some(builder); reserve.slot_action = Some(SlotAction::Reserve); steps.push(reserve);
-    for (field, source, before, after) in [(1u32, left_color, 0u16, 2u16), (0u32, x_color, 2u16, 3u16)] {
-        let mut partial = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(builder)),
+            Box::new(EventOperand::Constant(4)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(operation)),
+            EventOperand::Constant(0x8000_0000),
+        ),
+    );
+    reserve.destination_slot = Some(builder);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    steps.push(reserve);
+    for (field, source, before, after) in
+        [(1u32, left_color, 0u16, 2u16), (0u32, x_color, 2u16, 3u16)]
+    {
+        let mut partial = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnSuccess,
             EventOperand::Constant(u64::from(builder) | (2u64 << 16)),
-            if field == 1 { EventOperand::Constant(0) } else { EventOperand::ValueBits { slot: source, half: 0 } },
-            if field == 1 { EventOperand::ValueBits { slot: source, half: 0 } } else { EventOperand::ValueBits { slot: builder, half: 1 } });
-        partial.source_slot = Some(source); partial.destination_slot = Some(builder); partial.slot_action = Some(SlotAction::Partial);
-        partial.mask_before = before; partial.mask_after = after; partial.detail = field; steps.push(partial);
-        let mut vacate = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
-            EventOperand::Constant(u64::from(source) | (4u64 << 16)), EventOperand::Constant(0), EventOperand::Constant(0));
-        vacate.source_slot = Some(source); vacate.slot_action = Some(SlotAction::Vacate); steps.push(vacate);
+            if field == 1 {
+                EventOperand::Constant(0)
+            } else {
+                EventOperand::ValueBits {
+                    slot: source,
+                    half: 0,
+                }
+            },
+            if field == 1 {
+                EventOperand::ValueBits {
+                    slot: source,
+                    half: 0,
+                }
+            } else {
+                EventOperand::ValueBits {
+                    slot: builder,
+                    half: 1,
+                }
+            },
+        );
+        partial.source_slot = Some(source);
+        partial.destination_slot = Some(builder);
+        partial.slot_action = Some(SlotAction::Partial);
+        partial.mask_before = before;
+        partial.mask_after = after;
+        partial.detail = field;
+        steps.push(partial);
+        let mut vacate = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(source) | (4u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacate.source_slot = Some(source);
+        vacate.slot_action = Some(SlotAction::Vacate);
+        steps.push(vacate);
     }
-    let mut publish = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4),
-        EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    publish.cut = Some(CutKind::LogicalStorage); steps.push(publish);
-    let mut available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess,
+    let mut publish = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    publish.cut = Some(CutKind::LogicalStorage);
+    steps.push(publish);
+    let mut available = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
         EventOperand::Constant(u64::from(builder) | (3u64 << 16)),
-        EventOperand::ValueBits { slot: builder, half: 0 }, EventOperand::ValueBits { slot: builder, half: 1 });
-    available.destination_slot = Some(builder); available.slot_action = Some(SlotAction::Available);
-    available.mask_before = 3; available.mask_after = 3; steps.push(available);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(builder))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(parent))));
-    complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(builder),
-        target: CompletionTarget::ResumeParent { parent_operation: parent } }); steps.push(complete);
-    if steps.len() != 16 { return Err(relation_error()); }
+        EventOperand::ValueBits {
+            slot: builder,
+            half: 0,
+        },
+        EventOperand::ValueBits {
+            slot: builder,
+            half: 1,
+        },
+    );
+    available.destination_slot = Some(builder);
+    available.slot_action = Some(SlotAction::Available);
+    available.mask_before = 3;
+    available.mask_after = 3;
+    steps.push(available);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(builder)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(parent)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(builder),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: parent,
+        },
+    });
+    steps.push(complete);
+    if steps.len() != 16 {
+        return Err(relation_error());
+    }
     finish_template(&mut steps);
-    plan.operations[shape.seed_record].facts = Some(OperationFacts { fuel_charge: 1, structural_depth: 1,
-        continuation: Some(shape.seed_return), slots, template: steps, responsibility: Responsibility::Generated });
+    plan.operations[shape.seed_record].facts = Some(OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 1,
+        continuation: Some(shape.seed_return),
+        slots,
+        template: steps,
+        responsibility: Responsibility::Generated,
+    });
     Ok(())
 }
 
@@ -16038,9 +21271,15 @@ pub(super) fn check_trap_nominal_fragments(plan: &NativePlanV1<'_>) -> Result<()
 /// all-path liveness, replay, and the plan seal remain
 /// separate unfinished obligations. On failure restore the initially empty
 /// fact slots so a rejected partial proposal is not mistaken for success.
-pub(super) fn populate_trap_nominal_fragments(plan: &mut NativePlanV1<'_>) -> Result<(), ExecutionError> {
+pub(super) fn populate_trap_nominal_fragments(
+    plan: &mut NativePlanV1<'_>,
+) -> Result<(), ExecutionError> {
     trap_structure(plan)?;
-    if plan.operations.iter().any(|operation| operation.facts.is_some()) {
+    if plan
+        .operations
+        .iter()
+        .any(|operation| operation.facts.is_some())
+    {
         return Err(relation_error());
     }
     let result = (|| {
@@ -16058,7 +21297,9 @@ pub(super) fn populate_trap_nominal_fragments(plan: &mut NativePlanV1<'_>) -> Re
         check_trap_nominal_fragments(plan)
     })();
     if result.is_err() {
-        for operation in &mut plan.operations { operation.facts = None; }
+        for operation in &mut plan.operations {
+            operation.facts = None;
+        }
     }
     result
 }
@@ -16179,7 +21420,9 @@ pub(super) fn propose_compute_root_return_prefix(
         .map_err(|_| relation_error())?
         .root_return;
     let child = operand_relationship(plan, operation, 0)?;
-    let mut incoming = plan.relationships.iter()
+    let mut incoming = plan
+        .relationships
+        .iter()
         .filter(|row| row.operation as usize == operation);
     let edge = incoming.next().ok_or_else(relation_error)?;
     if incoming.next().is_some() {
@@ -16474,10 +21717,15 @@ pub(super) struct TrapTailProposal {
 /// not accepted by this structural-color guard.
 pub(super) fn propose_trap_tail(
     plan: &NativePlanV1<'_>,
-    sites: &[super::liveness::Site], edges: &[(u16, u16)], colors: &[u16],
+    sites: &[super::liveness::Site],
+    edges: &[(u16, u16)],
+    colors: &[u16],
 ) -> Result<TrapTailProposal, ExecutionError> {
-    use crate::{ast::BinaryOp, hir::{ExprKind, ExprType, RangeTypeId}};
     use super::liveness::SiteRole;
+    use crate::{
+        ast::BinaryOp,
+        hir::{ExprKind, ExprType, RangeTypeId},
+    };
     super::validate::structural(plan)?;
     super::validate::relationships(plan)?;
     super::validate::edges(plan)?;
@@ -16489,29 +21737,72 @@ pub(super) fn propose_trap_tail(
     super::validate::trap_step_return_prefix(plan, &original, shape.step_return, &step_prefix)?;
     super::liveness::validate_trap_structural_colors(plan, sites, edges, colors)
         .map_err(|_| relation_error())?;
-    let binary = plan.operations.get(shape.step_binary).ok_or_else(relation_error)?;
-    let [left, right] = binary.children.as_slice() else { return Err(relation_error()); };
+    let binary = plan
+        .operations
+        .get(shape.step_binary)
+        .ok_or_else(relation_error)?;
+    let [left, right] = binary.children.as_slice() else {
+        return Err(relation_error());
+    };
     let (left, right) = (*left, *right);
     if !matches!(binary.expression.as_ref(), Some(expr) if expr.ty == ExprType::Range(RangeTypeId(0))
         && matches!(&expr.kind, ExprKind::Binary { op: BinaryOp::Subtract, .. }))
-        || plan.operations.get(shape.step_return).map(|op| op.children.as_slice()) != Some(&[shape.step_binary][..])
-        || plan.operations.get(shape.root_return).map(|op| op.children.as_slice()) != Some(&[shape.step_call][..])
-    { return Err(relation_error()); }
-    let root_in = contained_relationship(plan, shape.root_entry, shape.assignment, shape.root_return, None)?;
+        || plan
+            .operations
+            .get(shape.step_return)
+            .map(|op| op.children.as_slice())
+            != Some(&[shape.step_binary][..])
+        || plan
+            .operations
+            .get(shape.root_return)
+            .map(|op| op.children.as_slice())
+            != Some(&[shape.step_call][..])
+    {
+        return Err(relation_error());
+    }
+    let root_in = contained_relationship(
+        plan,
+        shape.root_entry,
+        shape.assignment,
+        shape.root_return,
+        None,
+    )?;
     let root_child = operand_relationship(plan, shape.root_return, 0)?;
-    let step_in = contained_relationship(plan, shape.step_entry, shape.step_entry, shape.step_return, None)?;
+    let step_in = contained_relationship(
+        plan,
+        shape.step_entry,
+        shape.step_entry,
+        shape.step_return,
+        None,
+    )?;
     let step_child = operand_relationship(plan, shape.step_return, 0)?;
     let left_rel = operand_relationship(plan, shape.step_binary, 0)?;
     let right_rel = operand_relationship(plan, shape.step_binary, 1)?;
-    if root_child.operation as usize != shape.step_call || step_child.operation as usize != shape.step_binary
-        || left_rel.operation as usize != left || right_rel.operation as usize != right
-        || [root_in, root_child, step_in, step_child, left_rel, right_rel]
-            .iter().any(|row| !relationship_matches(plan, *row)) { return Err(relation_error()); }
+    if root_child.operation as usize != shape.step_call
+        || step_child.operation as usize != shape.step_binary
+        || left_rel.operation as usize != left
+        || right_rel.operation as usize != right
+        || [
+            root_in, root_child, step_in, step_child, left_rel, right_rel,
+        ]
+        .iter()
+        .any(|row| !relationship_matches(plan, *row))
+    {
+        return Err(relation_error());
+    }
     let pick = |operation: usize, role: SiteRole, within: u16| -> Result<u16, ExecutionError> {
-        let mut found = sites.iter().zip(colors).filter(|(site, _)|
-            site.key.operation as usize == operation && site.key.within_operation == within && site.role == role);
-        let value = *found.next().map(|(_, color)| color).ok_or_else(relation_error)?;
-        if found.next().is_some() || value >= 16 { return Err(relation_error()); }
+        let mut found = sites.iter().zip(colors).filter(|(site, _)| {
+            site.key.operation as usize == operation
+                && site.key.within_operation == within
+                && site.role == role
+        });
+        let value = *found
+            .next()
+            .map(|(_, color)| color)
+            .ok_or_else(relation_error)?;
+        if found.next().is_some() || value >= 16 {
+            return Err(relation_error());
+        }
         Ok(value)
     };
     let local = pick(shape.initial_let, SiteRole::Local, 0)?;
@@ -16522,152 +21813,540 @@ pub(super) fn propose_trap_tail(
     let result = pick(shape.step_binary, SiteRole::Expression, 0)?;
     let trap_slot = pick(shape.step_binary, SiteRole::TrapOperand, 1)?;
     let delivery = pick(shape.root_return, SiteRole::ReturnDelivery, 0)?;
-    if lhs == rhs || trap_slot == lhs || trap_slot == rhs || result == call_result
-        || parameter == call_result || delivery == call_result || delivery == local {
+    if lhs == rhs
+        || trap_slot == lhs
+        || trap_slot == rhs
+        || result == call_result
+        || parameter == call_result
+        || delivery == call_result
+        || delivery == local
+    {
         return Err(relation_error());
     }
     let rid = u32::try_from(shape.root_return).map_err(|_| relation_error())?;
     let sid = u32::try_from(shape.step_return).map_err(|_| relation_error())?;
     let bid = u32::try_from(shape.step_binary).map_err(|_| relation_error())?;
     let cid = u32::try_from(shape.step_call).map_err(|_| relation_error())?;
-    let mut result_exits = Vec::new(); result_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    result_exits.push(LifetimeExit { path: LifetimePath::Normal, operation: shape.step_return, kind: LifetimeExitKind::Vacant });
-    let mut binary_slots = Vec::new(); binary_slots.try_reserve_exact(2).map_err(|_| relation_error())?;
-    binary_slots.push(SlotSite { operation: shape.step_binary, role: SlotRole::Expression, subject: bid,
-        owner_function: binary.function, value_kind: SlotValueKind::Range, nominal_type: 0,
-        activation: ActivationSource::Current, generation: GenerationRule::FirstForSemanticIdentity,
-        color: result, exits: result_exits });
+    let mut result_exits = Vec::new();
+    result_exits
+        .try_reserve_exact(1)
+        .map_err(|_| relation_error())?;
+    result_exits.push(LifetimeExit {
+        path: LifetimePath::Normal,
+        operation: shape.step_return,
+        kind: LifetimeExitKind::Vacant,
+    });
+    let mut binary_slots = Vec::new();
+    binary_slots
+        .try_reserve_exact(2)
+        .map_err(|_| relation_error())?;
+    binary_slots.push(SlotSite {
+        operation: shape.step_binary,
+        role: SlotRole::Expression,
+        subject: bid,
+        owner_function: binary.function,
+        value_kind: SlotValueKind::Range,
+        nominal_type: 0,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: result,
+        exits: result_exits,
+    });
     let terminal = propose_trap_step_binary_terminal(plan, &shape, lhs, rhs, trap_slot)?;
     super::validate::trap_step_binary_terminal(plan, &original, &terminal, sites, edges, colors)?;
     binary_slots.push(terminal.slot);
-    let mut b = Vec::new(); b.try_reserve_exact(21).map_err(|_| relation_error())?;
+    let mut b = Vec::new();
+    b.try_reserve_exact(21).map_err(|_| relation_error())?;
     b.extend(terminal.rows);
     let trap_terminal = b.len() - 1;
-    for color in [rhs, lhs] { let mut vacancy = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(color)|(4u64<<16)), EventOperand::Constant(0), EventOperand::Constant(0)); vacancy.source_slot = Some(color); vacancy.slot_action = Some(SlotAction::Vacate); b.push(vacancy); }
-    let mut result_cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage);
-    result_cut.cut = Some(CutKind::LogicalStorage); b.push(result_cut);
-    let mut result_reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(result)|(1u64<<16)),
-        EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(result)), Box::new(EventOperand::Constant(3)), Box::new(EventOperand::Constant(1))),
-        pack32(EventOperand::Constant(u64::from(bid)), EventOperand::Constant(0)));
-    result_reserve.destination_slot = Some(result); result_reserve.slot_action = Some(SlotAction::Reserve); b.push(result_reserve);
-    let mut result_available = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(result)|(3u64<<16)), EventOperand::ComputedLow, EventOperand::Constant(0));
-    result_available.destination_slot = Some(result); result_available.slot_action = Some(SlotAction::Available); b.push(result_available);
-    let mut binary_complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId,
-        pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(result))),
-        pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(sid))));
-    binary_complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(result), target: CompletionTarget::ResumeParent { parent_operation: sid } }); b.push(binary_complete);
-    if b.len() != 21 { return Err(relation_error()); }
-    finish_template(&mut b); b[trap_terminal].success_target = ExitTarget::TrapUnwind; b[trap_terminal].failure_target = ExitTarget::TrapUnwind;
-    let binary_facts = OperationFacts { fuel_charge: 1, structural_depth: 1, continuation: Some(shape.step_return), slots: binary_slots, template: b, responsibility: Responsibility::Generated };
+    for color in [rhs, lhs] {
+        let mut vacancy = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (4u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacancy.source_slot = Some(color);
+        vacancy.slot_action = Some(SlotAction::Vacate);
+        b.push(vacancy);
+    }
+    let mut result_cut = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    result_cut.cut = Some(CutKind::LogicalStorage);
+    b.push(result_cut);
+    let mut result_reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result) | (1u64 << 16)),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(result)),
+            Box::new(EventOperand::Constant(3)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(bid)),
+            EventOperand::Constant(0),
+        ),
+    );
+    result_reserve.destination_slot = Some(result);
+    result_reserve.slot_action = Some(SlotAction::Reserve);
+    b.push(result_reserve);
+    let mut result_available = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(result) | (3u64 << 16)),
+        EventOperand::ComputedLow,
+        EventOperand::Constant(0),
+    );
+    result_available.destination_slot = Some(result);
+    result_available.slot_action = Some(SlotAction::Available);
+    b.push(result_available);
+    let mut binary_complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(result)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(sid)),
+        ),
+    );
+    binary_complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(result),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: sid,
+        },
+    });
+    b.push(binary_complete);
+    if b.len() != 21 {
+        return Err(relation_error());
+    }
+    finish_template(&mut b);
+    b[trap_terminal].success_target = ExitTarget::TrapUnwind;
+    b[trap_terminal].failure_target = ExitTarget::TrapUnwind;
+    let binary_facts = OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 1,
+        continuation: Some(shape.step_return),
+        slots: binary_slots,
+        template: b,
+        responsibility: Responsibility::Generated,
+    };
 
-    let mut s = Vec::new(); s.try_reserve_exact(11).map_err(|_| relation_error())?;
+    let mut s = Vec::new();
+    s.try_reserve_exact(11).map_err(|_| relation_error())?;
     s.extend(step_prefix);
-    let mut cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); cut.cut = Some(CutKind::LogicalStorage); s.push(cut);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(call_result)|(1u64<<16)), EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(call_result)), Box::new(EventOperand::Constant(6)), Box::new(EventOperand::Constant(1))), pack32(EventOperand::Constant(u64::from(cid)), EventOperand::Constant(0))); reserve.destination_slot = Some(call_result); reserve.slot_action = Some(SlotAction::Reserve); reserve.activation = EventOperand::ParentActivationId; s.push(reserve);
-    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy, EventOperand::Constant(u64::from(result)|(u64::from(call_result)<<16)), pack32(EventOperand::SlotGeneration(result), EventOperand::SlotGeneration(call_result)), pack32(EventOperand::ParentActivationId, EventOperand::Constant(1))); transfer.source_slot = Some(result); transfer.destination_slot = Some(call_result); transfer.transfer = Some(Transfer::Copy); s.push(transfer);
-    for color in [result, parameter] { let mut vacancy = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(color)|(4u64<<16)), EventOperand::Constant(0), EventOperand::Constant(0)); vacancy.source_slot = Some(color); vacancy.slot_action = Some(SlotAction::Vacate); s.push(vacancy); }
-    let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId, pack32(EventOperand::Constant(u64::from(sid)), EventOperand::Constant(u64::from(cid))), pack32(EventOperand::Constant(u64::from(call_result)), EventOperand::Constant(1))); leave.activation = EventOperand::ParentActivationId; s.push(leave);
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId, pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(call_result))), pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(step_in.parent_operation)))); complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(call_result), target: CompletionTarget::ResumeParent { parent_operation: step_in.parent_operation } }); s.push(complete);
-    if s.len() != 11 { return Err(relation_error()); } finish_template(&mut s);
-    let step_facts = OperationFacts { fuel_charge: 1, structural_depth: 0, continuation: Some(shape.step_entry), slots: Vec::new(), template: s, responsibility: Responsibility::Generated };
+    let mut cut = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    cut.cut = Some(CutKind::LogicalStorage);
+    s.push(cut);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(call_result) | (1u64 << 16)),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(call_result)),
+            Box::new(EventOperand::Constant(6)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(cid)),
+            EventOperand::Constant(0),
+        ),
+    );
+    reserve.destination_slot = Some(call_result);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    reserve.activation = EventOperand::ParentActivationId;
+    s.push(reserve);
+    let mut transfer = template_base(
+        EventKind::SlotTransfer,
+        EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(result) | (u64::from(call_result) << 16)),
+        pack32(
+            EventOperand::SlotGeneration(result),
+            EventOperand::SlotGeneration(call_result),
+        ),
+        pack32(EventOperand::ParentActivationId, EventOperand::Constant(1)),
+    );
+    transfer.source_slot = Some(result);
+    transfer.destination_slot = Some(call_result);
+    transfer.transfer = Some(Transfer::Copy);
+    s.push(transfer);
+    for color in [result, parameter] {
+        let mut vacancy = template_base(
+            EventKind::SlotWrite,
+            EventCondition::OnSuccess,
+            EventOperand::Constant(u64::from(color) | (4u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacancy.source_slot = Some(color);
+        vacancy.slot_action = Some(SlotAction::Vacate);
+        s.push(vacancy);
+    }
+    let mut leave = template_base(
+        EventKind::ActivationLeave,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(u64::from(sid)),
+            EventOperand::Constant(u64::from(cid)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(call_result)),
+            EventOperand::Constant(1),
+        ),
+    );
+    leave.activation = EventOperand::ParentActivationId;
+    s.push(leave);
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(call_result)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(step_in.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(call_result),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: step_in.parent_operation,
+        },
+    });
+    s.push(complete);
+    if s.len() != 11 {
+        return Err(relation_error());
+    }
+    finish_template(&mut s);
+    let step_facts = OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(shape.step_entry),
+        slots: Vec::new(),
+        template: s,
+        responsibility: Responsibility::Generated,
+    };
 
-    let mut delivery_exits = Vec::new(); delivery_exits.try_reserve_exact(1).map_err(|_| relation_error())?;
-    delivery_exits.push(LifetimeExit { path: LifetimePath::Normal, operation: shape.root_return, kind: LifetimeExitKind::RetainedAtTerminal });
-    let mut delivery_slots = Vec::new(); delivery_slots.try_reserve_exact(1).map_err(|_| relation_error())?;
-    delivery_slots.push(SlotSite { operation: shape.root_return, role: SlotRole::ReturnDelivery, subject: rid, owner_function: plan.root,
-        value_kind: SlotValueKind::Range, nominal_type: 0, activation: ActivationSource::Current,
-        generation: GenerationRule::FirstForSemanticIdentity, color: delivery,
-        exits: delivery_exits });
-    let mut r = Vec::new(); r.try_reserve_exact(13).map_err(|_| relation_error())?;
+    let mut delivery_exits = Vec::new();
+    delivery_exits
+        .try_reserve_exact(1)
+        .map_err(|_| relation_error())?;
+    delivery_exits.push(LifetimeExit {
+        path: LifetimePath::Normal,
+        operation: shape.root_return,
+        kind: LifetimeExitKind::RetainedAtTerminal,
+    });
+    let mut delivery_slots = Vec::new();
+    delivery_slots
+        .try_reserve_exact(1)
+        .map_err(|_| relation_error())?;
+    delivery_slots.push(SlotSite {
+        operation: shape.root_return,
+        role: SlotRole::ReturnDelivery,
+        subject: rid,
+        owner_function: plan.root,
+        value_kind: SlotValueKind::Range,
+        nominal_type: 0,
+        activation: ActivationSource::Current,
+        generation: GenerationRule::FirstForSemanticIdentity,
+        color: delivery,
+        exits: delivery_exits,
+    });
+    let mut r = Vec::new();
+    r.try_reserve_exact(13).map_err(|_| relation_error())?;
     r.extend(root_prefix);
-    let mut cut = template_base(EventKind::Cut, EventCondition::OnSuccess, EventOperand::Constant(4), EventOperand::CurrentStorage, EventOperand::AttemptedStorage); cut.cut = Some(CutKind::LogicalStorage); r.push(cut);
-    let mut reserve = template_base(EventKind::SlotWrite, EventCondition::OnSuccess, EventOperand::Constant(u64::from(delivery)|(1u64<<16)), EventOperand::Pack32_16_16(Box::new(EventOperand::NextSlotGeneration(delivery)), Box::new(EventOperand::Constant(7)), Box::new(EventOperand::Constant(1))), pack32(EventOperand::Constant(u64::from(rid)), EventOperand::Constant(0))); reserve.destination_slot = Some(delivery); reserve.slot_action = Some(SlotAction::Reserve); r.push(reserve);
-    let mut transfer = template_base(EventKind::SlotTransfer, EventCondition::OnCopy, EventOperand::Constant(u64::from(call_result)|(u64::from(delivery)<<16)), pack32(EventOperand::SlotGeneration(call_result), EventOperand::SlotGeneration(delivery)), pack32(EventOperand::ActivationId, EventOperand::Constant(1))); transfer.source_slot = Some(call_result); transfer.destination_slot = Some(delivery); transfer.transfer = Some(Transfer::Copy); r.push(transfer);
-    for (color, condition) in [(call_result, EventCondition::OnCopy), (local, EventCondition::OnSuccess)] { let mut vacancy = template_base(EventKind::SlotWrite, condition, EventOperand::Constant(u64::from(color)|(4u64<<16)), EventOperand::Constant(0), EventOperand::Constant(0)); vacancy.source_slot = Some(color); vacancy.slot_action = Some(SlotAction::Vacate); r.push(vacancy); }
-    let mut leave = template_base(EventKind::ActivationLeave, EventCondition::OnSuccess, EventOperand::ActivationId, pack32(EventOperand::Constant(u64::from(rid)), EventOperand::Constant(u64::from(NO_OPERATION))), pack32(EventOperand::Constant(u64::from(delivery)), EventOperand::Constant(1))); leave.activation = EventOperand::Constant(0); r.push(leave);
-    r.push(template_base(EventKind::ReturnDeliver, EventCondition::OnSuccess, EventOperand::Constant(u64::from(delivery)), EventOperand::ValueBits { slot: delivery, half: 0 }, EventOperand::Constant(0)));
-    let mut complete = template_base(EventKind::OpComplete, EventCondition::OnSuccess, EventOperand::WorkId, pack32(EventOperand::Constant(1), EventOperand::Constant(u64::from(delivery))), pack32(EventOperand::ParentWorkId, EventOperand::Constant(u64::from(root_in.parent_operation)))); complete.completion = Some(Completion { disposition: CompletionDisposition::Value, result_slot: Some(delivery), target: CompletionTarget::ResumeParent { parent_operation: root_in.parent_operation } }); r.push(complete);
-    r.push(template_base(EventKind::Terminal, EventCondition::OnSuccess, EventOperand::Constant(2), EventOperand::CurrentFuel, EventOperand::StorageHighWater));
-    if r.len() != 13 { return Err(relation_error()); } finish_template(&mut r);
-    let root_facts = OperationFacts { fuel_charge: 1, structural_depth: 0, continuation: Some(shape.root_entry), slots: delivery_slots, template: r, responsibility: Responsibility::Generated };
-    Ok(TrapTailProposal { root_return: (shape.root_return, root_facts), step_return: (shape.step_return, step_facts), binary: (shape.step_binary, binary_facts) })
+    let mut cut = template_base(
+        EventKind::Cut,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(4),
+        EventOperand::CurrentStorage,
+        EventOperand::AttemptedStorage,
+    );
+    cut.cut = Some(CutKind::LogicalStorage);
+    r.push(cut);
+    let mut reserve = template_base(
+        EventKind::SlotWrite,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(delivery) | (1u64 << 16)),
+        EventOperand::Pack32_16_16(
+            Box::new(EventOperand::NextSlotGeneration(delivery)),
+            Box::new(EventOperand::Constant(7)),
+            Box::new(EventOperand::Constant(1)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(rid)),
+            EventOperand::Constant(0),
+        ),
+    );
+    reserve.destination_slot = Some(delivery);
+    reserve.slot_action = Some(SlotAction::Reserve);
+    r.push(reserve);
+    let mut transfer = template_base(
+        EventKind::SlotTransfer,
+        EventCondition::OnCopy,
+        EventOperand::Constant(u64::from(call_result) | (u64::from(delivery) << 16)),
+        pack32(
+            EventOperand::SlotGeneration(call_result),
+            EventOperand::SlotGeneration(delivery),
+        ),
+        pack32(EventOperand::ActivationId, EventOperand::Constant(1)),
+    );
+    transfer.source_slot = Some(call_result);
+    transfer.destination_slot = Some(delivery);
+    transfer.transfer = Some(Transfer::Copy);
+    r.push(transfer);
+    for (color, condition) in [
+        (call_result, EventCondition::OnCopy),
+        (local, EventCondition::OnSuccess),
+    ] {
+        let mut vacancy = template_base(
+            EventKind::SlotWrite,
+            condition,
+            EventOperand::Constant(u64::from(color) | (4u64 << 16)),
+            EventOperand::Constant(0),
+            EventOperand::Constant(0),
+        );
+        vacancy.source_slot = Some(color);
+        vacancy.slot_action = Some(SlotAction::Vacate);
+        r.push(vacancy);
+    }
+    let mut leave = template_base(
+        EventKind::ActivationLeave,
+        EventCondition::OnSuccess,
+        EventOperand::ActivationId,
+        pack32(
+            EventOperand::Constant(u64::from(rid)),
+            EventOperand::Constant(u64::from(NO_OPERATION)),
+        ),
+        pack32(
+            EventOperand::Constant(u64::from(delivery)),
+            EventOperand::Constant(1),
+        ),
+    );
+    leave.activation = EventOperand::Constant(0);
+    r.push(leave);
+    r.push(template_base(
+        EventKind::ReturnDeliver,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(u64::from(delivery)),
+        EventOperand::ValueBits {
+            slot: delivery,
+            half: 0,
+        },
+        EventOperand::Constant(0),
+    ));
+    let mut complete = template_base(
+        EventKind::OpComplete,
+        EventCondition::OnSuccess,
+        EventOperand::WorkId,
+        pack32(
+            EventOperand::Constant(1),
+            EventOperand::Constant(u64::from(delivery)),
+        ),
+        pack32(
+            EventOperand::ParentWorkId,
+            EventOperand::Constant(u64::from(root_in.parent_operation)),
+        ),
+    );
+    complete.completion = Some(Completion {
+        disposition: CompletionDisposition::Value,
+        result_slot: Some(delivery),
+        target: CompletionTarget::ResumeParent {
+            parent_operation: root_in.parent_operation,
+        },
+    });
+    r.push(complete);
+    r.push(template_base(
+        EventKind::Terminal,
+        EventCondition::OnSuccess,
+        EventOperand::Constant(2),
+        EventOperand::CurrentFuel,
+        EventOperand::StorageHighWater,
+    ));
+    if r.len() != 13 {
+        return Err(relation_error());
+    }
+    finish_template(&mut r);
+    let root_facts = OperationFacts {
+        fuel_charge: 1,
+        structural_depth: 0,
+        continuation: Some(shape.root_entry),
+        slots: delivery_slots,
+        template: r,
+        responsibility: Responsibility::Generated,
+    };
+    Ok(TrapTailProposal {
+        root_return: (shape.root_return, root_facts),
+        step_return: (shape.step_return, step_facts),
+        binary: (shape.step_binary, binary_facts),
+    })
 }
 
 pub(super) fn trap_structure(plan: &NativePlanV1<'_>) -> Result<TrapStructure, ExecutionError> {
     use crate::{ast::BinaryOp, hir::ExprKind};
     super::validate::structural(plan)?;
-    if plan.root != FunctionId(3) || plan.functions.len() != 3 || plan.operations.len() != 18 ||
-        ![0, 1, 3].iter().all(|&id| plan.functions.iter().filter(|f| f.id == FunctionId(id)).count() == 1) {
+    if plan.root != FunctionId(3)
+        || plan.functions.len() != 3
+        || plan.operations.len() != 18
+        || ![0, 1, 3].iter().all(|&id| {
+            plan.functions
+                .iter()
+                .filter(|f| f.id == FunctionId(id))
+                .count()
+                == 1
+        })
+    {
         return Err(relation_error());
     }
-    let unique = |function: FunctionId, block: BasicBlockId, statement: usize, role: PlanRole|
-        -> Result<usize, ExecutionError> {
-        let mut found = plan.operations.iter().enumerate().filter(|(_, op)|
-            op.function == function && op.block == block && op.statement == statement && op.role == role);
-        let first = found.next().map(|(index, _)| index).ok_or_else(relation_error)?;
-        if found.next().is_some() { return Err(relation_error()); }
+    let unique = |function: FunctionId,
+                  block: BasicBlockId,
+                  statement: usize,
+                  role: PlanRole|
+     -> Result<usize, ExecutionError> {
+        let mut found = plan.operations.iter().enumerate().filter(|(_, op)| {
+            op.function == function
+                && op.block == block
+                && op.statement == statement
+                && op.role == role
+        });
+        let first = found
+            .next()
+            .map(|(index, _)| index)
+            .ok_or_else(relation_error)?;
+        if found.next().is_some() {
+            return Err(relation_error());
+        }
         Ok(first)
     };
-    let one_block = |function: FunctionId| -> Result<(BasicBlockId, &crate::mir::BasicBlock), ExecutionError> {
-        let function = plan.executable.function(function).map_err(|_| relation_error())?;
-        let mut blocks = function.blocks();
-        let first = blocks.next().ok_or_else(relation_error)?;
-        if blocks.next().is_some() { return Err(relation_error()); }
-        Ok(first)
-    };
+    let one_block =
+        |function: FunctionId| -> Result<(BasicBlockId, &crate::mir::BasicBlock), ExecutionError> {
+            let function = plan
+                .executable
+                .function(function)
+                .map_err(|_| relation_error())?;
+            let mut blocks = function.blocks();
+            let first = blocks.next().ok_or_else(relation_error)?;
+            if blocks.next().is_some() {
+                return Err(relation_error());
+            }
+            Ok(first)
+        };
     let (root_block, root) = one_block(FunctionId(3))?;
-    let [Statement::Let { local, initializer, .. }, Statement::CopyFieldAssign { owner, value, .. }] = root.statements() else {
+    let [Statement::Let {
+        local, initializer, ..
+    }, Statement::CopyFieldAssign { owner, value, .. }] = root.statements()
+    else {
         return Err(relation_error());
     };
-    if local != owner || !matches!(&initializer.kind, ExprKind::Call { function, arguments }
-        if *function == FunctionId(0) && arguments.is_empty()) ||
-        !matches!(&value.kind, ExprKind::FormedRangeLiteral(11)) { return Err(relation_error()); }
-    let Terminator::Return { value: returned } = root.terminator() else { return Err(relation_error()); };
+    if local != owner
+        || !matches!(&initializer.kind, ExprKind::Call { function, arguments }
+        if *function == FunctionId(0) && arguments.is_empty())
+        || !matches!(&value.kind, ExprKind::FormedRangeLiteral(11))
+    {
+        return Err(relation_error());
+    }
+    let Terminator::Return { value: returned } = root.terminator() else {
+        return Err(relation_error());
+    };
     if !matches!(&returned.kind, ExprKind::Call { function, arguments } if *function == FunctionId(1) &&
-        arguments.len() == 1 && matches!(&arguments[0].kind, ExprKind::FormedRangeLiteral(999))) {
+        arguments.len() == 1 && matches!(&arguments[0].kind, ExprKind::FormedRangeLiteral(999)))
+    {
         return Err(relation_error());
     }
     let initial_let = unique(FunctionId(3), root_block, 0, PlanRole::Statement)?;
     let assignment = unique(FunctionId(3), root_block, 1, PlanRole::Statement)?;
     let root_return = unique(FunctionId(3), root_block, 2, PlanRole::Terminator)?;
-    let child = |parent: usize, expected: &crate::hir::TypedExpr| -> Result<usize, ExecutionError> {
-        let node = plan.operations.get(parent).ok_or_else(relation_error)?;
-        let [index] = node.children.as_slice() else { return Err(relation_error()); };
-        if plan.operations.get(*index).and_then(|op| op.expression.as_ref()) != Some(expected) {
-            return Err(relation_error());
-        }
-        Ok(*index)
-    };
+    let child =
+        |parent: usize, expected: &crate::hir::TypedExpr| -> Result<usize, ExecutionError> {
+            let node = plan.operations.get(parent).ok_or_else(relation_error)?;
+            let [index] = node.children.as_slice() else {
+                return Err(relation_error());
+            };
+            if plan
+                .operations
+                .get(*index)
+                .and_then(|op| op.expression.as_ref())
+                != Some(expected)
+            {
+                return Err(relation_error());
+            }
+            Ok(*index)
+        };
     let seed_call = child(initial_let, initializer)?;
     let assigned_value = child(assignment, value)?;
     let step_call = child(root_return, returned)?;
-    let ExprKind::Call { arguments, .. } = &returned.kind else { return Err(relation_error()); };
+    let ExprKind::Call { arguments, .. } = &returned.kind else {
+        return Err(relation_error());
+    };
     let call_argument = child(step_call, &arguments[0])?;
     let (seed_block, seed) = one_block(FunctionId(0))?;
-    let Terminator::Return { value: seed_value } = seed.terminator() else { return Err(relation_error()); };
-    if !seed.statements().is_empty() || !matches!(&seed_value.kind, ExprKind::RecordConstruct { fields, .. }
+    let Terminator::Return { value: seed_value } = seed.terminator() else {
+        return Err(relation_error());
+    };
+    if !seed.statements().is_empty()
+        || !matches!(&seed_value.kind, ExprKind::RecordConstruct { fields, .. }
         if fields.len() == 2 && matches!(&fields[0].value.kind, ExprKind::FormedRangeLiteral(64)) &&
-        matches!(&fields[1].value.kind, ExprKind::FormedRangeLiteral(10))) { return Err(relation_error()); }
+        matches!(&fields[1].value.kind, ExprKind::FormedRangeLiteral(10)))
+    {
+        return Err(relation_error());
+    }
     let seed_return = unique(FunctionId(0), seed_block, 0, PlanRole::Terminator)?;
     let seed_record = child(seed_return, seed_value)?;
     let (step_block, step) = one_block(FunctionId(1))?;
-    let Terminator::Return { value: step_value } = step.terminator() else { return Err(relation_error()); };
-    if !step.statements().is_empty() || !matches!(&step_value.kind, ExprKind::Binary { op: BinaryOp::Subtract, left, right }
-        if matches!(&left.kind, ExprKind::Parameter(id) if id.0 == 0) && matches!(&right.kind, ExprKind::IntegerLiteral(-3))) {
+    let Terminator::Return { value: step_value } = step.terminator() else {
+        return Err(relation_error());
+    };
+    if !step.statements().is_empty()
+        || !matches!(&step_value.kind, ExprKind::Binary { op: BinaryOp::Subtract, left, right }
+        if matches!(&left.kind, ExprKind::Parameter(id) if id.0 == 0) && matches!(&right.kind, ExprKind::IntegerLiteral(-3)))
+    {
         return Err(relation_error());
     }
     let step_return = unique(FunctionId(1), step_block, 0, PlanRole::Terminator)?;
     let step_binary = child(step_return, step_value)?;
-    Ok(TrapStructure { root_entry: entry_operation(plan, FunctionId(3))?,
-        seed_entry: entry_operation(plan, FunctionId(0))?, step_entry: entry_operation(plan, FunctionId(1))?,
-        initial_let, seed_call, assignment, assigned_value, root_return, step_call, call_argument,
-        seed_return, seed_record, step_return, step_binary })
+    Ok(TrapStructure {
+        root_entry: entry_operation(plan, FunctionId(3))?,
+        seed_entry: entry_operation(plan, FunctionId(0))?,
+        step_entry: entry_operation(plan, FunctionId(1))?,
+        initial_let,
+        seed_call,
+        assignment,
+        assigned_value,
+        root_return,
+        step_call,
+        call_argument,
+        seed_return,
+        seed_record,
+        step_return,
+        step_binary,
+    })
 }
 
 #[cfg(test)]
 mod descriptor_tests {
-    use super::*;
     use super::super::{admit, fixture::Fixture};
+    use super::*;
 
     #[test]
     fn fa8_symbolic_prefix_is_source_bound_and_does_not_construct_suffix() {
@@ -16678,13 +22357,43 @@ mod descriptor_tests {
         let plan = lower(&fixture, &retained).unwrap();
         let first = propose_fa8_let_prefix(&plan, Fa8OccurrenceCase::First).unwrap();
         let reused = propose_fa8_let_prefix(&plan, Fa8OccurrenceCase::Reused).unwrap();
-        assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::First, &first).is_ok());
-        assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::Reused, &reused).is_ok());
-        assert!(plan.operations.iter().all(|operation| operation.facts.is_none()));
+        assert!(
+            validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::First, &first)
+                .is_ok()
+        );
+        assert!(validate::fa8_let_prefix(
+            &plan,
+            &retained,
+            root,
+            Fa8OccurrenceCase::Reused,
+            &reused
+        )
+        .is_ok());
+        assert!(plan
+            .operations
+            .iter()
+            .all(|operation| operation.facts.is_none()));
         assert!(first.steps[4].is_none());
-        assert_eq!(reused.steps[4], Some(Fa8PrefixStep::PriorNextVacancyAfterSuccessfulLookup));
-        assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::First, &reused).is_err());
-        assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::Reused, &first).is_err());
+        assert_eq!(
+            reused.steps[4],
+            Some(Fa8PrefixStep::PriorNextVacancyAfterSuccessfulLookup)
+        );
+        assert!(validate::fa8_let_prefix(
+            &plan,
+            &retained,
+            root,
+            Fa8OccurrenceCase::First,
+            &reused
+        )
+        .is_err());
+        assert!(validate::fa8_let_prefix(
+            &plan,
+            &retained,
+            root,
+            Fa8OccurrenceCase::Reused,
+            &first
+        )
+        .is_err());
         for mutation in 0..8 {
             let mut changed = reused;
             match mutation {
@@ -16697,13 +22406,37 @@ mod descriptor_tests {
                 6 => changed.local = crate::hir::LocalId(0),
                 _ => changed.root = FunctionId(3),
             }
-            assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::Reused, &changed).is_err());
-            assert!(validate::fa8_let_prefix(&plan, &retained, root, Fa8OccurrenceCase::Reused, &reused).is_ok());
+            assert!(validate::fa8_let_prefix(
+                &plan,
+                &retained,
+                root,
+                Fa8OccurrenceCase::Reused,
+                &changed
+            )
+            .is_err());
+            assert!(validate::fa8_let_prefix(
+                &plan,
+                &retained,
+                root,
+                Fa8OccurrenceCase::Reused,
+                &reused
+            )
+            .is_ok());
         }
         let other = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
         let other_approval = admit::admit(&other, root).unwrap();
-        assert!(validate::fa8_let_prefix(&plan, &other_approval, root, Fa8OccurrenceCase::Reused, &reused).is_err());
-        assert!(plan.operations.iter().all(|operation| operation.facts.is_none()));
+        assert!(validate::fa8_let_prefix(
+            &plan,
+            &other_approval,
+            root,
+            Fa8OccurrenceCase::Reused,
+            &reused
+        )
+        .is_err());
+        assert!(plan
+            .operations
+            .iter()
+            .all(|operation| operation.facts.is_none()));
     }
 
     #[test]
@@ -16714,23 +22447,43 @@ mod descriptor_tests {
         let mut plan = lower(&fixture, &retained).unwrap();
         populate_wide_proposal(&mut plan).unwrap();
         attach_wide_metadata_proposal(&mut plan, Backend::DirectLlvm).unwrap();
-        let baseline = inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).unwrap();
-        assert_eq!(baseline, check_wide_necessary_candidate(&plan, Backend::DirectLlvm).unwrap());
-        assert!(inspect_wide_retained_candidate(&plan, &retained, root, Backend::RestrictedC).is_err());
+        let baseline =
+            inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).unwrap();
+        assert_eq!(
+            baseline,
+            check_wide_necessary_candidate(&plan, Backend::DirectLlvm).unwrap()
+        );
+        assert!(
+            inspect_wide_retained_candidate(&plan, &retained, root, Backend::RestrictedC).is_err()
+        );
         let other_root = fixture.executable().entry("short").unwrap();
         let other_contract = admit::admit(&fixture, other_root).unwrap();
-        assert!(inspect_wide_retained_candidate(&plan, &retained, other_root, Backend::DirectLlvm).is_err());
-        assert!(inspect_wide_retained_candidate(&plan, &other_contract, root, Backend::DirectLlvm).is_err());
+        assert!(
+            inspect_wide_retained_candidate(&plan, &retained, other_root, Backend::DirectLlvm)
+                .is_err()
+        );
+        assert!(
+            inspect_wide_retained_candidate(&plan, &other_contract, root, Backend::DirectLlvm)
+                .is_err()
+        );
         // Byte-identical source from another checked executable does not carry
         // the original retained approval capability for this candidate.
         let other_fixture = Fixture::prepare(Fixture::frozen_bytes()).unwrap();
         let other_approval = admit::admit(&other_fixture, root).unwrap();
-        assert!(inspect_wide_retained_candidate(&plan, &other_approval, root, Backend::DirectLlvm).is_err());
+        assert!(
+            inspect_wide_retained_candidate(&plan, &other_approval, root, Backend::DirectLlvm)
+                .is_err()
+        );
         let original_role = plan.operations[0].role;
         plan.operations[0].role = PlanRole::Statement;
-        assert!(inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).is_err());
+        assert!(
+            inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).is_err()
+        );
         plan.operations[0].role = original_role;
-        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).unwrap(), baseline);
+        assert_eq!(
+            inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).unwrap(),
+            baseline
+        );
     }
 
     #[test]
@@ -16741,7 +22494,8 @@ mod descriptor_tests {
         let mut plan = lower(&fixture, &retained).unwrap();
         populate_wide_proposal(&mut plan).unwrap();
         attach_wide_metadata_proposal(&mut plan, Backend::DirectLlvm).unwrap();
-        let baseline = inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).unwrap();
+        let baseline =
+            inspect_wide_retained_candidate(&plan, &retained, root, Backend::DirectLlvm).unwrap();
         let selected = Backend::DirectLlvm;
 
         // Change a relation only; original MIR/approval remains unchanged.
@@ -16751,21 +22505,37 @@ mod descriptor_tests {
         assert!(super::super::validate::relationships(&plan).is_err());
         assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
         plan.relationships[0] = original_relation;
-        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+        assert_eq!(
+            inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(),
+            baseline
+        );
 
         // The approved wide closure has no CFG edges; a fabricated Goto
         // cannot be hidden by a structurally intact source or relation table.
         let function = plan.functions[0].id;
         let block = plan.functions[0].entry;
-        plan.edges.push(PlanEdge { id: 0, function, source: block, target: block, kind: EdgeKind::Goto });
+        plan.edges.push(PlanEdge {
+            id: 0,
+            function,
+            source: block,
+            target: block,
+            kind: EdgeKind::Goto,
+        });
         assert!(super::super::validate::structural_approval(&plan, &retained, root).is_ok());
         assert!(super::super::validate::relationships(&plan).is_ok());
         assert!(super::super::validate::edges(&plan).is_err());
         assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
         plan.edges.pop();
-        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+        assert_eq!(
+            inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(),
+            baseline
+        );
 
-        let entry = plan.operations.iter().position(|operation| operation.role == PlanRole::Entry).unwrap();
+        let entry = plan
+            .operations
+            .iter()
+            .position(|operation| operation.role == PlanRole::Entry)
+            .unwrap();
         let original_charge = plan.operations[entry].facts.as_ref().unwrap().fuel_charge;
         plan.operations[entry].facts.as_mut().unwrap().fuel_charge = 2;
         assert!(super::super::validate::relationships(&plan).is_ok());
@@ -16773,15 +22543,24 @@ mod descriptor_tests {
         assert!(super::super::validate::fuel_charge_bindings(&plan).is_err());
         assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
         plan.operations[entry].facts.as_mut().unwrap().fuel_charge = original_charge;
-        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+        assert_eq!(
+            inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(),
+            baseline
+        );
 
-        let original_operand = plan.operations[entry].facts.as_ref().unwrap().template[2].payload0.clone();
-        plan.operations[entry].facts.as_mut().unwrap().template[2].payload0 = EventOperand::CurrentFuel;
+        let original_operand = plan.operations[entry].facts.as_ref().unwrap().template[2]
+            .payload0
+            .clone();
+        plan.operations[entry].facts.as_mut().unwrap().template[2].payload0 =
+            EventOperand::CurrentFuel;
         assert!(super::super::validate::fuel_charge_bindings(&plan).is_ok());
         assert!(super::super::validate::depth_update_sites(&plan).is_err());
         assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
         plan.operations[entry].facts.as_mut().unwrap().template[2].payload0 = original_operand;
-        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+        assert_eq!(
+            inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(),
+            baseline
+        );
 
         // Alter only the proposed retained-capacity maximum after the source,
         // relation, edge, fuel and depth checks remain independently valid.
@@ -16790,20 +22569,35 @@ mod descriptor_tests {
         wrong_maxima.values += 1;
         plan.maxima = Some(wrong_maxima);
         assert!(super::super::validate::depth_update_sites(&plan).is_ok());
-        assert!(super::super::geometry::check_wide_nominal_capacity_maxima(&plan, &retained, root).is_err());
+        assert!(
+            super::super::geometry::check_wide_nominal_capacity_maxima(&plan, &retained, root)
+                .is_err()
+        );
         assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
         plan.maxima = Some(original_maxima);
-        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+        assert_eq!(
+            inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(),
+            baseline
+        );
 
         // Corrupt only the stored nominal table; the separate source-derived
         // capacity check must pass before the exact-table guard rejects it.
         let original_cut = plan.geometry[0].clone();
         plan.geometry[0].occurrence += 1;
-        assert!(super::super::geometry::check_wide_nominal_capacity_maxima(&plan, &retained, root).is_ok());
-        assert!(super::super::geometry::check_wide_nominal_candidate_geometry(&plan, &retained, root).is_err());
+        assert!(
+            super::super::geometry::check_wide_nominal_capacity_maxima(&plan, &retained, root)
+                .is_ok()
+        );
+        assert!(
+            super::super::geometry::check_wide_nominal_candidate_geometry(&plan, &retained, root)
+                .is_err()
+        );
         assert!(inspect_wide_retained_candidate(&plan, &retained, root, selected).is_err());
         plan.geometry[0] = original_cut;
-        assert_eq!(inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(), baseline);
+        assert_eq!(
+            inspect_wide_retained_candidate(&plan, &retained, root, selected).unwrap(),
+            baseline
+        );
     }
 
     #[test]
@@ -17527,28 +23321,57 @@ mod descriptor_tests {
         let contract = admit::admit(&fixture, root).unwrap();
         let plan = lower(&fixture, &contract).unwrap();
         let shape = trap_structure(&plan).unwrap();
-        let (sites, edges) = super::super::liveness::trap_structural_success_interference(&plan).unwrap();
+        let (sites, edges) =
+            super::super::liveness::trap_structural_success_interference(&plan).unwrap();
         let keys: Vec<_> = sites.iter().map(|site| site.key).collect();
         let colors = super::super::liveness::color(&keys, &edges).unwrap();
         let tail = propose_trap_tail(&plan, &sites, &edges, &colors).unwrap();
-        assert_eq!((tail.root_return.0, tail.step_return.0, tail.binary.0),
-            (shape.root_return, shape.step_return, shape.step_binary));
+        assert_eq!(
+            (tail.root_return.0, tail.step_return.0, tail.binary.0),
+            (shape.root_return, shape.step_return, shape.step_binary)
+        );
         assert!(plan.operations.iter().all(|op| op.facts.is_none()));
         for facts in [&tail.root_return.1, &tail.step_return.1, &tail.binary.1] {
-            assert!(facts.template.iter().filter(|step| step.kind == EventKind::OpComplete)
+            assert!(facts
+                .template
+                .iter()
+                .filter(|step| step.kind == EventKind::OpComplete)
                 .all(|step| step.condition == EventCondition::OnSuccess));
         }
         let binary = &tail.binary.1.template;
-        assert_eq!(binary.iter().filter(|step| step.kind == EventKind::ActivationLeave && step.condition == EventCondition::OnTrap).count(), 2);
-        assert_eq!(binary.iter().filter(|step| step.kind == EventKind::RangeTrap && step.condition == EventCondition::OnTrap).count(), 1);
+        assert_eq!(
+            binary
+                .iter()
+                .filter(|step| step.kind == EventKind::ActivationLeave
+                    && step.condition == EventCondition::OnTrap)
+                .count(),
+            2
+        );
+        assert_eq!(
+            binary
+                .iter()
+                .filter(|step| step.kind == EventKind::RangeTrap
+                    && step.condition == EventCondition::OnTrap)
+                .count(),
+            1
+        );
         let root = &tail.root_return.1.template;
-        assert_eq!(root.iter().filter(|step| step.slot_action == Some(SlotAction::Vacate)).count(), 2);
-        assert!(root.iter().any(|step| step.kind == EventKind::ReturnDeliver && step.condition == EventCondition::OnSuccess));
-        let mut missing = edges.clone(); missing.pop();
+        assert_eq!(
+            root.iter()
+                .filter(|step| step.slot_action == Some(SlotAction::Vacate))
+                .count(),
+            2
+        );
+        assert!(root.iter().any(|step| step.kind == EventKind::ReturnDeliver
+            && step.condition == EventCondition::OnSuccess));
+        let mut missing = edges.clone();
+        missing.pop();
         assert!(propose_trap_tail(&plan, &sites, &missing, &colors).is_err());
-        let mut wrong = colors.clone(); wrong[0] = 1;
+        let mut wrong = colors.clone();
+        wrong[0] = 1;
         assert!(propose_trap_tail(&plan, &sites, &edges, &wrong).is_err());
-        let (nominal_sites, nominal_edges) = super::super::liveness::trap_nominal_lifetime_graph(&plan).unwrap();
+        let (nominal_sites, nominal_edges) =
+            super::super::liveness::trap_nominal_lifetime_graph(&plan).unwrap();
         let nominal_keys: Vec<_> = nominal_sites.iter().map(|site| site.key).collect();
         let nominal_colors = super::super::liveness::color(&nominal_keys, &nominal_edges).unwrap();
         assert!(propose_trap_tail(&plan, &nominal_sites, &nominal_edges, &nominal_colors).is_err());
@@ -17568,9 +23391,19 @@ mod descriptor_tests {
         let colors = liveness::color(&keys, &edges).unwrap();
         assert!(liveness::trap_fragment_colors_match(&plan, &sites, &colors).unwrap() > 0);
         let tail = propose_trap_tail(&plan, &sites, &edges, &colors).unwrap();
-        let step_color = plan.operations[shape.step_call].facts.as_ref().unwrap().slots[0].color;
-        let return_transfer = tail.step_return.1.template.iter().find(|step|
-            step.kind == EventKind::SlotTransfer).unwrap();
+        let step_color = plan.operations[shape.step_call]
+            .facts
+            .as_ref()
+            .unwrap()
+            .slots[0]
+            .color;
+        let return_transfer = tail
+            .step_return
+            .1
+            .template
+            .iter()
+            .find(|step| step.kind == EventKind::SlotTransfer)
+            .unwrap();
         assert_eq!(return_transfer.destination_slot, Some(step_color));
         assert!(plan.operations[shape.root_return].facts.is_none());
         assert!(plan.operations[shape.step_return].facts.is_none());
@@ -17579,9 +23412,16 @@ mod descriptor_tests {
         // A producer cannot assign a constructor child the seed call's held
         // index, even though that future call-result generation is not yet
         // reserved. The independent fragment guard must reject the mutation.
-        let [first, _] = plan.operations[shape.seed_record].children.as_slice() else { panic!("constructor children") };
+        let [first, _] = plan.operations[shape.seed_record].children.as_slice() else {
+            panic!("constructor children")
+        };
         let first = *first;
-        let seed_color = plan.operations[shape.seed_call].facts.as_ref().unwrap().slots[0].color;
+        let seed_color = plan.operations[shape.seed_call]
+            .facts
+            .as_ref()
+            .unwrap()
+            .slots[0]
+            .color;
         let child = plan.operations[first].facts.as_mut().unwrap();
         assert_ne!(child.slots[0].color, seed_color);
         child.slots[0].color = seed_color;
@@ -17590,13 +23430,26 @@ mod descriptor_tests {
 
         // The index on entry is a hold only; the seed generation is reserved
         // at the successful Return publication rather than on entry.
-        let entry = &plan.operations[shape.seed_entry].facts.as_ref().unwrap().template;
-        assert!(!entry.iter().any(|step| step.slot_action == Some(SlotAction::Reserve)));
-        let ret = &plan.operations[shape.seed_return].facts.as_ref().unwrap().template;
-        assert!(ret.iter().any(|step| step.slot_action == Some(SlotAction::Reserve)
-            && step.destination_slot == Some(seed_color)));
-        assert!(sites.iter().any(|site| site.key.operation as usize == first
-            && site.role == SiteRole::Expression));
+        let entry = &plan.operations[shape.seed_entry]
+            .facts
+            .as_ref()
+            .unwrap()
+            .template;
+        assert!(!entry
+            .iter()
+            .any(|step| step.slot_action == Some(SlotAction::Reserve)));
+        let ret = &plan.operations[shape.seed_return]
+            .facts
+            .as_ref()
+            .unwrap()
+            .template;
+        assert!(ret
+            .iter()
+            .any(|step| step.slot_action == Some(SlotAction::Reserve)
+                && step.destination_slot == Some(seed_color)));
+        assert!(sites
+            .iter()
+            .any(|site| site.key.operation as usize == first && site.role == SiteRole::Expression));
     }
 
     #[test]
@@ -17607,7 +23460,13 @@ mod descriptor_tests {
         let mut plan = lower(&fixture, &contract).unwrap();
         let shape = trap_structure(&plan).unwrap();
         populate_trap_nominal_fragments(&mut plan).unwrap();
-        assert_eq!(plan.operations.iter().filter(|operation| operation.facts.is_some()).count(), 15);
+        assert_eq!(
+            plan.operations
+                .iter()
+                .filter(|operation| operation.facts.is_some())
+                .count(),
+            15
+        );
         for missing in [shape.root_return, shape.step_return, shape.step_binary] {
             assert!(plan.operations[missing].facts.is_none());
         }
@@ -17616,22 +23475,41 @@ mod descriptor_tests {
         assert!(populate_trap_nominal_fragments(&mut plan).is_err());
         assert!(check_trap_nominal_fragments(&plan).is_ok());
         let original = plan.operations[shape.assignment].facts.clone().unwrap();
-        plan.operations[shape.assignment].facts.as_mut().unwrap().template[5].source_slot = None;
+        plan.operations[shape.assignment]
+            .facts
+            .as_mut()
+            .unwrap()
+            .template[5]
+            .source_slot = None;
         assert!(check_trap_nominal_fragments(&plan).is_err());
         plan.operations[shape.assignment].facts = Some(original);
         let original = plan.operations[shape.seed_record].facts.clone().unwrap();
         let record = plan.operations[shape.seed_record].facts.as_mut().unwrap();
-        let partial = record.template.iter_mut().find(|step| step.slot_action == Some(SlotAction::Partial)).unwrap();
+        let partial = record
+            .template
+            .iter_mut()
+            .find(|step| step.slot_action == Some(SlotAction::Partial))
+            .unwrap();
         partial.mask_after = 1;
         assert!(check_trap_nominal_fragments(&plan).is_err());
         plan.operations[shape.seed_record].facts = Some(original);
         assert!(check_trap_nominal_fragments(&plan).is_ok());
         let original = plan.operations[shape.root_entry].facts.clone().unwrap();
-        plan.operations[shape.root_entry].facts.as_mut().unwrap().template[2].subject = EventOperand::Constant(3);
+        plan.operations[shape.root_entry]
+            .facts
+            .as_mut()
+            .unwrap()
+            .template[2]
+            .subject = EventOperand::Constant(3);
         assert!(check_trap_nominal_fragments(&plan).is_err());
         plan.operations[shape.root_entry].facts = Some(original);
         let original = plan.operations[shape.seed_return].facts.clone().unwrap();
-        plan.operations[shape.seed_return].facts.as_mut().unwrap().template[6].transfer = Some(Transfer::Copy);
+        plan.operations[shape.seed_return]
+            .facts
+            .as_mut()
+            .unwrap()
+            .template[6]
+            .transfer = Some(Transfer::Copy);
         assert!(check_trap_nominal_fragments(&plan).is_err());
         plan.operations[shape.seed_return].facts = Some(original);
         assert!(check_trap_nominal_fragments(&plan).is_ok());
@@ -17640,10 +23518,20 @@ mod descriptor_tests {
         for operation in [shape.step_call, shape.step_entry] {
             let facts = plan.operations[operation].facts.as_ref().unwrap();
             let complete = facts.template.last().unwrap();
-            assert_eq!((complete.kind, complete.condition), (EventKind::OpComplete, EventCondition::OnSuccess));
+            assert_eq!(
+                (complete.kind, complete.condition),
+                (EventKind::OpComplete, EventCondition::OnSuccess)
+            );
         }
         let original = plan.operations[shape.step_call].facts.clone().unwrap();
-        plan.operations[shape.step_call].facts.as_mut().unwrap().template.last_mut().unwrap().condition = EventCondition::Always;
+        plan.operations[shape.step_call]
+            .facts
+            .as_mut()
+            .unwrap()
+            .template
+            .last_mut()
+            .unwrap()
+            .condition = EventCondition::Always;
         assert!(check_trap_nominal_fragments(&plan).is_err());
         plan.operations[shape.step_call].facts = Some(original);
         assert!(check_trap_nominal_fragments(&plan).is_ok());
@@ -17660,15 +23548,35 @@ mod descriptor_tests {
         let call = plan.operations[shape.step_call].facts.as_ref().unwrap();
         let entry = plan.operations[shape.step_entry].facts.as_ref().unwrap();
         assert_eq!((call.template.len(), entry.template.len()), (6, 9));
-        assert_eq!((call.template[3].child, call.template[4].child), (Some(shape.call_argument), Some(shape.step_entry)));
-        assert_eq!((call.template[3].suspension_reason, call.template[4].suspension_reason),
-            (Some(SuspensionReason::Child), Some(SuspensionReason::Call)));
+        assert_eq!(
+            (call.template[3].child, call.template[4].child),
+            (Some(shape.call_argument), Some(shape.step_entry))
+        );
+        assert_eq!(
+            (
+                call.template[3].suspension_reason,
+                call.template[4].suspension_reason
+            ),
+            (Some(SuspensionReason::Child), Some(SuspensionReason::Call))
+        );
         assert_eq!(entry.template[6].transfer, Some(Transfer::Copy));
-        assert_ne!(entry.template[6].source_slot, entry.template[6].destination_slot);
+        assert_ne!(
+            entry.template[6].source_slot,
+            entry.template[6].destination_slot
+        );
         assert_eq!(entry.template[6].source_slot, entry.template[7].source_slot);
-        assert_eq!(entry.template[7].activation, EventOperand::ParentActivationId);
-        assert_eq!(entry.slots[0].exits, [LifetimeExit { path: LifetimePath::RangeTrap,
-            operation: shape.step_binary, kind: LifetimeExitKind::RetainedAtTerminal }]);
+        assert_eq!(
+            entry.template[7].activation,
+            EventOperand::ParentActivationId
+        );
+        assert_eq!(
+            entry.slots[0].exits,
+            [LifetimeExit {
+                path: LifetimePath::RangeTrap,
+                operation: shape.step_binary,
+                kind: LifetimeExitKind::RetainedAtTerminal
+            }]
+        );
         assert!(populate_trap_step_call_and_entry(&mut plan).is_err());
     }
 
@@ -17680,7 +23588,9 @@ mod descriptor_tests {
         let mut plan = lower(&fixture, &contract).unwrap();
         let shape = trap_structure(&plan).unwrap();
         let binary_children = plan.operations[shape.step_binary].children.clone();
-        let [parameter, raw] = binary_children.as_slice() else { panic!("wrong binary arity"); };
+        let [parameter, raw] = binary_children.as_slice() else {
+            panic!("wrong binary arity");
+        };
         populate_trap_nominal_leaves(&mut plan).unwrap();
         let argument = plan.operations[shape.call_argument].facts.as_ref().unwrap();
         let read = plan.operations[*parameter].facts.as_ref().unwrap();
@@ -17688,27 +23598,59 @@ mod descriptor_tests {
         assert_eq!(argument.continuation, Some(shape.step_call));
         assert_eq!(read.continuation, Some(shape.step_binary));
         assert_eq!(literal.continuation, Some(shape.step_binary));
-        assert_eq!((argument.structural_depth, read.structural_depth, literal.structural_depth), (2, 2, 2));
+        assert_eq!(
+            (
+                argument.structural_depth,
+                read.structural_depth,
+                literal.structural_depth
+            ),
+            (2, 2, 2)
+        );
         assert_eq!(argument.slots[0].role, SlotRole::CallArgument);
         assert_eq!(read.slots[0].role, SlotRole::Expression);
         assert_eq!(literal.slots[0].nominal_type, 0xffff_fffd);
         assert_eq!(read.template[5].kind, EventKind::SlotTransfer);
         assert_eq!(read.template[5].transfer, Some(Transfer::Copy));
-        assert_ne!(read.template[5].source_slot, read.template[5].destination_slot);
+        assert_ne!(
+            read.template[5].source_slot,
+            read.template[5].destination_slot
+        );
         assert_eq!(argument.template[5].payload0, EventOperand::Constant(999));
-        assert_eq!(literal.template[5].payload0, EventOperand::Constant((-3_i64) as u64));
+        assert_eq!(
+            literal.template[5].payload0,
+            EventOperand::Constant((-3_i64) as u64)
+        );
         assert!(populate_trap_nominal_leaves(&mut plan).is_err());
     }
 
     #[test]
     fn distinct_named_entries_have_distinct_non_authorizing_descriptors() {
-        let association = PlanAssociation { fixture_sha256: [1; 32], contract_sha256: [2; 32],
-            target: Target::X86_64LinuxSysV, backend: Backend::RestrictedC,
-            mode: NativeMode::Unoptimized, schedule: super::super::carrier::SCHEDULE };
-        let (normal, normal_hash) = product_descriptor(FunctionId(4), &[3; 32], &association, ProductEntry::Normal).unwrap();
-        let (control, control_hash) = product_descriptor(FunctionId(4), &[3; 32], &association, ProductEntry::ShortRhsControl).unwrap();
+        let association = PlanAssociation {
+            fixture_sha256: [1; 32],
+            contract_sha256: [2; 32],
+            target: Target::X86_64LinuxSysV,
+            backend: Backend::RestrictedC,
+            mode: NativeMode::Unoptimized,
+            schedule: super::super::carrier::SCHEDULE,
+        };
+        let (normal, normal_hash) =
+            product_descriptor(FunctionId(4), &[3; 32], &association, ProductEntry::Normal)
+                .unwrap();
+        let (control, control_hash) = product_descriptor(
+            FunctionId(4),
+            &[3; 32],
+            &association,
+            ProductEntry::ShortRhsControl,
+        )
+        .unwrap();
         assert_ne!(normal, control);
         assert_ne!(normal_hash, control_hash);
-        assert!(product_descriptor(FunctionId(6), &[3; 32], &association, ProductEntry::ShortRhsControl).is_err());
+        assert!(product_descriptor(
+            FunctionId(6),
+            &[3; 32],
+            &association,
+            ProductEntry::ShortRhsControl
+        )
+        .is_err());
     }
 }

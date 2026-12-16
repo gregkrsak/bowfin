@@ -2865,12 +2865,22 @@ fn validate<'a>(
     outcome: Option<Result<&ExecutionResult, &ExecutionError>>,
     control: Option<&replay::Controller>,
 ) -> Valid {
-    validate_records(contract, capture, &capture.records, scratch, work, limits, outcome, control)
+    validate_records(
+        contract,
+        capture,
+        &capture.records,
+        scratch,
+        work,
+        limits,
+        outcome,
+        control,
+    )
 }
 
 // N1 can validate the predecessor's actual capture vocabulary separately
 // from explicitly tagged additional observations. The caller must validate
 // all removed N1 rows independently before it can seal an N1 view.
+#[allow(clippy::too_many_arguments)]
 fn validate_records<'a>(
     contract: &'a contract::Contract<'a>,
     capture: &Capture,
@@ -3312,6 +3322,7 @@ pub fn compare(a: &Session<'_>, b: &Session<'_>, limits: ComparisonLimits) -> Co
 // A local validation token borrows the actual capture for its whole lifetime.
 // It is intentionally not an N1 execution view: the N1-specific projection and
 // association must still be validated before semantic comparison is possible.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) struct LocallyValidatedSession<'s, 'e> {
     pub(super) session: &'s Session<'e>,
     pub(super) capture: Ref<'s, Capture>,
@@ -3329,6 +3340,7 @@ pub(in crate::execution) struct LocallyValidatedSession<'s, 'e> {
     pub(super) n1_retained_storage: usize,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn validate_one(
     session: &Session<'_>,
     capture: &Capture,
@@ -3343,12 +3355,22 @@ fn validate_one(
     if !capture.finished {
         return Err(Incomplete::Pending);
     }
-    protection(Protection::Seal, capture.sealed_count == Some(capture.records.len()))?;
+    protection(
+        Protection::Seal,
+        capture.sealed_count == Some(capture.records.len()),
+    )?;
     if capture.records.len() > limits.records {
         return Err(Incomplete::Records);
     }
-    validate(session.contract, capture, scratch, work, session.machine().limits,
-             session.primary(), control)
+    validate(
+        session.contract,
+        capture,
+        scratch,
+        work,
+        session.machine().limits,
+        session.primary(),
+        control,
+    )
 }
 
 #[cfg(test)]
@@ -3373,11 +3395,20 @@ struct N1PredecessorProjection {
 
 #[cfg(test)]
 fn n1_value_matches_operand(words: [u64; 8], records: &[Record], operand: usize) -> bool {
-    let at = |delta: usize| operand.checked_add(delta).and_then(|i| records.get(i)).copied();
-    if at(0) != Some(Record::Operand) { return false; }
+    let at = |delta: usize| {
+        operand
+            .checked_add(delta)
+            .and_then(|i| records.get(i))
+            .copied()
+    };
+    if at(0) != Some(Record::Operand) {
+        return false;
+    }
     match words[2] {
         1 => matches!(at(1), Some(Record::Bool(value)) if u64::from(value) == words[4]),
-        2 => matches!(at(1), Some(Record::Range(ty, value)) if ty.0 as u64 == words[3] && value as u64 == words[4]),
+        2 => {
+            matches!(at(1), Some(Record::Range(ty, value)) if ty.0 as u64 == words[3] && value as u64 == words[4])
+        }
         3 => matches!(at(1), Some(Record::Raw(value)) if value as u64 == words[4]),
         4 => matches!((at(1),at(2),at(3),at(4),at(5),at(6)), (
             Some(Record::Meta(Part::Record, record)),
@@ -3395,19 +3426,33 @@ fn n1_value_matches_operand(words: [u64; 8], records: &[Record], operand: usize)
 /// terminal proofs remain the responsibility of the N1 local replay.
 #[cfg(test)]
 fn n1_slot_image_shape(words: [u64; 8], state: u64, contract: &contract::Contract<'_>) -> bool {
-    if words[0] != 1 || words[6] != 0 || words[7] != 0 { return false; }
+    if words[0] != 1 || words[6] != 0 || words[7] != 0 {
+        return false;
+    }
     let ranges = contract.executable.program.ranges();
-    let in_range = |id: usize, bits: u64| ranges.get(id).is_some_and(|range|
-        range.id.0 == id && (bits as i64) >= range.min && (bits as i64) <= range.max);
+    let in_range = |id: usize, bits: u64| {
+        ranges.get(id).is_some_and(|range| {
+            range.id.0 == id && (bits as i64) >= range.min && (bits as i64) <= range.max
+        })
+    };
     if state != 1 {
         return matches!(state, 0 | 2 | 3 | 4 | 5 | 255)
             && words[1..6] == [0, u32::MAX as u64, 0, 0, 0];
     }
     match words[1] {
         1 => words[2] == 0xffff_fffe && words[3] == 0 && words[4] <= 1 && words[5] == 0,
-        2 => words[3] == 0 && words[5] == 0 && (words[2] == 0xffff_fffd
-            || (words[2] <= 2 && in_range(words[2] as usize, words[4]))),
-        3 => words[2] == 0x8000_0000 && words[3] == 3 && in_range(0, words[4]) && in_range(1, words[5]),
+        2 => {
+            words[3] == 0
+                && words[5] == 0
+                && (words[2] == 0xffff_fffd
+                    || (words[2] <= 2 && in_range(words[2] as usize, words[4])))
+        }
+        3 => {
+            words[2] == 0x8000_0000
+                && words[3] == 3
+                && in_range(0, words[4])
+                && in_range(1, words[5])
+        }
         _ => false,
     }
 }
@@ -3435,18 +3480,28 @@ struct N1ObservedState {
 }
 
 #[cfg(test)]
+#[allow(clippy::collapsible_if)]
 impl N1ObservedState {
     fn apply(&mut self, h: [u64; 8], before: [u64; 8], after: [u64; 8], work: &mut Work) -> Valid {
         let tag = h[1];
-        if self.drain.is_some() && tag != 12 { return Err(Incomplete::InvalidState); }
-        if self.intake.is_some() && !matches!(tag, 6 | 13) { return Err(Incomplete::InvalidState); }
+        if self.drain.is_some() && tag != 12 {
+            return Err(Incomplete::InvalidState);
+        }
+        if self.intake.is_some() && !matches!(tag, 6 | 13) {
+            return Err(Incomplete::InvalidState);
+        }
         match tag {
             7 => {
-                require(h[4] as usize == self.operands.len() && self.operands.len() < self.capacity)?;
+                require(
+                    h[4] as usize == self.operands.len() && self.operands.len() < self.capacity,
+                )?;
                 self.operands.push(after);
             }
             8 => {
-                require(h[4] as usize + 1 == self.operands.len() && self.operands.last() == Some(&before))?;
+                require(
+                    h[4] as usize + 1 == self.operands.len()
+                        && self.operands.last() == Some(&before),
+                )?;
                 self.operands.pop();
             }
             12 => {
@@ -3458,18 +3513,26 @@ impl N1ObservedState {
                     require(next == self.operands.len())?;
                     self.operands.truncate(start);
                     self.drain = None;
-                } else { self.drain = Some((start, next)); }
+                } else {
+                    self.drain = Some((start, next));
+                }
             }
             13 => {
                 let (frame, start, count) = self.intake.take().ok_or(Incomplete::InvalidState)?;
-                require(h[2] == frame && h[4] as usize == start && h[5] as usize == count
-                    && start.checked_add(count) == Some(self.operands.len()))?;
+                require(
+                    h[2] == frame
+                        && h[4] as usize == start
+                        && h[5] as usize == count
+                        && start.checked_add(count) == Some(self.operands.len()),
+                )?;
                 self.operands.truncate(start);
             }
             10 => {
                 // Frame retirement is the actual physical removal. N1's
                 // semantic vacate/transfer events still need plan replay.
-                for _ in &self.slots { work.spend()?; }
+                for _ in &self.slots {
+                    work.spend()?;
+                }
                 self.slots.retain(|slot| slot.frame != h[2]);
             }
             1..=6 | 9 | 11 => {
@@ -3477,7 +3540,9 @@ impl N1ObservedState {
                 for (index, slot) in self.slots.iter().enumerate() {
                     work.spend()?;
                     if slot.frame == h[2] && slot.kind == h[3] && slot.place == h[4] {
-                        if found.replace(index).is_some() { return Err(Incomplete::InvalidState); }
+                        if found.replace(index).is_some() {
+                            return Err(Incomplete::InvalidState);
+                        }
                     }
                 }
                 if matches!(tag, 1 | 6) {
@@ -3486,16 +3551,30 @@ impl N1ObservedState {
                         let source = usize::try_from(h[5]).map_err(|_| Incomplete::InvalidState)?;
                         require(self.operands.get(source) == Some(&after))?;
                         let (frame, start, count) = self.intake.unwrap_or((h[2], source, 0));
-                        require(h[2] == frame && source == start.checked_add(count).ok_or(Incomplete::Work)?)?;
-                        self.intake = Some((frame, start, count.checked_add(1).ok_or(Incomplete::Work)?));
+                        require(
+                            h[2] == frame
+                                && source == start.checked_add(count).ok_or(Incomplete::Work)?,
+                        )?;
+                        self.intake =
+                            Some((frame, start, count.checked_add(1).ok_or(Incomplete::Work)?));
                     }
-                    self.slots.push(N1ObservedSlot { frame: h[2], kind: h[3], place: h[4],
-                        state: h[7], image: after });
+                    self.slots.push(N1ObservedSlot {
+                        frame: h[2],
+                        kind: h[3],
+                        place: h[4],
+                        state: h[7],
+                        image: after,
+                    });
                 } else {
-                    let slot = self.slots.get_mut(found.ok_or(Incomplete::InvalidState)?)
+                    let slot = self
+                        .slots
+                        .get_mut(found.ok_or(Incomplete::InvalidState)?)
                         .ok_or(Incomplete::InvalidState)?;
                     require(slot.state == h[6] && slot.image == before)?;
-                    if !matches!(tag, 2 | 11) { slot.state = h[7]; slot.image = after; }
+                    if !matches!(tag, 2 | 11) {
+                        slot.state = h[7];
+                        slot.image = after;
+                    }
                 }
             }
             _ => return Err(Incomplete::InvalidState),
@@ -3506,11 +3585,20 @@ impl N1ObservedState {
 
 #[cfg(test)]
 fn n1_image_matches_value(image: [u64; 8], records: &[Record], value: usize) -> bool {
-    let at = |delta: usize| value.checked_add(delta).and_then(|i| records.get(i)).copied();
+    let at = |delta: usize| {
+        value
+            .checked_add(delta)
+            .and_then(|i| records.get(i))
+            .copied()
+    };
     match image[1] {
         1 => matches!(at(0), Some(Record::Bool(v)) if u64::from(v) == image[4]),
-        2 if image[2] == 0xffff_fffd => matches!(at(0), Some(Record::Raw(v)) if v as u64 == image[4]),
-        2 => matches!(at(0), Some(Record::Range(id, v)) if id.0 as u64 == image[2] && v as u64 == image[4]),
+        2 if image[2] == 0xffff_fffd => {
+            matches!(at(0), Some(Record::Raw(v)) if v as u64 == image[4])
+        }
+        2 => {
+            matches!(at(0), Some(Record::Range(id, v)) if id.0 as u64 == image[2] && v as u64 == image[4])
+        }
         3 => matches!((at(0), at(1), at(2), at(3), at(4), at(5)), (
             Some(Record::Meta(Part::Record, record)),
             Some(Record::Meta(Part::Field, first)), Some(Record::Range(first_ty, first_value)),
@@ -3598,6 +3686,7 @@ thread_local! {
 /// source associations, while N1 still has to prove their full queue, value,
 /// generation, transition, and terminal relationships before sealing a view.
 #[cfg(test)]
+#[allow(clippy::collapsible_if, clippy::type_complexity)]
 fn n1_predecessor_projection(
     capture: &Capture,
     contract: &contract::Contract<'_>,
@@ -3611,9 +3700,14 @@ fn n1_predecessor_projection(
         return Ok(None);
     };
     require(marker == [1, 0, 0, 0, 0, 0, 0, 0])?;
-    if capture.records.len() > limits.records { return Err(Incomplete::Records); }
+    if capture.records.len() > limits.records {
+        return Err(Incomplete::Records);
+    }
     // Count and filter are separate passes; both are charged.
-    work.0 = work.0.checked_sub(capture.records.len()).ok_or(Incomplete::Work)?;
+    work.0 = work
+        .0
+        .checked_sub(capture.records.len())
+        .ok_or(Incomplete::Work)?;
     let mut count = 0usize;
     let mut pushes = 0usize;
     let mut transitions = 0usize;
@@ -3635,14 +3729,30 @@ fn n1_predecessor_projection(
             }
             Record::Meta(Part::N1Builder, _) => {
                 builders = builders.checked_add(1).ok_or(Incomplete::Work)?;
-                if builders > limits.nodes { return Err(Incomplete::Records); }
+                if builders > limits.nodes {
+                    return Err(Incomplete::Records);
+                }
             }
             _ => (),
         }
-        if queue_record || matches!(record,
-            Record::Meta(Part::N1QueueEnd | Part::N1TaskOriginA | Part::N1TaskOriginB |
-                Part::N1SlotTransition | Part::N1SlotBefore | Part::N1SlotAfter |
-                Part::N1Marker | Part::N1Builder | Part::N1Pending | Part::N1ValueCut, _)) {
+        if queue_record
+            || matches!(
+                record,
+                Record::Meta(
+                    Part::N1QueueEnd
+                        | Part::N1TaskOriginA
+                        | Part::N1TaskOriginB
+                        | Part::N1SlotTransition
+                        | Part::N1SlotBefore
+                        | Part::N1SlotAfter
+                        | Part::N1Marker
+                        | Part::N1Builder
+                        | Part::N1Pending
+                        | Part::N1ValueCut,
+                    _
+                )
+            )
+        {
             count = count.checked_add(1).ok_or(Incomplete::Work)?;
         }
     }
@@ -3650,41 +3760,111 @@ fn n1_predecessor_projection(
     // Reject an insufficient observation budget before attempting either
     // allocation. The post-allocation check below additionally accounts for
     // an allocator returning more capacity than was requested.
-    let predecessor_len = capture.records.len().checked_sub(count).ok_or(Incomplete::Work)?;
+    let predecessor_len = capture
+        .records
+        .len()
+        .checked_sub(count)
+        .ok_or(Incomplete::Work)?;
     let queue_capacity = pushes.min(limits.nodes);
     let state_capacity = transitions.min(limits.nodes);
-    let minimum = predecessor_len.checked_mul(size_of::<Record>())
-        .and_then(|n| count.checked_mul(size_of::<usize>()).and_then(|m| n.checked_add(m)))
-        .and_then(|n| queue_capacity.checked_mul(size_of::<(usize, usize, usize)>()).and_then(|m| n.checked_add(m)))
-        .and_then(|n| state_capacity.checked_mul(size_of::<N1ObservedSlot>() + size_of::<[u64; 8]>())
-            .and_then(|m| n.checked_add(m)))
-        .and_then(|n| builders.checked_mul(size_of::<N1ConstructorWitnessIndex>()).and_then(|m| n.checked_add(m)))
+    let minimum = predecessor_len
+        .checked_mul(size_of::<Record>())
+        .and_then(|n| {
+            count
+                .checked_mul(size_of::<usize>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            queue_capacity
+                .checked_mul(size_of::<(usize, usize, usize)>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            state_capacity
+                .checked_mul(size_of::<N1ObservedSlot>() + size_of::<[u64; 8]>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            builders
+                .checked_mul(size_of::<N1ConstructorWitnessIndex>())
+                .and_then(|m| n.checked_add(m))
+        })
         .ok_or(Incomplete::Work)?;
-    if minimum > limits.storage { return Err(Incomplete::UncoveredState); }
+    if minimum > limits.storage {
+        return Err(Incomplete::UncoveredState);
+    }
     let mut predecessor = Vec::new();
     let mut indices = Vec::new();
     let mut queue: Vec<(usize, usize, usize)> = Vec::new();
     let mut slots: Vec<N1ObservedSlot> = Vec::new();
     let mut operands: Vec<[u64; 8]> = Vec::new();
     let mut constructor_witnesses = Vec::new();
-    predecessor.try_reserve_exact(predecessor_len).map_err(|_| Incomplete::Allocation)?;
-    indices.try_reserve_exact(count).map_err(|_| Incomplete::Allocation)?;
-    queue.try_reserve_exact(queue_capacity).map_err(|_| Incomplete::Allocation)?;
-    slots.try_reserve_exact(state_capacity).map_err(|_| Incomplete::Allocation)?;
-    operands.try_reserve_exact(state_capacity).map_err(|_| Incomplete::Allocation)?;
-    constructor_witnesses.try_reserve_exact(builders).map_err(|_| Incomplete::Allocation)?;
-    let allocated = predecessor.capacity().checked_mul(size_of::<Record>())
-        .and_then(|n| indices.capacity().checked_mul(size_of::<usize>()).and_then(|m| n.checked_add(m)))
-        .and_then(|n| queue.capacity().checked_mul(size_of::<(usize, usize, usize)>()).and_then(|m| n.checked_add(m)))
-        .and_then(|n| slots.capacity().checked_mul(size_of::<N1ObservedSlot>()).and_then(|m| n.checked_add(m)))
-        .and_then(|n| operands.capacity().checked_mul(size_of::<[u64; 8]>()).and_then(|m| n.checked_add(m)))
-        .and_then(|n| constructor_witnesses.capacity().checked_mul(size_of::<N1ConstructorWitnessIndex>()).and_then(|m| n.checked_add(m)))
+    predecessor
+        .try_reserve_exact(predecessor_len)
+        .map_err(|_| Incomplete::Allocation)?;
+    indices
+        .try_reserve_exact(count)
+        .map_err(|_| Incomplete::Allocation)?;
+    queue
+        .try_reserve_exact(queue_capacity)
+        .map_err(|_| Incomplete::Allocation)?;
+    slots
+        .try_reserve_exact(state_capacity)
+        .map_err(|_| Incomplete::Allocation)?;
+    operands
+        .try_reserve_exact(state_capacity)
+        .map_err(|_| Incomplete::Allocation)?;
+    constructor_witnesses
+        .try_reserve_exact(builders)
+        .map_err(|_| Incomplete::Allocation)?;
+    let allocated = predecessor
+        .capacity()
+        .checked_mul(size_of::<Record>())
+        .and_then(|n| {
+            indices
+                .capacity()
+                .checked_mul(size_of::<usize>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            queue
+                .capacity()
+                .checked_mul(size_of::<(usize, usize, usize)>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            slots
+                .capacity()
+                .checked_mul(size_of::<N1ObservedSlot>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            operands
+                .capacity()
+                .checked_mul(size_of::<[u64; 8]>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            constructor_witnesses
+                .capacity()
+                .checked_mul(size_of::<N1ConstructorWitnessIndex>())
+                .and_then(|m| n.checked_add(m))
+        })
         .ok_or(Incomplete::Work)?;
-    if allocated > limits.storage { return Err(Incomplete::UncoveredState); }
-    let mut observed = N1ObservedState { slots, operands, capacity: state_capacity, drain: None, intake: None };
+    if allocated > limits.storage {
+        return Err(Incomplete::UncoveredState);
+    }
+    let mut observed = N1ObservedState {
+        slots,
+        operands,
+        capacity: state_capacity,
+        drain: None,
+        intake: None,
+    };
     let mut action_frame = None;
     let mut action_kind = None;
-    let mut action_destination: Option<(u64, hir::Place, Option<(hir::RecordId, hir::FieldId)>)> = None;
+    let mut action_destination: Option<(u64, hir::Place, Option<(hir::RecordId, hir::FieldId)>)> =
+        None;
     let mut action_invoke: Option<(u64, u64)> = None;
     let mut intake_count = 0usize;
     let mut intake_truncated = false;
@@ -3765,13 +3945,20 @@ fn n1_predecessor_projection(
         if let Some(end) = skip_queue_until {
             require(index <= end)?;
             indices.push(index);
-            if index == end { skip_queue_until = None; }
+            if index == end {
+                skip_queue_until = None;
+            }
             continue;
         }
         match record {
             Record::Meta(Part::N1QueuePush, words) => {
-                require(!in_snapshot && words == [1, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT])?;
-                if executing_task.is_some() && action_kind == Some(1) { require(expression_gate_passed)?; }
+                require(
+                    !in_snapshot
+                        && words == [1, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT],
+                )?;
+                if executing_task.is_some() && action_kind == Some(1) {
+                    require(expression_gate_passed)?;
+                }
                 if executing_task.is_some() && action_kind == Some(8) {
                     require(short_left == Some(true) && short_pushes == 0)?;
                     short_pushes = 1;
@@ -3781,8 +3968,15 @@ fn n1_predecessor_projection(
                     root_push_seen = true;
                 }
                 let origin = index.checked_add(1).ok_or(Incomplete::Work)?;
-                require(matches!(capture.records.get(origin), Some(Record::Meta(Part::N1TaskOriginA, _)))
-                    && matches!(capture.records.get(origin + 1), Some(Record::Meta(Part::N1TaskOriginB, _))))?;
+                require(
+                    matches!(
+                        capture.records.get(origin),
+                        Some(Record::Meta(Part::N1TaskOriginA, _))
+                    ) && matches!(
+                        capture.records.get(origin + 1),
+                        Some(Record::Meta(Part::N1TaskOriginB, _))
+                    ),
+                )?;
                 let start = origin.checked_add(2).ok_or(Incomplete::Work)?;
                 let mut end = start;
                 loop {
@@ -3792,15 +3986,27 @@ fn n1_predecessor_projection(
                             require(end_words == words)?;
                             break;
                         }
-                        Some(Record::Meta(Part::N1QueuePush | Part::N1Marker | Part::N1Builder |
-                            Part::N1Pending | Part::N1ValueCut, _)) | None => return Err(Incomplete::InvalidState),
+                        Some(Record::Meta(
+                            Part::N1QueuePush
+                            | Part::N1Marker
+                            | Part::N1Builder
+                            | Part::N1Pending
+                            | Part::N1ValueCut,
+                            _,
+                        ))
+                        | None => return Err(Incomplete::InvalidState),
                         _ => end = end.checked_add(1).ok_or(Incomplete::Work)?,
                     }
                 }
-                require(end >= start.checked_add(3).ok_or(Incomplete::Work)?
-                    && matches!(capture.records.get(start), Some(Record::Continuation(_)))
-                    && matches!(capture.records.get(start + 1), Some(Record::Meta(Part::Task, _)))
-                    && capture.records.get(end - 1) == Some(&Record::End))?;
+                require(
+                    end >= start.checked_add(3).ok_or(Incomplete::Work)?
+                        && matches!(capture.records.get(start), Some(Record::Continuation(_)))
+                        && matches!(
+                            capture.records.get(start + 1),
+                            Some(Record::Meta(Part::Task, _))
+                        )
+                        && capture.records.get(end - 1) == Some(&Record::End),
+                )?;
                 // A Drive reaches its Let only *after* scheduling its own
                 // continuing Drive. Bind that one earlier push to the actual
                 // selected frame and the original MIR statement origin; no
@@ -3911,7 +4117,9 @@ fn n1_predecessor_projection(
                         }
                     }
                 }
-                if queue.len() == queue_capacity { return Err(Incomplete::UncoveredState); }
+                if queue.len() == queue_capacity {
+                    return Err(Incomplete::UncoveredState);
+                }
                 queue.push((origin, start, end));
                 indices.push(index);
                 skip_queue_until = Some(end);
@@ -3919,16 +4127,32 @@ fn n1_predecessor_projection(
             Record::Meta(Part::N1QueueEnd, _) => return Err(Incomplete::InvalidState),
             Record::Meta(Part::N1TaskOriginA, _) => {
                 let second = index.checked_add(1).ok_or(Incomplete::Work)?;
-                require(matches!(capture.records.get(second), Some(Record::Meta(Part::N1TaskOriginB, _))))?;
-                let origin_pair = capture.records.get(index..index + 2).ok_or(Incomplete::InvalidState)?;
+                require(matches!(
+                    capture.records.get(second),
+                    Some(Record::Meta(Part::N1TaskOriginB, _))
+                ))?;
+                let origin_pair = capture
+                    .records
+                    .get(index..index + 2)
+                    .ok_or(Incomplete::InvalidState)?;
                 if in_snapshot {
-                    let (origin, _, _) = *queue.get(snapshot_queue_index).ok_or(Incomplete::InvalidState)?;
-                    require(!snapshot_origin_seen && capture.records.get(origin..origin + 2) == Some(origin_pair)
-                        && matches!(capture.records.get(index + 2), Some(Record::Continuation(_))))?;
+                    let (origin, _, _) = *queue
+                        .get(snapshot_queue_index)
+                        .ok_or(Incomplete::InvalidState)?;
+                    require(
+                        !snapshot_origin_seen
+                            && capture.records.get(origin..origin + 2) == Some(origin_pair)
+                            && matches!(
+                                capture.records.get(index + 2),
+                                Some(Record::Continuation(_))
+                            ),
+                    )?;
                     snapshot_origin_seen = true;
                 } else {
-                    require(selected_origin.is_none()
-                        && matches!(capture.records.get(index + 2), Some(Record::Executing)))?;
+                    require(
+                        selected_origin.is_none()
+                            && matches!(capture.records.get(index + 2), Some(Record::Executing)),
+                    )?;
                     selected_origin = Some(index);
                 }
                 indices.push(index);
@@ -3937,34 +4161,60 @@ fn n1_predecessor_projection(
             Record::Meta(Part::N1TaskOriginB, _) => return Err(Incomplete::InvalidState),
             Record::Meta(Part::N1SlotTransition, header) => {
                 let root_delivery = header[1] == 8 && header[2] == ABSENT;
-                if reused_lookup_requires_witness { require(header[1] == 9)?; }
-                require(!in_snapshot && (executing_task.is_some() || root_delivery) && header[0] == 1
-                    && (1..=13).contains(&header[1]) && (header[2] != ABSENT || root_delivery)
-                    && header[3] <= 2 && header[4] != ABSENT)?;
+                if reused_lookup_requires_witness {
+                    require(header[1] == 9)?;
+                }
+                require(
+                    !in_snapshot
+                        && (executing_task.is_some() || root_delivery)
+                        && header[0] == 1
+                        && (1..=13).contains(&header[1])
+                        && (header[2] != ABSENT || root_delivery)
+                        && header[3] <= 2
+                        && header[4] != ABSENT,
+                )?;
                 let next = index.checked_add(1).ok_or(Incomplete::Work)?;
                 let end = index.checked_add(2).ok_or(Incomplete::Work)?;
-                let Some(Record::Meta(Part::N1SlotBefore, before)) = capture.records.get(next).copied() else {
+                let Some(Record::Meta(Part::N1SlotBefore, before)) =
+                    capture.records.get(next).copied()
+                else {
                     return Err(Incomplete::InvalidState);
                 };
-                let Some(Record::Meta(Part::N1SlotAfter, after)) = capture.records.get(end).copied() else {
+                let Some(Record::Meta(Part::N1SlotAfter, after)) =
+                    capture.records.get(end).copied()
+                else {
                     return Err(Incomplete::InvalidState);
                 };
-                for _ in 0..6 { work.spend()?; }
-                require(n1_slot_image_shape(before, header[6], contract)
-                    && n1_slot_image_shape(after, header[7], contract))?;
+                for _ in 0..6 {
+                    work.spend()?;
+                }
+                require(
+                    n1_slot_image_shape(before, header[6], contract)
+                        && n1_slot_image_shape(after, header[7], contract),
+                )?;
                 let tag = header[1];
                 let action = action_kind.ok_or(Incomplete::InvalidState)?;
-                if matches!(tag, 2 | 3 | 11) { require(expression_gate_passed)?; }
+                if matches!(tag, 2 | 3 | 11) {
+                    require(expression_gate_passed)?;
+                }
                 if matches!(tag, 1 | 3 | 4 | 5 | 6 | 9 | 12 | 13) {
                     require(last_storage_affordable == Some(true))?;
                 }
                 if tag == 3 {
                     require(record_move_transition.take() == Some(index))?;
                 }
-                if tag == 7 { require(published_words.is_some())?; }
+                if tag == 7 {
+                    require(published_words.is_some())?;
+                }
                 if root_delivery {
-                    require(executing_task.is_none() && root_delivery_ready && !root_delivery_seen
-                        && queue.is_empty() && header[4] == 0 && action == 14)?;
+                    require(
+                        executing_task.is_none()
+                            && root_delivery_ready
+                            && !root_delivery_seen
+                            && queue.is_empty()
+                            && header[4] == 0
+                            && action == 14,
+                    )?;
                     root_delivery_seen = true;
                     root_delivery_image = Some(before);
                 }
@@ -3982,7 +4232,9 @@ fn n1_predecessor_projection(
                     _ => false,
                 };
                 require(permitted_action)?;
-                if !root_delivery && !matches!(tag, 6 | 13) { require(action_frame == Some(header[2]))?; }
+                if !root_delivery && !matches!(tag, 6 | 13) {
+                    require(action_frame == Some(header[2]))?;
+                }
                 match tag {
                     1 => {
                         require(
@@ -4016,58 +4268,121 @@ fn n1_predecessor_projection(
                             _ => return Err(Incomplete::InvalidState),
                         }
                     }
-                    2 => require(matches!(header[3], 1 | 2) && header[5] == ABSENT
-                        && header[6] == 1 && header[7] == 1 && before == after)?,
-                    3 => require(matches!(header[3], 1 | 2) && header[5] == ABSENT
-                        && header[6] == 1 && matches!(header[7], 2 | 3))?,
-                    4 => require(matches!(header[3], 1 | 2) && header[5] == ABSENT
-                        && header[6] != 255 && header[7] == 1)?,
+                    2 => require(
+                        matches!(header[3], 1 | 2)
+                            && header[5] == ABSENT
+                            && header[6] == 1
+                            && header[7] == 1
+                            && before == after,
+                    )?,
+                    3 => require(
+                        matches!(header[3], 1 | 2)
+                            && header[5] == ABSENT
+                            && header[6] == 1
+                            && matches!(header[7], 2 | 3),
+                    )?,
+                    4 => require(
+                        matches!(header[3], 1 | 2)
+                            && header[5] == ABSENT
+                            && header[6] != 255
+                            && header[7] == 1,
+                    )?,
                     5 => {
-                        require(matches!(header[3], 1 | 2) && header[5] < 2
-                            && header[6] == 1 && header[7] == 1 && before[1] == 3 && after[1] == 3)?;
+                        require(
+                            matches!(header[3], 1 | 2)
+                                && header[5] < 2
+                                && header[6] == 1
+                                && header[7] == 1
+                                && before[1] == 3
+                                && after[1] == 3,
+                        )?;
                         let other = if header[5] == 0 { 5 } else { 4 };
                         require(before[other] == after[other])?;
                     }
-                    6 => require(header[3] == 1 && header[5] != ABSENT
-                        && header[6] == 255 && header[7] == 1)?,
-                    7 => require(header[3] == 0 && header[5] == ABSENT
-                        && header[6] == 255 && header[7] == 1)?,
-                    8 => require(header[3] == 0 && header[5] == ABSENT
-                        && header[6] == 1 && header[7] == 255)?,
-                    9 => require(header[3] == 2 && header[5] == ABSENT
-                        && header[6] != 255 && header[7] == 0
-                        && expected_reinitialization.map(|(frame, local, _)| (frame, local)) == Some((header[2], header[4]))
-                        && continuing_drive_seen && lookup_cut_seen && !reinitialization_seen)?,
-                    10 => require(header[3] == 0 && header[4] == 0 && header[5] != ABSENT
-                        && header[6] == 255 && header[7] == 255
-                        && snapshot_frame == Some(header[2])
-                        && snapshot_function == Some(header[5])
-                        && return_value_pushed && !return_frame_retired)?,
+                    6 => require(
+                        header[3] == 1 && header[5] != ABSENT && header[6] == 255 && header[7] == 1,
+                    )?,
+                    7 => require(
+                        header[3] == 0 && header[5] == ABSENT && header[6] == 255 && header[7] == 1,
+                    )?,
+                    8 => require(
+                        header[3] == 0 && header[5] == ABSENT && header[6] == 1 && header[7] == 255,
+                    )?,
+                    9 => require(
+                        header[3] == 2
+                            && header[5] == ABSENT
+                            && header[6] != 255
+                            && header[7] == 0
+                            && expected_reinitialization.map(|(frame, local, _)| (frame, local))
+                                == Some((header[2], header[4]))
+                            && continuing_drive_seen
+                            && lookup_cut_seen
+                            && !reinitialization_seen,
+                    )?,
+                    10 => require(
+                        header[3] == 0
+                            && header[4] == 0
+                            && header[5] != ABSENT
+                            && header[6] == 255
+                            && header[7] == 255
+                            && snapshot_frame == Some(header[2])
+                            && snapshot_function == Some(header[5])
+                            && return_value_pushed
+                            && !return_frame_retired,
+                    )?,
                     11 => {
-                        require(matches!(header[3], 1 | 2) && header[5] < 2
-                            && header[6] == 1 && header[7] == 1 && before[1] == 3
-                            && after[1] == 2 && after[2] == header[5]
-                            && after[4] == before[4 + header[5] as usize])?;
+                        require(
+                            matches!(header[3], 1 | 2)
+                                && header[5] < 2
+                                && header[6] == 1
+                                && header[7] == 1
+                                && before[1] == 3
+                                && after[1] == 2
+                                && after[2] == header[5]
+                                && after[4] == before[4 + header[5] as usize],
+                        )?;
                     }
-                    12 => require(header[3] == 0 && header[5] < 2 && header[6] == 1
-                        && header[7] == 255 && before[1] == 2 && before[2] == header[5])?,
-                    13 => require(header[3] == 0 && header[5] > 0 && header[5] != ABSENT
-                        && header[6] == 255 && header[7] == 255)?,
+                    12 => require(
+                        header[3] == 0
+                            && header[5] < 2
+                            && header[6] == 1
+                            && header[7] == 255
+                            && before[1] == 2
+                            && before[2] == header[5],
+                    )?,
+                    13 => require(
+                        header[3] == 0
+                            && header[5] > 0
+                            && header[5] != ABSENT
+                            && header[6] == 255
+                            && header[7] == 255,
+                    )?,
                     _ => return Err(Incomplete::InvalidState),
                 }
                 if tag == 7 && action == 14 {
                     require(!return_value_pushed)?;
                     return_value_pushed = true;
                 }
-                if tag == 10 { return_frame_retired = true; }
+                if tag == 10 {
+                    return_frame_retired = true;
+                }
                 if tag == 6 {
                     let (function, count) = action_invoke.ok_or(Incomplete::InvalidState)?;
-                    let function = FunctionId(usize::try_from(function).map_err(|_| Incomplete::InvalidState)?);
-                    let definition = contract.executable.program.functions().get(function.0)
+                    let function = FunctionId(
+                        usize::try_from(function).map_err(|_| Incomplete::InvalidState)?,
+                    );
+                    let definition = contract
+                        .executable
+                        .program
+                        .functions()
+                        .get(function.0)
                         .and_then(|function| function.as_ordinary())
                         .ok_or(Incomplete::InvalidState)?;
                     require(definition.parameters.len() as u64 == count && !intake_truncated)?;
-                    let parameter = definition.parameters.get(intake_count).ok_or(Incomplete::InvalidState)?;
+                    let parameter = definition
+                        .parameters
+                        .get(intake_count)
+                        .ok_or(Incomplete::InvalidState)?;
                     require(parameter.0 as u64 == header[4])?;
                     intake_count = intake_count.checked_add(1).ok_or(Incomplete::Work)?;
                 }
@@ -4077,8 +4392,12 @@ fn n1_predecessor_projection(
                 }
                 if tag == 12 {
                     let (_, _, fields) = record_action.ok_or(Incomplete::InvalidState)?;
-                    require(builder_index < fields.len() && header[5] == fields[builder_index]
-                        && record_cut_index.is_some() && record_removal_index.is_none())?;
+                    require(
+                        builder_index < fields.len()
+                            && header[5] == fields[builder_index]
+                            && record_cut_index.is_some()
+                            && record_removal_index.is_none(),
+                    )?;
                     record_removal_index = Some(index);
                 }
                 if tag == 9 {
@@ -4088,7 +4407,8 @@ fn n1_predecessor_projection(
                 if matches!(tag, 4 | 5) {
                     require(!commit_observed)?;
                     let operand = commit_operand.take().ok_or(Incomplete::InvalidState)?;
-                    let (frame, place, field) = action_destination.ok_or(Incomplete::InvalidState)?;
+                    let (frame, place, field) =
+                        action_destination.ok_or(Incomplete::InvalidState)?;
                     let (kind, id) = match place {
                         hir::Place::Parameter(id) => (1, id.0 as u64),
                         hir::Place::Local(id) => (2, id.0 as u64),
@@ -4096,25 +4416,37 @@ fn n1_predecessor_projection(
                     require(header[2] == frame && header[3] == kind && header[4] == id)?;
                     match (tag, field) {
                         (4, None) => require(operand == after)?,
-                        (5, Some((record, field))) => require(record.0 == 0 && field.0 as u64 == header[5]
-                            && operand[1] == 2 && operand[2] == header[5]
-                            && operand[4] == after[4 + field.0])?,
+                        (5, Some((record, field))) => require(
+                            record.0 == 0
+                                && field.0 as u64 == header[5]
+                                && operand[1] == 2
+                                && operand[2] == header[5]
+                                && operand[4] == after[4 + field.0],
+                        )?,
                         _ => return Err(Incomplete::InvalidState),
                     }
                     commit_observed = true;
                 }
                 if tag == 8 && !root_delivery && action == 11 {
-                    if commit_operand.replace(before).is_some() { return Err(Incomplete::InvalidState); }
+                    if commit_operand.replace(before).is_some() {
+                        return Err(Incomplete::InvalidState);
+                    }
                 }
                 if matches!(tag, 2 | 3 | 11) {
-                    require(expected_read == Some((tag, header[3], header[4], header[5]))
-                        && !selected_read_seen)?;
+                    require(
+                        expected_read == Some((tag, header[3], header[4], header[5]))
+                            && !selected_read_seen,
+                    )?;
                     selected_read_seen = true;
                     let read_value = if tag == 3 { before } else { after };
-                    if selected_read_result.replace(read_value).is_some() { return Err(Incomplete::InvalidState); }
+                    if selected_read_result.replace(read_value).is_some() {
+                        return Err(Incomplete::InvalidState);
+                    }
                 }
                 if tag == 7 && action == 1 {
-                    if let Some(read_value) = selected_read_result.take() { require(read_value == after)?; }
+                    if let Some(read_value) = selected_read_result.take() {
+                        require(read_value == after)?;
+                    }
                 }
                 if tag == 10 && header[5] == contract.entry().0 as u64 {
                     require(!root_retired)?;
@@ -4124,7 +4456,9 @@ fn n1_predecessor_projection(
                 indices.push(index);
                 skip_queue_until = Some(end);
             }
-            Record::Meta(Part::N1SlotBefore | Part::N1SlotAfter, _) => return Err(Incomplete::InvalidState),
+            Record::Meta(Part::N1SlotBefore | Part::N1SlotAfter, _) => {
+                return Err(Incomplete::InvalidState)
+            }
             Record::Meta(Part::N1Marker, words) => {
                 require(index == 0 && words == [1, 0, 0, 0, 0, 0, 0, 0])?;
                 indices.push(index);
@@ -4137,19 +4471,43 @@ fn n1_predecessor_projection(
                 require(field < 2 && builder_mask & (1 << field) == 0)?;
                 builder_mask |= 1 << field;
                 builder_values[field as usize] = value;
-                require(words == [1, frame, record_id, field, range_type, value,
-                    (builder_index + 1) as u64, builder_mask])?;
+                require(
+                    words
+                        == [
+                            1,
+                            frame,
+                            record_id,
+                            field,
+                            range_type,
+                            value,
+                            (builder_index + 1) as u64,
+                            builder_mask,
+                        ],
+                )?;
                 // Keep only positions in this borrowed capture. The source
                 // value remains the actual operand in the pre-drain snapshot;
                 // the later builder/final record cannot substitute for it.
                 let action = executing_task.ok_or(Incomplete::InvalidState)?;
                 let cut = record_cut_index.ok_or(Incomplete::InvalidState)?;
                 let operand = tail_indices[builder_index].ok_or(Incomplete::InvalidState)?;
-                let removal = record_removal_index.take().ok_or(Incomplete::InvalidState)?;
-                require(cut < operand && operand < removal && removal < index
-                    && constructor_witnesses.len() < builders)?;
-                constructor_witnesses.push(N1ConstructorWitnessIndex { action, cut, operand,
-                    removal, builder: index, ordinal: builder_index, pending: None });
+                let removal = record_removal_index
+                    .take()
+                    .ok_or(Incomplete::InvalidState)?;
+                require(
+                    cut < operand
+                        && operand < removal
+                        && removal < index
+                        && constructor_witnesses.len() < builders,
+                )?;
+                constructor_witnesses.push(N1ConstructorWitnessIndex {
+                    action,
+                    cut,
+                    operand,
+                    removal,
+                    builder: index,
+                    ordinal: builder_index,
+                    pending: None,
+                });
                 builder_index += 1;
                 indices.push(index);
             }
@@ -4159,23 +4517,41 @@ fn n1_predecessor_projection(
                 if record_move_source.is_some() {
                     require(selected_read_seen && record_move_transition.is_none())?;
                 }
-                if builder_required { require(builder_index == 2)?; }
+                if builder_required {
+                    require(builder_index == 2)?;
+                }
                 require(action_frame == Some(words[1]))?;
                 match words[2] {
-                    1 => require(words[3] == ABSENT && words[4] <= 1 && words[5] == 0 && words[6] == 0)?,
+                    1 => require(
+                        words[3] == ABSENT && words[4] <= 1 && words[5] == 0 && words[6] == 0,
+                    )?,
                     2 => require(words[3] < 3 && words[5] == 0 && words[6] == 0)?,
                     3 => require(words[3] == ABSENT && words[5] == 0 && words[6] == 0)?,
                     4 => {
                         require(words[3] == 0 && words[6] == 3)?;
                         if let Some((frame, record, _)) = record_action {
-                            require(builder_index == 2 && builder_mask == 3 && words[1] == frame
-                                && words[3] == record && words[4] == builder_values[0]
-                                && words[5] == builder_values[1])?;
+                            require(
+                                builder_index == 2
+                                    && builder_mask == 3
+                                    && words[1] == frame
+                                    && words[3] == record
+                                    && words[4] == builder_values[0]
+                                    && words[5] == builder_values[1],
+                            )?;
                             let action = executing_task.ok_or(Incomplete::InvalidState)?;
-                            let start = constructor_witnesses.len().checked_sub(2).ok_or(Incomplete::InvalidState)?;
-                            for (ordinal, witness) in constructor_witnesses[start..].iter_mut().enumerate() {
+                            let start = constructor_witnesses
+                                .len()
+                                .checked_sub(2)
+                                .ok_or(Incomplete::InvalidState)?;
+                            for (ordinal, witness) in
+                                constructor_witnesses[start..].iter_mut().enumerate()
+                            {
                                 work.spend()?;
-                                require(witness.action == action && witness.ordinal == ordinal && witness.pending.is_none())?;
+                                require(
+                                    witness.action == action
+                                        && witness.ordinal == ordinal
+                                        && witness.pending.is_none(),
+                                )?;
                                 witness.pending = Some(index);
                             }
                         }
@@ -4187,10 +4563,15 @@ fn n1_predecessor_projection(
                 // if the following storage cut fails and the local is dropped.
                 if matches!(action_kind, Some(5 | 8 | 14)) {
                     let operand = action_operand_index.ok_or(Incomplete::InvalidState)?;
-                    for _ in 0..7 { work.spend()?; }
+                    for _ in 0..7 {
+                        work.spend()?;
+                    }
                     require(n1_value_matches_operand(words, &capture.records, operand))?;
                 }
-                require(matches!(capture.records.get(index + 1), Some(Record::Cut(Cut::Storage(_), ..))))?;
+                require(matches!(
+                    capture.records.get(index + 1),
+                    Some(Record::Cut(Cut::Storage(_), ..))
+                ))?;
                 pending_frame = Some(words[1]);
                 pending_words = Some(words);
                 pending_cut_seen = false;
@@ -4202,9 +4583,13 @@ fn n1_predecessor_projection(
                 require(!in_snapshot && pending_cut_seen && pending_frame == Some(words[1]))?;
                 require(words[0] == 1 && words[2] <= 1 && words[3..].iter().all(|n| *n == 0))?;
                 let affordable = pending_affordable.ok_or(Incomplete::InvalidState)?;
-                if !affordable { require(words[2] == 0)?; }
+                if !affordable {
+                    require(words[2] == 0)?;
+                }
                 failed_publication = words[2] == 0;
-                if words[2] == 1 { published_words = pending_words; }
+                if words[2] == 1 {
+                    published_words = pending_words;
+                }
                 pending_frame = None;
                 pending_words = None;
                 pending_cut_seen = false;
@@ -4214,23 +4599,44 @@ fn n1_predecessor_projection(
             other => {
                 match other {
                     Record::Executing => {
-                        require(pending_frame.is_none() && published_words.is_none() && !failed_publication)?;
+                        require(
+                            pending_frame.is_none()
+                                && published_words.is_none()
+                                && !failed_publication,
+                        )?;
                         require(executing_task.replace(index).is_none())?;
                         seen_executing = true;
                         let (origin, start, end) = queue.pop().ok_or(Incomplete::InvalidState)?;
                         let selected = selected_origin.take().ok_or(Incomplete::InvalidState)?;
-                        require(capture.records.get(selected..selected + 2) == capture.records.get(origin..origin + 2))?;
+                        require(
+                            capture.records.get(selected..selected + 2)
+                                == capture.records.get(origin..origin + 2),
+                        )?;
                         let length = end.checked_sub(start).ok_or(Incomplete::Work)?;
                         let executing_start = index.checked_add(1).ok_or(Incomplete::Work)?;
-                        let executing_end = executing_start.checked_add(length).ok_or(Incomplete::Work)?;
-                        let actual = capture.records.get(executing_start..executing_end).ok_or(Incomplete::InvalidState)?;
-                        let pushed = capture.records.get(start..end).ok_or(Incomplete::InvalidState)?;
+                        let executing_end = executing_start
+                            .checked_add(length)
+                            .ok_or(Incomplete::Work)?;
+                        let actual = capture
+                            .records
+                            .get(executing_start..executing_end)
+                            .ok_or(Incomplete::InvalidState)?;
+                        let pushed = capture
+                            .records
+                            .get(start..end)
+                            .ok_or(Incomplete::InvalidState)?;
                         for (expected, actual) in pushed.iter().zip(actual) {
                             work.spend()?;
                             require(expected == actual)?;
                         }
-                        if builder_required { require(builder_index == 2)?; }
-                        let Some(Record::Continuation(frame)) = capture.records.get(index + 1).copied() else { return Err(Incomplete::InvalidState); };
+                        if builder_required {
+                            require(builder_index == 2)?;
+                        }
+                        let Some(Record::Continuation(frame)) =
+                            capture.records.get(index + 1).copied()
+                        else {
+                            return Err(Incomplete::InvalidState);
+                        };
                         action_frame = Some(frame);
                         action_operand_index = last_operand_index;
                         action_kind = None;
@@ -4274,54 +4680,85 @@ fn n1_predecessor_projection(
                         builder_values = [0; 2];
                         require_value_on_success = false;
                         saw_value = false;
-                        if let Some(Record::Meta(Part::Task, task)) = capture.records.get(index + 2).copied() {
+                        if let Some(Record::Meta(Part::Task, task)) =
+                            capture.records.get(index + 2).copied()
+                        {
                             action_kind = Some(task[0]);
                             if task[0] == 0 {
                                 let (start, end) = last_snapshot.ok_or(Incomplete::InvalidState)?;
                                 let mut context = None;
-                                for record in capture.records.get(start..end).ok_or(Incomplete::InvalidState)? {
+                                for record in capture
+                                    .records
+                                    .get(start..end)
+                                    .ok_or(Incomplete::InvalidState)?
+                                {
                                     work.spend()?;
-                                    if let Record::Frame(actual, function, block, statement, _, _) = *record {
-                                        if actual == frame && context.replace((function, block, statement)).is_some() {
+                                    if let Record::Frame(actual, function, block, statement, _, _) =
+                                        *record
+                                    {
+                                        if actual == frame
+                                            && context
+                                                .replace((function, block, statement))
+                                                .is_some()
+                                        {
                                             return Err(Incomplete::InvalidState);
                                         }
                                     }
                                 }
-                                let (function, block, statement) = context.ok_or(Incomplete::InvalidState)?;
-                                let definition = contract.executable.function(function).map_err(|_| Incomplete::InvalidState)?;
+                                let (function, block, statement) =
+                                    context.ok_or(Incomplete::InvalidState)?;
+                                let definition = contract
+                                    .executable
+                                    .function(function)
+                                    .map_err(|_| Incomplete::InvalidState)?;
                                 let mut selected_block = None;
                                 for (candidate, data) in definition.blocks() {
                                     work.spend()?;
-                                    if candidate == block && selected_block.replace(data).is_some() {
+                                    if candidate == block && selected_block.replace(data).is_some()
+                                    {
                                         return Err(Incomplete::InvalidState);
                                     }
                                 }
-                                let selected_block = selected_block.ok_or(Incomplete::InvalidState)?;
-                                if let Some(crate::mir::Statement::Let { local, span, .. }) = selected_block.statements().get(statement) {
-                                    expected_reinitialization = Some((frame, local.0 as u64, *span));
+                                let selected_block =
+                                    selected_block.ok_or(Incomplete::InvalidState)?;
+                                if let Some(crate::mir::Statement::Let { local, span, .. }) =
+                                    selected_block.statements().get(statement)
+                                {
+                                    expected_reinitialization =
+                                        Some((frame, local.0 as u64, *span));
                                 } else if statement > selected_block.statements().len() {
                                     return Err(Incomplete::InvalidState);
                                 }
                             }
                             if task[0] == 11 {
-                                let Some(Record::Destination(frame, place, field)) = capture.records.get(index + 3).copied() else {
+                                let Some(Record::Destination(frame, place, field)) =
+                                    capture.records.get(index + 3).copied()
+                                else {
                                     return Err(Incomplete::InvalidState);
                                 };
                                 action_destination = Some((frame, place, field));
                             }
-                            if task[0] == 10 { action_invoke = Some((task[1], task[2])); }
+                            if task[0] == 10 {
+                                action_invoke = Some((task[1], task[2]));
+                            }
                             // These actual reached task kinds publish exactly one
                             // ordinary value if they complete successfully. For
                             // expressions bind the original contract ordinal; do
                             // not derive a value from the expected ledger.
                             require_value_on_success = matches!(task[0], 6 | 7 | 9 | 14);
                             if matches!(task[0], 1 | 2) {
-                                let Some(Record::Expression(ordinal)) = capture.records.get(index + 3).copied() else { return Err(Incomplete::InvalidState); };
+                                let Some(Record::Expression(ordinal)) =
+                                    capture.records.get(index + 3).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
                                 let mut expression = None;
                                 for (candidate, candidate_ordinal) in contract.expressions() {
                                     work.spend()?;
                                     if *candidate_ordinal == ordinal {
-                                        if expression.is_some() { return Err(Incomplete::InvalidState); }
+                                        if expression.is_some() {
+                                            return Err(Incomplete::InvalidState);
+                                        }
                                         expression = Some(*candidate);
                                     }
                                 }
@@ -4329,9 +4766,20 @@ fn n1_predecessor_projection(
                                 expected_read = match &expression.kind {
                                     ExprKind::Parameter(id) => Some((2, 1, id.0 as u64, ABSENT)),
                                     ExprKind::Local(id) => Some((
-                                        if matches!(expression.ty, ExprType::Record(_)) { 3 } else { 2 },
-                                        2, id.0 as u64, ABSENT)),
-                                    ExprKind::CopyFieldRead { owner, record, field } if record.0 == 0 => {
+                                        if matches!(expression.ty, ExprType::Record(_)) {
+                                            3
+                                        } else {
+                                            2
+                                        },
+                                        2,
+                                        id.0 as u64,
+                                        ABSENT,
+                                    )),
+                                    ExprKind::CopyFieldRead {
+                                        owner,
+                                        record,
+                                        field,
+                                    } if record.0 == 0 => {
                                         let (kind, id) = match owner {
                                             hir::Place::Parameter(id) => (1, id.0 as u64),
                                             hir::Place::Local(id) => (2, id.0 as u64),
@@ -4346,13 +4794,22 @@ fn n1_predecessor_projection(
                                         contract, ordinal, expression, work,
                                     )?);
                                 }
-                                require_value_on_success = matches!(&expression.kind,
-                                    ExprKind::BoolLiteral(_) | ExprKind::IntegerLiteral(_) |
-                                    ExprKind::FormedRangeLiteral(_) | ExprKind::Parameter(_) |
-                                    ExprKind::Local(_) | ExprKind::CopyFieldRead { .. });
+                                require_value_on_success = matches!(
+                                    &expression.kind,
+                                    ExprKind::BoolLiteral(_)
+                                        | ExprKind::IntegerLiteral(_)
+                                        | ExprKind::FormedRangeLiteral(_)
+                                        | ExprKind::Parameter(_)
+                                        | ExprKind::Local(_)
+                                        | ExprKind::CopyFieldRead { .. }
+                                );
                             }
                             if matches!(task[0], 5 | 8) {
-                                let Some(Record::Binary(operator)) = capture.records.get(index + 3).copied() else { return Err(Incomplete::InvalidState); };
+                                let Some(Record::Binary(operator)) =
+                                    capture.records.get(index + 3).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
                                 let value = top_bool.ok_or(Incomplete::InvalidState)?;
                                 if task[0] == 8 {
                                     require(operator == BinaryOp::And)?;
@@ -4365,11 +4822,30 @@ fn n1_predecessor_projection(
                                 };
                             }
                             if task[0] == 9 {
-                                let Some(Record::Meta(Part::Initializer, a)) = capture.records.get(index + 3).copied() else { return Err(Incomplete::InvalidState); };
-                                let Some(Record::Expression(_)) = capture.records.get(index + 4).copied() else { return Err(Incomplete::InvalidState); };
-                                let Some(Record::Meta(Part::Initializer, b)) = capture.records.get(index + 5).copied() else { return Err(Incomplete::InvalidState); };
-                                let Some(Record::Expression(_)) = capture.records.get(index + 6).copied() else { return Err(Incomplete::InvalidState); };
-                                require(a[1..].iter().all(|x| *x == ABSENT) && b[1..].iter().all(|x| *x == ABSENT))?;
+                                let Some(Record::Meta(Part::Initializer, a)) =
+                                    capture.records.get(index + 3).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                let Some(Record::Expression(_)) =
+                                    capture.records.get(index + 4).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                let Some(Record::Meta(Part::Initializer, b)) =
+                                    capture.records.get(index + 5).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                let Some(Record::Expression(_)) =
+                                    capture.records.get(index + 6).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                require(
+                                    a[1..].iter().all(|x| *x == ABSENT)
+                                        && b[1..].iter().all(|x| *x == ABSENT),
+                                )?;
                                 record_action = Some((frame, task[1], [a[0], b[0]]));
                             }
                         }
@@ -4423,13 +4899,17 @@ fn n1_predecessor_projection(
                             lookup_slot_count = 0;
                             lookup_local_seen = false;
                         }
-                        if cut == Cut::Transition { require(executing_task.take().is_some())?; }
+                        if cut == Cut::Transition {
+                            require(executing_task.take().is_some())?;
+                        }
                         if cut == Cut::Transition && action_kind == Some(11) && !terminal {
                             require(commit_observed && commit_operand.is_none())?;
                         }
                         if cut == Cut::Transition && action_kind == Some(1) && !terminal {
-                            require(selected_read_result.is_none()
-                                && expected_read.is_some() == selected_read_seen)?;
+                            require(
+                                selected_read_result.is_none()
+                                    && expected_read.is_some() == selected_read_seen,
+                            )?;
                         }
                         if cut == Cut::Transition && action_kind == Some(0) && !terminal {
                             require(expected_reinitialization.is_some() == reinitialization_seen)?;
@@ -4439,7 +4919,9 @@ fn n1_predecessor_projection(
                         }
                         if cut == Cut::Transition && action_kind == Some(10) && !terminal {
                             let (_, count) = action_invoke.ok_or(Incomplete::InvalidState)?;
-                            require(intake_count as u64 == count && intake_truncated == (count != 0))?;
+                            require(
+                                intake_count as u64 == count && intake_truncated == (count != 0),
+                            )?;
                         }
                         if cut == Cut::Transition && action_kind == Some(14) && !terminal {
                             require(return_value_pushed && return_frame_retired)?;
@@ -4448,8 +4930,13 @@ fn n1_predecessor_projection(
                             let left = short_left.ok_or(Incomplete::InvalidState)?;
                             require(short_pushes == if left { 1 } else { 0 })?;
                         }
-                        if cut == Cut::Transition && root_retired && action_kind == Some(14)
-                            && !terminal && frames == 0 && queue.is_empty() {
+                        if cut == Cut::Transition
+                            && root_retired
+                            && action_kind == Some(14)
+                            && !terminal
+                            && frames == 0
+                            && queue.is_empty()
+                        {
                             require(!root_delivery_ready)?;
                             root_delivery_ready = true;
                         }
@@ -4460,8 +4947,12 @@ fn n1_predecessor_projection(
                             require(cut == Cut::Transition && terminal)?;
                             failed_publication = false;
                         }
-                        if builder_index == 1 { return Err(Incomplete::InvalidState); }
-                        if builder_required { require(builder_index == 2)?; }
+                        if builder_index == 1 {
+                            return Err(Incomplete::InvalidState);
+                        }
+                        if builder_required {
+                            require(builder_index == 2)?;
+                        }
                         if pending_frame.is_some() {
                             require(!pending_cut_seen && matches!(cut, Cut::Storage(_)))?;
                             pending_cut_seen = true;
@@ -4479,7 +4970,10 @@ fn n1_predecessor_projection(
                         last_operand_index = None;
                         storage_cut = matches!(cut, Cut::Storage(_));
                         last_storage_affordable = None;
-                        storage_bytes = match cut { Cut::Storage(bytes) => Some(bytes), _ => None };
+                        storage_bytes = match cut {
+                            Cut::Storage(bytes) => Some(bytes),
+                            _ => None,
+                        };
                         tail = [None, None];
                         tail_indices = [None, None];
                         top_bool = None;
@@ -4535,7 +5029,9 @@ fn n1_predecessor_projection(
                         for slot in &observed.slots {
                             work.spend()?;
                             if slot.frame == frame && slot.kind == kind && slot.place == id {
-                                if selected.replace(slot).is_some() { return Err(Incomplete::InvalidState); }
+                                if selected.replace(slot).is_some() {
+                                    return Err(Incomplete::InvalidState);
+                                }
                             }
                         }
                         let slot = selected.ok_or(Incomplete::InvalidState)?;
@@ -4554,16 +5050,30 @@ fn n1_predecessor_projection(
                         }
                         require(slot.state == u64::from(state))?;
                         if state == 1 {
-                            for _ in 0..6 { work.spend()?; }
-                            require(n1_image_matches_value(slot.image, &capture.records, index + 1))?;
+                            for _ in 0..6 {
+                                work.spend()?;
+                            }
+                            require(n1_image_matches_value(
+                                slot.image,
+                                &capture.records,
+                                index + 1,
+                            ))?;
                         }
-                        snapshot_slot_count = snapshot_slot_count.checked_add(1).ok_or(Incomplete::Work)?;
+                        snapshot_slot_count =
+                            snapshot_slot_count.checked_add(1).ok_or(Incomplete::Work)?;
                     }
                     Record::Operand if in_snapshot => {
-                        let image = *observed.operands.get(snapshot_operand_count).ok_or(Incomplete::InvalidState)?;
-                        for _ in 0..6 { work.spend()?; }
+                        let image = *observed
+                            .operands
+                            .get(snapshot_operand_count)
+                            .ok_or(Incomplete::InvalidState)?;
+                        for _ in 0..6 {
+                            work.spend()?;
+                        }
                         require(n1_image_matches_value(image, &capture.records, index + 1))?;
-                        snapshot_operand_count = snapshot_operand_count.checked_add(1).ok_or(Incomplete::Work)?;
+                        snapshot_operand_count = snapshot_operand_count
+                            .checked_add(1)
+                            .ok_or(Incomplete::Work)?;
                         last_operand_index = Some(index);
                         tail[0] = tail[1];
                         tail_indices[0] = tail_indices[1];
@@ -4583,30 +5093,48 @@ fn n1_predecessor_projection(
                     Record::Continuation(_) if in_snapshot => {
                         require(snapshot_origin_seen)?;
                         snapshot_origin_seen = false;
-                        let (_, start, end) = *queue.get(snapshot_queue_index).ok_or(Incomplete::InvalidState)?;
+                        let (_, start, end) = *queue
+                            .get(snapshot_queue_index)
+                            .ok_or(Incomplete::InvalidState)?;
                         let length = end.checked_sub(start).ok_or(Incomplete::Work)?;
                         let actual_end = index.checked_add(length).ok_or(Incomplete::Work)?;
-                        let actual = capture.records.get(index..actual_end).ok_or(Incomplete::InvalidState)?;
-                        let pushed = capture.records.get(start..end).ok_or(Incomplete::InvalidState)?;
+                        let actual = capture
+                            .records
+                            .get(index..actual_end)
+                            .ok_or(Incomplete::InvalidState)?;
+                        let pushed = capture
+                            .records
+                            .get(start..end)
+                            .ok_or(Incomplete::InvalidState)?;
                         for (expected, actual) in pushed.iter().zip(actual) {
                             work.spend()?;
                             require(expected == actual)?;
                         }
-                        snapshot_queue_index = snapshot_queue_index.checked_add(1).ok_or(Incomplete::Work)?;
+                        snapshot_queue_index = snapshot_queue_index
+                            .checked_add(1)
+                            .ok_or(Incomplete::Work)?;
                     }
                     Record::Accounting(execution, Some(storage)) if in_snapshot => {
                         require(!snapshot_origin_seen && snapshot_queue_index == queue.len())?;
-                        require(snapshot_slot_count == observed.slots.len()
-                            && snapshot_operand_count == observed.operands.len())?;
-                        last_snapshot = Some((snapshot_start.take().ok_or(Incomplete::InvalidState)?, index));
+                        require(
+                            snapshot_slot_count == observed.slots.len()
+                                && snapshot_operand_count == observed.operands.len(),
+                        )?;
+                        last_snapshot = Some((
+                            snapshot_start.take().ok_or(Incomplete::InvalidState)?,
+                            index,
+                        ));
                         if let Some(Cut::ExpressionDepth(depth)) = snapshot_cut {
                             if action_kind == Some(1) && depth <= execution.expression_depth {
                                 expression_gate_passed = true;
                             }
                         }
                         if let Some(bytes) = storage_bytes {
-                            last_storage_affordable = Some(storage.checked_add(bytes)
-                                .is_some_and(|wanted| wanted <= execution.working_storage));
+                            last_storage_affordable = Some(
+                                storage
+                                    .checked_add(bytes)
+                                    .is_some_and(|wanted| wanted <= execution.working_storage),
+                            );
                             if record_move_source.is_some() && !selected_read_seen {
                                 require(
                                     record_move_frame_seen && last_storage_affordable == Some(true),
@@ -4660,29 +5188,44 @@ fn n1_predecessor_projection(
                                 require(!snapshot_terminal)?;
                                 let operand = last_operand_index.ok_or(Incomplete::InvalidState)?;
                                 // Charge bounded lookahead against the comparison budget.
-                                for _ in 0..7 { work.spend()?; }
-                                require(n1_value_matches_operand(published, &capture.records, operand))?;
+                                for _ in 0..7 {
+                                    work.spend()?;
+                                }
+                                require(n1_value_matches_operand(
+                                    published,
+                                    &capture.records,
+                                    operand,
+                                ))?;
                             }
                         }
                         if pending_frame.is_some() && pending_cut_seen {
                             let bytes = storage_bytes.ok_or(Incomplete::InvalidState)?;
-                            pending_affordable = Some(storage.checked_add(bytes)
-                                .is_some_and(|wanted| wanted <= execution.working_storage));
+                            pending_affordable = Some(
+                                storage
+                                    .checked_add(bytes)
+                                    .is_some_and(|wanted| wanted <= execution.working_storage),
+                            );
                         }
                         if record_action.is_some() && builder_index == 0 {
                             if let Some(bytes) = storage_bytes {
-                                builder_required = storage.checked_add(bytes)
+                                builder_required = storage
+                                    .checked_add(bytes)
                                     .is_some_and(|wanted| wanted <= execution.working_storage);
-                                record_cut_index = snapshot_start.or_else(|| last_snapshot.map(|snapshot| snapshot.0));
+                                record_cut_index = snapshot_start
+                                    .or_else(|| last_snapshot.map(|snapshot| snapshot.0));
                             }
                         }
                         in_snapshot = false;
                     }
-                    Record::Accounting(_, None) if in_snapshot => return Err(Incomplete::InvalidState),
+                    Record::Accounting(_, None) if in_snapshot => {
+                        return Err(Incomplete::InvalidState)
+                    }
                     Record::Delivered => {
                         require(root_delivery_seen)?;
                         let image = root_delivery_image.take().ok_or(Incomplete::InvalidState)?;
-                        for _ in 0..6 { work.spend()?; }
+                        for _ in 0..6 {
+                            work.spend()?;
+                        }
                         require(n1_image_matches_value(image, &capture.records, index + 1))?;
                     }
                     _ => (),
@@ -4691,15 +5234,38 @@ fn n1_predecessor_projection(
             }
         }
     }
-    work.0 = work.0.checked_sub(constructor_witnesses.len()).ok_or(Incomplete::Work)?;
+    work.0 = work
+        .0
+        .checked_sub(constructor_witnesses.len())
+        .ok_or(Incomplete::Work)?;
     require(record_move_transition.is_none())?;
-    require(skip_queue_until.is_none() && selected_origin.is_none() && executing_task.is_none() && root_delivery_image.is_none() && !failed_publication && !reused_lookup_requires_witness && published_words.is_none() && pending_frame.is_none() && record_removal_index.is_none() && builder_index != 1 && (!builder_required || builder_index == 2) && indices.len() == count && constructor_witnesses.len() == builders && constructor_witnesses.iter().all(|w| w.pending.is_some()))?;
-    Ok(Some(N1PredecessorProjection { predecessor, indices, constructor_witnesses }))
+    require(
+        skip_queue_until.is_none()
+            && selected_origin.is_none()
+            && executing_task.is_none()
+            && root_delivery_image.is_none()
+            && !failed_publication
+            && !reused_lookup_requires_witness
+            && published_words.is_none()
+            && pending_frame.is_none()
+            && record_removal_index.is_none()
+            && builder_index != 1
+            && (!builder_required || builder_index == 2)
+            && indices.len() == count
+            && constructor_witnesses.len() == builders
+            && constructor_witnesses.iter().all(|w| w.pending.is_some()),
+    )?;
+    Ok(Some(N1PredecessorProjection {
+        predecessor,
+        indices,
+        constructor_witnesses,
+    }))
 }
 
 /// Validate one retained interpreter session without starting or advancing it.
 /// Approval is checked against an independently retained contract. The caller
 /// must still bind its own invocation nonce and perform the N1 projection.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn validate_single<'s, 'e>(
     session: &'s Session<'e>,
     expected: &contract::Contract<'e>,
@@ -4710,41 +5276,90 @@ pub(super) fn validate_single<'s, 'e>(
     }
     // Match the predecessor comparator's bounded admission before spending
     // authority work or allocating projection scratch.
-    if limits.records == 0 || limits.records > 1_048_576
-        || limits.nodes == 0 || limits.nodes > 1_048_576
-        || limits.work == 0 || limits.work > 100_000_000
+    if limits.records == 0
+        || limits.records > 1_048_576
+        || limits.nodes == 0
+        || limits.nodes > 1_048_576
+        || limits.work == 0
+        || limits.work > 100_000_000
         || limits.storage > 268_435_456
-    { return Err(Incomplete::Admission); }
-    let mut work = Work(limits.work);
-    let control = session.machine().control.try_borrow().map_err(|_| Incomplete::UncoveredState)?;
-    if let Some(control) = control.as_ref() {
-        work.0 = work.0.checked_sub(control.input_work()).ok_or(Incomplete::Work)?;
+    {
+        return Err(Incomplete::Admission);
     }
-    let authority = session.authority.as_ref().ok_or(Incomplete::UncoveredState)?;
-    let authority_work = authority.comparison_work().checked_mul(2).ok_or(Incomplete::Work)?;
+    let mut work = Work(limits.work);
+    let control = session
+        .machine()
+        .control
+        .try_borrow()
+        .map_err(|_| Incomplete::UncoveredState)?;
+    if let Some(control) = control.as_ref() {
+        work.0 = work
+            .0
+            .checked_sub(control.input_work())
+            .ok_or(Incomplete::Work)?;
+    }
+    let authority = session
+        .authority
+        .as_ref()
+        .ok_or(Incomplete::UncoveredState)?;
+    let authority_work = authority
+        .comparison_work()
+        .checked_mul(2)
+        .ok_or(Incomplete::Work)?;
     work.0 = work.0.checked_sub(authority_work).ok_or(Incomplete::Work)?;
     if !authority.equivalent(authority)? {
         return Err(Incomplete::InvalidState);
     }
-    let held = session.machine().observation.try_borrow().map_err(|_| Incomplete::UncoveredState)?;
+    let held = session
+        .machine()
+        .observation
+        .try_borrow()
+        .map_err(|_| Incomplete::UncoveredState)?;
     let capture = std::cell::Ref::filter_map(held, |observation| observation.as_ref())
         .map_err(|_| Incomplete::UncoveredState)?;
     // Preserve the capture's first failure before inspecting any projection.
-    if let Some(reason) = capture.incomplete { return Err(reason); }
-    if !capture.finished { return Err(Incomplete::Pending); }
-    protection(Protection::Seal, capture.sealed_count == Some(capture.records.len()))?;
-    if capture.records.len() > limits.records { return Err(Incomplete::Records); }
+    if let Some(reason) = capture.incomplete {
+        return Err(reason);
+    }
+    if !capture.finished {
+        return Err(Incomplete::Pending);
+    }
+    protection(
+        Protection::Seal,
+        capture.sealed_count == Some(capture.records.len()),
+    )?;
+    if capture.records.len() > limits.records {
+        return Err(Incomplete::Records);
+    }
     #[cfg(test)]
     let projection = n1_predecessor_projection(&capture, session.contract, limits, &mut work)?;
     #[cfg(test)]
     let mut scratch_limits = limits;
     #[cfg(test)]
     if let Some(ref projection) = projection {
-        let bytes = projection.predecessor.capacity().checked_mul(size_of::<Record>())
-            .and_then(|n| projection.indices.capacity().checked_mul(size_of::<usize>()).and_then(|m| n.checked_add(m)))
-            .and_then(|n| projection.constructor_witnesses.capacity().checked_mul(size_of::<N1ConstructorWitnessIndex>()).and_then(|m| n.checked_add(m)))
+        let bytes = projection
+            .predecessor
+            .capacity()
+            .checked_mul(size_of::<Record>())
+            .and_then(|n| {
+                projection
+                    .indices
+                    .capacity()
+                    .checked_mul(size_of::<usize>())
+                    .and_then(|m| n.checked_add(m))
+            })
+            .and_then(|n| {
+                projection
+                    .constructor_witnesses
+                    .capacity()
+                    .checked_mul(size_of::<N1ConstructorWitnessIndex>())
+                    .and_then(|m| n.checked_add(m))
+            })
             .ok_or(Incomplete::Work)?;
-        scratch_limits.storage = scratch_limits.storage.checked_sub(bytes).ok_or(Incomplete::UncoveredState)?;
+        scratch_limits.storage = scratch_limits
+            .storage
+            .checked_sub(bytes)
+            .ok_or(Incomplete::UncoveredState)?;
     }
     #[cfg(test)]
     let mut scratch = Scratch::new(scratch_limits, session.contract.schedule())?;
@@ -4752,32 +5367,83 @@ pub(super) fn validate_single<'s, 'e>(
     let mut scratch = Scratch::new(limits, session.contract.schedule())?;
     #[cfg(test)]
     if let Some(ref projection) = projection {
-        if let Some(reason) = capture.incomplete { return Err(reason); }
-        if !capture.finished { return Err(Incomplete::Pending); }
-        protection(Protection::Seal, capture.sealed_count == Some(capture.records.len()))?;
-        if capture.records.len() > limits.records { return Err(Incomplete::Records); }
-        validate_records(session.contract, &capture, &projection.predecessor, &mut scratch,
-            &mut work, session.machine().limits, session.primary(), control.as_ref())?;
+        if let Some(reason) = capture.incomplete {
+            return Err(reason);
+        }
+        if !capture.finished {
+            return Err(Incomplete::Pending);
+        }
+        protection(
+            Protection::Seal,
+            capture.sealed_count == Some(capture.records.len()),
+        )?;
+        if capture.records.len() > limits.records {
+            return Err(Incomplete::Records);
+        }
+        validate_records(
+            session.contract,
+            &capture,
+            &projection.predecessor,
+            &mut scratch,
+            &mut work,
+            session.machine().limits,
+            session.primary(),
+            control.as_ref(),
+        )?;
     } else {
-        validate_one(session, &capture, &mut scratch, &mut work, limits, control.as_ref())?;
+        validate_one(
+            session,
+            &capture,
+            &mut scratch,
+            &mut work,
+            limits,
+            control.as_ref(),
+        )?;
     }
     #[cfg(not(test))]
-    validate_one(session, &capture, &mut scratch, &mut work, limits, control.as_ref())?;
+    validate_one(
+        session,
+        &capture,
+        &mut scratch,
+        &mut work,
+        limits,
+        control.as_ref(),
+    )?;
     #[cfg(test)]
-    let retained_storage = projection.as_ref().map_or(Some(0), |value|
-        value.indices.capacity().checked_mul(size_of::<usize>())
-            .and_then(|n| value.constructor_witnesses.capacity().checked_mul(size_of::<N1ConstructorWitnessIndex>())
-                .and_then(|m| n.checked_add(m)))).ok_or(Incomplete::Work)?;
+    let retained_storage = projection
+        .as_ref()
+        .map_or(Some(0), |value| {
+            value
+                .indices
+                .capacity()
+                .checked_mul(size_of::<usize>())
+                .and_then(|n| {
+                    value
+                        .constructor_witnesses
+                        .capacity()
+                        .checked_mul(size_of::<N1ConstructorWitnessIndex>())
+                        .and_then(|m| n.checked_add(m))
+                })
+        })
+        .ok_or(Incomplete::Work)?;
     #[cfg(test)]
     let validation_work = limits.work.checked_sub(work.0).ok_or(Incomplete::Work)?;
     #[cfg(test)]
     let (n1_indices, n1_constructor_witnesses) = projection.map_or_else(
-        || (Vec::new(), Vec::new()), |p| (p.indices, p.constructor_witnesses));
-    Ok(LocallyValidatedSession { session, capture,
-        #[cfg(test)] n1_indices,
-        #[cfg(test)] n1_constructor_witnesses,
-        #[cfg(test)] n1_validation_work: validation_work,
-        #[cfg(test)] n1_retained_storage: retained_storage,
+        || (Vec::new(), Vec::new()),
+        |p| (p.indices, p.constructor_witnesses),
+    );
+    Ok(LocallyValidatedSession {
+        session,
+        capture,
+        #[cfg(test)]
+        n1_indices,
+        #[cfg(test)]
+        n1_constructor_witnesses,
+        #[cfg(test)]
+        n1_validation_work: validation_work,
+        #[cfg(test)]
+        n1_retained_storage: retained_storage,
     })
 }
 
@@ -5184,17 +5850,32 @@ mod tests {
     }
     #[test]
     fn single_session_validation_requires_a_complete_sealed_capture() {
-        let e = prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
-        let c = contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default()).unwrap();
+        let e =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let c =
+            contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default())
+                .unwrap();
         let pending = Session::new(&c, ExecutionLimits::default(), Limits::default()).unwrap();
-        assert!(matches!(validate_single(&pending, &c, ComparisonLimits::default()), Err(Incomplete::Pending)));
+        assert!(matches!(
+            validate_single(&pending, &c, ComparisonLimits::default()),
+            Err(Incomplete::Pending)
+        ));
         let complete = run(&c);
         let checked = validate_single(&complete, &c, ComparisonLimits::default()).unwrap();
         assert!(std::ptr::eq(checked.session, &complete));
         assert!(!checked.capture.records.is_empty());
         drop(checked);
-        complete.machine().observation.borrow_mut().as_mut().unwrap().sealed_count = Some(0);
-        assert!(matches!(validate_single(&complete, &c, ComparisonLimits::default()), Err(Incomplete::InvalidState)));
+        complete
+            .machine()
+            .observation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .sealed_count = Some(0);
+        assert!(matches!(
+            validate_single(&complete, &c, ComparisonLimits::default()),
+            Err(Incomplete::InvalidState)
+        ));
     }
 
     #[test]
@@ -5202,10 +5883,17 @@ mod tests {
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("trap").unwrap(), contract::Limits::default(),
-        ).unwrap();
-        let observation = Limits { records: 262_144, work: 10_000_000,
-            storage: 67_108_864, lineage: 128 };
+            &executable,
+            executable.entry("trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let observation = Limits {
+            records: 262_144,
+            work: 10_000_000,
+            storage: 67_108_864,
+            lineage: 128,
+        };
         let mut fixed = Session::new(&contract, ExecutionLimits::default(), observation).unwrap();
         assert!(fixed.advance().is_err());
         assert!(validate_single(&fixed, &contract, ComparisonLimits::default()).is_ok());
@@ -5227,18 +5915,24 @@ mod tests {
         }
         // A peer whose capture contradicts its own primary is invalid; its
         // change or removal must not alter the fixed invocation's validity.
-        assert!(matches!(validate_single(&peer, &contract, ComparisonLimits::default()),
-            Err(Incomplete::InvalidState)));
+        assert!(matches!(
+            validate_single(&peer, &contract, ComparisonLimits::default()),
+            Err(Incomplete::InvalidState)
+        ));
         assert!(validate_single(&fixed, &contract, ComparisonLimits::default()).is_ok());
         drop(peer);
         assert!(validate_single(&fixed, &contract, ComparisonLimits::default()).is_ok());
     }
 
     #[test]
+    #[allow(unused_mut)]
     fn n1_extra_rows_remain_bound_to_the_actual_capture_and_are_not_a_view() {
         use crate::execution::native::carrier::NonceIssuer;
-        let e = prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
-        let c = contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default()).unwrap();
+        let e =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let c =
+            contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default())
+                .unwrap();
         let mut issuer = NonceIssuer::new(1).unwrap();
         let guard = super::super::n1::SyntheticCaptureGuard::arm_synthetic(
             issuer.issue_synthetic().unwrap(),
@@ -5252,68 +5946,159 @@ mod tests {
         drop(checked);
         // A too-small budget rejects the local projection rather than growing
         // unaccounted scratch or treating the result as a semantic mismatch.
-        let small = ComparisonLimits { storage: 0, ..ComparisonLimits::default() };
-        assert!(matches!(validate_single(&session, &c, small), Err(Incomplete::UncoveredState)));
+        let small = ComparisonLimits {
+            storage: 0,
+            ..ComparisonLimits::default()
+        };
+        assert!(matches!(
+            validate_single(&session, &c, small),
+            Err(Incomplete::UncoveredState)
+        ));
         let mut capture = session.machine().observation.borrow_mut();
-        let row = capture.as_mut().unwrap().records.iter_mut().find(|r|
-            matches!(r, Record::Meta(Part::N1Pending, _))).unwrap();
-        let Record::Meta(_, words) = row else { unreachable!() };
+        let row = capture
+            .as_mut()
+            .unwrap()
+            .records
+            .iter_mut()
+            .find(|r| matches!(r, Record::Meta(Part::N1Pending, _)))
+            .unwrap();
+        let Record::Meta(_, words) = row else {
+            unreachable!()
+        };
         words[4] = 2; // Not a valid Bool payload.
         drop(capture);
-        assert!(matches!(validate_single(&session, &c, ComparisonLimits::default()), Err(Incomplete::InvalidState)));
+        assert!(matches!(
+            validate_single(&session, &c, ComparisonLimits::default()),
+            Err(Incomplete::InvalidState)
+        ));
         drop(guard);
     }
 
     #[test]
+    #[allow(clippy::drop_non_drop)]
     fn n1_partial_trap_projection_uses_only_the_same_sessions_primary() {
         use crate::execution::native::carrier::NonceIssuer;
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("trap").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let expected_nonce = issued.value();
-        let guard = super::super::n1::SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-        let mut session = Session::new(&contract, ExecutionLimits::default(), Limits {
-            records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128,
-        }).unwrap();
+        let guard = super::super::n1::SyntheticCaptureGuard::arm_synthetic(
+            issued,
+            ComparisonLimits::default().work,
+        )
+        .unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
         assert!(session.advance().is_err());
-        let bound = guard.validate(&session, &contract, expected_nonce, ComparisonLimits::default()).unwrap();
+        let bound = guard
+            .validate(
+                &session,
+                &contract,
+                expected_nonce,
+                ComparisonLimits::default(),
+            )
+            .unwrap();
         assert_eq!(bound.observed_primary().unwrap().tag(), 3);
-        let activations = bound.project_activations(16, 10_000_000, 67_108_864).unwrap();
+        let activations = bound
+            .project_activations(16, 10_000_000, 67_108_864)
+            .unwrap();
         let rows = activations.rows();
         assert_eq!(rows.len(), 3);
-        assert_eq!((rows[0].raw_frame, rows[0].activation, rows[0].function, rows[0].parent_frame),
-            (0, 1, FunctionId(3), None));
-        assert_eq!((rows[1].raw_frame, rows[1].activation, rows[1].function, rows[1].parent_frame),
-            (1, 2, FunctionId(0), Some(0)));
-        assert_eq!((rows[2].raw_frame, rows[2].activation, rows[2].function, rows[2].parent_frame),
-            (2, 3, FunctionId(1), Some(0)));
-        let final_slots = bound.project_final_slots(128, 10_000_000, 67_108_864).unwrap();
-        assert!(final_slots.rows().iter().any(|slot| matches!(slot.value,
-            super::super::n1::FinalSlotValue::Range(hir::RangeTypeId(0), 999))));
-        assert!(matches!(bound.project_final_slots(128, 1, 67_108_864), Err(Incomplete::Work)));
+        assert_eq!(
+            (
+                rows[0].raw_frame,
+                rows[0].activation,
+                rows[0].function,
+                rows[0].parent_frame
+            ),
+            (0, 1, FunctionId(3), None)
+        );
+        assert_eq!(
+            (
+                rows[1].raw_frame,
+                rows[1].activation,
+                rows[1].function,
+                rows[1].parent_frame
+            ),
+            (1, 2, FunctionId(0), Some(0))
+        );
+        assert_eq!(
+            (
+                rows[2].raw_frame,
+                rows[2].activation,
+                rows[2].function,
+                rows[2].parent_frame
+            ),
+            (2, 3, FunctionId(1), Some(0))
+        );
+        let final_slots = bound
+            .project_final_slots(128, 10_000_000, 67_108_864)
+            .unwrap();
+        assert!(final_slots.rows().iter().any(|slot| matches!(
+            slot.value,
+            super::super::n1::FinalSlotValue::Range(hir::RangeTypeId(0), 999)
+        )));
+        assert!(matches!(
+            bound.project_final_slots(128, 1, 67_108_864),
+            Err(Incomplete::Work)
+        ));
         let trap = bound.observed_trap(10_000_000).unwrap();
         assert_eq!(trap.actual(), Some((hir::RangeTypeId(0), 0, 1000, 1002)));
-        assert!(matches!(&trap.error().kind, ErrorKind::RangeTrap { computed: 1002, .. }));
-        let terminal = bound.project_terminal(262_144, 10_000_000, 67_108_864).unwrap();
+        assert!(matches!(
+            &trap.error().kind,
+            ErrorKind::RangeTrap { computed: 1002, .. }
+        ));
+        let terminal = bound
+            .project_terminal(262_144, 10_000_000, 67_108_864)
+            .unwrap();
         assert_eq!(terminal.primary_tag, 3);
         assert!(terminal.failed_cut.is_none());
         assert!(terminal.final_cut.terminal);
         let final_frame = terminal.final_frame.unwrap();
-        assert_eq!((final_frame.raw_frame, final_frame.function, final_frame.block, final_frame.parent_frame),
-            (2, FunctionId(1), crate::mir::BasicBlockId(0), Some(0)));
+        assert_eq!(
+            (
+                final_frame.raw_frame,
+                final_frame.function,
+                final_frame.block,
+                final_frame.parent_frame
+            ),
+            (2, FunctionId(1), crate::mir::BasicBlockId(0), Some(0))
+        );
         let tasks = bound.project_tasks(4096, 10_000_000, 67_108_864).unwrap();
         let binary = tasks.rows().last().unwrap();
-        assert!(matches!(binary.kind, super::super::n1::ObservedTaskKind::Binary {
-            operation: BinaryOp::Subtract, ..
-        }));
-        assert_eq!(binary.top_operands, [
-            Some(super::super::n1::ObservedOperand::Range(hir::RangeTypeId(0), 999)),
-            Some(super::super::n1::ObservedOperand::Raw(-3)),
-        ]);
+        assert!(matches!(
+            binary.kind,
+            super::super::n1::ObservedTaskKind::Binary {
+                operation: BinaryOp::Subtract,
+                ..
+            }
+        ));
+        assert_eq!(
+            binary.top_operands,
+            [
+                Some(super::super::n1::ObservedOperand::Range(
+                    hir::RangeTypeId(0),
+                    999
+                )),
+                Some(super::super::n1::ObservedOperand::Raw(-3)),
+            ]
+        );
         // This token checks only the actual local trap fragment. It cannot
         // construct an N1 view or stand in for event/producer validation.
         drop(trap);
@@ -5332,33 +6117,62 @@ mod tests {
         }
         // The same session's unchanged primary is authoritative: substituting
         // its captured trap cannot be repaired by consulting a peer.
-        assert!(matches!(guard.validate(&session, &contract, expected_nonce, ComparisonLimits::default()),
-            Err(super::super::n1::BindingError::Incomplete(Incomplete::InvalidState))));
+        assert!(matches!(
+            guard.validate(
+                &session,
+                &contract,
+                expected_nonce,
+                ComparisonLimits::default()
+            ),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
     }
 
     #[test]
     fn n1_raw_literal_projection_borrows_its_own_capture() {
+        use super::super::n1::{ObservedValue, SyntheticCaptureGuard};
         use crate::execution::native::carrier::NonceIssuer;
-        use super::super::n1::{SyntheticCaptureGuard, ObservedValue};
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("wide_trap").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("wide_trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
-        let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-        let mut session = Session::new(&contract, ExecutionLimits::default(), Limits {
-            records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128,
-        }).unwrap();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
         assert!(session.advance().is_err());
         let index = {
             let capture = session.capture();
-            capture.records.iter().position(|record| matches!(record,
-                Record::Meta(Part::N1Pending, words) if words[2] == 3 && words[4] == 1)).unwrap()
+            capture
+                .records
+                .iter()
+                .position(|record| {
+                    matches!(record,
+                Record::Meta(Part::N1Pending, words) if words[2] == 3 && words[4] == 1)
+                })
+                .unwrap()
         };
-        let bound = guard.validate(&session, &contract, nonce, ComparisonLimits::default()).unwrap();
+        let bound = guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .unwrap();
         match bound.observed_value(index, 10_000_000).unwrap() {
             ObservedValue::Range { nominal, bits } => {
                 assert_eq!(nominal, 0xffff_fffd);
@@ -5366,84 +6180,162 @@ mod tests {
             }
             _ => panic!("raw literal must project to its transient range"),
         }
-        assert!(matches!(bound.observed_value(index, 1), Err(Incomplete::Work)));
-        assert!(matches!(bound.observed_value(0, 10_000_000), Err(Incomplete::InvalidState)));
+        assert!(matches!(
+            bound.observed_value(index, 1),
+            Err(Incomplete::Work)
+        ));
+        assert!(matches!(
+            bound.observed_value(0, 10_000_000),
+            Err(Incomplete::InvalidState)
+        ));
     }
 
     #[test]
     fn n1_publication_projection_retains_failed_right_literal_cut() {
+        use super::super::n1::{ObservedValue, SyntheticCaptureGuard};
         use crate::execution::native::carrier::NonceIssuer;
-        use super::super::n1::{SyntheticCaptureGuard, ObservedValue};
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("wide_trap").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("wide_trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
-        let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-        let mut session = Session::new(&contract, ExecutionLimits {
-            steps: 100, call_depth: 2, expression_depth: 2, working_storage: 951,
-            ..ExecutionLimits::default()
-        }, Limits { records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128 }).unwrap();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                steps: 100,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 951,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
         assert!(session.advance().is_err());
-        let bound = guard.validate(&session, &contract, nonce, ComparisonLimits::default()).unwrap();
-        let publications = bound.project_publications(4096, 10_000_000, 67_108_864).unwrap();
+        let bound = guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .unwrap();
+        let publications = bound
+            .project_publications(4096, 10_000_000, 67_108_864)
+            .unwrap();
         let last = publications.rows().last().unwrap();
         assert!(!last.succeeded);
-        assert!(last.pending_record < last.storage_cut_record && last.storage_cut_record < last.result_record);
-        assert!(matches!(bound.observed_value(last.pending_record, 10_000_000),
-            Ok(ObservedValue::Range { nominal: 0xffff_fffd, bits }) if *bits == 1));
-        assert!(matches!(bound.project_publications(4096, 1, 67_108_864), Err(Incomplete::Work)));
-        assert!(matches!(bound.project_publications(4096, 10_000_000, 0), Err(Incomplete::UncoveredState)));
+        assert!(
+            last.pending_record < last.storage_cut_record
+                && last.storage_cut_record < last.result_record
+        );
+        assert!(
+            matches!(bound.observed_value(last.pending_record, 10_000_000),
+            Ok(ObservedValue::Range { nominal: 0xffff_fffd, bits }) if *bits == 1)
+        );
+        assert!(matches!(
+            bound.project_publications(4096, 1, 67_108_864),
+            Err(Incomplete::Work)
+        ));
+        assert!(matches!(
+            bound.project_publications(4096, 10_000_000, 0),
+            Err(Incomplete::UncoveredState)
+        ));
     }
 
     #[test]
     fn n1_actual_queue_push_substitution_is_not_a_valid_local_capture() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("short").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("short").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
-        let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-        let mut session = Session::new(&contract, ExecutionLimits {
-            steps: 4, call_depth: 2, expression_depth: 2, working_storage: 544,
-            ..ExecutionLimits::default()
-        }, Limits { records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128 }).unwrap();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                steps: 4,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 544,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
         assert!(session.advance().is_ok());
-        assert!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()).is_ok());
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
         let (value_index, original_value) = {
             let mut observation = session.machine().observation.borrow_mut();
             let capture = observation.as_mut().unwrap();
-            let marker = capture.records.iter().position(|record| matches!(record,
-                Record::Meta(Part::N1SlotTransition, words) if words[1] == 7)).unwrap();
+            let marker = capture
+                .records
+                .iter()
+                .position(|record| {
+                    matches!(record,
+                Record::Meta(Part::N1SlotTransition, words) if words[1] == 7)
+                })
+                .unwrap();
             let index = marker + 2;
             let original = capture.records[index];
             let Record::Meta(Part::N1SlotAfter, mut words) = original else {
                 panic!("actual push must have a fixed after image");
             };
             assert_eq!(words[1], 1); // false Bool publication
-            // The altered true value is individually well-shaped; it must
-            // fail against this same session's actual later operand snapshot.
+                                     // The altered true value is individually well-shaped; it must
+                                     // fail against this same session's actual later operand snapshot.
             words[4] = 1;
             capture.records[index] = Record::Meta(Part::N1SlotAfter, words);
             (index, original)
         };
-        assert!(matches!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
-            Err(super::super::n1::BindingError::Incomplete(Incomplete::InvalidState))));
-        session.machine().observation.borrow_mut().as_mut().unwrap().records[value_index] = original_value;
-        assert!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()).is_ok());
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+        session
+            .machine()
+            .observation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .records[value_index] = original_value;
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
         let (origin_index, original_origin) = {
             let mut observation = session.machine().observation.borrow_mut();
             let capture = observation.as_mut().unwrap();
-            let marker = capture.records.iter().position(|record| matches!(record,
-                Record::Meta(Part::N1QueuePush, _))).unwrap();
+            let marker = capture
+                .records
+                .iter()
+                .position(|record| matches!(record, Record::Meta(Part::N1QueuePush, _)))
+                .unwrap();
             let index = marker + 1;
             let original = capture.records[index];
             let Record::Meta(Part::N1TaskOriginA, mut words) = original else {
@@ -5454,62 +6346,111 @@ mod tests {
             capture.records[index] = Record::Meta(Part::N1TaskOriginA, words);
             (index, original)
         };
-        assert!(matches!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
-            Err(super::super::n1::BindingError::Incomplete(Incomplete::InvalidState))));
-        session.machine().observation.borrow_mut().as_mut().unwrap().records[origin_index] = original_origin;
-        assert!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()).is_ok());
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+        session
+            .machine()
+            .observation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .records[origin_index] = original_origin;
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
         {
             let mut observation = session.machine().observation.borrow_mut();
             let capture = observation.as_mut().unwrap();
-            let marker = capture.records.iter().position(|record| matches!(record,
-                Record::Meta(Part::N1QueuePush, _))).unwrap();
+            let marker = capture
+                .records
+                .iter()
+                .position(|record| matches!(record, Record::Meta(Part::N1QueuePush, _)))
+                .unwrap();
             let Some(Record::Continuation(frame)) = capture.records.get_mut(marker + 3) else {
                 panic!("queue push lacks its actual task descriptor");
             };
             *frame = frame.checked_add(1).unwrap();
         }
-        assert!(matches!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
-            Err(super::super::n1::BindingError::Incomplete(Incomplete::InvalidState))));
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
     }
 
     #[test]
     fn n1_actual_noop_let_reinitialization_cannot_be_omitted() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("trap").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
-        let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-        let mut session = Session::new(&contract, ExecutionLimits::default(), Limits {
-            records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128,
-        }).unwrap();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
         assert!(session.advance().is_err());
-        assert!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()).is_ok());
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
         {
             let mut observation = session.machine().observation.borrow_mut();
             let capture = observation.as_mut().unwrap();
-            let index = capture.records.iter().position(|record| matches!(record,
+            let index = capture
+                .records
+                .iter()
+                .position(|record| {
+                    matches!(record,
                 Record::Meta(Part::N1SlotTransition, words)
-                    if words[1] == 9 && words[6] == 0 && words[7] == 0)).unwrap();
-            assert!(matches!(capture.records.get(index + 1), Some(Record::Meta(Part::N1SlotBefore, _))));
-            assert!(matches!(capture.records.get(index + 2), Some(Record::Meta(Part::N1SlotAfter, _))));
+                    if words[1] == 9 && words[6] == 0 && words[7] == 0)
+                })
+                .unwrap();
+            assert!(matches!(
+                capture.records.get(index + 1),
+                Some(Record::Meta(Part::N1SlotBefore, _))
+            ));
+            assert!(matches!(
+                capture.records.get(index + 2),
+                Some(Record::Meta(Part::N1SlotAfter, _))
+            ));
             drop(capture.records.drain(index..index + 3));
             // Isolate the omitted no-op transition guard, not the outer seal.
             capture.sealed_count = Some(capture.records.len());
         }
-        assert!(matches!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
-            Err(super::super::n1::BindingError::Incomplete(Incomplete::InvalidState))));
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
     }
 
     #[test]
     fn n1_let_continuing_drive_must_match_its_actual_frame_and_origin_once() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
@@ -5765,8 +6706,8 @@ mod tests {
 
     #[test]
     fn n1_failed_first_let_lookup_keeps_the_continuing_drive_without_reinitialization() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
@@ -6002,8 +6943,8 @@ mod tests {
 
     #[test]
     fn n1_reused_next_lookup_requires_zero_bytes_and_retains_its_witness_before_fuel_stop() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
@@ -6438,77 +7379,157 @@ mod tests {
 
     #[test]
     fn n1_task_projection_observes_short_circuit_without_inventing_rhs_work() {
+        use super::super::n1::{ObservedTaskKind, SyntheticCaptureGuard};
         use crate::execution::native::carrier::NonceIssuer;
-        use super::super::n1::{SyntheticCaptureGuard, ObservedTaskKind};
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("short").unwrap(), contract::Limits::default(),
-        ).unwrap();
-        let left = contract.expressions().iter().find_map(|(expression, ordinal)|
-            matches!(&expression.kind, ExprKind::BoolLiteral(false)).then_some(*ordinal)).unwrap();
-        let rhs = contract.expressions().iter().find_map(|(expression, ordinal)|
-            matches!(&expression.kind, ExprKind::Binary { op: BinaryOp::Equal, .. }).then_some(*ordinal)).unwrap();
+            &executable,
+            executable.entry("short").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let left = contract
+            .expressions()
+            .iter()
+            .find_map(|(expression, ordinal)| {
+                matches!(&expression.kind, ExprKind::BoolLiteral(false)).then_some(*ordinal)
+            })
+            .unwrap();
+        let rhs = contract
+            .expressions()
+            .iter()
+            .find_map(|(expression, ordinal)| {
+                matches!(
+                    &expression.kind,
+                    ExprKind::Binary {
+                        op: BinaryOp::Equal,
+                        ..
+                    }
+                )
+                .then_some(*ordinal)
+            })
+            .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
-        let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-        let mut session = Session::new(&contract, ExecutionLimits::default(), Limits {
-            records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128,
-        }).unwrap();
-        assert_eq!(session.advance().unwrap(), &ExecutionResult::Value(RuntimeValue::Bool(false)));
-        let bound = guard.validate(&session, &contract, nonce, ComparisonLimits::default()).unwrap();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            session.advance().unwrap(),
+            &ExecutionResult::Value(RuntimeValue::Bool(false))
+        );
+        let bound = guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .unwrap();
         let tasks = bound.project_tasks(4096, 10_000_000, 67_108_864).unwrap();
-        let activations = bound.project_activations(16, 10_000_000, 67_108_864).unwrap();
+        let activations = bound
+            .project_activations(16, 10_000_000, 67_108_864)
+            .unwrap();
         assert_eq!(activations.rows().len(), 1);
         assert_eq!(activations.rows()[0].raw_frame, 0);
         assert_eq!(activations.rows()[0].activation, 1);
         assert_eq!(activations.rows()[0].parent_frame, None);
         assert_eq!(activations.rows()[0].function, FunctionId(4));
-        let selected = tasks.iter().find(|task| matches!(task.kind,
-            ObservedTaskKind::Eval { expression, .. } if expression == left)).unwrap();
+        let selected = tasks
+            .iter()
+            .find(|task| {
+                matches!(task.kind,
+            ObservedTaskKind::Eval { expression, .. } if expression == left)
+            })
+            .unwrap();
         assert_eq!(selected.function, FunctionId(4));
         assert_eq!(selected.block, crate::mir::BasicBlockId(0));
         assert_eq!(selected.frame, 0); // predecessor frame identity, not an N1 activation
         assert!(selected.enqueued_record < selected.record_index);
-        assert!(selected.enqueued_by_task_record.is_some_and(|owner| owner < selected.enqueued_record));
+        assert!(selected
+            .enqueued_by_task_record
+            .is_some_and(|owner| owner < selected.enqueued_record));
         assert!(!tasks.iter().any(|task| matches!(task.kind, ObservedTaskKind::Eval { expression, .. } if expression == rhs)));
-        assert!(!tasks.iter().any(|task| matches!(task.kind, ObservedTaskKind::Invoke { .. })));
-        assert!(matches!(bound.project_tasks(4096, 1, 67_108_864), Err(Incomplete::Work)));
-        assert!(matches!(bound.project_tasks(1, 10_000_000, 67_108_864), Err(Incomplete::Records)));
-        assert!(matches!(bound.project_tasks(4096, 10_000_000, 0), Err(Incomplete::UncoveredState)));
+        assert!(!tasks
+            .iter()
+            .any(|task| matches!(task.kind, ObservedTaskKind::Invoke { .. })));
+        assert!(matches!(
+            bound.project_tasks(4096, 1, 67_108_864),
+            Err(Incomplete::Work)
+        ));
+        assert!(matches!(
+            bound.project_tasks(1, 10_000_000, 67_108_864),
+            Err(Incomplete::Records)
+        ));
+        assert!(matches!(
+            bound.project_tasks(4096, 10_000_000, 0),
+            Err(Incomplete::UncoveredState)
+        ));
     }
 
     #[test]
     fn n1_failed_fuel_still_retains_the_selected_task_observation() {
+        use super::super::n1::{ObservedTaskKind, SyntheticCaptureGuard};
         use crate::execution::native::carrier::NonceIssuer;
-        use super::super::n1::{SyntheticCaptureGuard, ObservedTaskKind};
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("short").unwrap(), contract::Limits::default(),
-        ).unwrap();
-        let left = contract.expressions().iter().find_map(|(expression, ordinal)|
-            matches!(&expression.kind, ExprKind::BoolLiteral(false)).then_some(*ordinal)).unwrap();
+            &executable,
+            executable.entry("short").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let left = contract
+            .expressions()
+            .iter()
+            .find_map(|(expression, ordinal)| {
+                matches!(&expression.kind, ExprKind::BoolLiteral(false)).then_some(*ordinal)
+            })
+            .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
-        let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-        let mut session = Session::new(&contract, ExecutionLimits { steps: 3,
-            call_depth: 2, expression_depth: 2, working_storage: 544, ..ExecutionLimits::default() }, Limits {
-            records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128,
-        }).unwrap();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                steps: 3,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 544,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
         assert!(session.advance().is_err());
         {
             let capture = session.capture();
             assert!(!capture.records.iter().any(|record| matches!(record,
                 Record::Meta(Part::N1Pending, words) if words[2] == 1)));
         }
-        let bound = guard.validate(&session, &contract, nonce, ComparisonLimits::default()).unwrap();
+        let bound = guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .unwrap();
         assert_eq!(bound.observed_primary().unwrap().tag(), 4);
         let tasks = bound.project_tasks(4096, 10_000_000, 67_108_864).unwrap();
         assert!(tasks.iter().any(|task| matches!(task.kind, ObservedTaskKind::Eval { expression, .. } if expression == left)));
-        let terminal = bound.project_terminal(4096, 10_000_000, 67_108_864).unwrap();
+        let terminal = bound
+            .project_terminal(4096, 10_000_000, 67_108_864)
+            .unwrap();
         assert_eq!(terminal.primary_tag, 4);
         let failed = terminal.failed_cut.unwrap();
         assert_eq!(failed.kind, super::super::n1::ObservedCutKind::Fuel);
@@ -6518,24 +7539,45 @@ mod tests {
 
     #[test]
     fn n1_storage_stop_preserves_the_attempted_high_water() {
+        use super::super::n1::{ObservedCutKind, SyntheticCaptureGuard};
         use crate::execution::native::carrier::NonceIssuer;
-        use super::super::n1::{SyntheticCaptureGuard, ObservedCutKind};
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("short").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("short").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
-        let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-        let mut session = Session::new(&contract, ExecutionLimits { steps: 4,
-            call_depth: 2, expression_depth: 2, working_storage: 543, ..ExecutionLimits::default() }, Limits {
-            records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128,
-        }).unwrap();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                steps: 4,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 543,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
         assert!(session.advance().is_err());
-        let bound = guard.validate(&session, &contract, nonce, ComparisonLimits::default()).unwrap();
-        let terminal = bound.project_terminal(4096, 10_000_000, 67_108_864).unwrap();
+        let bound = guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .unwrap();
+        let terminal = bound
+            .project_terminal(4096, 10_000_000, 67_108_864)
+            .unwrap();
         assert_eq!(terminal.primary_tag, 7);
         assert_eq!(terminal.attempted_storage_high, 544);
         let cut = terminal.failed_cut.unwrap();
@@ -6545,9 +7587,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn n1_same_capture_successful_depth_maxima_are_not_attempted_depths() {
+        use super::super::n1::{ObservedCutKind, SyntheticCaptureGuard};
         use crate::execution::native::carrier::NonceIssuer;
-        use super::super::n1::{SyntheticCaptureGuard, ObservedCutKind};
         // Independently specified FA4 positives. These check a partial local
         // projection; they do not establish an N1 view, ledger or native pass.
         let rows: [(&str, u64, usize, usize, usize, u32, u32, u32); 15] = [
@@ -6570,91 +7613,187 @@ mod tests {
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let issuer = NonceIssuer::new(rows.len()).unwrap();
-        for (root, fuel, call_limit, expression_limit, storage, call_max, expression_max, tag) in rows {
+        for (root, fuel, call_limit, expression_limit, storage, call_max, expression_max, tag) in
+            rows
+        {
             let contract = contract::Contract::extract(
-                &executable, executable.entry(root).unwrap(), contract::Limits::default(),
-            ).unwrap();
+                &executable,
+                executable.entry(root).unwrap(),
+                contract::Limits::default(),
+            )
+            .unwrap();
             let issued = issuer.issue_synthetic().unwrap();
             let nonce = issued.value();
-            let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-            let mut session = Session::new(&contract, ExecutionLimits {
-                steps: fuel, call_depth: call_limit, expression_depth: expression_limit,
-                working_storage: storage, ..ExecutionLimits::default()
-            }, Limits { records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128 }).unwrap();
+            let guard =
+                SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work)
+                    .unwrap();
+            let mut session = Session::new(
+                &contract,
+                ExecutionLimits {
+                    steps: fuel,
+                    call_depth: call_limit,
+                    expression_depth: expression_limit,
+                    working_storage: storage,
+                    ..ExecutionLimits::default()
+                },
+                Limits {
+                    records: 262_144,
+                    work: 10_000_000,
+                    storage: 67_108_864,
+                    lineage: 128,
+                },
+            )
+            .unwrap();
             let result = session.advance();
-            if tag == 2 { assert!(result.is_ok(), "{root}"); }
-            else { assert!(result.is_err(), "{root}"); }
-            let bound = guard.validate(&session, &contract, nonce, ComparisonLimits::default()).unwrap();
-            let terminal = bound.project_terminal(4096, 10_000_000, 67_108_864).unwrap();
-            assert_eq!((terminal.primary_tag, terminal.successful_call_depth_max,
-                        terminal.successful_expression_depth_max), (tag, call_max, expression_max), "{root}");
+            if tag == 2 {
+                assert!(result.is_ok(), "{root}");
+            } else {
+                assert!(result.is_err(), "{root}");
+            }
+            let bound = guard
+                .validate(&session, &contract, nonce, ComparisonLimits::default())
+                .unwrap();
+            let terminal = bound
+                .project_terminal(4096, 10_000_000, 67_108_864)
+                .unwrap();
+            assert_eq!(
+                (
+                    terminal.primary_tag,
+                    terminal.successful_call_depth_max,
+                    terminal.successful_expression_depth_max
+                ),
+                (tag, call_max, expression_max),
+                "{root}"
+            );
             if tag == 5 {
                 let cut = terminal.failed_cut.unwrap();
                 assert_eq!((cut.kind, cut.frame_count), (ObservedCutKind::Depth, 1));
                 if root == "wide_trap" {
                     let frame = terminal.final_frame.unwrap();
-                    assert_eq!((frame.raw_frame, frame.function, frame.block, frame.parent_frame),
-                        (0, FunctionId(6), crate::mir::BasicBlockId(0), None));
+                    assert_eq!(
+                        (
+                            frame.raw_frame,
+                            frame.function,
+                            frame.block,
+                            frame.parent_frame
+                        ),
+                        (0, FunctionId(6), crate::mir::BasicBlockId(0), None)
+                    );
                 }
             }
             if tag == 6 {
-                assert_eq!(terminal.failed_cut.unwrap().kind, ObservedCutKind::ExpressionDepth(2));
+                assert_eq!(
+                    terminal.failed_cut.unwrap().kind,
+                    ObservedCutKind::ExpressionDepth(2)
+                );
             }
             if root == "wide_trap" && storage == 951 {
                 let cut = terminal.failed_cut.unwrap();
-                assert_eq!((cut.kind, cut.actual_storage), (ObservedCutKind::Storage(48), 904));
+                assert_eq!(
+                    (cut.kind, cut.actual_storage),
+                    (ObservedCutKind::Storage(48), 904)
+                );
             }
         }
     }
 
     #[test]
     fn n1_fa4_same_capture_depths_do_not_depend_on_a_changed_or_removed_peer() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
         let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let peer_contract = contract::Contract::extract(
-            &executable, executable.entry("short").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("short").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let local_contract = contract::Contract::extract(
-            &executable, executable.entry("wide_trap").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("wide_trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(2).unwrap();
         // Establish the peer from its own completed capture first. The peer
         // is never consulted when validating the later local capture.
         let peer = {
             let issued = issuer.issue_synthetic().unwrap();
             let nonce = issued.value();
-            let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-            let mut session = Session::new(&peer_contract, ExecutionLimits { steps: 4,
-                call_depth: 2, expression_depth: 2, working_storage: 544,
-                ..ExecutionLimits::default() }, Limits {
-                records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128,
-            }).unwrap();
+            let guard =
+                SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work)
+                    .unwrap();
+            let mut session = Session::new(
+                &peer_contract,
+                ExecutionLimits {
+                    steps: 4,
+                    call_depth: 2,
+                    expression_depth: 2,
+                    working_storage: 544,
+                    ..ExecutionLimits::default()
+                },
+                Limits {
+                    records: 262_144,
+                    work: 10_000_000,
+                    storage: 67_108_864,
+                    lineage: 128,
+                },
+            )
+            .unwrap();
             assert!(session.advance().is_ok());
-            assert!(guard.validate(&session, &peer_contract, nonce, ComparisonLimits::default()).is_ok());
+            assert!(guard
+                .validate(&session, &peer_contract, nonce, ComparisonLimits::default())
+                .is_ok());
             session
         };
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
-        let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-        let mut local = Session::new(&local_contract, ExecutionLimits { steps: 8,
-            call_depth: 2, expression_depth: 2, working_storage: 951,
-            ..ExecutionLimits::default() }, Limits {
-            records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128,
-        }).unwrap();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut local = Session::new(
+            &local_contract,
+            ExecutionLimits {
+                steps: 8,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 951,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
         assert!(local.advance().is_err());
         let local_depths = || {
-            let bound = guard.validate(&local, &local_contract, nonce, ComparisonLimits::default()).unwrap();
-            let terminal = bound.project_terminal(4096, 10_000_000, 67_108_864).unwrap();
-            (terminal.primary_tag, terminal.successful_call_depth_max,
-             terminal.successful_expression_depth_max, terminal.attempted_storage_high)
+            let bound = guard
+                .validate(&local, &local_contract, nonce, ComparisonLimits::default())
+                .unwrap();
+            let terminal = bound
+                .project_terminal(4096, 10_000_000, 67_108_864)
+                .unwrap();
+            (
+                terminal.primary_tag,
+                terminal.successful_call_depth_max,
+                terminal.successful_expression_depth_max,
+                terminal.attempted_storage_high,
+            )
         };
         let original = local_depths();
         assert_eq!(original, (7, 2, 2, 952));
         let before = peer.capture().records.len();
         assert!(before > 0);
-        peer.machine().observation.borrow_mut().as_mut().unwrap().records.clear();
+        peer.machine()
+            .observation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .records
+            .clear();
         assert_eq!(peer.capture().records.len(), 0); // proves mutation was not a no-op
         assert_eq!(local_depths(), original);
         drop(peer);
@@ -6664,36 +7803,58 @@ mod tests {
 
     #[test]
     fn n1_bound_capture_is_not_invalidated_by_a_peer_session() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::{BindingError, SyntheticCaptureGuard};
-        let executable = prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        use crate::execution::native::carrier::NonceIssuer;
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("demo").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
         let guard =
             SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
         let fixed = run(&contract);
-        assert!(guard.validate(&fixed, &contract, nonce, ComparisonLimits::default()).is_ok());
+        assert!(guard
+            .validate(&fixed, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
         let peer = run(&contract);
-        assert!(matches!(guard.validate(&peer, &contract, nonce, ComparisonLimits::default()),
-            Err(BindingError::AssociationRejected)));
-        peer.machine().observation.borrow_mut().as_mut().unwrap().records.clear();
-        assert!(guard.validate(&fixed, &contract, nonce, ComparisonLimits::default()).is_ok());
+        assert!(matches!(
+            guard.validate(&peer, &contract, nonce, ComparisonLimits::default()),
+            Err(BindingError::AssociationRejected)
+        ));
+        peer.machine()
+            .observation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .records
+            .clear();
+        assert!(guard
+            .validate(&fixed, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
         drop(peer);
-        assert!(guard.validate(&fixed, &contract, nonce, ComparisonLimits::default()).is_ok());
+        assert!(guard
+            .validate(&fixed, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
     }
 
     #[test]
     fn n1_same_session_observation_borrow_failure_remains_incomplete() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::{BindingError, SyntheticCaptureGuard};
-        let executable = prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        use crate::execution::native::carrier::NonceIssuer;
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("demo").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
@@ -6701,25 +7862,37 @@ mod tests {
             SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
         let session = run(&contract);
         {
-            let bound = guard.validate(&session, &contract, nonce, ComparisonLimits::default()).unwrap();
+            let bound = guard
+                .validate(&session, &contract, nonce, ComparisonLimits::default())
+                .unwrap();
             assert_eq!(bound.observed_primary().unwrap().tag(), 2);
         }
         let borrowed = session.machine().observation.borrow();
-        super::super::n1::record_pending(&session.machine().observation,
-            &session.machine().n1_observation_failed, None, None);
+        super::super::n1::record_pending(
+            &session.machine().observation,
+            &session.machine().n1_observation_failed,
+            None,
+            None,
+        );
         drop(borrowed);
-        assert!(matches!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
-            Err(BindingError::Incomplete(Incomplete::UncoveredState))));
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(BindingError::Incomplete(Incomplete::UncoveredState))
+        ));
     }
 
     #[test]
     fn n1_validation_borrow_conflicts_are_incomplete_without_mutation() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::{BindingError, SyntheticCaptureGuard};
-        let executable = prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        use crate::execution::native::carrier::NonceIssuer;
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("demo").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
@@ -6728,58 +7901,94 @@ mod tests {
         let session = run(&contract);
         {
             let observation = session.machine().observation.borrow_mut();
-            assert!(matches!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
-                Err(BindingError::Incomplete(Incomplete::UncoveredState))));
+            assert!(matches!(
+                guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+                Err(BindingError::Incomplete(Incomplete::UncoveredState))
+            ));
             drop(observation);
         }
         {
             let control = session.machine().control.borrow_mut();
-            assert!(matches!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
-                Err(BindingError::Incomplete(Incomplete::UncoveredState))));
+            assert!(matches!(
+                guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+                Err(BindingError::Incomplete(Incomplete::UncoveredState))
+            ));
             drop(control);
         }
-        assert!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()).is_ok());
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
     }
 
     #[test]
     fn n1_nonce_log_scans_are_bounded_and_charged() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::{BindingError, SyntheticCaptureGuard};
-        let executable = prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        use crate::execution::native::carrier::NonceIssuer;
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("demo").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(2).unwrap();
         let first = issuer.issue_synthetic().unwrap();
         let second = issuer.issue_synthetic().unwrap();
         let nonce = second.value();
-        assert!(matches!(SyntheticCaptureGuard::arm_synthetic(first, 1),
-            Err(BindingError::Incomplete(Incomplete::Work))));
+        assert!(matches!(
+            SyntheticCaptureGuard::arm_synthetic(first, 1),
+            Err(BindingError::Incomplete(Incomplete::Work))
+        ));
         let guard = SyntheticCaptureGuard::arm_synthetic(second, 2).unwrap();
         let session = run(&contract);
         for work in [1, 2] {
-            assert!(matches!(guard.validate(&session, &contract, nonce,
-                ComparisonLimits { work, ..ComparisonLimits::default() }),
-                Err(BindingError::Incomplete(Incomplete::Work))));
+            assert!(matches!(
+                guard.validate(
+                    &session,
+                    &contract,
+                    nonce,
+                    ComparisonLimits {
+                        work,
+                        ..ComparisonLimits::default()
+                    }
+                ),
+                Err(BindingError::Incomplete(Incomplete::Work))
+            ));
         }
-        assert!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()).is_ok());
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
     }
 
     #[test]
     fn n1_capture_identity_stays_fixed_and_replaced_buffer_is_rejected() {
-        use crate::execution::native::carrier::NonceIssuer;
         use super::super::n1::{BindingError, SyntheticCaptureGuard};
-        let executable = prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        use crate::execution::native::carrier::NonceIssuer;
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
         let contract = contract::Contract::extract(
-            &executable, executable.entry("demo").unwrap(), contract::Limits::default(),
-        ).unwrap();
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
-        let guard = SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
-        let mut session = Session::new(&contract, ExecutionLimits::default(), Limits {
-            records: 262_144, work: 10_000_000, storage: 67_108_864, lineage: 128,
-        }).unwrap();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
         let (original, initial_len) = {
             let capture = session.capture();
             assert!(capture.records.capacity() >= capture.limits.records);
@@ -6791,7 +8000,9 @@ mod tests {
             assert!(capture.records.len() > initial_len);
             assert_eq!(capture.records.as_ptr() as usize, original);
         }
-        assert!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()).is_ok());
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
         {
             let mut observer = session.machine().observation.borrow_mut();
             let capture = observer.as_mut().unwrap();
@@ -6799,8 +8010,10 @@ mod tests {
             let previous = std::mem::replace(&mut capture.records, replacement);
             assert_ne!(capture.records.as_ptr(), previous.as_ptr());
         }
-        assert!(matches!(guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
-            Err(BindingError::AssociationRejected)));
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(BindingError::AssociationRejected)
+        ));
     }
 
     #[test]
@@ -6813,14 +8026,21 @@ mod tests {
         let range = [Record::Operand, Record::Range(hir::RangeTypeId(1), 64)];
         let range_pending = [1, 7, 2, 1, 64, 0, 0, 0];
         assert!(n1_value_matches_operand(range_pending, &range, 0));
-        assert!(!n1_value_matches_operand([1, 7, 2, 0, 64, 0, 0, 0], &range, 0));
+        assert!(!n1_value_matches_operand(
+            [1, 7, 2, 0, 64, 0, 0, 0],
+            &range,
+            0
+        ));
     }
 
     #[test]
     fn n1_coordinated_pending_and_cut_row_omission_is_not_a_valid_projection() {
         use crate::execution::native::carrier::NonceIssuer;
-        let e = prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
-        let c = contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default()).unwrap();
+        let e =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let c =
+            contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default())
+                .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let guard = super::super::n1::SyntheticCaptureGuard::arm_synthetic(
             issuer.issue_synthetic().unwrap(),
@@ -6830,11 +8050,16 @@ mod tests {
         let session = run(&c);
         let mut observer = session.machine().observation.borrow_mut();
         let capture = observer.as_mut().unwrap();
-        capture.records.retain(|r| !matches!(r, Record::Meta(Part::N1Pending | Part::N1ValueCut, _)));
+        capture
+            .records
+            .retain(|r| !matches!(r, Record::Meta(Part::N1Pending | Part::N1ValueCut, _)));
         // Model coordinated corruption of the seal as well as the two rows.
         capture.sealed_count = Some(capture.records.len());
         drop(observer);
-        assert!(matches!(validate_single(&session, &c, ComparisonLimits::default()), Err(Incomplete::InvalidState)));
+        assert!(matches!(
+            validate_single(&session, &c, ComparisonLimits::default()),
+            Err(Incomplete::InvalidState)
+        ));
         drop(guard);
     }
 
@@ -6843,7 +8068,9 @@ mod tests {
         use crate::execution::native::carrier::NonceIssuer;
         let source = "type A=range 0..10;type B=range 0..10;record R{x:A,y:B}fn demo()->R{return R{y:1,x:2};}";
         let e = prepare_execution(source, AdmissionLimits::default()).unwrap();
-        let c = contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default()).unwrap();
+        let c =
+            contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default())
+                .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let guard = super::super::n1::SyntheticCaptureGuard::arm_synthetic(
             issuer.issue_synthetic().unwrap(),
@@ -6854,20 +8081,27 @@ mod tests {
         assert!(validate_single(&session, &c, ComparisonLimits::default()).is_ok());
         let mut observer = session.machine().observation.borrow_mut();
         let capture = observer.as_mut().unwrap();
-        capture.records.retain(|r| !matches!(r, Record::Meta(Part::N1Builder, _)));
+        capture
+            .records
+            .retain(|r| !matches!(r, Record::Meta(Part::N1Builder, _)));
         capture.sealed_count = Some(capture.records.len());
         drop(observer);
-        assert!(matches!(validate_single(&session, &c, ComparisonLimits::default()), Err(Incomplete::InvalidState)));
+        assert!(matches!(
+            validate_single(&session, &c, ComparisonLimits::default()),
+            Err(Incomplete::InvalidState)
+        ));
         drop(guard);
     }
 
     #[test]
     fn n1_constructor_witnesses_require_actual_predrain_operands() {
+        use super::super::n1::{ObservedTaskKind, SyntheticCaptureGuard};
         use crate::execution::native::carrier::NonceIssuer;
-        use super::super::n1::{SyntheticCaptureGuard, ObservedTaskKind};
         let source = "type A=range 0..10;type B=range 0..10;record R{x:A,y:B}fn demo()->R{return R{y:1,x:2};}";
         let e = prepare_execution(source, AdmissionLimits::default()).unwrap();
-        let c = contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default()).unwrap();
+        let c =
+            contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default())
+                .unwrap();
         let issuer = NonceIssuer::new(1).unwrap();
         let issued = issuer.issue_synthetic().unwrap();
         let nonce = issued.value();
@@ -6875,14 +8109,35 @@ mod tests {
             SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
         let session = run(&c);
         let missing_operand = {
-            let bound = guard.validate(&session, &c, nonce, ComparisonLimits::default()).unwrap();
+            let bound = guard
+                .validate(&session, &c, nonce, ComparisonLimits::default())
+                .unwrap();
             let tasks = bound.project_tasks(4096, 10_000_000, 67_108_864).unwrap();
-            let action = tasks.iter().find(|task| matches!(task.kind, ObservedTaskKind::Record { .. }))
-                .unwrap().record_index;
+            let action = tasks
+                .iter()
+                .find(|task| matches!(task.kind, ObservedTaskKind::Record { .. }))
+                .unwrap()
+                .record_index;
             let (children, charged) = bound.constructor_children(action, 10_000_000).unwrap();
             assert!(charged >= 128);
-            assert_eq!((children[0].ordinal, children[0].field.0, children[0].nominal.0, *children[0].value), (0, 1, 1, 1));
-            assert_eq!((children[1].ordinal, children[1].field.0, children[1].nominal.0, *children[1].value), (1, 0, 0, 2));
+            assert_eq!(
+                (
+                    children[0].ordinal,
+                    children[0].field.0,
+                    children[0].nominal.0,
+                    *children[0].value
+                ),
+                (0, 1, 1, 1)
+            );
+            assert_eq!(
+                (
+                    children[1].ordinal,
+                    children[1].field.0,
+                    children[1].nominal.0,
+                    *children[1].value
+                ),
+                (1, 0, 0, 2)
+            );
             assert_eq!(children[0].pending_record, children[1].pending_record);
             assert!(bound.constructor_children(action, 1).is_err());
             assert!(bound.constructor_children(action + 1, 10_000_000).is_err());
@@ -6895,10 +8150,15 @@ mod tests {
         let capture = observer.as_mut().unwrap();
         assert!(matches!(capture.records[missing_operand], Record::Operand));
         capture.records.remove(missing_operand);
-        assert!(capture.records.iter().any(|r| matches!(r, Record::Meta(Part::N1Pending, words) if words[2] == 4)));
+        assert!(capture
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::Meta(Part::N1Pending, words) if words[2] == 4)));
         capture.sealed_count = Some(capture.records.len());
         drop(observer);
-        assert!(guard.validate(&session, &c, nonce, ComparisonLimits::default()).is_err());
+        assert!(guard
+            .validate(&session, &c, nonce, ComparisonLimits::default())
+            .is_err());
     }
     #[test]
     fn valid_wrong_delivered_bool_is_different_from_the_independent_true_oracle() {

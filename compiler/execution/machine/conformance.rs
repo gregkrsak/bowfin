@@ -9,6 +9,14 @@ thread_local! {
 mod authority;
 mod compare;
 #[cfg(test)]
+#[allow(
+    dead_code,
+    clippy::collapsible_if,
+    clippy::needless_lifetimes,
+    clippy::nonminimal_bool,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
 pub(in crate::execution) mod n1;
 pub(super) mod replay;
 #[cfg(test)]

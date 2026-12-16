@@ -372,6 +372,7 @@ impl Request {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::execution::native) fn fixture(&self) -> &Fixture {
         &self.fixture
     }

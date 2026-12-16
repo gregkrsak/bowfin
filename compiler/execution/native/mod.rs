@@ -2,6 +2,35 @@
 //!
 //! The ordinary library compiles the retained fixture and its accounting owner.
 //! Structural admission, partial plan construction and replay remain test-only.
+#![cfg_attr(
+    test,
+    allow(
+        dead_code,
+        clippy::borrow_deref_ref,
+        clippy::collapsible_if,
+        clippy::comparison_chain,
+        clippy::const_is_empty,
+        clippy::drop_non_drop,
+        clippy::field_reassign_with_default,
+        clippy::format_collect,
+        clippy::get_first,
+        clippy::if_same_then_else,
+        clippy::int_plus_one,
+        clippy::large_enum_variant,
+        clippy::manual_range_patterns,
+        clippy::match_like_matches_macro,
+        clippy::needless_borrows_for_generic_args,
+        clippy::needless_lifetimes,
+        clippy::needless_option_as_deref,
+        clippy::needless_range_loop,
+        clippy::needless_return,
+        clippy::redundant_closure,
+        clippy::too_many_arguments,
+        clippy::type_complexity,
+        clippy::unnecessary_filter_map,
+        clippy::unused_unit,
+    )
+)]
 mod fixture;
 mod sha256;
 

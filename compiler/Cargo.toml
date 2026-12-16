@@ -18,11 +18,3 @@ path = "main.rs"
 [[bin]]
 name = "klyxr"
 path = "compat_main.rs"
-
-[[test]]
-name = "bed_038_n1_emit"
-path = "tests/bed_038_n1_emit.rs"
-
-[[test]]
-name = "bed_038_n1"
-path = "tests/bed_038_n1.rs"

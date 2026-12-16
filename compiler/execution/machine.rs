@@ -199,6 +199,7 @@ pub(super) fn compatibility_schedule() -> contract::Schedule {
 /// reference capacity rule independently of native emission; a separately
 /// derived site-by-site geometry ledger is still required before entry.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn n1_reference_capacity_check(maximum: usize) -> bool {
     fn check<T>(mut make: impl FnMut() -> T, maximum: usize) -> bool {
         if std::mem::size_of::<T>() == 0 || maximum == 0 || maximum > 16_384 {
@@ -209,7 +210,8 @@ pub(super) fn n1_reference_capacity_check(maximum: usize) -> bool {
             return false;
         }
         for next in 1..=maximum {
-            if full.len() != full.capacity() || full.try_reserve_exact(1).is_err()
+            if full.len() != full.capacity()
+                || full.try_reserve_exact(1).is_err()
                 || full.capacity() != next
             {
                 return false;
@@ -223,18 +225,56 @@ pub(super) fn n1_reference_capacity_check(maximum: usize) -> bool {
         values.try_reserve_exact(count).is_ok() && values.capacity() == count
     }
     let expected = [88, 136, 48, 64, 56, 24];
-    let actual = [size_of::<Frame>(), size_of::<Task<'_>>(), size_of::<Value>(),
-        size_of::<(Place, Slot)>(), size_of::<(hir::FieldId, Value)>(),
-        size_of::<(hir::FieldId, RangeValue)>()];
+    let actual = [
+        size_of::<Frame>(),
+        size_of::<Task<'_>>(),
+        size_of::<Value>(),
+        size_of::<(Place, Slot)>(),
+        size_of::<(hir::FieldId, Value)>(),
+        size_of::<(hir::FieldId, RangeValue)>(),
+    ];
     actual == expected
-        && check(|| Frame { id: 0, function: FunctionId(0), block: BasicBlockId(0),
-            statement: 0, slots: Vec::new(), call_site: START }, maximum)
-        && check(|| Task { frame: 0, origin: Origin { span: START, kind: OriginKind::FunctionBoundary },
-            expression: None, action: Action::Drive }, maximum)
+        && check(
+            || Frame {
+                id: 0,
+                function: FunctionId(0),
+                block: BasicBlockId(0),
+                statement: 0,
+                slots: Vec::new(),
+                call_site: START,
+            },
+            maximum,
+        )
+        && check(
+            || Task {
+                frame: 0,
+                origin: Origin {
+                    span: START,
+                    kind: OriginKind::FunctionBoundary,
+                },
+                expression: None,
+                action: Action::Drive,
+            },
+            maximum,
+        )
         && check(|| Value::Raw(0), maximum)
-        && check(|| (Place::Local(hir::LocalId(0)), Slot::Uninitialized), maximum)
+        && check(
+            || (Place::Local(hir::LocalId(0)), Slot::Uninitialized),
+            maximum,
+        )
         && check(|| (hir::FieldId(0), Value::Raw(0)), maximum)
-        && check(|| (hir::FieldId(0), RangeValue { ty: hir::RangeTypeId(0), value: 0 }), maximum)
+        && check(
+            || {
+                (
+                    hir::FieldId(0),
+                    RangeValue {
+                        ty: hir::RangeTypeId(0),
+                        value: 0,
+                    },
+                )
+            },
+            maximum,
+        )
         && initial_capacity::<(Place, Slot)>(1)
         && initial_capacity::<(hir::FieldId, RangeValue)>(2)
 }
@@ -498,9 +538,19 @@ impl<'a> Machine<'a> {
         let value = self.take_publication(ordinary);
         self.values.push(value);
         #[cfg(test)]
-        conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-            7, self.frames.last().map(|frame| frame.id), None, self.values.len().checked_sub(1), None,
-            conformance::n1::absent_slot_image(), self.values.last().and_then(conformance::n1::value_slot_image));
+        conformance::n1::record_slot_transition(
+            &self.observation,
+            &self.n1_observation_failed,
+            7,
+            self.frames.last().map(|frame| frame.id),
+            None,
+            self.values.len().checked_sub(1),
+            None,
+            conformance::n1::absent_slot_image(),
+            self.values
+                .last()
+                .and_then(conformance::n1::value_slot_image),
+        );
         if let Some(id) = transit {
             self.observe_transit(id, true, None);
         }
@@ -509,9 +559,17 @@ impl<'a> Machine<'a> {
     fn pop(&mut self) -> Result<Value, ExecutionError> {
         let value = self.pop_to(None)?;
         #[cfg(test)]
-        conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-            8, self.frames.last().map(|frame| frame.id), None, Some(self.values.len()), None,
-            conformance::n1::value_slot_image(&value), conformance::n1::absent_slot_image());
+        conformance::n1::record_slot_transition(
+            &self.observation,
+            &self.n1_observation_failed,
+            8,
+            self.frames.last().map(|frame| frame.id),
+            None,
+            Some(self.values.len()),
+            None,
+            conformance::n1::value_slot_image(&value),
+            conformance::n1::absent_slot_image(),
+        );
         Ok(value)
     }
     fn frame_index(&self, id: u64) -> Result<usize, ExecutionError> {
@@ -564,18 +622,38 @@ impl<'a> Machine<'a> {
         }
         self.frames[f].slots.push((at.place, Slot::Uninitialized));
         #[cfg(test)]
-        conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-            1, Some(at.frame), Some(at.place), None, None, conformance::n1::absent_slot_image(),
-            self.frames[f].slots.last().and_then(|(_, slot)| conformance::n1::snapshot_slot(slot)));
+        conformance::n1::record_slot_transition(
+            &self.observation,
+            &self.n1_observation_failed,
+            1,
+            Some(at.frame),
+            Some(at.place),
+            None,
+            None,
+            conformance::n1::absent_slot_image(),
+            self.frames[f]
+                .slots
+                .last()
+                .and_then(|(_, slot)| conformance::n1::snapshot_slot(slot)),
+        );
         Ok((f, self.frames[f].slots.len() - 1))
     }
     fn rvalue(&mut self, at: Location) -> Result<Value, ExecutionError> {
         if let Some(v) = self.slot(at)?.copy() {
             #[cfg(test)]
-            conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                2, Some(at.frame), Some(at.place), None, None,
-                self.slot(at).ok().and_then(conformance::n1::value_slot_image),
-                conformance::n1::value_slot_image(&v));
+            conformance::n1::record_slot_transition(
+                &self.observation,
+                &self.n1_observation_failed,
+                2,
+                Some(at.frame),
+                Some(at.place),
+                None,
+                None,
+                self.slot(at)
+                    .ok()
+                    .and_then(conformance::n1::value_slot_image),
+                conformance::n1::value_slot_image(&v),
+            );
             return Ok(v);
         }
         let (f, i) = self.slot_index(at)?;
@@ -595,11 +673,19 @@ impl<'a> Machine<'a> {
         match std::mem::replace(&mut self.frames[f].slots[i].1, vacant) {
             Slot::Available(v) => {
                 #[cfg(test)]
-                conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                    3, Some(at.frame), Some(at.place), None, None,
-                    conformance::n1::value_slot_image(&v), conformance::n1::snapshot_slot(&self.frames[f].slots[i].1));
+                conformance::n1::record_slot_transition(
+                    &self.observation,
+                    &self.n1_observation_failed,
+                    3,
+                    Some(at.frame),
+                    Some(at.place),
+                    None,
+                    None,
+                    conformance::n1::value_slot_image(&v),
+                    conformance::n1::snapshot_slot(&self.frames[f].slots[i].1),
+                );
                 Ok(v)
-            },
+            }
             _ => Err(self.integrity("unavailable Move source")),
         }
     }
@@ -644,10 +730,19 @@ impl<'a> Machine<'a> {
         };
         #[cfg(test)]
         if let Ok(value) = &result {
-            conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                11, Some(at.frame), Some(at.place), None, Some(field.0 as u64),
-                self.slot(at).ok().and_then(conformance::n1::value_slot_image),
-                conformance::n1::value_slot_image(value));
+            conformance::n1::record_slot_transition(
+                &self.observation,
+                &self.n1_observation_failed,
+                11,
+                Some(at.frame),
+                Some(at.place),
+                None,
+                Some(field.0 as u64),
+                self.slot(at)
+                    .ok()
+                    .and_then(conformance::n1::value_slot_image),
+                conformance::n1::value_slot_image(value),
+            );
         }
         result
     }
@@ -671,9 +766,17 @@ impl<'a> Machine<'a> {
                 let n1_before = conformance::n1::snapshot_slot(&self.frames[f].slots[i].1);
                 self.frames[f].slots[i].1 = Slot::Available(value);
                 #[cfg(test)]
-                conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                    4, Some(at.frame), Some(at.place), None, None, n1_before,
-                    conformance::n1::snapshot_slot(&self.frames[f].slots[i].1));
+                conformance::n1::record_slot_transition(
+                    &self.observation,
+                    &self.n1_observation_failed,
+                    4,
+                    Some(at.frame),
+                    Some(at.place),
+                    None,
+                    None,
+                    n1_before,
+                    conformance::n1::snapshot_slot(&self.frames[f].slots[i].1),
+                );
                 if let Some(id) = transit {
                     self.observe_transit(id, true, Some(Destination::Slot(at)));
                 }
@@ -701,9 +804,17 @@ impl<'a> Machine<'a> {
                     }
                     *old = value;
                     #[cfg(test)]
-                    conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                        5, Some(at.frame), Some(at.place), None, Some(field.0 as u64), n1_before,
-                        conformance::n1::snapshot_slot(&self.frames[f].slots[i].1));
+                    conformance::n1::record_slot_transition(
+                        &self.observation,
+                        &self.n1_observation_failed,
+                        5,
+                        Some(at.frame),
+                        Some(at.place),
+                        None,
+                        Some(field.0 as u64),
+                        n1_before,
+                        conformance::n1::snapshot_slot(&self.frames[f].slots[i].1),
+                    );
                     return Ok(());
                 }
                 let Slot::Available(Value::Public(RuntimeValue::Record { record: r, fields })) =
@@ -722,9 +833,17 @@ impl<'a> Machine<'a> {
                 }
                 *old = value;
                 #[cfg(test)]
-                conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                    5, Some(at.frame), Some(at.place), None, Some(field.0 as u64), n1_before,
-                    conformance::n1::snapshot_slot(&self.frames[f].slots[i].1));
+                conformance::n1::record_slot_transition(
+                    &self.observation,
+                    &self.n1_observation_failed,
+                    5,
+                    Some(at.frame),
+                    Some(at.place),
+                    None,
+                    Some(field.0 as u64),
+                    n1_before,
+                    conformance::n1::snapshot_slot(&self.frames[f].slots[i].1),
+                );
             }
         }
         Ok(())
@@ -828,18 +947,35 @@ impl<'a> Machine<'a> {
                 .slots
                 .push((Place::Parameter(*parameter), Slot::Available(value)));
             #[cfg(test)]
-            conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                6, Some(id), Some(Place::Parameter(*parameter)), None, Some((start + offset) as u64),
+            conformance::n1::record_slot_transition(
+                &self.observation,
+                &self.n1_observation_failed,
+                6,
+                Some(id),
+                Some(Place::Parameter(*parameter)),
+                None,
+                Some((start + offset) as u64),
                 conformance::n1::absent_slot_image(),
-                self.frames.last().and_then(|frame| frame.slots.last())
-                    .and_then(|(_, slot)| conformance::n1::snapshot_slot(slot)));
+                self.frames
+                    .last()
+                    .and_then(|frame| frame.slots.last())
+                    .and_then(|(_, slot)| conformance::n1::snapshot_slot(slot)),
+            );
         }
         self.values.truncate(start);
         #[cfg(test)]
         if count > 0 {
-            conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                13, Some(id), None, Some(start), Some(count as u64),
-                conformance::n1::absent_slot_image(), conformance::n1::absent_slot_image());
+            conformance::n1::record_slot_transition(
+                &self.observation,
+                &self.n1_observation_failed,
+                13,
+                Some(id),
+                None,
+                Some(start),
+                Some(count as u64),
+                conformance::n1::absent_slot_image(),
+                conformance::n1::absent_slot_image(),
+            );
         }
         #[cfg(test)]
         self.conformance_parameter_control(function);
@@ -944,9 +1080,17 @@ impl<'a> Machine<'a> {
                     let n1_before = conformance::n1::snapshot_slot(&self.frames[f].slots[i].1);
                     self.frames[f].slots[i].1 = Slot::Uninitialized;
                     #[cfg(test)]
-                    conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                        9, Some(at.frame), Some(at.place), None, None, n1_before,
-                        conformance::n1::snapshot_slot(&self.frames[f].slots[i].1));
+                    conformance::n1::record_slot_transition(
+                        &self.observation,
+                        &self.n1_observation_failed,
+                        9,
+                        Some(at.frame),
+                        Some(at.place),
+                        None,
+                        None,
+                        n1_before,
+                        conformance::n1::snapshot_slot(&self.frames[f].slots[i].1),
+                    );
                     self.task(id, self.origin, None, Action::Commit(Destination::Slot(at)))?;
                     self.eval_region(id, initializer, 1, context)?;
                 }
@@ -1455,10 +1599,17 @@ impl<'a> Machine<'a> {
         for (field, value) in fields.iter().zip(self.values.drain(start..)) {
             #[cfg(test)]
             {
-                conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                    12, self.frames.last().map(|frame| frame.id), None, Some(n1_field_index),
-                    Some(field.field.0 as u64), conformance::n1::value_slot_image(&value),
-                    conformance::n1::absent_slot_image());
+                conformance::n1::record_slot_transition(
+                    &self.observation,
+                    &self.n1_observation_failed,
+                    12,
+                    self.frames.last().map(|frame| frame.id),
+                    None,
+                    Some(n1_field_index),
+                    Some(field.field.0 as u64),
+                    conformance::n1::value_slot_image(&value),
+                    conformance::n1::absent_slot_image(),
+                );
                 n1_field_index += 1;
             }
             let Value::Public(RuntimeValue::Range(value)) = value else {
@@ -1469,7 +1620,13 @@ impl<'a> Machine<'a> {
             };
             result.push((field.field, value));
             #[cfg(test)]
-            conformance::n1::record_builder(&self.observation, &self.n1_observation_failed, _frame, record, &result);
+            conformance::n1::record_builder(
+                &self.observation,
+                &self.n1_observation_failed,
+                _frame,
+                record,
+                &result,
+            );
         }
         self.value(Value::Public(RuntimeValue::Record {
             record,
@@ -1534,9 +1691,17 @@ impl<'a> Machine<'a> {
         self.frames.pop();
         #[cfg(test)]
         if let Some((frame, function)) = n1_retired_frame {
-            conformance::n1::record_slot_transition(&self.observation, &self.n1_observation_failed,
-                10, Some(frame), None, Some(0), Some(function as u64),
-                conformance::n1::absent_slot_image(), conformance::n1::absent_slot_image());
+            conformance::n1::record_slot_transition(
+                &self.observation,
+                &self.n1_observation_failed,
+                10,
+                Some(frame),
+                None,
+                Some(0),
+                Some(function as u64),
+                conformance::n1::absent_slot_image(),
+                conformance::n1::absent_slot_image(),
+            );
         }
         Ok(())
     }

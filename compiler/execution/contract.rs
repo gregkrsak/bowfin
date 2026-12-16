@@ -152,7 +152,11 @@ pub struct Contract<'a> {
 // Extraction's existing local limits remain intact. Native N1 additionally
 // debits its owner for the actual visits and allocations in this path.
 trait ExtractionMeter {
-    fn entry(&self, executable: &CheckedExecutable, entry: FunctionId) -> Result<(), ExecutionError>;
+    fn entry(
+        &self,
+        executable: &CheckedExecutable,
+        entry: FunctionId,
+    ) -> Result<(), ExecutionError>;
     fn work(&self, amount: usize) -> Result<(), ExecutionError>;
     fn same_schedule(
         &self,
@@ -161,19 +165,35 @@ trait ExtractionMeter {
     ) -> Result<bool, ExecutionError> {
         Ok(actual == expected)
     }
-    fn reserve<T>(&mut self, vector: &mut Vec<T>, additional: usize, label: &'static str)
-        -> Result<(), ExecutionError>;
+    fn reserve<T>(
+        &mut self,
+        vector: &mut Vec<T>,
+        additional: usize,
+        label: &'static str,
+    ) -> Result<(), ExecutionError>;
     fn validate_executable(&self, executable: &CheckedExecutable) -> Result<(), ExecutionError>;
 }
 struct OrdinaryExtraction;
 impl ExtractionMeter for OrdinaryExtraction {
-    fn entry(&self, executable: &CheckedExecutable, entry: FunctionId) -> Result<(), ExecutionError> {
+    fn entry(
+        &self,
+        executable: &CheckedExecutable,
+        entry: FunctionId,
+    ) -> Result<(), ExecutionError> {
         checked_entry(executable, entry, ExecutionLimits::default())
     }
-    fn work(&self, _: usize) -> Result<(), ExecutionError> { Ok(()) }
-    fn reserve<T>(&mut self, vector: &mut Vec<T>, additional: usize, label: &'static str)
-        -> Result<(), ExecutionError> {
-        vector.try_reserve_exact(additional).map_err(|_| ExecutionError::new(ErrorKind::Host(label), START))
+    fn work(&self, _: usize) -> Result<(), ExecutionError> {
+        Ok(())
+    }
+    fn reserve<T>(
+        &mut self,
+        vector: &mut Vec<T>,
+        additional: usize,
+        label: &'static str,
+    ) -> Result<(), ExecutionError> {
+        vector
+            .try_reserve_exact(additional)
+            .map_err(|_| ExecutionError::new(ErrorKind::Host(label), START))
     }
     fn validate_executable(&self, executable: &CheckedExecutable) -> Result<(), ExecutionError> {
         executable.validate()
@@ -187,10 +207,21 @@ struct NativeExtraction<'s, 'f, 'c, 'd> {
 }
 #[cfg(test)]
 impl ExtractionMeter for NativeExtraction<'_, '_, '_, '_> {
-    fn entry(&self, executable: &CheckedExecutable, entry: FunctionId) -> Result<(), ExecutionError> {
-        super::checked_entry_from_prepared_fixture(executable, entry, ExecutionLimits::default(), self.attempt)
+    fn entry(
+        &self,
+        executable: &CheckedExecutable,
+        entry: FunctionId,
+    ) -> Result<(), ExecutionError> {
+        super::checked_entry_from_prepared_fixture(
+            executable,
+            entry,
+            ExecutionLimits::default(),
+            self.attempt,
+        )
     }
-    fn work(&self, amount: usize) -> Result<(), ExecutionError> { self.attempt.work(amount) }
+    fn work(&self, amount: usize) -> Result<(), ExecutionError> {
+        self.attempt.work(amount)
+    }
     fn same_schedule(
         &self,
         actual: &Schedule,
@@ -204,8 +235,12 @@ impl ExtractionMeter for NativeExtraction<'_, '_, '_, '_> {
         }
         Ok(true)
     }
-    fn reserve<T>(&mut self, vector: &mut Vec<T>, additional: usize, _: &'static str)
-        -> Result<(), ExecutionError> {
+    fn reserve<T>(
+        &mut self,
+        vector: &mut Vec<T>,
+        additional: usize,
+        _: &'static str,
+    ) -> Result<(), ExecutionError> {
         // All Contract vectors contain Copy elements. One charged release per
         // allocation is reserved before the allocator sees the request.
         self.cleanup.reserve_allocation(1)?;
@@ -247,8 +282,13 @@ impl<'a> Contract<'a> {
         if entry != attempt.root() {
             return Err(ExecutionError::integrity("N1 contract attempt association"));
         }
-        Self::extract_with(executable, entry, limits, &mut NativeExtraction { attempt, cleanup })
-            .map_err(|error| attempt.fail(error))
+        Self::extract_with(
+            executable,
+            entry,
+            limits,
+            &mut NativeExtraction { attempt, cleanup },
+        )
+        .map_err(|error| attempt.fail(error))
     }
     fn extract_with<M: ExtractionMeter>(
         executable: &'a CheckedExecutable,
@@ -294,9 +334,21 @@ impl<'a> Contract<'a> {
             expressions: Vec::new(),
             limits,
         };
-        meter.reserve(&mut contract.functions, limits.nodes, "contract closure allocation")?;
-        meter.reserve(&mut contract.sites, limits.nodes, "contract site allocation")?;
-        meter.reserve(&mut contract.expressions, limits.nodes, "contract operand index allocation")?;
+        meter.reserve(
+            &mut contract.functions,
+            limits.nodes,
+            "contract closure allocation",
+        )?;
+        meter.reserve(
+            &mut contract.sites,
+            limits.nodes,
+            "contract site allocation",
+        )?;
+        meter.reserve(
+            &mut contract.expressions,
+            limits.nodes,
+            "contract operand index allocation",
+        )?;
         contract.functions.push(entry);
         let mut work = limits.work;
         let mut cursor = 0;
@@ -324,7 +376,9 @@ impl<'a> Contract<'a> {
                         } => {
                             contract.call(*callee, &mut work, meter)?;
                             for argument in arguments {
-                                contract.expression(function, block, index, argument, &mut work, meter)?;
+                                contract.expression(
+                                    function, block, index, argument, &mut work, meter,
+                                )?;
                             }
                         }
                         Statement::Let {
@@ -481,7 +535,12 @@ impl<'a> Contract<'a> {
         })?;
         Ok(())
     }
-    fn call<M: ExtractionMeter>(&mut self, function: FunctionId, work: &mut usize, meter: &mut M) -> Result<(), ExecutionError> {
+    fn call<M: ExtractionMeter>(
+        &mut self,
+        function: FunctionId,
+        work: &mut usize,
+        meter: &mut M,
+    ) -> Result<(), ExecutionError> {
         for id in &self.functions {
             Self::spend(work, meter)?;
             if *id == function {

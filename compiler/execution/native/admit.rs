@@ -1,9 +1,15 @@
 //! Positive, structural N1 admission. This module grants no approval.
-use super::super::*;
-use crate::{ast::BinaryOp, hir::{ExprKind, ExprType, ValueType}, mir::{Statement, Terminator}};
 use super::super::contract::{Contract, Limits, Role};
+use super::super::*;
+use crate::{
+    ast::BinaryOp,
+    hir::{ExprKind, ExprType, ValueType},
+    mir::{Statement, Terminator},
+};
 
-fn reject() -> ExecutionError { ExecutionError::integrity("N1 admission") }
+fn reject() -> ExecutionError {
+    ExecutionError::integrity("N1 admission")
+}
 fn visit(attempt: Option<&super::Attempt<'_>>) -> Result<(), ExecutionError> {
     if let Some(attempt) = attempt {
         attempt.work(1)?;
@@ -24,7 +30,15 @@ fn expected_origin(function: usize, block: usize) -> Option<crate::mir::Origin> 
         (6, 0) => (Statement, 38, 5, 921, 944),
         _ => return None,
     };
-    Some(crate::mir::Origin { kind, span: crate::lexer::Span { line, column, start, end } })
+    Some(crate::mir::Origin {
+        kind,
+        span: crate::lexer::Span {
+            line,
+            column,
+            start,
+            end,
+        },
+    })
 }
 fn admitted_type(ty: ExprType) -> bool {
     match ty {
@@ -35,16 +49,29 @@ fn admitted_type(ty: ExprType) -> bool {
     }
 }
 fn admitted_value(ty: ValueType) -> bool {
-    match ty { ValueType::Bool => true, ValueType::Range(id) => id.0 < 3,
-        ValueType::Record(id) => id.0 == 0, _ => false }
+    match ty {
+        ValueType::Bool => true,
+        ValueType::Range(id) => id.0 < 3,
+        ValueType::Record(id) => id.0 == 0,
+        _ => false,
+    }
 }
-fn admitted_expr(e: &hir::TypedExpr, depth: usize, caller: FunctionId,
-    attempt: Option<&super::Attempt<'_>>) -> Result<bool, ExecutionError> {
+fn admitted_expr(
+    e: &hir::TypedExpr,
+    depth: usize,
+    caller: FunctionId,
+    attempt: Option<&super::Attempt<'_>>,
+) -> Result<bool, ExecutionError> {
     visit(attempt)?;
-    if depth > 4 || !admitted_type(e.ty) { return Ok(false); }
+    if depth > 4 || !admitted_type(e.ty) {
+        return Ok(false);
+    }
     let accepted = match &e.kind {
-        ExprKind::BoolLiteral(_) | ExprKind::IntegerLiteral(_) | ExprKind::FormedRangeLiteral(_)
-        | ExprKind::Parameter(_) | ExprKind::Local(_) => true,
+        ExprKind::BoolLiteral(_)
+        | ExprKind::IntegerLiteral(_)
+        | ExprKind::FormedRangeLiteral(_)
+        | ExprKind::Parameter(_)
+        | ExprKind::Local(_) => true,
         ExprKind::CopyFieldRead { record, field, .. } => record.0 == 0 && field.0 < 2,
         ExprKind::RecordConstruct { record, fields } => {
             if record.0 != 0 || caller.0 != 0 || fields.len() != 2 {
@@ -63,11 +90,16 @@ fn admitted_expr(e: &hir::TypedExpr, depth: usize, caller: FunctionId,
                 }
             }
             true
-        },
-        ExprKind::Call { function, arguments } => {
-            if !matches!((caller.0, function.0), (2 | 3, 0 | 1) | (4, 1) | (6, 5)) ||
-                arguments.len() != (if function.0 == 1 { 1 } else { 0 }) { false }
-            else {
+        }
+        ExprKind::Call {
+            function,
+            arguments,
+        } => {
+            if !matches!((caller.0, function.0), (2 | 3, 0 | 1) | (4, 1) | (6, 5))
+                || arguments.len() != (if function.0 == 1 { 1 } else { 0 })
+            {
+                false
+            } else {
                 let mut all = true;
                 for argument in arguments {
                     if !admitted_expr(argument, depth + 1, caller, attempt)? {
@@ -77,9 +109,14 @@ fn admitted_expr(e: &hir::TypedExpr, depth: usize, caller: FunctionId,
                 }
                 all
             }
-        },
-        ExprKind::Binary { op, left, right } => matches!(op, BinaryOp::Subtract | BinaryOp::LessEqual | BinaryOp::Equal | BinaryOp::And) &&
-            admitted_expr(left, depth + 1, caller, attempt)? && admitted_expr(right, depth + 1, caller, attempt)?,
+        }
+        ExprKind::Binary { op, left, right } => {
+            matches!(
+                op,
+                BinaryOp::Subtract | BinaryOp::LessEqual | BinaryOp::Equal | BinaryOp::And
+            ) && admitted_expr(left, depth + 1, caller, attempt)?
+                && admitted_expr(right, depth + 1, caller, attempt)?
+        }
         _ => false,
     };
     Ok(accepted)
@@ -88,7 +125,10 @@ fn admitted_expr(e: &hir::TypedExpr, depth: usize, caller: FunctionId,
 /// Structural admission is necessary but not the complete NativePlanV1 proof.
 /// The caller must retain the original executable and independently validate all
 /// plan, source-association, event and geometry facts before invoking emitters.
-pub(super) fn admit<'a>(fixture: &'a super::fixture::Fixture, root: FunctionId) -> Result<Contract<'a>, ExecutionError> {
+pub(super) fn admit<'a>(
+    fixture: &'a super::fixture::Fixture,
+    root: FunctionId,
+) -> Result<Contract<'a>, ExecutionError> {
     admit_with(fixture, root, None, None)
 }
 
@@ -155,29 +195,51 @@ pub(super) fn admit_accounted<'a, 's>(
     }
 }
 
-fn admit_with<'a>(fixture: &'a super::fixture::Fixture, root: FunctionId,
+fn admit_with<'a>(
+    fixture: &'a super::fixture::Fixture,
+    root: FunctionId,
     attempt: Option<&super::Attempt<'a>>,
-    mut cleanup: Option<&mut super::CleanupScope<'_, 'a>>) -> Result<Contract<'a>, ExecutionError> {
+    mut cleanup: Option<&mut super::CleanupScope<'_, 'a>>,
+) -> Result<Contract<'a>, ExecutionError> {
     visit(attempt)?;
     let executable = fixture.executable();
-    let (closure, statements, terminators, expressions): (&[usize], usize, usize, usize) = match root.0 {
-        2 => (&[2, 0, 1], 5, 9, 23), 3 => (&[3, 0, 1], 2, 3, 10),
-        4 => (&[4, 1], 0, 2, 9), 6 => (&[6, 5], 0, 2, 4), _ => return Err(reject()),
-    };
-    if attempt.is_none() { executable.validate()?; }
+    let (closure, statements, terminators, expressions): (&[usize], usize, usize, usize) =
+        match root.0 {
+            2 => (&[2, 0, 1], 5, 9, 23),
+            3 => (&[3, 0, 1], 2, 3, 10),
+            4 => (&[4, 1], 0, 2, 9),
+            6 => (&[6, 5], 0, 2, 4),
+            _ => return Err(reject()),
+        };
+    if attempt.is_none() {
+        executable.validate()?;
+    }
     // The accounted branch may skip the repeated validation only because
     // Fixture::prepare sealed and validated this exact immutable executable.
     // Contract extraction and every actual admission source visit still charge.
     let p = &executable.program;
-    if p.trusted.is_some() || !p.results.is_empty() || !p.resources.leaves.is_empty() ||
-        !p.resources.operations.is_empty() || p.ranges.len() != 3 || p.records.len() != 1 || p.fields.len() != 2 ||
-        p.functions.len() != 7 || p.locals.len() != 3 || p.parameters.len() != 1 {
+    if p.trusted.is_some()
+        || !p.results.is_empty()
+        || !p.resources.leaves.is_empty()
+        || !p.resources.operations.is_empty()
+        || p.ranges.len() != 3
+        || p.records.len() != 1
+        || p.fields.len() != 2
+        || p.functions.len() != 7
+        || p.locals.len() != 3
+        || p.parameters.len() != 1
+    {
         return Err(reject());
     }
-    for (index, (min, max)) in [(0,1000), (0,64), (i64::MIN,i64::MAX)].into_iter().enumerate() {
+    for (index, (min, max)) in [(0, 1000), (0, 64), (i64::MIN, i64::MAX)]
+        .into_iter()
+        .enumerate()
+    {
         visit(attempt)?;
         let range = &p.ranges[index];
-        if range.id.0 != index || range.min != min || range.max != max { return Err(reject()); }
+        if range.id.0 != index || range.min != min || range.max != max {
+            return Err(reject());
+        }
     }
     visit(attempt)?;
     let record = &p.records[0];
@@ -202,22 +264,39 @@ fn admit_with<'a>(fixture: &'a super::fixture::Fixture, root: FunctionId,
     let state = ValueType::Record(hir::RecordId(0));
     let word = ValueType::Range(hir::RangeTypeId(0));
     let wide = ValueType::Range(hir::RangeTypeId(2));
-    for (i, (owner, ty, mutable)) in [(2, state, true), (2, word, false), (3, state, true)].into_iter().enumerate() {
+    for (i, (owner, ty, mutable)) in [(2, state, true), (2, word, false), (3, state, true)]
+        .into_iter()
+        .enumerate()
+    {
         visit(attempt)?;
         let local = &p.locals[i];
-        if local.id.0 != i || local.function.0 != owner || local.ty != ty || local.mutable != mutable { return Err(reject()); }
+        if local.id.0 != i
+            || local.function.0 != owner
+            || local.ty != ty
+            || local.mutable != mutable
+        {
+            return Err(reject());
+        }
     }
     visit(attempt)?;
     let param = &p.parameters[0];
-    if param.id.0 != 0 || param.function.0 != 1 || param.ty != hir::ParameterType::Value(word) { return Err(reject()); }
+    if param.id.0 != 0 || param.function.0 != 1 || param.ty != hir::ParameterType::Value(word) {
+        return Err(reject());
+    }
     let contract = match attempt {
-        Some(attempt) => Contract::extract_for_native(executable, root, Limits::default(), attempt,
-            cleanup.as_deref_mut().ok_or_else(reject)?)?,
+        Some(attempt) => Contract::extract_for_native(
+            executable,
+            root,
+            Limits::default(),
+            attempt,
+            cleanup.as_deref_mut().ok_or_else(reject)?,
+        )?,
         None => Contract::extract(executable, root, Limits::default())?,
     };
     match attempt {
-        Some(attempt) => contract.validate_for_native(attempt,
-            cleanup.as_deref_mut().ok_or_else(reject)?)?,
+        Some(attempt) => {
+            contract.validate_for_native(attempt, cleanup.as_deref_mut().ok_or_else(reject)?)?
+        }
         None => contract.validate()?,
     }
     if contract.functions().len() != closure.len() {
@@ -229,14 +308,25 @@ fn admit_with<'a>(fixture: &'a super::fixture::Fixture, root: FunctionId,
             return Err(reject());
         }
     }
-    if contract.functions().len() > 3 || contract.sites().len() + contract.functions().len() > 64 { return Err(reject()); }
-    let mut sc = 0; let mut tc = 0; let mut ec = 0; let mut blocks = 0;
+    if contract.functions().len() > 3 || contract.sites().len() + contract.functions().len() > 64 {
+        return Err(reject());
+    }
+    let mut sc = 0;
+    let mut tc = 0;
+    let mut ec = 0;
+    let mut blocks = 0;
     for id in contract.functions() {
         visit(attempt)?;
         let id = *id;
         visit(attempt)?;
         let source = p.function(id).as_ordinary().ok_or_else(reject)?;
-        let return_type = match id.0 { 0 | 2 => state, 1 | 3 => word, 4 => ValueType::Bool, 5 | 6 => wide, _ => return Err(reject()) };
+        let return_type = match id.0 {
+            0 | 2 => state,
+            1 | 3 => word,
+            4 => ValueType::Bool,
+            5 | 6 => wide,
+            _ => return Err(reject()),
+        };
         let parameter_count = if id.0 == 1 { 1 } else { 0 };
         if source.return_type != Some(return_type) || source.parameters.len() != parameter_count {
             return Err(reject());
@@ -247,12 +337,22 @@ fn admit_with<'a>(fixture: &'a super::fixture::Fixture, root: FunctionId,
                 return Err(reject());
             }
         }
-        if source.effects.set() != crate::effects::EffectSet::EMPTY || source.return_type.is_none() ||
-            !source.return_type.is_some_and(admitted_value) { return Err(reject()); }
+        if source.effects.set() != crate::effects::EffectSet::EMPTY
+            || source.return_type.is_none()
+            || !source.return_type.is_some_and(admitted_value)
+        {
+            return Err(reject());
+        }
         let function = executable.function_with_work(id, || visit(attempt))?;
-        if function.entry().0 != 0 || function.blocks().len() != (if id.0 == 2 { 7 } else { 1 }) { return Err(reject()); }
-        if function.effects().set() != crate::effects::EffectSet::EMPTY || function.cleanup.is_some() ||
-            function.temporaries.is_some() || !function.cleanup_effect_sites.is_empty() || !function.direct_effects.is_empty() {
+        if function.entry().0 != 0 || function.blocks().len() != (if id.0 == 2 { 7 } else { 1 }) {
+            return Err(reject());
+        }
+        if function.effects().set() != crate::effects::EffectSet::EMPTY
+            || function.cleanup.is_some()
+            || function.temporaries.is_some()
+            || !function.cleanup_effect_sites.is_empty()
+            || !function.direct_effects.is_empty()
+        {
             return Err(reject());
         }
         for (block_id, block) in function.blocks() {
@@ -268,12 +368,20 @@ fn admit_with<'a>(fixture: &'a super::fixture::Fixture, root: FunctionId,
             for stmt in block.statements() {
                 visit(attempt)?;
                 let accepted = match stmt {
-                    Statement::Let { initializer, .. } => admitted_expr(initializer, 1, id, attempt)?,
-                    Statement::CopyFieldAssign { record, field, value, .. }
-                        => record.0 == 0 && field.0 < 2 && admitted_expr(value, 1, id, attempt)?,
+                    Statement::Let { initializer, .. } => {
+                        admitted_expr(initializer, 1, id, attempt)?
+                    }
+                    Statement::CopyFieldAssign {
+                        record,
+                        field,
+                        value,
+                        ..
+                    } => record.0 == 0 && field.0 < 2 && admitted_expr(value, 1, id, attempt)?,
                     _ => false,
                 };
-                if !accepted { return Err(reject()); }
+                if !accepted {
+                    return Err(reject());
+                }
             }
             visit(attempt)?;
             let accepted = match block.terminator() {
@@ -282,21 +390,29 @@ fn admit_with<'a>(fixture: &'a super::fixture::Fixture, root: FunctionId,
                 Terminator::Return { value } => admitted_expr(value, 1, id, attempt)?,
                 _ => false,
             };
-            if !accepted { return Err(reject()); }
+            if !accepted {
+                return Err(reject());
+            }
         }
     }
     for site in contract.sites() {
         visit(attempt)?;
-        match site.role { Role::Statement => sc += 1, Role::Terminator => tc += 1, Role::Expression => ec += 1 }
+        match site.role {
+            Role::Statement => sc += 1,
+            Role::Terminator => tc += 1,
+            Role::Expression => ec += 1,
+        }
     }
-    if (sc,tc,ec) != (statements,terminators,expressions) { return Err(reject()); }
+    if (sc, tc, ec) != (statements, terminators, expressions) {
+        return Err(reject());
+    }
     Ok(contract)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::fixture::{Fixture, Request};
+    use super::*;
     use crate::mir::BasicBlockId;
 
     const STORAGE: usize = 20_000_000;
@@ -304,7 +420,8 @@ mod tests {
     #[test]
     fn frozen_short_admission_exact_work_and_one_short() {
         let root = FunctionId(4);
-        let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap();
+        let request =
+            Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap();
         // Terminal escrow, 13 declarations/admission visits, 59 extraction
         // units, 181 validation units, and 56 closure/structural/site visits.
         let exact = 1 + 13 + 59 + 181 + 56;
@@ -330,7 +447,8 @@ mod tests {
     #[test]
     fn frozen_compute_origin_charges_first_matches_and_origin_row() {
         let root = FunctionId(2);
-        let request = Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap();
+        let request =
+            Request::new(Fixture::prepare(Fixture::frozen_bytes()).unwrap(), root).unwrap();
         let executable = request.fixture().executable();
         // Escrow, three MIR functions through compute, one block, one origin.
         let exact = 1 + 3 + 1 + 1;

@@ -15,10 +15,18 @@
 use std::os::unix::fs::FileExt;
 use std::{
     fs::{File, Metadata},
-    os::{fd::{AsRawFd, FromRawFd}, raw::{c_char, c_int}, unix::{ffi::OsStrExt, fs::MetadataExt}},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        raw::{c_char, c_int},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
 };
 
-use super::{carrier::N1AssociationV1, plan::{Backend, PlannedProduct, ProductEntry, ValidatedPlan}, sha256};
+use super::{
+    carrier::N1AssociationV1,
+    plan::{Backend, PlannedProduct, ProductEntry, ValidatedPlan},
+    sha256,
+};
 
 // Linux UAPI `asm-generic/fcntl.h`, as used by the selected x86-64 target.
 const O_CLOEXEC: c_int = 0o2000000;
@@ -45,14 +53,30 @@ pub(super) struct PhysicalBounds {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Profile { Dev, Release }
+pub(super) enum Profile {
+    Dev,
+    Release,
+}
 impl Profile {
-    fn name(self) -> &'static str { match self { Self::Dev => "dev", Self::Release => "release" } }
-    fn cargo_dir(self) -> &'static str { match self { Self::Dev => "debug", Self::Release => "release" } }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Release => "release",
+        }
+    }
+    fn cargo_dir(self) -> &'static str {
+        match self {
+            Self::Dev => "debug",
+            Self::Release => "release",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ExpectedBytes { pub(super) size: u64, pub(super) sha256: [u8; 32] }
+pub(super) struct ExpectedBytes {
+    pub(super) size: u64,
+    pub(super) sha256: [u8; 32],
+}
 
 /// Untrusted metadata purportedly selected from the external P1 record.
 /// Hashing those bytes does not establish that the selection really came from
@@ -123,14 +147,29 @@ impl<'a> JsonParser<'a> {
     /// levels; each defined object/array has at most 64 direct children.
     /// Unrecognized representations fail closed rather than being normalized.
     fn new(input: &'a [u8], limits: JsonLimits) -> Result<Self, ProductObservationError> {
-        if input.len() > limits.bytes || limits.nodes == 0 { return Err(ProductObservationError::Resource); }
-        let initial_work = input.len().checked_mul(2).ok_or(ProductObservationError::Resource)?;
-        let work_left = limits.work.checked_sub(initial_work).ok_or(ProductObservationError::Resource)?;
-        if !input.is_ascii() { return Err(ProductObservationError::Framing); }
-        let minimum_stack = 9usize.checked_mul(std::mem::size_of::<Json<'_>>())
+        if input.len() > limits.bytes || limits.nodes == 0 {
+            return Err(ProductObservationError::Resource);
+        }
+        let initial_work = input
+            .len()
+            .checked_mul(2)
             .ok_or(ProductObservationError::Resource)?;
-        if limits.stack_reservation < minimum_stack { return Err(ProductObservationError::Resource); }
-        let storage_left = limits.storage.checked_sub(limits.stack_reservation)
+        let work_left = limits
+            .work
+            .checked_sub(initial_work)
+            .ok_or(ProductObservationError::Resource)?;
+        if !input.is_ascii() {
+            return Err(ProductObservationError::Framing);
+        }
+        let minimum_stack = 9usize
+            .checked_mul(std::mem::size_of::<Json<'_>>())
+            .ok_or(ProductObservationError::Resource)?;
+        if limits.stack_reservation < minimum_stack {
+            return Err(ProductObservationError::Resource);
+        }
+        let storage_left = limits
+            .storage
+            .checked_sub(limits.stack_reservation)
             .ok_or(ProductObservationError::Resource)?;
         Ok(Self {
             input,
@@ -183,18 +222,29 @@ impl<'a> JsonParser<'a> {
     }
 
     fn spend(&mut self, n: usize) -> Result<(), ProductObservationError> {
-        self.work_left = self.work_left.checked_sub(n).ok_or(ProductObservationError::Resource)?;
+        self.work_left = self
+            .work_left
+            .checked_sub(n)
+            .ok_or(ProductObservationError::Resource)?;
         Ok(())
     }
 
     fn reserve<T>(&mut self, values: &mut Vec<T>) -> Result<(), ProductObservationError> {
-        if values.len() >= 64 { return Err(ProductObservationError::Framing); }
+        if values.len() >= 64 {
+            return Err(ProductObservationError::Framing);
+        }
         if values.capacity() == 0 {
             self.spend(1)?;
             let unit = std::mem::size_of::<T>();
-            let bytes = 64usize.checked_mul(unit).ok_or(ProductObservationError::Resource)?;
-            if bytes > self.storage_left { return Err(ProductObservationError::Resource); }
-            values.try_reserve_exact(64).map_err(|_| ProductObservationError::Resource)?;
+            let bytes = 64usize
+                .checked_mul(unit)
+                .ok_or(ProductObservationError::Resource)?;
+            if bytes > self.storage_left {
+                return Err(ProductObservationError::Resource);
+            }
+            values
+                .try_reserve_exact(64)
+                .map_err(|_| ProductObservationError::Resource)?;
             // Cargo accounts the allocator-reported capacity, without assuming
             // try_reserve_exact exposes exactly the requested capacity. Keep
             // the pre-existing stricter P1 policy unchanged. Transient host
@@ -219,13 +269,17 @@ impl<'a> JsonParser<'a> {
     }
 
     fn whitespace(&mut self) {
-        while self.position < self.input.len() && matches!(self.input[self.position], b' ' | b'\t' | b'\r' | b'\n') {
+        while self.position < self.input.len()
+            && matches!(self.input[self.position], b' ' | b'\t' | b'\r' | b'\n')
+        {
             self.position += 1;
         }
     }
 
     fn byte(&mut self, expected: u8) -> Result<(), ProductObservationError> {
-        if self.input.get(self.position) != Some(&expected) { return Err(ProductObservationError::Framing); }
+        if self.input.get(self.position) != Some(&expected) {
+            return Err(ProductObservationError::Framing);
+        }
         self.position += 1;
         Ok(())
     }
@@ -273,15 +327,26 @@ impl<'a> JsonParser<'a> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Json<'a>, ProductObservationError> {
-        if depth > 8 { return Err(ProductObservationError::Framing); }
+        if depth > 8 {
+            return Err(ProductObservationError::Framing);
+        }
         self.spend(1)?;
-        self.nodes = self.nodes.checked_add(1).ok_or(ProductObservationError::Resource)?;
-        if self.nodes > self.limits.nodes { return Err(ProductObservationError::Resource); }
+        self.nodes = self
+            .nodes
+            .checked_add(1)
+            .ok_or(ProductObservationError::Resource)?;
+        if self.nodes > self.limits.nodes {
+            return Err(ProductObservationError::Resource);
+        }
         self.whitespace();
         match self.input.get(self.position).copied() {
             Some(b'"') => Ok(Json::String(self.string()?)),
             Some(b'n') => {
-                if self.input.get(self.position..self.position.saturating_add(4)) != Some(&b"null"[..]) {
+                if self
+                    .input
+                    .get(self.position..self.position.saturating_add(4))
+                    != Some(&b"null"[..])
+                {
                     return Err(ProductObservationError::Framing);
                 }
                 self.position += 4;
@@ -311,26 +376,38 @@ impl<'a> JsonParser<'a> {
                 let start = self.position;
                 let mut value = 0u64;
                 while let Some(byte @ b'0'..=b'9') = self.input.get(self.position).copied() {
-                    value = value.checked_mul(10).and_then(|n| n.checked_add(u64::from(byte - b'0')))
+                    value = value
+                        .checked_mul(10)
+                        .and_then(|n| n.checked_add(u64::from(byte - b'0')))
                         .ok_or(ProductObservationError::Framing)?;
                     self.position += 1;
                 }
-                if self.position - start > 1 && self.input[start] == b'0' { return Err(ProductObservationError::Framing); }
+                if self.position - start > 1 && self.input[start] == b'0' {
+                    return Err(ProductObservationError::Framing);
+                }
                 Ok(Json::UInt(value))
             }
             Some(b'[') => {
                 self.position += 1;
                 let mut values = Vec::new();
                 self.whitespace();
-                if self.input.get(self.position) == Some(&b']') { self.position += 1; return Ok(Json::Array(values)); }
+                if self.input.get(self.position) == Some(&b']') {
+                    self.position += 1;
+                    return Ok(Json::Array(values));
+                }
                 loop {
                     let value = self.value(depth + 1)?;
                     self.reserve(&mut values)?;
                     values.push(value);
                     self.whitespace();
                     match self.input.get(self.position) {
-                        Some(b',') => { self.position += 1; },
-                        Some(b']') => { self.position += 1; break; },
+                        Some(b',') => {
+                            self.position += 1;
+                        }
+                        Some(b']') => {
+                            self.position += 1;
+                            break;
+                        }
                         _ => return Err(ProductObservationError::Framing),
                     }
                 }
@@ -340,7 +417,10 @@ impl<'a> JsonParser<'a> {
                 self.position += 1;
                 let mut values: Vec<(&'a str, Json<'a>)> = Vec::new();
                 self.whitespace();
-                if self.input.get(self.position) == Some(&b'}') { self.position += 1; return Ok(Json::Object(values)); }
+                if self.input.get(self.position) == Some(&b'}') {
+                    self.position += 1;
+                    return Ok(Json::Object(values));
+                }
                 loop {
                     self.whitespace();
                     let key = self.string()?;
@@ -351,8 +431,14 @@ impl<'a> JsonParser<'a> {
                         }
                     }
                     for (prior, _) in &values {
-                        self.spend(key.len().checked_add(prior.len()).ok_or(ProductObservationError::Resource)?)?;
-                        if *prior == key { return Err(ProductObservationError::Framing); }
+                        self.spend(
+                            key.len()
+                                .checked_add(prior.len())
+                                .ok_or(ProductObservationError::Resource)?,
+                        )?;
+                        if *prior == key {
+                            return Err(ProductObservationError::Framing);
+                        }
                     }
                     self.whitespace();
                     self.byte(b':')?;
@@ -361,8 +447,13 @@ impl<'a> JsonParser<'a> {
                     values.push((key, value));
                     self.whitespace();
                     match self.input.get(self.position) {
-                        Some(b',') => { self.position += 1; },
-                        Some(b'}') => { self.position += 1; break; },
+                        Some(b',') => {
+                            self.position += 1;
+                        }
+                        Some(b'}') => {
+                            self.position += 1;
+                            break;
+                        }
                         _ => return Err(ProductObservationError::Framing),
                     }
                 }
@@ -375,145 +466,321 @@ impl<'a> JsonParser<'a> {
     fn parse(&mut self) -> Result<Json<'a>, ProductObservationError> {
         let result = self.value(0)?;
         self.whitespace();
-        if self.position != self.input.len() { return Err(ProductObservationError::Framing); }
+        if self.position != self.input.len() {
+            return Err(ProductObservationError::Framing);
+        }
         Ok(result)
     }
 }
 
-fn object<'n, 'a>(value: &'n Json<'a>) -> Result<&'n [(&'a str, Json<'a>)], ProductObservationError> {
-    match value { Json::Object(rows) => Ok(rows), _ => Err(ProductObservationError::Framing) }
+fn object<'n, 'a>(
+    value: &'n Json<'a>,
+) -> Result<&'n [(&'a str, Json<'a>)], ProductObservationError> {
+    match value {
+        Json::Object(rows) => Ok(rows),
+        _ => Err(ProductObservationError::Framing),
+    }
 }
 fn array<'n, 'a>(value: &'n Json<'a>) -> Result<&'n [Json<'a>], ProductObservationError> {
-    match value { Json::Array(rows) => Ok(rows), _ => Err(ProductObservationError::Framing) }
+    match value {
+        Json::Array(rows) => Ok(rows),
+        _ => Err(ProductObservationError::Framing),
+    }
 }
 fn text<'a>(value: &Json<'a>) -> Result<&'a str, ProductObservationError> {
-    match value { Json::String(value) => Ok(*value), _ => Err(ProductObservationError::Framing) }
+    match value {
+        Json::String(value) => Ok(*value),
+        _ => Err(ProductObservationError::Framing),
+    }
 }
 fn number(value: &Json<'_>) -> Result<u64, ProductObservationError> {
-    match value { Json::UInt(value) => Ok(*value), _ => Err(ProductObservationError::Framing) }
+    match value {
+        Json::UInt(value) => Ok(*value),
+        _ => Err(ProductObservationError::Framing),
+    }
 }
-fn field<'n, 'a>(parser: &mut JsonParser<'a>, value: &'n Json<'a>, name: &str)
-    -> Result<&'n Json<'a>, ProductObservationError> {
+fn field<'n, 'a>(
+    parser: &mut JsonParser<'a>,
+    value: &'n Json<'a>,
+    name: &str,
+) -> Result<&'n Json<'a>, ProductObservationError> {
     for (key, item) in object(value)? {
-        parser.spend(key.len().checked_add(name.len()).ok_or(ProductObservationError::Resource)?)?;
-        if *key == name { return Ok(item); }
+        parser.spend(
+            key.len()
+                .checked_add(name.len())
+                .ok_or(ProductObservationError::Resource)?,
+        )?;
+        if *key == name {
+            return Ok(item);
+        }
     }
     Err(ProductObservationError::Framing)
 }
-fn exact_keys<'a>(parser: &mut JsonParser<'a>, value: &Json<'a>, names: &[&str])
-    -> Result<(), ProductObservationError> {
-    if object(value)?.len() != names.len() { return Err(ProductObservationError::Framing); }
-    for name in names { field(parser, value, name)?; }
+fn exact_keys<'a>(
+    parser: &mut JsonParser<'a>,
+    value: &Json<'a>,
+    names: &[&str],
+) -> Result<(), ProductObservationError> {
+    if object(value)?.len() != names.len() {
+        return Err(ProductObservationError::Framing);
+    }
+    for name in names {
+        field(parser, value, name)?;
+    }
     Ok(())
 }
-fn arguments<'a>(parser: &mut JsonParser<'a>, value: &Json<'a>, expected: &[&[&str]])
-    -> Result<(), ProductObservationError> {
+fn arguments<'a>(
+    parser: &mut JsonParser<'a>,
+    value: &Json<'a>,
+    expected: &[&[&str]],
+) -> Result<(), ProductObservationError> {
     let items = array(value)?;
-    if items.len() != expected.len() { return Err(ProductObservationError::Association); }
+    if items.len() != expected.len() {
+        return Err(ProductObservationError::Association);
+    }
     for (item, parts) in items.iter().zip(expected) {
         let actual = text(item)?;
         parser.spend(actual.len())?;
-        if !fixed_path(actual, parts) { return Err(ProductObservationError::Association); }
+        if !fixed_path(actual, parts) {
+            return Err(ProductObservationError::Association);
+        }
     }
     Ok(())
 }
 
 const RUSTFLAGS: &str = "-C linker=/usr/bin/gcc-14 -C target-cpu=x86-64 -C relocation-model=pic -C code-model=small -C lto=off -C debuginfo=0 -C codegen-units=16 -C link-arg=-B/usr/bin/ -C link-arg=-Wl,--build-id=none -C link-arg=-Wl,-z,relro -C link-arg=-Wl,-z,now -C link-arg=-Wl,-z,nodynamic-undefined-weak";
 
-fn environment<'a>(parser: &mut JsonParser<'a>, value: &Json<'a>, profile: Profile, link: bool)
-    -> Result<(), ProductObservationError> {
+fn environment<'a>(
+    parser: &mut JsonParser<'a>,
+    value: &Json<'a>,
+    profile: Profile,
+    link: bool,
+) -> Result<(), ProductObservationError> {
     const FIXED: &[(&str, &str)] = &[
-        ("HOME", "/work/n1/home"), ("PATH", "/opt/n1-rust/bin:/usr/bin:/bin"),
-        ("LC_ALL", "C"), ("LANG", "C"), ("TZ", "UTC"), ("SOURCE_DATE_EPOCH", "0"),
-        ("CARGO_HOME", "/work/n1/cargo-home"), ("TMPDIR", "/work/n1/tmp"),
-        ("CARGO_NET_OFFLINE", "true"), ("CARGO_INCREMENTAL", "0"), ("RUST_BACKTRACE", "0"),
-        ("RUSTC", "/opt/n1-rust/bin/rustc"), ("RUSTDOC", "/opt/n1-rust/bin/rustdoc"),
-        ("CC", "/usr/bin/gcc-14"), ("AR", "/usr/bin/x86_64-linux-gnu-ar"),
-        ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "/usr/bin/gcc-14"),
+        ("HOME", "/work/n1/home"),
+        ("PATH", "/opt/n1-rust/bin:/usr/bin:/bin"),
+        ("LC_ALL", "C"),
+        ("LANG", "C"),
+        ("TZ", "UTC"),
+        ("SOURCE_DATE_EPOCH", "0"),
+        ("CARGO_HOME", "/work/n1/cargo-home"),
+        ("TMPDIR", "/work/n1/tmp"),
+        ("CARGO_NET_OFFLINE", "true"),
+        ("CARGO_INCREMENTAL", "0"),
+        ("RUST_BACKTRACE", "0"),
+        ("RUSTC", "/opt/n1-rust/bin/rustc"),
+        ("RUSTDOC", "/opt/n1-rust/bin/rustdoc"),
+        ("CC", "/usr/bin/gcc-14"),
+        ("AR", "/usr/bin/x86_64-linux-gnu-ar"),
+        (
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "/usr/bin/gcc-14",
+        ),
     ];
-    if object(value)?.len() != FIXED.len() + 2 { return Err(ProductObservationError::Association); }
+    if object(value)?.len() != FIXED.len() + 2 {
+        return Err(ProductObservationError::Association);
+    }
     for (name, expected) in FIXED {
         let actual = text(field(parser, value, name)?)?;
         parser.spend(actual.len())?;
-        if actual != *expected { return Err(ProductObservationError::Association); }
+        if actual != *expected {
+            return Err(ProductObservationError::Association);
+        }
     }
     let out = text(field(parser, value, "BOWFIN_N1_OUT")?)?;
     parser.spend(out.len())?;
-    if !fixed_path(out, &["/work/n1/", profile.name()]) { return Err(ProductObservationError::Association); }
+    if !fixed_path(out, &["/work/n1/", profile.name()]) {
+        return Err(ProductObservationError::Association);
+    }
     let flags = text(field(parser, value, "RUSTFLAGS")?)?;
     parser.spend(flags.len())?;
     if !link {
-        if flags != RUSTFLAGS { return Err(ProductObservationError::Association); }
+        if flags != RUSTFLAGS {
+            return Err(ProductObservationError::Association);
+        }
     } else {
-        let mut remaining = flags.strip_prefix(RUSTFLAGS).ok_or(ProductObservationError::Association)?;
+        let mut remaining = flags
+            .strip_prefix(RUSTFLAGS)
+            .ok_or(ProductObservationError::Association)?;
         for route in ["llvm", "c"] {
             for root in ["compute", "trap", "short", "wide_trap"] {
-                remaining = tail(remaining, &[" -C link-arg=/work/n1/", profile.name(), "/", root, ".", route, ".o"])
-                    .ok_or(ProductObservationError::Association)?;
+                remaining = tail(
+                    remaining,
+                    &[
+                        " -C link-arg=/work/n1/",
+                        profile.name(),
+                        "/",
+                        root,
+                        ".",
+                        route,
+                        ".o",
+                    ],
+                )
+                .ok_or(ProductObservationError::Association)?;
             }
         }
-        if !remaining.is_empty() { return Err(ProductObservationError::Association); }
+        if !remaining.is_empty() {
+            return Err(ProductObservationError::Association);
+        }
     }
     Ok(())
 }
 
-fn cargo_arguments<'a>(parser: &mut JsonParser<'a>, value: &Json<'a>, profile: Profile, link: bool)
-    -> Result<(), ProductObservationError> {
-    let target = if link { "bed_038_n1" } else { "bed_038_n1_emit" };
-    if link {
-        arguments(parser, value, &[
-            &["/opt/n1-rust/bin/cargo"], &["test"], &["--manifest-path"], &["/work/bowfin/Cargo.toml"],
-            &["--package"], &["bowfin-compiler"], &["--test"], &[target], &["--profile"], &[profile.name()],
-            &["--target"], &["x86_64-unknown-linux-gnu"], &["--locked"], &["--offline"], &["--target-dir"],
-            &["/work/target/", profile.name()], &["--no-run"], &["--message-format=json"],
-        ])
+fn cargo_arguments<'a>(
+    parser: &mut JsonParser<'a>,
+    value: &Json<'a>,
+    profile: Profile,
+    link: bool,
+) -> Result<(), ProductObservationError> {
+    let target = if link {
+        "bed_038_n1"
     } else {
-        arguments(parser, value, &[
-            &["/opt/n1-rust/bin/cargo"], &["test"], &["--manifest-path"], &["/work/bowfin/Cargo.toml"],
-            &["--package"], &["bowfin-compiler"], &["--test"], &[target], &["--profile"], &[profile.name()],
-            &["--target"], &["x86_64-unknown-linux-gnu"], &["--locked"], &["--offline"], &["--target-dir"],
-            &["/work/target/", profile.name()], &["--"], &["--exact"], &["bed_038_n1_emit"], &["--nocapture"],
-        ])
+        "bed_038_n1_emit"
+    };
+    if link {
+        arguments(
+            parser,
+            value,
+            &[
+                &["/opt/n1-rust/bin/cargo"],
+                &["test"],
+                &["--manifest-path"],
+                &["/work/bowfin/Cargo.toml"],
+                &["--package"],
+                &["bowfin-compiler"],
+                &["--test"],
+                &[target],
+                &["--profile"],
+                &[profile.name()],
+                &["--target"],
+                &["x86_64-unknown-linux-gnu"],
+                &["--locked"],
+                &["--offline"],
+                &["--target-dir"],
+                &["/work/target/", profile.name()],
+                &["--no-run"],
+                &["--message-format=json"],
+            ],
+        )
+    } else {
+        arguments(
+            parser,
+            value,
+            &[
+                &["/opt/n1-rust/bin/cargo"],
+                &["test"],
+                &["--manifest-path"],
+                &["/work/bowfin/Cargo.toml"],
+                &["--package"],
+                &["bowfin-compiler"],
+                &["--test"],
+                &[target],
+                &["--profile"],
+                &[profile.name()],
+                &["--target"],
+                &["x86_64-unknown-linux-gnu"],
+                &["--locked"],
+                &["--offline"],
+                &["--target-dir"],
+                &["/work/target/", profile.name()],
+                &["--"],
+                &["--exact"],
+                &["bed_038_n1_emit"],
+                &["--nocapture"],
+            ],
+        )
     }
 }
 
-fn producer_arguments<'a>(parser: &mut JsonParser<'a>, value: &Json<'a>,
-    profile: Profile, root: &str, backend: Backend) -> Result<(), ProductObservationError> {
+fn producer_arguments<'a>(
+    parser: &mut JsonParser<'a>,
+    value: &Json<'a>,
+    profile: Profile,
+    root: &str,
+    backend: Backend,
+) -> Result<(), ProductObservationError> {
     let commands = array(value)?;
     let p = profile.name();
     match backend {
         Backend::DirectLlvm => {
-            if commands.len() != 2 { return Err(ProductObservationError::Association); }
-            arguments(parser, &commands[0], &[
-                &["/usr/bin/opt-18"], &["-passes=default<O0>"], &["-verify-each"], &["-S"],
-                &["/work/n1/", p, "/", root, ".generated.ll"], &["-o"],
-                &["/work/n1/", p, "/", root, ".optimized.ll"],
-            ])?;
-            arguments(parser, &commands[1], &[
-                &["/usr/bin/llc-18"], &["-O=0"], &["-mtriple=x86_64-pc-linux-gnu"], &["-mcpu=x86-64"],
-                &["-relocation-model=pic"], &["-code-model=small"], &["-filetype=obj"],
-                &["/work/n1/", p, "/", root, ".optimized.ll"], &["-o"],
-                &["/work/n1/", p, "/", root, ".llvm.o"],
-            ])
+            if commands.len() != 2 {
+                return Err(ProductObservationError::Association);
+            }
+            arguments(
+                parser,
+                &commands[0],
+                &[
+                    &["/usr/bin/opt-18"],
+                    &["-passes=default<O0>"],
+                    &["-verify-each"],
+                    &["-S"],
+                    &["/work/n1/", p, "/", root, ".generated.ll"],
+                    &["-o"],
+                    &["/work/n1/", p, "/", root, ".optimized.ll"],
+                ],
+            )?;
+            arguments(
+                parser,
+                &commands[1],
+                &[
+                    &["/usr/bin/llc-18"],
+                    &["-O=0"],
+                    &["-mtriple=x86_64-pc-linux-gnu"],
+                    &["-mcpu=x86-64"],
+                    &["-relocation-model=pic"],
+                    &["-code-model=small"],
+                    &["-filetype=obj"],
+                    &["/work/n1/", p, "/", root, ".optimized.ll"],
+                    &["-o"],
+                    &["/work/n1/", p, "/", root, ".llvm.o"],
+                ],
+            )
         }
         Backend::RestrictedC => {
-            if commands.len() != 1 { return Err(ProductObservationError::Association); }
-            arguments(parser, &commands[0], &[
-                &["/usr/bin/gcc-14"], &["-B/usr/bin/"], &["-std=gnu17"], &["-O0"], &["-m64"],
-                &["-march=x86-64"], &["-mtune=generic"], &["-fPIC"], &["-fno-common"],
-                &["-fno-strict-aliasing"], &["-fvisibility=hidden"], &["-fstack-protector-strong"],
-                &["-fcf-protection=full"], &["-Wall"], &["-Wextra"], &["-Wconversion"], &["-Werror"],
-                &["-c"], &["/work/n1/", p, "/", root, ".generated.c"], &["-o"],
-                &["/work/n1/", p, "/", root, ".c.o"],
-            ])
+            if commands.len() != 1 {
+                return Err(ProductObservationError::Association);
+            }
+            arguments(
+                parser,
+                &commands[0],
+                &[
+                    &["/usr/bin/gcc-14"],
+                    &["-B/usr/bin/"],
+                    &["-std=gnu17"],
+                    &["-O0"],
+                    &["-m64"],
+                    &["-march=x86-64"],
+                    &["-mtune=generic"],
+                    &["-fPIC"],
+                    &["-fno-common"],
+                    &["-fno-strict-aliasing"],
+                    &["-fvisibility=hidden"],
+                    &["-fstack-protector-strong"],
+                    &["-fcf-protection=full"],
+                    &["-Wall"],
+                    &["-Wextra"],
+                    &["-Wconversion"],
+                    &["-Werror"],
+                    &["-c"],
+                    &["/work/n1/", p, "/", root, ".generated.c"],
+                    &["-o"],
+                    &["/work/n1/", p, "/", root, ".c.o"],
+                ],
+            )
         }
     }
 }
 fn hex<const N: usize>(value: &str) -> Result<[u8; N], ProductObservationError> {
-    if value.len() != N * 2 { return Err(ProductObservationError::Framing); }
+    if value.len() != N * 2 {
+        return Err(ProductObservationError::Framing);
+    }
     let mut result = [0u8; N];
     fn nibble(b: u8) -> Option<u8> {
-        match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), _ => None }
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        }
     }
     for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
         result[index] = (nibble(pair[0]).ok_or(ProductObservationError::Framing)? << 4)
@@ -523,33 +790,55 @@ fn hex<const N: usize>(value: &str) -> Result<[u8; N], ProductObservationError> 
 }
 fn tail<'a>(value: &'a str, parts: &[&str]) -> Option<&'a str> {
     let mut rest = value;
-    for part in parts { rest = rest.strip_prefix(part)?; }
+    for part in parts {
+        rest = rest.strip_prefix(part)?;
+    }
     Some(rest)
 }
-fn fixed_path(value: &str, parts: &[&str]) -> bool { tail(value, parts) == Some("") }
+fn fixed_path(value: &str, parts: &[&str]) -> bool {
+    tail(value, parts) == Some("")
+}
 
-fn artifact<'a>(parser: &mut JsonParser<'a>, value: &Json<'a>, parts: &[&str])
-    -> Result<ExpectedBytes, ProductObservationError> {
+fn artifact<'a>(
+    parser: &mut JsonParser<'a>,
+    value: &Json<'a>,
+    parts: &[&str],
+) -> Result<ExpectedBytes, ProductObservationError> {
     exact_keys(parser, value, &["path", "size", "sha256"])?;
     let found = text(field(parser, value, "path")?)?;
     parser.spend(found.len())?;
-    if !fixed_path(found, parts) { return Err(ProductObservationError::Scope); }
-    Ok(ExpectedBytes { size: number(field(parser, value, "size")?)?,
-        sha256: hex::<32>(text(field(parser, value, "sha256")?)?)? })
+    if !fixed_path(found, parts) {
+        return Err(ProductObservationError::Scope);
+    }
+    Ok(ExpectedBytes {
+        size: number(field(parser, value, "size")?)?,
+        sha256: hex::<32>(text(field(parser, value, "sha256")?)?)?,
+    })
 }
 
-type ShortShared = (ExpectedBytes, ExpectedBytes, Option<ExpectedBytes>, ExpectedBytes);
+type ShortShared = (
+    ExpectedBytes,
+    ExpectedBytes,
+    Option<ExpectedBytes>,
+    ExpectedBytes,
+);
 
 /// Decode and structurally reconcile a single selected P1 entry. This is only
 /// an untrusted claim: Cargo JSON uniqueness, actual file bytes, external
 /// inspection, mount custody and original approval are not established by
 /// parsing. It deliberately returns no authority to enter.
 pub(super) fn decode_p1<'a>(
-    raw: &'a [u8], expected_p1: ExpectedBytes,
-    expected_candidate: [u8; 20], expected_tree: [u8; 20],
-    expected_toolchain: [u8; 32], profile: Profile, selected_root: usize,
-    selected_backend: Backend, selected_entry: ProductEntry,
-    physical: &PhysicalBounds, limits: JsonLimits,
+    raw: &'a [u8],
+    expected_p1: ExpectedBytes,
+    expected_candidate: [u8; 20],
+    expected_tree: [u8; 20],
+    expected_toolchain: [u8; 32],
+    profile: Profile,
+    selected_root: usize,
+    selected_backend: Backend,
+    selected_entry: ProductEntry,
+    physical: &PhysicalBounds,
+    limits: JsonLimits,
 ) -> Result<UntrustedSelection<'a>, ProductObservationError> {
     if raw.len() as u64 != expected_p1.size || expected_p1.size > physical.p1 {
         return Err(ProductObservationError::Resource);
@@ -559,33 +848,71 @@ pub(super) fn decode_p1<'a>(
     // Hashing retains the parsed tree while the streaming SHA helper uses an
     // 8-KiB buffer. This is only a necessary lower bound; actual pinned-binary
     // stack-frame/peak evidence must still validate the reservation.
-    let hash_stack_minimum = 8192usize.checked_add(9 * std::mem::size_of::<Json<'_>>())
+    let hash_stack_minimum = 8192usize
+        .checked_add(9 * std::mem::size_of::<Json<'_>>())
         .ok_or(ProductObservationError::Resource)?;
-    if parser.limits.stack_reservation < hash_stack_minimum { return Err(ProductObservationError::Resource); }
+    if parser.limits.stack_reservation < hash_stack_minimum {
+        return Err(ProductObservationError::Resource);
+    }
     // Each complete/padding block has 16 initial words, 48 schedule words and
     // 64 compression rounds. Reserve a conservative 8,192 source-work units
     // per block plus bytes copied/read and the bounded EOF/interruption
     // attempts. This is a source model, not measured machine instructions.
-    let hash_blocks = raw.len().checked_div(64).and_then(|n| n.checked_add(2))
+    let hash_blocks = raw
+        .len()
+        .checked_div(64)
+        .and_then(|n| n.checked_add(2))
         .ok_or(ProductObservationError::Resource)?;
-    let hash_work = hash_blocks.checked_mul(8192)
-        .and_then(|n| raw.len().checked_mul(3).and_then(|bytes| n.checked_add(bytes)))
-        .and_then(|n| n.checked_add(17)).ok_or(ProductObservationError::Resource)?;
+    let hash_work = hash_blocks
+        .checked_mul(8192)
+        .and_then(|n| {
+            raw.len()
+                .checked_mul(3)
+                .and_then(|bytes| n.checked_add(bytes))
+        })
+        .and_then(|n| n.checked_add(17))
+        .ok_or(ProductObservationError::Resource)?;
     parser.spend(hash_work)?;
     let mut bytes = std::io::Cursor::new(raw);
     let observed_digest = sha256::digest_reader_exact(&mut bytes, raw.len() as u64, physical.p1)
         .map_err(|_| ProductObservationError::Association)?;
-    if observed_digest != expected_p1.sha256 { return Err(ProductObservationError::Association); }
-    exact_keys(&mut parser, &record, &["schema", "candidate", "tree", "profile", "material_sha256",
-        "toolchain_observation_sha256", "emit_argv", "emit_environment", "link_argv", "link_environment",
-        "cargo_json", "executable", "entries"])?;
+    if observed_digest != expected_p1.sha256 {
+        return Err(ProductObservationError::Association);
+    }
+    exact_keys(
+        &mut parser,
+        &record,
+        &[
+            "schema",
+            "candidate",
+            "tree",
+            "profile",
+            "material_sha256",
+            "toolchain_observation_sha256",
+            "emit_argv",
+            "emit_environment",
+            "link_argv",
+            "link_environment",
+            "cargo_json",
+            "executable",
+            "entries",
+        ],
+    )?;
     if text(field(&mut parser, &record, "schema")?)? != "n1-p1-bindings-v1"
         || hex::<20>(text(field(&mut parser, &record, "candidate")?)?)? != expected_candidate
         || hex::<20>(text(field(&mut parser, &record, "tree")?)?)? != expected_tree
         || text(field(&mut parser, &record, "profile")?)? != profile.name()
-        || text(field(&mut parser, &record, "material_sha256")?)? != "4a731aca7e4fedf44c15ab8c650eb721c48471c0812bf5ce3aa578e24b182368"
-        || hex::<32>(text(field(&mut parser, &record, "toolchain_observation_sha256")?)?)? != expected_toolchain
-    { return Err(ProductObservationError::Association); }
+        || text(field(&mut parser, &record, "material_sha256")?)?
+            != "4a731aca7e4fedf44c15ab8c650eb721c48471c0812bf5ce3aa578e24b182368"
+        || hex::<32>(text(field(
+            &mut parser,
+            &record,
+            "toolchain_observation_sha256",
+        )?)?)?
+            != expected_toolchain
+    {
+        return Err(ProductObservationError::Association);
+    }
     let emit_argv = field(&mut parser, &record, "emit_argv")?;
     cargo_arguments(&mut parser, emit_argv, profile, false)?;
     let link_argv = field(&mut parser, &record, "link_argv")?;
@@ -596,18 +923,37 @@ pub(super) fn decode_p1<'a>(
     environment(&mut parser, link_environment, profile, true)?;
     let prof = profile.name();
     let cargo_record = field(&mut parser, &record, "cargo_json")?;
-    let cargo = artifact(&mut parser, cargo_record, &["/work/n1/", prof, "/cargo-test.jsonl"])?;
+    let cargo = artifact(
+        &mut parser,
+        cargo_record,
+        &["/work/n1/", prof, "/cargo-test.jsonl"],
+    )?;
     let executable_record = field(&mut parser, &record, "executable")?;
     exact_keys(&mut parser, executable_record, &["path", "size", "sha256"])?;
     let executable_path = text(field(&mut parser, executable_record, "path")?)?;
     parser.spend(executable_path.len())?;
-    let executable_suffix = tail(executable_path, &["/work/target/", prof, "/x86_64-unknown-linux-gnu/",
-        profile.cargo_dir(), "/deps/bed_038_n1-"]).ok_or(ProductObservationError::Scope)?;
-    if !suffix_valid(executable_suffix) { return Err(ProductObservationError::Scope); }
-    let executable = ExpectedBytes { size: number(field(&mut parser, executable_record, "size")?)?,
-        sha256: hex::<32>(text(field(&mut parser, executable_record, "sha256")?)?)? };
+    let executable_suffix = tail(
+        executable_path,
+        &[
+            "/work/target/",
+            prof,
+            "/x86_64-unknown-linux-gnu/",
+            profile.cargo_dir(),
+            "/deps/bed_038_n1-",
+        ],
+    )
+    .ok_or(ProductObservationError::Scope)?;
+    if !suffix_valid(executable_suffix) {
+        return Err(ProductObservationError::Scope);
+    }
+    let executable = ExpectedBytes {
+        size: number(field(&mut parser, executable_record, "size")?)?,
+        sha256: hex::<32>(text(field(&mut parser, executable_record, "sha256")?)?)?,
+    };
     let entries = array(field(&mut parser, &record, "entries")?)?;
-    if entries.len() != 10 { return Err(ProductObservationError::Framing); }
+    if entries.len() != 10 {
+        return Err(ProductObservationError::Framing);
+    }
     let mut seen = 0u16;
     let mut descriptors = [[0u8; 32]; 10];
     let mut descriptor_count = 0usize;
@@ -617,17 +963,36 @@ pub(super) fn decode_p1<'a>(
     // hex decoding, fixed entry-name checks and bounded schema overhead.
     parser.spend(10 * 10 * 32 + 16_384)?;
     for item in entries {
-        exact_keys(&mut parser, item, &["root", "route", "variant", "entry", "plan", "product",
-            "source", "intermediate", "object", "producer_argv", "producer_environment"])?;
+        exact_keys(
+            &mut parser,
+            item,
+            &[
+                "root",
+                "route",
+                "variant",
+                "entry",
+                "plan",
+                "product",
+                "source",
+                "intermediate",
+                "object",
+                "producer_argv",
+                "producer_environment",
+            ],
+        )?;
         let root = text(field(&mut parser, item, "root")?)?;
         let route = text(field(&mut parser, item, "route")?)?;
         let variant = text(field(&mut parser, item, "variant")?)?;
         let (root_index, root_id) = match root {
-            "compute" => (0, 2), "trap" => (1, 3), "short" => (2, 4), "wide_trap" => (3, 6),
+            "compute" => (0, 2),
+            "trap" => (1, 3),
+            "short" => (2, 4),
+            "wide_trap" => (3, 6),
             _ => return Err(ProductObservationError::Scope),
         };
         let (route_index, backend, extension) = match route {
-            "llvm" => (0, Backend::DirectLlvm, "ll"), "c" => (1, Backend::RestrictedC, "c"),
+            "llvm" => (0, Backend::DirectLlvm, "ll"),
+            "c" => (1, Backend::RestrictedC, "c"),
             _ => return Err(ProductObservationError::Scope),
         };
         let (index, entry) = match variant {
@@ -636,46 +1001,108 @@ pub(super) fn decode_p1<'a>(
             _ => return Err(ProductObservationError::Scope),
         };
         let bit = 1u16 << index;
-        if seen & bit != 0 { return Err(ProductObservationError::Framing); }
+        if seen & bit != 0 {
+            return Err(ProductObservationError::Framing);
+        }
         seen |= bit;
         let name = text(field(&mut parser, item, "entry")?)?;
-        let name_tail = if entry == ProductEntry::Normal { root } else { "short_rhs_control" };
-        if !fixed_path(name, &["b38_n1_", route, "_", name_tail]) { return Err(ProductObservationError::Scope); }
+        let name_tail = if entry == ProductEntry::Normal {
+            root
+        } else {
+            "short_rhs_control"
+        };
+        if !fixed_path(name, &["b38_n1_", route, "_", name_tail]) {
+            return Err(ProductObservationError::Scope);
+        }
         let plan_record = field(&mut parser, item, "plan")?;
-        let plan = artifact(&mut parser, plan_record, &["/work/n1/", prof, "/", root, ".", route, ".plan.bin"])?;
+        let plan = artifact(
+            &mut parser,
+            plan_record,
+            &["/work/n1/", prof, "/", root, ".", route, ".plan.bin"],
+        )?;
         let product_record = field(&mut parser, item, "product")?;
-        let product = artifact(&mut parser, product_record, &["/work/n1/", prof, "/", root, ".", route, ".", variant, ".product.bin"])?;
+        let product = artifact(
+            &mut parser,
+            product_record,
+            &[
+                "/work/n1/",
+                prof,
+                "/",
+                root,
+                ".",
+                route,
+                ".",
+                variant,
+                ".product.bin",
+            ],
+        )?;
         let source_record = field(&mut parser, item, "source")?;
-        let source = artifact(&mut parser, source_record, &["/work/n1/", prof, "/", root, ".generated.", extension])?;
+        let source = artifact(
+            &mut parser,
+            source_record,
+            &["/work/n1/", prof, "/", root, ".generated.", extension],
+        )?;
         let object_record = field(&mut parser, item, "object")?;
-        let object = artifact(&mut parser, object_record, &["/work/n1/", prof, "/", root, ".", route, ".o"])?;
+        let object = artifact(
+            &mut parser,
+            object_record,
+            &["/work/n1/", prof, "/", root, ".", route, ".o"],
+        )?;
         let intermediate_value = field(&mut parser, item, "intermediate")?;
         let intermediate = if backend == Backend::DirectLlvm {
-            Some(artifact(&mut parser, intermediate_value, &["/work/n1/", prof, "/", root, ".optimized.ll"])? )
-        } else if matches!(intermediate_value, Json::Null) { None }
-        else { return Err(ProductObservationError::Framing); };
+            Some(artifact(
+                &mut parser,
+                intermediate_value,
+                &["/work/n1/", prof, "/", root, ".optimized.ll"],
+            )?)
+        } else if matches!(intermediate_value, Json::Null) {
+            None
+        } else {
+            return Err(ProductObservationError::Framing);
+        };
         let argv = field(&mut parser, item, "producer_argv")?;
         producer_arguments(&mut parser, argv, profile, root, backend)?;
         let producer_environment = field(&mut parser, item, "producer_environment")?;
         environment(&mut parser, producer_environment, profile, false)?;
-        if descriptors[..descriptor_count].contains(&product.sha256) { return Err(ProductObservationError::Association); }
+        if descriptors[..descriptor_count].contains(&product.sha256) {
+            return Err(ProductObservationError::Association);
+        }
         descriptors[descriptor_count] = product.sha256;
         descriptor_count += 1;
         if root_id == 4 {
             let shared = (plan, source, intermediate, object);
-            if short[route_index].is_some_and(|prior| prior != shared) { return Err(ProductObservationError::Association); }
+            if short[route_index].is_some_and(|prior| prior != shared) {
+                return Err(ProductObservationError::Association);
+            }
             short[route_index] = Some(shared);
         }
         if root_id == selected_root && backend == selected_backend && entry == selected_entry {
-            if chosen.is_some() { return Err(ProductObservationError::Association); }
+            if chosen.is_some() {
+                return Err(ProductObservationError::Association);
+            }
             chosen = Some((plan, product, source, intermediate, object));
         }
     }
-    if seen != (1u16 << 10) - 1 || descriptor_count != 10 { return Err(ProductObservationError::Framing); }
-    let (plan, product, source, intermediate, object) = chosen.ok_or(ProductObservationError::Scope)?;
-    Ok(UntrustedSelection { candidate: expected_candidate, candidate_tree: expected_tree, profile,
-        entry: selected_entry, executable_suffix, p1: expected_p1, cargo_json: cargo,
-        plan, product, source, intermediate, object, executable })
+    if seen != (1u16 << 10) - 1 || descriptor_count != 10 {
+        return Err(ProductObservationError::Framing);
+    }
+    let (plan, product, source, intermediate, object) =
+        chosen.ok_or(ProductObservationError::Scope)?;
+    Ok(UntrustedSelection {
+        candidate: expected_candidate,
+        candidate_tree: expected_tree,
+        profile,
+        entry: selected_entry,
+        executable_suffix,
+        p1: expected_p1,
+        cargo_json: cargo,
+        plan,
+        product,
+        source,
+        intermediate,
+        object,
+        executable,
+    })
 }
 
 /// Check actual retained Cargo JSONL bytes against the untrusted P1 selection.
@@ -854,9 +1281,17 @@ struct Stamp {
 }
 
 fn stamp(meta: &Metadata) -> Stamp {
-    Stamp { device: meta.dev(), inode: meta.ino(), mode: meta.mode(), links: meta.nlink(),
-        uid: meta.uid(), gid: meta.gid(), size: meta.size(),
-        modified: (meta.mtime(), meta.mtime_nsec()), changed: (meta.ctime(), meta.ctime_nsec()) }
+    Stamp {
+        device: meta.dev(),
+        inode: meta.ino(),
+        mode: meta.mode(),
+        links: meta.nlink(),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        size: meta.size(),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+    }
 }
 
 fn directory(meta: &Metadata) -> bool {
@@ -864,8 +1299,12 @@ fn directory(meta: &Metadata) -> bool {
 }
 
 fn regular(meta: &Metadata, expected: ExpectedBytes) -> bool {
-    meta.is_file() && meta.uid() == 0 && meta.gid() == 0 && meta.nlink() == 1
-        && meta.mode() & 0o7022 == 0 && meta.size() == expected.size
+    meta.is_file()
+        && meta.uid() == 0
+        && meta.gid() == 0
+        && meta.nlink() == 1
+        && meta.mode() & 0o7022 == 0
+        && meta.size() == expected.size
 }
 
 /// Descriptor-relative opening prevents a symlink in any path component from
@@ -874,8 +1313,14 @@ fn regular(meta: &Metadata, expected: ExpectedBytes) -> bool {
 /// File. `O_PATH` inspects even an unexpected device without opening it for
 /// reading or triggering its device-specific open operation.
 fn child(parent: &File, name: &str, is_directory: bool) -> Result<File, ProductObservationError> {
-    if name.is_empty() || name == "." || name == ".." || name.len() > 255
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 255
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
         return Err(ProductObservationError::Scope);
     }
     let mut component = [0u8; 256];
@@ -884,14 +1329,25 @@ fn child(parent: &File, name: &str, is_directory: bool) -> Result<File, ProductO
     // SAFETY: parent is a live owned descriptor; component is a valid
     // NUL-terminated byte string. No mode argument is required without
     // O_CREAT. `openat` returns a new descriptor or a negative error.
-    let raw = unsafe { openat(parent.as_raw_fd(), component.as_ptr().cast::<c_char>(), flags) };
-    if raw < 0 { return Err(ProductObservationError::File); }
+    let raw = unsafe {
+        openat(
+            parent.as_raw_fd(),
+            component.as_ptr().cast::<c_char>(),
+            flags,
+        )
+    };
+    if raw < 0 {
+        return Err(ProductObservationError::File);
+    }
     // SAFETY: raw is a newly returned, nonnegative descriptor and no other
     // File owns it. File closes it on every subsequent failure path.
     Ok(unsafe { File::from_raw_fd(raw) })
 }
 
-struct ObservedDirectory { file: File, initial: Stamp }
+struct ObservedDirectory {
+    file: File,
+    initial: Stamp,
+}
 
 fn open_absolute(path: &str) -> Result<(File, Vec<ObservedDirectory>), ProductObservationError> {
     if !path.starts_with('/') || path.len() > 4096 || path.ends_with('/') {
@@ -899,22 +1355,36 @@ fn open_absolute(path: &str) -> Result<(File, Vec<ObservedDirectory>), ProductOb
     }
     let mut components = path[1..].split('/').peekable();
     let root_file = File::open("/").map_err(|_| ProductObservationError::File)?;
-    let root = root_file.metadata().map_err(|_| ProductObservationError::File)?;
+    let root = root_file
+        .metadata()
+        .map_err(|_| ProductObservationError::File)?;
     if !directory(&root) {
         return Err(ProductObservationError::File);
     }
     let mut ancestors = Vec::new();
-    ancestors.try_reserve_exact(16).map_err(|_| ProductObservationError::Resource)?;
-    ancestors.push(ObservedDirectory { file: root_file, initial: stamp(&root) });
+    ancestors
+        .try_reserve_exact(16)
+        .map_err(|_| ProductObservationError::Resource)?;
+    ancestors.push(ObservedDirectory {
+        file: root_file,
+        initial: stamp(&root),
+    });
     while let Some(name) = components.next() {
         let is_directory = components.peek().is_some();
         let parent = ancestors.last().ok_or(ProductObservationError::Scope)?;
         let next = child(&parent.file, name, is_directory)?;
         if is_directory {
             let meta = next.metadata().map_err(|_| ProductObservationError::File)?;
-            if !directory(&meta) { return Err(ProductObservationError::File); }
-            if ancestors.len() == 16 { return Err(ProductObservationError::Scope); }
-            ancestors.push(ObservedDirectory { file: next, initial: stamp(&meta) });
+            if !directory(&meta) {
+                return Err(ProductObservationError::File);
+            }
+            if ancestors.len() == 16 {
+                return Err(ProductObservationError::Scope);
+            }
+            ancestors.push(ObservedDirectory {
+                file: next,
+                initial: stamp(&meta),
+            });
         } else {
             return Ok((next, ancestors));
         }
@@ -923,12 +1393,19 @@ fn open_absolute(path: &str) -> Result<(File, Vec<ObservedDirectory>), ProductOb
 }
 
 fn path(parts: &[&str]) -> Result<String, ProductObservationError> {
-    let size = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len()))
+    let size = parts
+        .iter()
+        .try_fold(0usize, |n, part| n.checked_add(part.len()))
         .ok_or(ProductObservationError::Resource)?;
-    if size > 4096 { return Err(ProductObservationError::Scope); }
+    if size > 4096 {
+        return Err(ProductObservationError::Scope);
+    }
     let mut out = String::new();
-    out.try_reserve_exact(size).map_err(|_| ProductObservationError::Resource)?;
-    for part in parts { out.push_str(part); }
+    out.try_reserve_exact(size)
+        .map_err(|_| ProductObservationError::Resource)?;
+    for part in parts {
+        out.push_str(part);
+    }
     Ok(out)
 }
 
@@ -1100,14 +1577,30 @@ impl ObservedFile {
         )
     }
 
-    fn open(path: String, expected: ExpectedBytes, maximum: u64) -> Result<Self, ProductObservationError> {
-        if expected.size > maximum { return Err(ProductObservationError::Resource); }
+    fn open(
+        path: String,
+        expected: ExpectedBytes,
+        maximum: u64,
+    ) -> Result<Self, ProductObservationError> {
+        if expected.size > maximum {
+            return Err(ProductObservationError::Resource);
+        }
         let (file, ancestors) = open_absolute(&path)?;
         let before = file.metadata().map_err(|_| ProductObservationError::File)?;
-        if !regular(&before, expected) { return Err(ProductObservationError::File); }
+        if !regular(&before, expected) {
+            return Err(ProductObservationError::File);
+        }
         let after = file.metadata().map_err(|_| ProductObservationError::File)?;
-        if stamp(&before) != stamp(&after) { return Err(ProductObservationError::Changed); }
-        Ok(Self { path, file, initial: stamp(&before), ancestors, expected })
+        if stamp(&before) != stamp(&after) {
+            return Err(ProductObservationError::Changed);
+        }
+        Ok(Self {
+            path,
+            file,
+            initial: stamp(&before),
+            ancestors,
+            expected,
+        })
     }
 
     /// Compare the held object and a freshly descriptor-walked pathname, then
@@ -1116,21 +1609,40 @@ impl ObservedFile {
     /// Readable reopen and continuous read-only mount/process custody remain
     /// independent prerequisites.
     fn recheck(&self) -> Result<(), ProductObservationError> {
-        let held = self.file.metadata().map_err(|_| ProductObservationError::File)?;
-        if stamp(&held) != self.initial { return Err(ProductObservationError::Changed); }
+        let held = self
+            .file
+            .metadata()
+            .map_err(|_| ProductObservationError::File)?;
+        if stamp(&held) != self.initial {
+            return Err(ProductObservationError::Changed);
+        }
         for ancestor in &self.ancestors {
-            let held = ancestor.file.metadata().map_err(|_| ProductObservationError::File)?;
-            if !directory(&held) || stamp(&held) != ancestor.initial { return Err(ProductObservationError::Changed); }
+            let held = ancestor
+                .file
+                .metadata()
+                .map_err(|_| ProductObservationError::File)?;
+            if !directory(&held) || stamp(&held) != ancestor.initial {
+                return Err(ProductObservationError::Changed);
+            }
         }
         let (fresh, ancestors) = open_absolute(&self.path)?;
         if ancestors.len() != self.ancestors.len()
-            || ancestors.iter().zip(&self.ancestors).any(|(a, b)| a.initial != b.initial)
-        { return Err(ProductObservationError::Changed); }
-        let before = fresh.metadata().map_err(|_| ProductObservationError::File)?;
+            || ancestors
+                .iter()
+                .zip(&self.ancestors)
+                .any(|(a, b)| a.initial != b.initial)
+        {
+            return Err(ProductObservationError::Changed);
+        }
+        let before = fresh
+            .metadata()
+            .map_err(|_| ProductObservationError::File)?;
         if !regular(&before, self.expected) || stamp(&before) != self.initial {
             return Err(ProductObservationError::Changed);
         }
-        let after = fresh.metadata().map_err(|_| ProductObservationError::File)?;
+        let after = fresh
+            .metadata()
+            .map_err(|_| ProductObservationError::File)?;
         if stamp(&after) != self.initial {
             return Err(ProductObservationError::Changed);
         }
@@ -1139,12 +1651,20 @@ impl ObservedFile {
 }
 
 fn root_name(id: usize) -> Result<&'static str, ProductObservationError> {
-    match id { 2 => Ok("compute"), 3 => Ok("trap"), 4 => Ok("short"),
-        6 => Ok("wide_trap"), _ => Err(ProductObservationError::Scope) }
+    match id {
+        2 => Ok("compute"),
+        3 => Ok("trap"),
+        4 => Ok("short"),
+        6 => Ok("wide_trap"),
+        _ => Err(ProductObservationError::Scope),
+    }
 }
 
 fn suffix_valid(suffix: &str) -> bool {
-    (16..=64).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    (16..=64).contains(&suffix.len())
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Partial, held-descriptor observations only. No method returns a product
@@ -1167,12 +1687,23 @@ impl PartialProductObservation<'_, '_, '_> {
     /// Recheck all fixed paths and their held metadata identities. The caller
     /// must reserve the same bounded work again before calling this method.
     pub(super) fn recheck(&self, maximum_work: u64) -> Result<(), ProductObservationError> {
-        if maximum_work < self.recheck_work { return Err(ProductObservationError::Resource); }
-        for file in &self.files { file.recheck()?; }
-        let executable = self.files.get(self.executable_index).ok_or(ProductObservationError::Scope)?;
-        let actual = std::fs::metadata("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
-        let named = std::fs::read_link("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
-        if stamp(&actual) != executable.initial || named.as_os_str().as_bytes() != executable.path.as_bytes() {
+        if maximum_work < self.recheck_work {
+            return Err(ProductObservationError::Resource);
+        }
+        for file in &self.files {
+            file.recheck()?;
+        }
+        let executable = self
+            .files
+            .get(self.executable_index)
+            .ok_or(ProductObservationError::Scope)?;
+        let actual =
+            std::fs::metadata("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
+        let named =
+            std::fs::read_link("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
+        if stamp(&actual) != executable.initial
+            || named.as_os_str().as_bytes() != executable.path.as_bytes()
+        {
             return Err(ProductObservationError::Association);
         }
         Ok(())
@@ -1185,66 +1716,157 @@ impl PartialProductObservation<'_, '_, '_> {
 /// running-file identity, but never reads or authenticates product bytes and
 /// cannot authorize even a successful observation.
 pub(super) fn observe<'g, 'p, 'a>(
-    validated: &'g ValidatedPlan<'p, 'a>, product: &'g PlannedProduct<'p, 'a>,
-    claim: &UntrustedSelection<'_>, bounds: &PhysicalBounds,
+    validated: &'g ValidatedPlan<'p, 'a>,
+    product: &'g PlannedProduct<'p, 'a>,
+    claim: &UntrustedSelection<'_>,
+    bounds: &PhysicalBounds,
 ) -> Result<PartialProductObservation<'g, 'p, 'a>, ProductObservationError> {
-    if !suffix_valid(claim.executable_suffix) { return Err(ProductObservationError::Scope); }
+    if !suffix_valid(claim.executable_suffix) {
+        return Err(ProductObservationError::Scope);
+    }
     let plan = validated.plan();
     let root = root_name(plan.root.0)?;
-    let selected = plan.association.as_ref().ok_or(ProductObservationError::Association)?;
-    let route = match selected.backend { Backend::DirectLlvm => "llvm", Backend::RestrictedC => "c" };
-    let extension = match selected.backend { Backend::DirectLlvm => "ll", Backend::RestrictedC => "c" };
-    let variant = match claim.entry { ProductEntry::Normal => "normal", ProductEntry::ShortRhsControl if root == "short" => "short_rhs_control",
-        _ => return Err(ProductObservationError::Scope) };
+    let selected = plan
+        .association
+        .as_ref()
+        .ok_or(ProductObservationError::Association)?;
+    let route = match selected.backend {
+        Backend::DirectLlvm => "llvm",
+        Backend::RestrictedC => "c",
+    };
+    let extension = match selected.backend {
+        Backend::DirectLlvm => "ll",
+        Backend::RestrictedC => "c",
+    };
+    let variant = match claim.entry {
+        ProductEntry::Normal => "normal",
+        ProductEntry::ShortRhsControl if root == "short" => "short_rhs_control",
+        _ => return Err(ProductObservationError::Scope),
+    };
     if (selected.backend == Backend::DirectLlvm) != claim.intermediate.is_some() {
         return Err(ProductObservationError::Scope);
     }
-    let (canonical, plan_digest) = super::canonical::proposal(plan).map_err(|_| ProductObservationError::Association)?;
-    let (p0, association) = product.require_entry(validated, claim.entry).map_err(|_| ProductObservationError::Association)?;
-    if canonical.len() as u64 != claim.plan.size || plan_digest != claim.plan.sha256
-        || association.plan != plan_digest || p0.len() as u64 != claim.product.size
-        || sha256::digest(p0) != Some(claim.product.sha256) || association.product != claim.product.sha256
-    { return Err(ProductObservationError::Association); }
+    let (canonical, plan_digest) =
+        super::canonical::proposal(plan).map_err(|_| ProductObservationError::Association)?;
+    let (p0, association) = product
+        .require_entry(validated, claim.entry)
+        .map_err(|_| ProductObservationError::Association)?;
+    if canonical.len() as u64 != claim.plan.size
+        || plan_digest != claim.plan.sha256
+        || association.plan != plan_digest
+        || p0.len() as u64 != claim.product.size
+        || sha256::digest(p0) != Some(claim.product.sha256)
+        || association.product != claim.product.sha256
+    {
+        return Err(ProductObservationError::Association);
+    }
     let profile = claim.profile.name();
     let specs = [
-        (path(&["/work/n1/", profile, "/auth/product-bindings.json"])?, claim.p1, bounds.p1),
-        (path(&["/work/n1/", profile, "/cargo-test.jsonl"])?, claim.cargo_json, bounds.cargo_json),
-        (path(&["/work/n1/", profile, "/", root, ".", route, ".plan.bin"])?, claim.plan, PLAN_MAX),
-        (path(&["/work/n1/", profile, "/", root, ".", route, ".", variant, ".product.bin"])?, claim.product, PLAN_MAX),
-        (path(&["/work/n1/", profile, "/", root, ".generated.", extension])?, claim.source, bounds.source),
-        (path(&["/work/n1/", profile, "/", root, ".", route, ".o"])?, claim.object, bounds.object),
-        (path(&["/work/target/", profile, "/x86_64-unknown-linux-gnu/", claim.profile.cargo_dir(),
-            "/deps/bed_038_n1-", claim.executable_suffix])?, claim.executable, bounds.executable),
+        (
+            path(&["/work/n1/", profile, "/auth/product-bindings.json"])?,
+            claim.p1,
+            bounds.p1,
+        ),
+        (
+            path(&["/work/n1/", profile, "/cargo-test.jsonl"])?,
+            claim.cargo_json,
+            bounds.cargo_json,
+        ),
+        (
+            path(&["/work/n1/", profile, "/", root, ".", route, ".plan.bin"])?,
+            claim.plan,
+            PLAN_MAX,
+        ),
+        (
+            path(&[
+                "/work/n1/",
+                profile,
+                "/",
+                root,
+                ".",
+                route,
+                ".",
+                variant,
+                ".product.bin",
+            ])?,
+            claim.product,
+            PLAN_MAX,
+        ),
+        (
+            path(&["/work/n1/", profile, "/", root, ".generated.", extension])?,
+            claim.source,
+            bounds.source,
+        ),
+        (
+            path(&["/work/n1/", profile, "/", root, ".", route, ".o"])?,
+            claim.object,
+            bounds.object,
+        ),
+        (
+            path(&[
+                "/work/target/",
+                profile,
+                "/x86_64-unknown-linux-gnu/",
+                claim.profile.cargo_dir(),
+                "/deps/bed_038_n1-",
+                claim.executable_suffix,
+            ])?,
+            claim.executable,
+            bounds.executable,
+        ),
     ];
     // Bound pathname traversal and serializer setup. Byte/hash work is not
     // performed by this partial O_PATH-only observation and must be charged
     // by the future readable-custody path before any actual reads.
-    let work = (2 * PLAN_MAX).checked_add(4096 * 9).ok_or(ProductObservationError::Resource)?;
+    let work = (2 * PLAN_MAX)
+        .checked_add(4096 * 9)
+        .ok_or(ProductObservationError::Resource)?;
     for (_, expected, cap) in &specs {
-        if expected.size > *cap { return Err(ProductObservationError::Resource); }
+        if expected.size > *cap {
+            return Err(ProductObservationError::Resource);
+        }
     }
     if let Some(expected) = claim.intermediate {
-        if expected.size > bounds.source { return Err(ProductObservationError::Resource); }
+        if expected.size > bounds.source {
+            return Err(ProductObservationError::Resource);
+        }
     }
-    if work > bounds.work { return Err(ProductObservationError::Resource); }
+    if work > bounds.work {
+        return Err(ProductObservationError::Resource);
+    }
     let mut files = Vec::new();
-    files.try_reserve_exact(specs.len() + if claim.intermediate.is_some() { 1 } else { 0 })
+    files
+        .try_reserve_exact(specs.len() + if claim.intermediate.is_some() { 1 } else { 0 })
         .map_err(|_| ProductObservationError::Resource)?;
-    for (fixed_path, expected, cap) in specs { files.push(ObservedFile::open(fixed_path, expected, cap)?); }
+    for (fixed_path, expected, cap) in specs {
+        files.push(ObservedFile::open(fixed_path, expected, cap)?);
+    }
     let executable_index = files.len() - 1;
     if let Some(expected) = claim.intermediate {
         let fixed_path = path(&["/work/n1/", profile, "/", root, ".optimized.ll"])?;
         files.push(ObservedFile::open(fixed_path, expected, bounds.source)?);
     }
-    let executable = files.get(executable_index).ok_or(ProductObservationError::Scope)?;
+    let executable = files
+        .get(executable_index)
+        .ok_or(ProductObservationError::Scope)?;
     let actual = std::fs::metadata("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
     let named = std::fs::read_link("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
-    if stamp(&actual) != executable.initial || named.as_os_str().as_bytes() != executable.path.as_bytes() {
+    if stamp(&actual) != executable.initial
+        || named.as_os_str().as_bytes() != executable.path.as_bytes()
+    {
         return Err(ProductObservationError::Association);
     }
-    Ok(PartialProductObservation { _validated: validated, _product: product,
-        _candidate: claim.candidate, _candidate_tree: claim.candidate_tree,
-        _entry: claim.entry, _association: association, files, executable_index, recheck_work: work })
+    Ok(PartialProductObservation {
+        _validated: validated,
+        _product: product,
+        _candidate: claim.candidate,
+        _candidate_tree: claim.candidate_tree,
+        _entry: claim.entry,
+        _association: association,
+        files,
+        executable_index,
+        recheck_work: work,
+    })
 }
 
 #[cfg(test)]
@@ -1462,7 +2084,13 @@ mod tests {
     }
 
     fn json_limits() -> JsonLimits {
-        JsonLimits { bytes: 4096, nodes: 128, work: 100_000, storage: 65_536, stack_reservation: 4096 }
+        JsonLimits {
+            bytes: 4096,
+            nodes: 128,
+            work: 100_000,
+            storage: 65_536,
+            stack_reservation: 4096,
+        }
     }
 
     fn parsed(input: &[u8], limits: JsonLimits) -> Result<(), ProductObservationError> {
@@ -1723,12 +2351,19 @@ mod tests {
         assert!(!suffix_valid("0123456789abcdeF"));
         assert!(!suffix_valid("0123456789abcde/"));
         assert!(!suffix_valid("0123456789abcde"));
-        assert_eq!(path(&["/work/n1/", "dev", "/short.llvm.o"]).unwrap(), "/work/n1/dev/short.llvm.o");
+        assert_eq!(
+            path(&["/work/n1/", "dev", "/short.llvm.o"]).unwrap(),
+            "/work/n1/dev/short.llvm.o"
+        );
     }
 
     #[test]
     fn p1_json_subset_rejects_ambiguous_or_noncanonical_forms() {
-        assert!(parsed(br#"{"a":[1,0,null,{"x":"literal"}],"b":"abc"}"#, json_limits()).is_ok());
+        assert!(parsed(
+            br#"{"a":[1,0,null,{"x":"literal"}],"b":"abc"}"#,
+            json_limits()
+        )
+        .is_ok());
         for bad in [
             &br#"{"a":1,"a":2}"#[..],
             &br#"{"a":"escaped\\n"}"#[..],
@@ -1744,14 +2379,46 @@ mod tests {
         ] {
             assert!(parsed(bad, json_limits()).is_err());
         }
-        assert_eq!(parsed(br#"{"a":1}"#, JsonLimits { bytes: 1, ..json_limits() }),
-            Err(ProductObservationError::Resource));
-        assert_eq!(parsed(br#"{"a":1}"#, JsonLimits { nodes: 1, ..json_limits() }),
-            Err(ProductObservationError::Resource));
-        assert_eq!(parsed(br#"{"a":1}"#, JsonLimits { work: 1, ..json_limits() }),
-            Err(ProductObservationError::Resource));
-        assert_eq!(parsed(br#"{"a":1}"#, JsonLimits { storage: 1, ..json_limits() }),
-            Err(ProductObservationError::Resource));
+        assert_eq!(
+            parsed(
+                br#"{"a":1}"#,
+                JsonLimits {
+                    bytes: 1,
+                    ..json_limits()
+                }
+            ),
+            Err(ProductObservationError::Resource)
+        );
+        assert_eq!(
+            parsed(
+                br#"{"a":1}"#,
+                JsonLimits {
+                    nodes: 1,
+                    ..json_limits()
+                }
+            ),
+            Err(ProductObservationError::Resource)
+        );
+        assert_eq!(
+            parsed(
+                br#"{"a":1}"#,
+                JsonLimits {
+                    work: 1,
+                    ..json_limits()
+                }
+            ),
+            Err(ProductObservationError::Resource)
+        );
+        assert_eq!(
+            parsed(
+                br#"{"a":1}"#,
+                JsonLimits {
+                    storage: 1,
+                    ..json_limits()
+                }
+            ),
+            Err(ProductObservationError::Resource)
+        );
         assert!(parsed(b"[[[[[[[[[0]]]]]]]]]", json_limits()).is_err());
         let too_many = ["[", &vec!["0"; 65].join(","), "]"].concat();
         assert!(parsed(too_many.as_bytes(), json_limits()).is_err());
@@ -1763,10 +2430,14 @@ mod tests {
         let mut parser = JsonParser::new(input, json_limits()).unwrap();
         let value = parser.parse().unwrap();
         assert!(cargo_arguments(&mut parser, &value, Profile::Dev, false).is_ok());
-        assert_eq!(cargo_arguments(&mut parser, &value, Profile::Release, false),
-            Err(ProductObservationError::Association));
-        assert_eq!(cargo_arguments(&mut parser, &value, Profile::Dev, true),
-            Err(ProductObservationError::Association));
+        assert_eq!(
+            cargo_arguments(&mut parser, &value, Profile::Release, false),
+            Err(ProductObservationError::Association)
+        );
+        assert_eq!(
+            cargo_arguments(&mut parser, &value, Profile::Dev, true),
+            Err(ProductObservationError::Association)
+        );
     }
 
     #[test]
@@ -1775,16 +2446,22 @@ mod tests {
         let mut parser = JsonParser::new(input, json_limits()).unwrap();
         let value = parser.parse().unwrap();
         assert!(environment(&mut parser, &value, Profile::Dev, false).is_ok());
-        assert_eq!(environment(&mut parser, &value, Profile::Release, false),
-            Err(ProductObservationError::Association));
-        assert_eq!(environment(&mut parser, &value, Profile::Dev, true),
-            Err(ProductObservationError::Association));
+        assert_eq!(
+            environment(&mut parser, &value, Profile::Release, false),
+            Err(ProductObservationError::Association)
+        );
+        assert_eq!(
+            environment(&mut parser, &value, Profile::Dev, true),
+            Err(ProductObservationError::Association)
+        );
         let mut extra = String::from_utf8(input.to_vec()).unwrap();
         assert_eq!(extra.pop(), Some('}'));
         extra.push_str(",\"EXTRA\":\"x\"}");
         let mut parser = JsonParser::new(extra.as_bytes(), json_limits()).unwrap();
         let value = parser.parse().unwrap();
-        assert_eq!(environment(&mut parser, &value, Profile::Dev, false),
-            Err(ProductObservationError::Association));
+        assert_eq!(
+            environment(&mut parser, &value, Profile::Dev, false),
+            Err(ProductObservationError::Association)
+        );
     }
 }

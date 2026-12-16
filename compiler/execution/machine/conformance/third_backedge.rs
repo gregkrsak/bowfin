@@ -368,6 +368,7 @@ fn slot_snapshots(rows: &[Record], place: Place, ty: hir::RangeTypeId) -> Vec<(C
     result
 }
 
+#[allow(clippy::needless_lifetimes)]
 pub(super) fn finish<'a>(session: &mut Session<'a>, complete: bool) {
     let contract = session.contract;
     let executable = contract.executable;

@@ -66,8 +66,12 @@ pub(super) struct NativeBoundReceiver<'s, 'c, 'p, 'a> {
 }
 
 impl<'s, 'c, 'p, 'a> NativeBoundReceiver<'s, 'c, 'p, 'a> {
-    pub(super) fn admission(&self) -> &'s NativeReplayAdmission<'c, 'p, 'a> { self.admission }
-    pub(super) fn claim(&self) -> &'s ReplayClaim<'s> { self.claim }
+    pub(super) fn admission(&self) -> &'s NativeReplayAdmission<'c, 'p, 'a> {
+        self.admission
+    }
+    pub(super) fn claim(&self) -> &'s ReplayClaim<'s> {
+        self.claim
+    }
 }
 
 impl<'c, 'p, 'a> NativeReplayAdmission<'c, 'p, 'a> {
@@ -87,9 +91,10 @@ impl<'c, 'p, 'a> NativeReplayAdmission<'c, 'p, 'a> {
     /// a fresh receiver scope. The callback cannot return a borrow of the
     /// receiver claim or replay. Until predecessor custody and
     /// complete budget gates are implemented, LocalReplay remains hard-closed.
-    pub(super) fn with_receiver<R, F>(mut self, use_replay: F)
-        -> Result<R, Incomplete>
-    where F: for<'scope> FnOnce(&mut LocalReplay<'scope, 'c, 'p, 'a>) -> R {
+    pub(super) fn with_receiver<R, F>(mut self, use_replay: F) -> Result<R, Incomplete>
+    where
+        F: for<'scope> FnOnce(&mut LocalReplay<'scope, 'c, 'p, 'a>) -> R,
+    {
         // A borrowed account alone does not establish its invocation custody,
         // early charges, or the complete frozen replay budget. Do not bind a
         // claim or invoke a callback until the complete gate is implemented.
@@ -110,7 +115,9 @@ impl<'c, 'p, 'a> NativeReplayAdmission<'c, 'p, 'a> {
         };
         let mut replay = LocalReplay::new(bound)?;
         let output = use_replay(&mut replay);
-        if let Some(error) = self.claim.failure() { return Err(error); }
+        if let Some(error) = self.claim.failure() {
+            return Err(error);
+        }
         // A callback value is only a scoped computation result; it is not a
         // complete replay, semantic comparison, or validated-view seal.
         Ok(output)
@@ -122,8 +129,11 @@ impl<'g, 'p, 'a> ReturnedNativeInvocation<'g, 'p, 'a> {
     /// consumed through authenticated precheck and its early and late charges
     /// are reconciled. Do not mint a fresh claim from a separately supplied
     /// budget or expose the bare activity to the old unaccounted precheck.
-    pub(super) fn admit<'s>(&'s self, _candidate: &N1CarrierV1, _nonce_work_limit: usize)
-        -> Result<NativeReplayAdmission<'s, 'p, 'a>, NativeAdmissionError> {
+    pub(super) fn admit<'s>(
+        &'s self,
+        _candidate: &N1CarrierV1,
+        _nonce_work_limit: usize,
+    ) -> Result<NativeReplayAdmission<'s, 'p, 'a>, NativeAdmissionError> {
         Err(NativeAdmissionError::Incomplete)
     }
 }

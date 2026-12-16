@@ -1,9 +1,9 @@
 //! Detached component controls. These do not authenticate a carrier or plan,
 //! execute a native product, establish complete replay, or construct a view.
 
-use super::*;
+use super::super::super::machine::conformance::{n1::with_test_native_activity, Incomplete};
 use super::super::{admit, carrier::N1EventV1, fixture::Fixture, plan};
-use super::super::super::machine::conformance::{Incomplete, n1::with_test_native_activity};
+use super::*;
 
 // This detached helper exists only in this private test module. A real owner
 // identity cannot be injected through it or used to create a replay claim.
@@ -33,15 +33,39 @@ fn different_local_attempt_rejects_already_open_occurrence_without_touching_fore
         let operation = relationships[3].operation;
         let parent = relationships[2].operation;
         let op = &plan.operations[operation];
-        let context = OperandContext { work: Some(40), parent_work: Some(30), activation: Some(1), fuel: Some(3),
-            attempted_fuel: Some(4), continuation_operation: Some(parent as u64),
-            producer_operation: Some(parent as u64), ..OperandContext::default() };
-        let guards = StepGuards { success: Some(false), ..StepGuards::default() };
-        let cut = N1EventV1 { sequence: 0, kind: 1, function: op.function.0 as u32,
-            block: op.block.0 as u32, operation: operation as u32, activation: 1,
-            subject: 1, payload0: 3, payload1: 4 };
-        let reached = N1EventV1 { sequence: 1, kind: 2, subject: 40,
-            payload0: 30 | (2u64 << 48), payload1: (parent as u64) | ((parent as u64) << 32), ..cut };
+        let context = OperandContext {
+            work: Some(40),
+            parent_work: Some(30),
+            activation: Some(1),
+            fuel: Some(3),
+            attempted_fuel: Some(4),
+            continuation_operation: Some(parent as u64),
+            producer_operation: Some(parent as u64),
+            ..OperandContext::default()
+        };
+        let guards = StepGuards {
+            success: Some(false),
+            ..StepGuards::default()
+        };
+        let cut = N1EventV1 {
+            sequence: 0,
+            kind: 1,
+            function: op.function.0 as u32,
+            block: op.block.0 as u32,
+            operation: operation as u32,
+            activation: 1,
+            subject: 1,
+            payload0: 3,
+            payload1: 4,
+        };
+        let reached = N1EventV1 {
+            sequence: 1,
+            kind: 2,
+            subject: 40,
+            payload0: 30 | (2u64 << 48),
+            payload1: (parent as u64) | ((parent as u64) << 32),
+            ..cut
+        };
 
         // Paired positive: the very same candidate reached record is valid
         // for a distinct, internally consistent component replay.
@@ -148,15 +172,39 @@ fn substituted_open_cursor_poison_is_receiver_local_and_sticky() {
         let operation = relationships[3].operation;
         let parent = relationships[2].operation;
         let op = &plan.operations[operation];
-        let context = OperandContext { work: Some(40), parent_work: Some(30), activation: Some(1), fuel: Some(3),
-            attempted_fuel: Some(4), continuation_operation: Some(parent as u64),
-            producer_operation: Some(parent as u64), ..OperandContext::default() };
-        let guards = StepGuards { success: Some(false), ..StepGuards::default() };
-        let cut = N1EventV1 { sequence: 0, kind: 1, function: op.function.0 as u32,
-            block: op.block.0 as u32, operation: operation as u32, activation: 1,
-            subject: 1, payload0: 3, payload1: 4 };
-        let reached = N1EventV1 { sequence: 1, kind: 2, subject: 40,
-            payload0: 30 | (2u64 << 48), payload1: (parent as u64) | ((parent as u64) << 32), ..cut };
+        let context = OperandContext {
+            work: Some(40),
+            parent_work: Some(30),
+            activation: Some(1),
+            fuel: Some(3),
+            attempted_fuel: Some(4),
+            continuation_operation: Some(parent as u64),
+            producer_operation: Some(parent as u64),
+            ..OperandContext::default()
+        };
+        let guards = StepGuards {
+            success: Some(false),
+            ..StepGuards::default()
+        };
+        let cut = N1EventV1 {
+            sequence: 0,
+            kind: 1,
+            function: op.function.0 as u32,
+            block: op.block.0 as u32,
+            operation: operation as u32,
+            activation: 1,
+            subject: 1,
+            payload0: 3,
+            payload1: 4,
+        };
+        let reached = N1EventV1 {
+            sequence: 1,
+            kind: 2,
+            subject: 40,
+            payload0: 30 | (2u64 << 48),
+            payload1: (parent as u64) | ((parent as u64) << 32),
+            ..cut
+        };
         // Component-level positive: the same plan-derived failed-fuel path
         // reaches its own limit exit before removing the matching cursor.
         let positive_budget = SharedReplayBudget::new(20_000_000, 20_000_000).unwrap();
@@ -196,11 +244,21 @@ fn substituted_open_cursor_poison_is_receiver_local_and_sticky() {
             if action == 3 {
                 assert!(foreign.consume(&plan, 40, &reached, &context, &foreign_slots, &guards));
             }
-            std::mem::swap(receiver.active.get_mut(&40).unwrap(), foreign.active.get_mut(&40).unwrap());
+            std::mem::swap(
+                receiver.active.get_mut(&40).unwrap(),
+                foreign.active.get_mut(&40).unwrap(),
+            );
             let next = receiver.active.get(&40).unwrap().next;
             let foreign_remaining = foreign_claim.remaining();
             match action {
-                0 => assert!(!receiver.consume(&plan, 40, &reached, &context, &receiver_slots, &guards)),
+                0 => assert!(!receiver.consume(
+                    &plan,
+                    40,
+                    &reached,
+                    &context,
+                    &receiver_slots,
+                    &guards
+                )),
                 1 => assert!(!receiver.skip_disabled(&plan, 40, &guards)),
                 2 => assert!(!receiver.finish(&plan, 40)),
                 _ => assert!(!receiver.finish_stopped(40, ExitTarget::LimitUnwind)),
@@ -210,7 +268,10 @@ fn substituted_open_cursor_poison_is_receiver_local_and_sticky() {
             assert_eq!(foreign_claim.failure(), None);
             assert_eq!(foreign_claim.remaining(), foreign_remaining);
             // Restoring the receiver's original cursor cannot clear the fault.
-            std::mem::swap(receiver.active.get_mut(&40).unwrap(), foreign.active.get_mut(&40).unwrap());
+            std::mem::swap(
+                receiver.active.get_mut(&40).unwrap(),
+                foreign.active.get_mut(&40).unwrap(),
+            );
             assert!(!receiver.consume(&plan, 40, &reached, &context, &receiver_slots, &guards));
             assert_eq!(receiver_claim.failure(), Some(Incomplete::InvalidState));
         }
@@ -230,17 +291,50 @@ fn matching_and_foreign_cursor_at_disabled_growth_step() {
         let operation = relationships[2].operation;
         let parent = relationships[1].operation;
         let op = &plan.operations[operation];
-        let context = OperandContext { work: Some(40), parent_work: Some(30), activation: Some(1),
-            fuel: Some(2), attempted_fuel: Some(3), prior_expression_depth: Some(0), expression_depth: Some(1),
-            continuation_operation: Some(parent as u64), producer_operation: Some(parent as u64),
-            ..OperandContext::default() };
-        let guards = StepGuards { success: Some(true), growth: Some(false), ..StepGuards::default() };
-        let fuel = N1EventV1 { sequence: 0, kind: 1, function: op.function.0 as u32,
-            block: op.block.0 as u32, operation: operation as u32, activation: 1,
-            subject: 1, payload0: 2, payload1: 3 };
-        let reached = N1EventV1 { sequence: 1, kind: 2, subject: 40,
-            payload0: 30 | (1u64 << 48), payload1: (parent as u64) | ((parent as u64) << 32), ..fuel };
-        let depth = N1EventV1 { sequence: 2, kind: 1, subject: 3, payload0: 0, payload1: 1, ..fuel };
+        let context = OperandContext {
+            work: Some(40),
+            parent_work: Some(30),
+            activation: Some(1),
+            fuel: Some(2),
+            attempted_fuel: Some(3),
+            prior_expression_depth: Some(0),
+            expression_depth: Some(1),
+            continuation_operation: Some(parent as u64),
+            producer_operation: Some(parent as u64),
+            ..OperandContext::default()
+        };
+        let guards = StepGuards {
+            success: Some(true),
+            growth: Some(false),
+            ..StepGuards::default()
+        };
+        let fuel = N1EventV1 {
+            sequence: 0,
+            kind: 1,
+            function: op.function.0 as u32,
+            block: op.block.0 as u32,
+            operation: operation as u32,
+            activation: 1,
+            subject: 1,
+            payload0: 2,
+            payload1: 3,
+        };
+        let reached = N1EventV1 {
+            sequence: 1,
+            kind: 2,
+            subject: 40,
+            payload0: 30 | (1u64 << 48),
+            payload1: (parent as u64) | ((parent as u64) << 32),
+            ..fuel
+        };
+        let depth = N1EventV1 {
+            sequence: 2,
+            kind: 1,
+            subject: 3,
+            payload0: 0,
+            payload1: 1,
+            ..fuel
+        };
         for crossed in [false, true] {
             let receiver_budget = SharedReplayBudget::new(20_000_000, 20_000_000).unwrap();
             let foreign_budget = SharedReplayBudget::new(20_000_000, 20_000_000).unwrap();
@@ -265,13 +359,22 @@ fn matching_and_foreign_cursor_at_disabled_growth_step() {
                 assert!(foreign.consume(&plan, 40, event, &context, &foreign_slots, &guards));
             }
             if crossed {
-                std::mem::swap(receiver.active.get_mut(&40).unwrap(), foreign.active.get_mut(&40).unwrap());
+                std::mem::swap(
+                    receiver.active.get_mut(&40).unwrap(),
+                    foreign.active.get_mut(&40).unwrap(),
+                );
             }
             let before = receiver.active.get(&40).unwrap().next;
             let foreign_remaining = foreign_claim.remaining();
             assert_eq!(receiver.skip_disabled(&plan, 40, &guards), !crossed);
-            assert_eq!(receiver.active.get(&40).unwrap().next, if crossed { before } else { before + 1 });
-            assert_eq!(receiver_claim.failure(), crossed.then_some(Incomplete::InvalidState));
+            assert_eq!(
+                receiver.active.get(&40).unwrap().next,
+                if crossed { before } else { before + 1 }
+            );
+            assert_eq!(
+                receiver_claim.failure(),
+                crossed.then_some(Incomplete::InvalidState)
+            );
             assert_eq!(foreign_claim.failure(), None);
             assert_eq!(foreign_claim.remaining(), foreign_remaining);
         }
@@ -292,26 +395,84 @@ fn matching_and_foreign_cursor_at_normal_completion() {
         let parent = relationships[2].operation;
         let op = &plan.operations[operation];
         let color = op.facts.as_ref().unwrap().slots[0].color;
-        let mut context = OperandContext { work: Some(40), parent_work: Some(30), activation: Some(1),
-            fuel: Some(3), attempted_fuel: Some(4), prior_expression_depth: Some(1), expression_depth: Some(2),
-            storage: Some(400), attempted_storage: Some(448), continuation_operation: Some(parent as u64),
-            producer_operation: Some(parent as u64), ..OperandContext::default() };
+        let mut context = OperandContext {
+            work: Some(40),
+            parent_work: Some(30),
+            activation: Some(1),
+            fuel: Some(3),
+            attempted_fuel: Some(4),
+            prior_expression_depth: Some(1),
+            expression_depth: Some(2),
+            storage: Some(400),
+            attempted_storage: Some(448),
+            continuation_operation: Some(parent as u64),
+            producer_operation: Some(parent as u64),
+            ..OperandContext::default()
+        };
         context.next_slot_generation[usize::from(color)] = Some(1);
-        let guards = StepGuards { success: Some(true), ..StepGuards::default() };
-        let fuel = N1EventV1 { sequence: 0, kind: 1, function: op.function.0 as u32,
-            block: op.block.0 as u32, operation: operation as u32, activation: 1,
-            subject: 1, payload0: 3, payload1: 4 };
-        let reached = N1EventV1 { sequence: 1, kind: 2, subject: 40,
-            payload0: 30 | (2u64 << 48), payload1: (parent as u64) | ((parent as u64) << 32), ..fuel };
-        let depth = N1EventV1 { sequence: 2, kind: 1, subject: 3, payload0: 1, payload1: 2, ..fuel };
-        let storage = N1EventV1 { sequence: 3, kind: 1, subject: 4, payload0: 400, payload1: 448, ..fuel };
-        let reserve = N1EventV1 { sequence: 4, kind: 7, subject: u32::from(color) | (1 << 16),
+        let guards = StepGuards {
+            success: Some(true),
+            ..StepGuards::default()
+        };
+        let fuel = N1EventV1 {
+            sequence: 0,
+            kind: 1,
+            function: op.function.0 as u32,
+            block: op.block.0 as u32,
+            operation: operation as u32,
+            activation: 1,
+            subject: 1,
+            payload0: 3,
+            payload1: 4,
+        };
+        let reached = N1EventV1 {
+            sequence: 1,
+            kind: 2,
+            subject: 40,
+            payload0: 30 | (2u64 << 48),
+            payload1: (parent as u64) | ((parent as u64) << 32),
+            ..fuel
+        };
+        let depth = N1EventV1 {
+            sequence: 2,
+            kind: 1,
+            subject: 3,
+            payload0: 1,
+            payload1: 2,
+            ..fuel
+        };
+        let storage = N1EventV1 {
+            sequence: 3,
+            kind: 1,
+            subject: 4,
+            payload0: 400,
+            payload1: 448,
+            ..fuel
+        };
+        let reserve = N1EventV1 {
+            sequence: 4,
+            kind: 7,
+            subject: u32::from(color) | (1 << 16),
             payload0: 1 | (9u64 << 32) | (1u64 << 48),
-            payload1: (operation as u64) | (0xffff_fffeu64 << 32), ..fuel };
-        let available = N1EventV1 { sequence: 5, kind: 7, subject: u32::from(color) | (3 << 16),
-            payload0: 0, payload1: 0, ..fuel };
-        let complete = N1EventV1 { sequence: 6, kind: 4, subject: 40,
-            payload0: 1 | (u64::from(color) << 32), payload1: 30 | ((parent as u64) << 32), ..fuel };
+            payload1: (operation as u64) | (0xffff_fffeu64 << 32),
+            ..fuel
+        };
+        let available = N1EventV1 {
+            sequence: 5,
+            kind: 7,
+            subject: u32::from(color) | (3 << 16),
+            payload0: 0,
+            payload1: 0,
+            ..fuel
+        };
+        let complete = N1EventV1 {
+            sequence: 6,
+            kind: 4,
+            subject: 40,
+            payload0: 1 | (u64::from(color) << 32),
+            payload1: 30 | ((parent as u64) << 32),
+            ..fuel
+        };
         for crossed in [false, true] {
             let receiver_budget = SharedReplayBudget::new(20_000_000, 20_000_000).unwrap();
             let foreign_budget = SharedReplayBudget::new(20_000_000, 20_000_000).unwrap();
@@ -331,16 +492,24 @@ fn matching_and_foreign_cursor_at_normal_completion() {
             let mut foreign = OccurrenceReplay::with_shared(&foreign_claim).unwrap();
             assert!(receiver.begin(&plan, 40, operation));
             assert!(foreign.begin(&plan, 40, operation));
-            for event in [&fuel, &reached, &depth, &storage, &reserve, &available, &complete] {
+            for event in [
+                &fuel, &reached, &depth, &storage, &reserve, &available, &complete,
+            ] {
                 assert!(receiver.consume(&plan, 40, event, &context, &receiver_slots, &guards));
                 assert!(foreign.consume(&plan, 40, event, &context, &foreign_slots, &guards));
             }
             if crossed {
-                std::mem::swap(receiver.active.get_mut(&40).unwrap(), foreign.active.get_mut(&40).unwrap());
+                std::mem::swap(
+                    receiver.active.get_mut(&40).unwrap(),
+                    foreign.active.get_mut(&40).unwrap(),
+                );
             }
             let foreign_remaining = foreign_claim.remaining();
             assert_eq!(receiver.finish(&plan, 40), !crossed);
-            assert_eq!(receiver_claim.failure(), crossed.then_some(Incomplete::InvalidState));
+            assert_eq!(
+                receiver_claim.failure(),
+                crossed.then_some(Incomplete::InvalidState)
+            );
             assert_eq!(foreign_claim.failure(), None);
             assert_eq!(foreign_claim.remaining(), foreign_remaining);
             assert_eq!(receiver.active.get(&40).is_some(), crossed);

@@ -1680,6 +1680,7 @@ pub(crate) fn reset_execution_observations() {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn machine_steps() -> usize {
     MACHINE_STEPS.with(std::cell::Cell::get)
 }
