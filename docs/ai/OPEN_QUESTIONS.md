@@ -741,3 +741,35 @@ create proof evidence by assertion, conceal trust, or override canonical compile
 artifacts. Mechanically checkable claims should be derived from or validated
 against canonical facts where practical; broader prose remains subject to human
 review.
+
+## OQ-028 — Dangerous-capability syntax and emitted-code qualification
+
+BD-045 accepts the default-on memory-signaling-resistance direction, the
+`dangerous` introducer, two-key authorization, transitive capability visibility,
+narrow authority, final-artifact validation, and automatic audit evidence. It
+does not freeze the illustrative function/block grammar or the provisional
+`non_temporal_memory` capability name.
+
+Still open:
+
+- the exact placement, punctuation, and grammar of the `dangerous` construct;
+- the initial capability vocabulary and rules for adding or retiring identities;
+- interaction with BD-008 effects and BD-009 `safe` / `trusted` / `unsafe`
+  domains without making `dangerous` a general unsafe escape;
+- the smallest useful operation boundary and whether any capability requires
+  additional type, contract, or proof facts;
+- per-target prohibited instruction and multi-instruction-pattern definitions;
+- qualification of backend × target × profile policies and their versions;
+- detection across optimization, assembly, linking, libraries, generated C,
+  inline data, and architecture-specific encodings;
+- treatment of dependencies, FFI, prebuilt objects, operating-system code, and
+  mixed Bowfin/foreign artifacts;
+- diagnostic wording, source mapping, false-positive handling, and reproducible
+  audit-evidence schemas;
+- compatibility rules when a qualified policy becomes stricter or a compiler
+  can no longer establish final-artifact conformance.
+
+No resolution may introduce a bare or wildcard `dangerous` form, a global source
+or CLI bypass, capability laundering through a library, silent backend authority,
+or a claim that compiler-side policy proves physical emission absence. Those
+boundaries are settled by BD-045.

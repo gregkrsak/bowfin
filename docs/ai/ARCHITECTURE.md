@@ -163,6 +163,38 @@ unsafe
 
 Exact syntax remains open.
 
+### Named dangerous-capability boundary
+
+BD-045 is narrower than general `unsafe`. Ordinary Bowfin-produced native code
+receives qualified memory-signaling resistance automatically. A deliberate
+exception requires both a matching declared effect on the enclosing function and
+a lexically exact `dangerous` block naming the same capability. The semantic
+pipeline must retain the capability identity, source origin, enclosing declaration,
+and affected operation; no backend consumes unstructured source spelling as
+authority. No other check is disabled.
+
+Backend-independent native planning records whether an operation requires a
+dangerous capability. A target module owns its qualified instruction and pattern
+classification; a backend owns how it realizes an authorized operation without
+changing that classification. Backend × target × profile eligibility binds the
+applicable policy and evidence version. A tuple without a qualified policy must
+fail closed rather than silently omit the guarantee.
+
+Validation continues after code generation. The final object or executable must
+be inspected for unexpected prohibited instructions and signaling patterns,
+including behavior introduced during optimization, assembly, or linking. The
+audit product relates final-artifact findings back to canonical operations and
+source origins, and separately lists every deliberately admitted capability.
+An unexplained prohibited finding is a compiler failure; matching source text or
+an earlier approved plan cannot repair it.
+
+This boundary constrains Bowfin-produced code and the selected native toolchain.
+It does not establish a physical-emissions proof, authorize memory-bus jamming,
+or claim control over foreign binaries, the kernel, the hypervisor, or hostile
+code outside Bowfin's authority. Exact syntax, capability identities, target
+classifications, binary-analysis mechanics, dependency treatment, and evidence
+schemas remain under OQ-028.
+
 ## 12. Realtime / embedded profiles
 
 Initial support should focus on structural restrictions such as:
@@ -231,6 +263,37 @@ for one executable or a monolithic compiler.
 Exact packaging, process boundaries, component protocols and evidence schemas
 remain subject to their focused decisions. Whatever forms they take, they must
 preserve this singular toolchain boundary.
+
+### Portable compiler-host boundary
+
+DP-020 requires one authoritative Rust compiler source tree across supported
+compiler hosts. Host portability may select different private implementations;
+it may not duplicate or reinterpret the compiler's semantic pipeline. Parsing,
+resolution, typing, ownership, effects, approved HIR/MIR, native-plan semantics,
+backend-independent validation, diagnostics and Bowfin-owned evidence meanings
+remain shared.
+
+Irreducible operating-system behavior enters through narrow internal host
+adapters. These adapters may own filesystem and process primitives, executable
+identity and custody, tool discovery and invocation, loader integration, and
+host-specific observation. Each adapter must implement the same versioned
+Bowfin-owned requirements, expose material assumptions and identities, and fail
+closed when the host cannot establish a required property. Conditional
+compilation belongs at this private boundary and its wiring, not throughout the
+shared compiler core.
+
+The compiler host is independent of the generated-code target. Target modules
+own ISA, data-layout, ABI, object-format and target-runtime facts; host adapters
+own how the compiler safely operates on the machine where it runs. Toolchain and
+product records must bind the applicable host, target, backend, mode and profile
+facts without implying that every cross-product is supported.
+
+The current Linux implementation and BED-038 N1 evidence do not establish
+Windows or macOS host support, cross-compilation, or another native target. Exact
+adapter interfaces, supported hosts, toolchain provisioning, target matrix and
+qualification evidence remain subject to focused design and implementation.
+Whatever those decisions select, they must preserve one source of compiler truth
+and may not create platform-specific Bowfin compilers.
 
 ## 15. Proposed repository structure
 

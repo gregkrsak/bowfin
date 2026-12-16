@@ -23,6 +23,37 @@ Canonical public summary:
 
 > **Bowfin is a systems programming language that treats memory safety as the foundation, then lets programmers express and verify more of the rules that make their software correct.**
 
+## Licensing and contribution ownership
+
+Bowfin is distributed under `Apache-2.0 WITH LLVM-exception`, except where
+specific material identifies different terms. The software license does not
+grant permission to present a fork, modified distribution, or independent
+implementation as an official Bowfin product; `TRADEMARKS.md` records the
+project's trademark-use policy.
+
+Original externally authored copyrightable material requires an executed
+Harmony-based Contributor Assignment Agreement before intentional submission
+for incorporation or merge. Approved pre-existing third-party material remains
+under its applicable upstream license and provenance and is not assigned by the
+submitter. Bowfin selects the assignment form and outbound-license Option Five:
+the rights-holder may license an accepted contribution under additional terms
+while continuing to make it available under the license or licenses applied to
+the relevant Bowfin material on its submission date. A pull-request checkbox,
+commit sign-off, or DCO is not a substitute. Assignment is chosen to keep project
+ownership coherent, avoid relicensing deadlock, support enforcement and
+additional commercial arrangements, and permit orderly transfer to a dedicated
+Bowfin entity; the resulting concentration of licensing authority is an explicit
+project tradeoff.
+
+The current receiving party and individual rights-holder is **Gregory M. Krsak**.
+That role is intended to transfer to a dedicated Bowfin entity when established;
+the agreements require an assignee to accept their continuing obligations in
+writing. General discussion and diagnostic material are not assigned merely
+because they appear in an issue. Coverage ordinarily requires intentional
+submission for incorporation on or after the agreement's Effective Date; earlier
+works require the expressly signed addendum specified in Section 1 of the
+applicable agreement. Human-only merge authority remains unchanged.
+
 ## Why Bowfin exists
 
 Bowfin begins from the premise that **memory safety is the beginning of the argument, not the end**.
@@ -66,6 +97,22 @@ prototype accepts ordinary `//` line comments only.
 Bowfin-owned public examples prefer implemented explicit aliases such as
 `function`, `mutable`, and `Error`. Compact spellings remain equal language
 aliases under BD-014. See [the documentation policy](../DOCUMENTATION_POLICY.md).
+
+## Compiler-host portability direction
+
+Bowfin maintains one authoritative Rust compiler source tree across every
+supported compiler host. Linux, Windows, macOS, and any later host must not use
+separate compiler forks or duplicated semantic pipelines. Irreducible filesystem,
+process, executable-custody, tool-invocation, loader, and host-evidence behavior
+belongs behind narrow private adapters that satisfy common Bowfin-owned contracts
+and fail closed.
+
+Compiler host, generated-code target, backend, native mode, and qualification
+profile remain distinct dimensions. One source tree does not promise that every
+combination is supported. The current Linux implementation establishes no
+Windows or macOS support; exact adapters and supported combinations require
+separate implementation and evidence. See DP-020 and the portable compiler-host
+boundary in `ARCHITECTURE.md`.
 
 ## Current implementation status
 
@@ -272,6 +319,21 @@ Bowfin currently includes or intends to include:
 - embedded and realtime profiles;
 - explicit data representation for hardware/protocol work;
 - a Cargo-like unified toolchain.
+
+Bowfin also accepts the direction that resistance to deliberate compiler-generated
+memory-signaling patterns is a default property of qualified native output, not a
+profile ordinary users must request. A deliberate exception uses the named
+`dangerous` boundary from BD-045: the enclosing function declares the same
+capability and the exact operation names it locally. The exception is transitive,
+auditable, and narrow; it disables no unrelated guarantee. Final emitted artifacts
+must satisfy the selected target's qualified policy because an optimizer or other
+native component can introduce behavior absent from source.
+
+This is an accepted design direction, not current implementation status or a
+physical-emissions guarantee. Exact grammar, capability names, target pattern
+classifications, dependency treatment, and evidence format remain open under
+OQ-028. Bowfin does not claim control over foreign code, compromised system
+software, or physical leakage outside its qualified emitted-code boundary.
 
 ## Public trust model
 
