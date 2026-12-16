@@ -8,6 +8,7 @@ pub mod contract;
 mod domain;
 mod machine;
 mod native;
+mod native_v2;
 #[cfg(test)]
 #[allow(unused_imports)] // Each separate integration target uses exactly one.
 pub(crate) use native::test_gate::{emit as n1_emit_test, matrix as n1_matrix_test};
