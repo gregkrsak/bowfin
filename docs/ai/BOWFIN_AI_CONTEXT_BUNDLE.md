@@ -36,6 +36,37 @@ Canonical public summary:
 
 > **Bowfin is a systems programming language that treats memory safety as the foundation, then lets programmers express and verify more of the rules that make their software correct.**
 
+## Licensing and contribution ownership
+
+Bowfin is distributed under `Apache-2.0 WITH LLVM-exception`, except where
+specific material identifies different terms. The software license does not
+grant permission to present a fork, modified distribution, or independent
+implementation as an official Bowfin product; `TRADEMARKS.md` records the
+project's trademark-use policy.
+
+Original externally authored copyrightable material requires an executed
+Harmony-based Contributor Assignment Agreement before intentional submission
+for incorporation or merge. Approved pre-existing third-party material remains
+under its applicable upstream license and provenance and is not assigned by the
+submitter. Bowfin selects the assignment form and outbound-license Option Five:
+the rights-holder may license an accepted contribution under additional terms
+while continuing to make it available under the license or licenses applied to
+the relevant Bowfin material on its submission date. A pull-request checkbox,
+commit sign-off, or DCO is not a substitute. Assignment is chosen to keep project
+ownership coherent, avoid relicensing deadlock, support enforcement and
+additional commercial arrangements, and permit orderly transfer to a dedicated
+Bowfin entity; the resulting concentration of licensing authority is an explicit
+project tradeoff.
+
+The current receiving party and individual rights-holder is **Gregory M. Krsak**.
+That role is intended to transfer to a dedicated Bowfin entity when established;
+the agreements require an assignee to accept their continuing obligations in
+writing. General discussion and diagnostic material are not assigned merely
+because they appear in an issue. Coverage ordinarily requires intentional
+submission for incorporation on or after the agreement's Effective Date; earlier
+works require the expressly signed addendum specified in Section 1 of the
+applicable agreement. Human-only merge authority remains unchanged.
+
 ## Why Bowfin exists
 
 Bowfin begins from the premise that **memory safety is the beginning of the argument, not the end**.
@@ -79,6 +110,22 @@ prototype accepts ordinary `//` line comments only.
 Bowfin-owned public examples prefer implemented explicit aliases such as
 `function`, `mutable`, and `Error`. Compact spellings remain equal language
 aliases under BD-014. See [the documentation policy](../DOCUMENTATION_POLICY.md).
+
+## Compiler-host portability direction
+
+Bowfin maintains one authoritative Rust compiler source tree across every
+supported compiler host. Linux, Windows, macOS, and any later host must not use
+separate compiler forks or duplicated semantic pipelines. Irreducible filesystem,
+process, executable-custody, tool-invocation, loader, and host-evidence behavior
+belongs behind narrow private adapters that satisfy common Bowfin-owned contracts
+and fail closed.
+
+Compiler host, generated-code target, backend, native mode, and qualification
+profile remain distinct dimensions. One source tree does not promise that every
+combination is supported. The current Linux implementation establishes no
+Windows or macOS support; exact adapters and supported combinations require
+separate implementation and evidence. See DP-020 and the portable compiler-host
+boundary in `ARCHITECTURE.md`.
 
 ## Current implementation status
 
@@ -285,6 +332,21 @@ Bowfin currently includes or intends to include:
 - embedded and realtime profiles;
 - explicit data representation for hardware/protocol work;
 - a Cargo-like unified toolchain.
+
+Bowfin also accepts the direction that resistance to deliberate compiler-generated
+memory-signaling patterns is a default property of qualified native output, not a
+profile ordinary users must request. A deliberate exception uses the named
+`dangerous` boundary from BD-045: the enclosing function declares the same
+capability and the exact operation names it locally. The exception is transitive,
+auditable, and narrow; it disables no unrelated guarantee. Final emitted artifacts
+must satisfy the selected target's qualified policy because an optimizer or other
+native component can introduce behavior absent from source.
+
+This is an accepted design direction, not current implementation status or a
+physical-emissions guarantee. Exact grammar, capability names, target pattern
+classifications, dependency treatment, and evidence format remain open under
+OQ-028. Bowfin does not claim control over foreign code, compromised system
+software, or physical leakage outside its qualified emitted-code boundary.
 
 ## Public trust model
 
@@ -948,6 +1010,28 @@ remain mandatory deferred Stage N work requiring a separately authorized BED.
 Stage I acceptance and merge do not authorize Stage N. See
 `docs/engineering/BED-035-STAGE-I-LEDGER.md` and its evidence manifest.
 
+## BED-037 — Commentless-source documentation lint implementation candidate
+
+BED-037 Draft 2 is frozen in Issue #115 at baseline
+`ac0382ea2299388a3557839316a8feeeed6d6990`. This candidate implements a default
+`commentless-source` warning from lexer-authoritative comment presence and parsed
+source eligibility, with explicit allow/warn/deny controls. It makes no comment
+quality or new language-semantics claim and creates no new BD.
+
+The independent lint-report ceiling defaults to 65,536 bytes, supports at most
+1,048,576 bytes and uses `--max-lint-report-bytes`. It is a ceiling rather than an
+up-front allocation: the complete record is sized before requesting only its
+actual payload. Facts remain owned fixed metadata outside semantic and opaque
+execution artifacts. Existing semantic APIs remain nonprinting.
+
+Command-specific primary checks precede the lint gate. Ordinary entry admission,
+selected-profile session state and authority-audit preflight are retained across
+the gate without duplicate admission. Denial or incomplete required-warning
+delivery prevents the prohibited operation; partial and emergency output never
+authorize execution. Existing result/audit accounts and run/verify distinctions
+remain unchanged. Independent implementation review and Greg's separate
+acceptance remain required; this candidate does not authorize a merge.
+
 <!-- END BOWFIN_CONTEXT.md -->
 
 ---
@@ -1083,6 +1167,147 @@ The accepted Stage I implementation selects no native design, makes no performan
 or new proof claim, and supplies no Stage N execution evidence. Independent review,
 owner acceptance and human merge are complete for Stage I. Any backend selection,
 Stage N authorization and later human merge remain separate decisions.
+
+## DP-017 — Write for the next person
+
+> A good Bowfin program should read like its author wanted the next person to
+> succeed. Cleverness should be possible only when it earns its complexity—and
+> the language should make gratuitous cleverness inconvenient.
+
+Bowfin should make clear code the path of least resistance. Language and
+toolchain design should prefer a small number of coherent spellings, visible
+effects and authority changes, canonical formatting, and abstractions that remove
+repetition without concealing behavior.
+
+Readability does not mean mandatory verbosity. Concision is valuable when it
+preserves the facts a maintainer needs to understand control flow, ownership,
+effects, failure, cost, and trust. Escape hatches and metaprogramming should be
+bounded, inspectable, and difficult to use as camouflage.
+
+When two designs are otherwise sound, prefer the one that helps an unfamiliar
+maintainer form the correct mental model with less hidden knowledge. Novelty,
+compression, or cleverness alone is not a benefit.
+
+### Human-readable project identifiers
+
+For future Bowfin project-working identifiers—findings, observations, checkpoints,
+evidence labels, and similar human-facing engineering references—avoid identifiers
+that require readers to distinguish the letter `O` from the digit `0`, especially
+when they appear together or adjacently. Do not presume that every contributor,
+reviewer, tool, or generated artifact uses a font that makes those glyphs visibly
+distinct; shared identifiers must remain unambiguous across typefaces and renderers.
+
+Choose a descriptive category word—or an abbreviation already defined in the
+surrounding record—and separate it visibly from an ordinary decimal sequence
+number. Examples include `FINDING-1`, `CHECKPOINT-2`, and `EVIDENCE-3`. These are
+illustrations, not a required naming scheme; a project record may use another clear
+form appropriate to its purpose. Avoid compact forms patterned like `O01`, or any
+form whose meaning or legibility depends on distinguishing ambiguous glyphs.
+
+Existing identifiers such as `RP-O01` remain unchanged for historical continuity
+and link stability. This is a project documentation and engineering-communication
+rule for human readability; it does not change Bowfin source-language lexical
+semantics or retroactively rename established authority.
+
+## DP-018 — One toolchain, one assurance story
+
+Bowfin presents one coherent language and toolchain. Internal compilers,
+verifiers, solvers, analyzers, backends, runtimes and qualified components may be
+independently implemented and written in any suitable language, but they remain
+subordinate to Bowfin's semantic authority, compatibility model, commands,
+diagnostics and evidence format.
+
+Ordinary users should not need to translate Bowfin into a component-specific
+dialect, coordinate separately versioned tools or reconcile incompatible
+assurance claims. Bowfin owns the supported workflow from source through build,
+test, verification, audit and execution.
+
+Integration may not conceal trust. Assurance-relevant output and audit must expose
+material component identity, versions, assumptions, provenance, unproved or
+dynamically checked obligations and the point at which Bowfin's guarantees stop.
+Expert component diagnostics may remain available without fragmenting the
+ordinary experience.
+
+Implementation plurality must not become semantic plurality. Replacing an
+internal component must preserve Bowfin-defined contracts and evidence
+requirements or be treated as an explicit architecture or language change.
+
+## DP-019 — Complexity must earn its place
+
+> **Simple intent must have simple syntax; dangerous intent must be visibly deliberate.**
+
+Bowfin source should expose domain meaning before implementation mechanism.
+Every syntactic burden, annotation, abstraction, and state transition must earn
+its cognitive cost by expressing a distinction that the programmer genuinely
+intends to control. Complexity introduced primarily to guide, appease, or
+outmaneuver the compiler is a language-design failure.
+
+Source is the programmer's control surface. Bowfin's language feel should
+preserve a perceptible and proportionate connection between programmer intent,
+source action, compiler feedback, and observable behavior. An ordinary-looking
+assignment must not conceal a change to inferred type identity, ownership,
+borrow duration, authority, or effect. When an operation has significant
+semantic consequences, its spelling and diagnostics should make them visible.
+
+Prefer named state over positional obscurity, established types over deferred
+inference traps, visible ownership and borrowing over punctuation puzzles, and
+progressive disclosure over mandatory ceremony. Advanced mechanisms are
+appropriate when the domain earns them; ordinary work should remain ordinary.
+
+This principle does not pretend that systems programming is simple or prohibit
+code that expresses real domain complexity. It rejects accidental complexity
+whose principal purpose is negotiating with toolchain machinery. Memory safety,
+type correctness, and successful compilation remain necessary but are not
+sufficient: code can satisfy the compiler and still fail as a human interface.
+
+The compiler, standard library, examples, and documentation should make the
+correct path the most legible one. A developer should not need to mentally
+simulate hidden inference, variance, destruction order, or remote constraints to
+understand the validity and consequences of a local source operation.
+
+## DP-020 — One compiler source, explicit host seams
+
+Bowfin maintains one authoritative compiler source tree and one semantic
+implementation across every supported compiler host. Linux, Windows, macOS, and
+any later host must not acquire separate compiler forks, duplicated semantic
+pipelines, or platform-specific interpretations of Bowfin source, approved MIR,
+obligations, evidence, diagnostics, or compatibility.
+
+Irreducible host differences belong behind narrow private adapters. Filesystem
+and process operations, executable identity and custody, tool discovery and
+invocation, loader integration, and host-specific evidence may use different
+mechanisms, but each adapter must satisfy the same explicit Bowfin-owned contract
+and fail closed when it cannot. Platform conditionals must not spread through the
+shared frontend, semantic analyses, approved-MIR authority, native planning, or
+backend-independent validation.
+
+Compiler-host portability, generated-code targets, cross-compilation, backend
+selection, runtime support, and qualification profiles are distinct dimensions.
+One source tree does not imply that every host supports every target or that
+matching source produces an accepted product without tuple-specific evidence.
+Supported combinations must be explicit, reproducible, and independently
+qualified. Exact adapter interfaces and the supported-host matrix require focused
+engineering decisions; this principle forbids solving them through compiler forks.
+
+## DP-021 — Protection by default, exceptions by named capability
+
+When Bowfin can provide a material safety or security property without requiring
+application-specific facts, ordinary code receives that protection by default.
+The programmer must not need to discover and select a special profile merely to
+avoid compiler-generated behavior that Bowfin already knows how to constrain.
+
+Relaxing one such property must name exactly which guarantee is being relaxed,
+appear both in the enclosing interface contract and at the precise source
+operation, and remain visible in diagnostics and audit evidence. A general
+suppression switch, wildcard capability, or bare escape block is not an acceptable
+substitute. The exception grants no unrelated authority and weakens no unrelated
+typing, ownership, effect, contract, target, or resource rule.
+
+Source authorization alone is insufficient when a backend, optimizer, assembler,
+or linker can reintroduce the prohibited behavior. The final emitted artifact must
+be checked against the selected target's qualified policy, and an unexpected
+violation must fail closed. This is the security-specific application of DP-019:
+dangerous intent must be deliberate, narrow, and independently auditable.
 
 <!-- END DESIGN_PRINCIPLES.md -->
 
@@ -2542,6 +2767,70 @@ rollback, retry, arbitrary destructor, public resource API, ownership inference 
 second ownership checker is added. See the BED-029 implementation ledger and
 accepted exact-head review for evidence. OQ-022/OQ-023/OQ-025/OQ-026 retain their broader questions.
 
+## BD-045 — Default memory-signaling resistance and named dangerous capabilities
+
+**Status:** Direction Accepted
+
+Bowfin-produced native code is resistant by default to deliberate high-bandwidth
+memory-access signaling patterns of the class used by memory-bus radio covert
+channels. [RAMBO](https://arxiv.org/abs/2409.02292) is one motivating example,
+not the name or complete boundary of the language feature. Ordinary users provide
+no profile, external contract,
+shielding claim, or opt-in to receive this compiler-side protection.
+
+Bowfin adopts `dangerous` as the source-level introducer for a deliberate,
+narrow relaxation of one named compiler guarantee. A relaxation requires two
+independent, agreeing source authorities:
+
+1. the enclosing function's declared effects include the exact dangerous
+   capability; and
+2. the exact operation appears inside a block naming that same capability.
+
+There is no bare `dangerous` block, wildcard capability, project-wide source
+suppression, or command-line bypass. Libraries cannot conceal or launder the
+capability: it propagates through ordinary effect checking and must remain visible
+to callers. The block relaxes only the named guarantee. Ownership, borrowing,
+range and type checks, contracts, unrelated effects, target eligibility, bounded
+resource rules, and every other applicable Bowfin rule remain authoritative.
+
+The following shape is illustrative; OQ-018 remains authoritative for exact
+grammar and OQ-028 retains the unsettled details:
+
+```bowfin
+fn specialized_copy(...) effects non_temporal_memory {
+    dangerous(non_temporal_memory) {
+        ...
+    }
+}
+```
+
+The complete native path must preserve this authority through Bowfin-owned
+semantic artifacts and validate the final emitted artifact. A backend, optimizer,
+assembler, linker, or other selected component may not silently introduce a
+forbidden instruction or signaling pattern. Unexpected prohibited output is a
+compiler failure, not an implicit capability grant. Audit evidence must report
+every admitted dangerous capability and its source location, and must distinguish
+source authorization from final-artifact conformance. Backend and target remain
+separate selections; each supported backend × target × profile tuple requires a
+qualified, fail-closed policy for the behavior it claims to constrain.
+
+Bowfin does not implement transparent memory-bus jamming as part of this direction.
+Jamming would add timing, energy, bandwidth, predictability, and verification
+costs while making a stronger security claim difficult to justify. This decision
+also makes no claim against hostile foreign code, a compromised kernel or
+hypervisor, arbitrary malware already executing outside Bowfin's authority, or
+physical emanations that remain after the qualified emitted-code policy is
+satisfied. It constrains Bowfin-produced code and Bowfin's native toolchain; it
+does not claim to make a system physically emission-free.
+
+This decision selects the default-on policy, the `dangerous` introducer, the
+two-key authorization model, transitive visibility, narrow authority, final-
+artifact validation, and automatic audit evidence. OQ-028 retains the exact
+grammar, capability vocabulary, target instruction/pattern classifications,
+qualification method, diagnostics, dependency/FFI treatment, and evidence schema.
+No final grammar, compiler behavior, backend policy, BED-038 contract, or
+implementation transition is authorized merely by recording this direction.
+
 ## Frozen BED-031 — Typed recoverable failure and explicit handling
 
 **Status:** Frozen Draft 4, implementation authorized in [Issue #72](https://github.com/gregkrsak/klyxr/issues/72).
@@ -2900,6 +3189,38 @@ unsafe
 
 Exact syntax remains open.
 
+### Named dangerous-capability boundary
+
+BD-045 is narrower than general `unsafe`. Ordinary Bowfin-produced native code
+receives qualified memory-signaling resistance automatically. A deliberate
+exception requires both a matching declared effect on the enclosing function and
+a lexically exact `dangerous` block naming the same capability. The semantic
+pipeline must retain the capability identity, source origin, enclosing declaration,
+and affected operation; no backend consumes unstructured source spelling as
+authority. No other check is disabled.
+
+Backend-independent native planning records whether an operation requires a
+dangerous capability. A target module owns its qualified instruction and pattern
+classification; a backend owns how it realizes an authorized operation without
+changing that classification. Backend × target × profile eligibility binds the
+applicable policy and evidence version. A tuple without a qualified policy must
+fail closed rather than silently omit the guarantee.
+
+Validation continues after code generation. The final object or executable must
+be inspected for unexpected prohibited instructions and signaling patterns,
+including behavior introduced during optimization, assembly, or linking. The
+audit product relates final-artifact findings back to canonical operations and
+source origins, and separately lists every deliberately admitted capability.
+An unexplained prohibited finding is a compiler failure; matching source text or
+an earlier approved plan cannot repair it.
+
+This boundary constrains Bowfin-produced code and the selected native toolchain.
+It does not establish a physical-emissions proof, authorize memory-bus jamming,
+or claim control over foreign binaries, the kernel, the hypervisor, or hostile
+code outside Bowfin's authority. Exact syntax, capability identities, target
+classifications, binary-analysis mechanics, dependency treatment, and evidence
+schemas remain under OQ-028.
+
 ## 12. Realtime / embedded profiles
 
 Initial support should focus on structural restrictions such as:
@@ -2925,6 +3246,80 @@ Current direction:
 - self-hosting is a long-term possibility.
 
 These are implementation choices, not permanent language semantics.
+
+The Rust host compiler is part of the implementation trust boundary. Active
+compiler defects, prohibited source shapes, mechanical gates, and retirement
+conditions are recorded in `TOOLCHAIN_CONSTRAINTS.md`. A successful build or test
+run cannot waive an active constraint. Detailed evidence belongs in
+`docs/engineering/`; host-toolchain policy does not become Bowfin source-language
+semantics merely because it is mandatory for the implementation.
+
+### Singular Bowfin toolchain boundary
+
+DP-018 constrains the implementation direction: Bowfin is one product and one
+semantic authority even when its internal components are separate libraries,
+processes, implementation languages or qualified tools. This is not a requirement
+for one executable or a monolithic compiler.
+
+- Bowfin's supported CLI, project model and compatibility policy select and
+  orchestrate the components required for `build`, `test`, `verify`, `audit` and
+  execution. Development and expert workflows may expose lower-level entry points,
+  but ordinary use does not require a chain of separately operated products.
+- Component boundaries consume and produce versioned Bowfin-owned semantic,
+  obligation or evidence artifacts. A verifier, solver, backend or adapter may not
+  independently reinterpret source semantics or promote its private result into a
+  Bowfin guarantee.
+- Verification results become Bowfin evidence only after the toolchain validates
+  the applicable component identity, compatibility, assumptions and result form.
+  Infrastructure or component failure remains distinct from disproved, unproved,
+  dynamically checked and successfully proved obligations.
+- Bowfin diagnostics provide the coherent user-facing account. Raw component
+  diagnostics and artifacts may be retained for expert inspection and reproduction,
+  but they do not force ordinary source into a component-specific dialect or make
+  users reconcile incompatible status vocabularies.
+- Supported distributions must identify and compatibility-check material internal
+  components. Audit output must expose assurance-relevant versions, provenance,
+  trust and escape boundaries without turning those details into routine
+  orchestration work for the programmer.
+- An internal component may be replaced only behind a preserved Bowfin contract.
+  A replacement that changes accepted semantics, obligations, evidence meaning or
+  trust boundaries requires the corresponding explicit project decision and
+  review; a common `bowfin` command name cannot hide that change.
+
+Exact packaging, process boundaries, component protocols and evidence schemas
+remain subject to their focused decisions. Whatever forms they take, they must
+preserve this singular toolchain boundary.
+
+### Portable compiler-host boundary
+
+DP-020 requires one authoritative Rust compiler source tree across supported
+compiler hosts. Host portability may select different private implementations;
+it may not duplicate or reinterpret the compiler's semantic pipeline. Parsing,
+resolution, typing, ownership, effects, approved HIR/MIR, native-plan semantics,
+backend-independent validation, diagnostics and Bowfin-owned evidence meanings
+remain shared.
+
+Irreducible operating-system behavior enters through narrow internal host
+adapters. These adapters may own filesystem and process primitives, executable
+identity and custody, tool discovery and invocation, loader integration, and
+host-specific observation. Each adapter must implement the same versioned
+Bowfin-owned requirements, expose material assumptions and identities, and fail
+closed when the host cannot establish a required property. Conditional
+compilation belongs at this private boundary and its wiring, not throughout the
+shared compiler core.
+
+The compiler host is independent of the generated-code target. Target modules
+own ISA, data-layout, ABI, object-format and target-runtime facts; host adapters
+own how the compiler safely operates on the machine where it runs. Toolchain and
+product records must bind the applicable host, target, backend, mode and profile
+facts without implying that every cross-product is supported.
+
+The current Linux implementation and BED-038 N1 evidence do not establish
+Windows or macOS host support, cross-compilation, or another native target. Exact
+adapter interfaces, supported hosts, toolchain provisioning, target matrix and
+qualification evidence remain subject to focused design and implementation.
+Whatever those decisions select, they must preserve one source of compiler truth
+and may not create platform-specific Bowfin compilers.
 
 ## 15. Proposed repository structure
 
@@ -4069,6 +4464,116 @@ and docs workflows all pass on c2910493ad5e04fb80f5cfa0ae8d3ee80be5d717.
 
 ---
 
+<!-- BEGIN TOOLCHAIN_CONSTRAINTS.md -->
+
+# Bowfin Host Toolchain Constraints
+
+This file records active compiler-host and build-tool constraints that can affect
+the integrity of Bowfin's implementation. These are engineering constraints, not
+Bowfin source-language semantics. A clean build does not override them.
+
+Statuses:
+
+- **Active** — every affected change must satisfy the stated source and CI gates;
+- **Monitoring** — no current source restriction, but the recorded probe remains;
+- **Retired** — historical only, with the reviewed retirement evidence retained.
+
+## TC-001 — Rust local-type well-formedness defect (#164250)
+
+**Status:** Active
+
+**Applies to:** all repository Rust source, including tests, tools, generated
+source checked into the repository, and BED-038 Stage N work before acceptance
+
+**Pinned host compiler:** Rust 1.80.0 (`051478957 2024-07-21`)
+
+**Upstream issue:** [rust-lang/rust#164250](https://github.com/rust-lang/rust/issues/164250)
+
+**Proposed upstream repair:** [rust-lang/rust#164277](https://github.com/rust-lang/rust/pull/164277)
+
+Rust may accept an inferred MIR local type without proving all well-formedness
+requirements declared by that type. The reported form constructs a generic
+aggregate with an unconstraining value and later narrows the inferred parameter
+through field assignment. Upstream repair work also exercises other local-type
+unification forms. Therefore Bowfin does not treat a search for one textual
+reproducer, the absence of a malicious destructor, Miri success, or ordinary
+`cargo check` success as a complete protection.
+
+At the time this entry was created on 2026-11-16, the issue and repair pull
+request were open. Bowfin treats its pinned compiler as affected unless the
+repository probe and a reviewed toolchain change establish otherwise.
+
+### Required source discipline
+
+Repository Rust source may not introduce a `struct`, `enum`, or `union` whose
+generic parameters or `where` clause impose a bound unless the exact declaration
+has received focused review and appears in the machine-checked allowlist.
+
+For any reviewed exception:
+
+1. every well-formedness-bearing generic parameter is fixed explicitly at local
+   construction or by an argument that fully constrains it;
+2. fields carrying such parameters are private and are not used to change the
+   effective inferred local type after construction;
+3. mutation occurs only through an API whose signature restates the required
+   bounds;
+4. `unsafe`, `Drop`, trait-object conversion, cleanup, runtime authority, and
+   evidence custody never rely solely on rustc rechecking an inferred local type
+   after mutation or unification;
+5. focused positive and negative controls cover construction, mutation,
+   destruction, substitution, and any other relevant unification path.
+
+The broad declaration rule is deliberate. It prevents the known family before a
+future contributor has to recognize every exploitable expression shape.
+
+### Mechanical enforcement
+
+`scripts/verify-rustc-164250.py` independently tokenizes tracked Rust source.
+It inspects declaration tokens inside macro bodies and nested items, and fails
+closed for unresolved declaration syntax that could carry a bound. Rust code
+splicing must resolve to a tracked Rust input already covered by the default
+scan. The isolated scanner fixtures and probe crates are outside that coverage
+and must never be spliced into scanned code. String and byte includes are data.
+
+The allowlist at `tools/rustc-164250/allowlist.json` is empty. A future entry
+must identify exactly one declaration, including its path, kind, name,
+keyword byte offset, normalized-token SHA-256, and containing source-file
+SHA-256. Opaque literal tokens preserve their spelling, including ABI strings.
+The file digest also binds same-file attributes, scopes, and use sites. Macro
+templates and spliced source declarations cannot use entries under this
+mechanism. Cross-file call sites and toolchain identities remain part of
+focused review. Duplicate actual matches, duplicate entries, and stale entries
+fail closed.
+
+`scripts/probe-rustc-164250.py` checks the selected compiler's identity and
+verifies that it can compile a known-good input to metadata. Under the current
+pin the affected-shape control must produce metadata, and the explicit-type
+control must produce the intended lifetime diagnostic at the relevant source
+site. Fixed mode requires a classified rejection of both controls. The driver
+reports diagnostic evidence and fails closed on unrelated errors. These probes
+record compiler behavior. The source guard is the preventive gate.
+
+The guard, probe driver controls, and compile-only probe run on every push and
+pull request. The full evidence and maintenance procedure are recorded in
+`docs/engineering/RUST-164250.md`.
+
+### Change and retirement rule
+
+An upstream merge alone does not retire TC-001. A later change must identify the
+first adopted fixed Rust release, invert the compiler probe to require rejection,
+run the complete Bowfin suite, inspect regressions, update the engineering record,
+receive independent review, and obtain Greg's decision. The conservative source
+discipline remains in force unless that same reviewed decision expressly narrows
+or retires it. Downgrading or replacing the host compiler reopens the applicability
+check.
+
+This gate addresses one known defect family. It is not a claim that rustc, Bowfin,
+or the host environment contains no other defect.
+
+<!-- END TOOLCHAIN_CONSTRAINTS.md -->
+
+---
+
 <!-- BEGIN OPEN_QUESTIONS.md -->
 
 # Bowfin Open Questions
@@ -4814,5 +5319,37 @@ create proof evidence by assertion, conceal trust, or override canonical compile
 artifacts. Mechanically checkable claims should be derived from or validated
 against canonical facts where practical; broader prose remains subject to human
 review.
+
+## OQ-028 — Dangerous-capability syntax and emitted-code qualification
+
+BD-045 accepts the default-on memory-signaling-resistance direction, the
+`dangerous` introducer, two-key authorization, transitive capability visibility,
+narrow authority, final-artifact validation, and automatic audit evidence. It
+does not freeze the illustrative function/block grammar or the provisional
+`non_temporal_memory` capability name.
+
+Still open:
+
+- the exact placement, punctuation, and grammar of the `dangerous` construct;
+- the initial capability vocabulary and rules for adding or retiring identities;
+- interaction with BD-008 effects and BD-009 `safe` / `trusted` / `unsafe`
+  domains without making `dangerous` a general unsafe escape;
+- the smallest useful operation boundary and whether any capability requires
+  additional type, contract, or proof facts;
+- per-target prohibited instruction and multi-instruction-pattern definitions;
+- qualification of backend × target × profile policies and their versions;
+- detection across optimization, assembly, linking, libraries, generated C,
+  inline data, and architecture-specific encodings;
+- treatment of dependencies, FFI, prebuilt objects, operating-system code, and
+  mixed Bowfin/foreign artifacts;
+- diagnostic wording, source mapping, false-positive handling, and reproducible
+  audit-evidence schemas;
+- compatibility rules when a qualified policy becomes stricter or a compiler
+  can no longer establish final-artifact conformance.
+
+No resolution may introduce a bare or wildcard `dangerous` form, a global source
+or CLI bypass, capability laundering through a library, silent backend authority,
+or a claim that compiler-side policy proves physical emission absence. Those
+boundaries are settled by BD-045.
 
 <!-- END OPEN_QUESTIONS.md -->

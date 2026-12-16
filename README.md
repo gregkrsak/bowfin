@@ -23,7 +23,9 @@
   <a href="#safe--checked--verified">Assurance model</a> ·
   <a href="#how-is-bowfin-different-from-rust">vs. Rust</a> ·
   <a href="#how-is-bowfin-different-from-adaspark">vs. Ada/SPARK</a> ·
-  <a href="#status">Status</a>
+  <a href="#status">Status</a> ·
+  <a href="#contributing">Contributing</a> ·
+  <a href="#license">License</a>
 </p>
 
 ---
@@ -435,12 +437,22 @@ their performance results are treated as comparable.
 > contract subset.
 >
 > The prototype does not yet provide the complete planned ownership, verification,
-> runtime, standard-library, package, or native-code-generation systems.
+> runtime, standard-library, or package systems (see the native codegen caution
+> below).
 >
 > The badges at the top of this README are **live GitHub Actions status badges**
 > for this repository's `build`, `tests`, `verify`, and `docs` workflows.
 > They report regression and documentation checks; they do not establish
 > production readiness.
+
+> [!CAUTION]
+> **Native code generation is currently an internal foundation — not a user-facing compiler yet.**
+>
+> The repository includes an initial native codegen foundation (Direct LLVM and Restricted C backends, a triple-checked `x86_64` Linux private ABI, linear trap custody, and hardened test verification). However:
+>
+> - **There is no `bowfin build` CLI command yet.** The `bowfin` binary currently supports `check`, `verify`, `run` (interpreter), and `audit`.
+> - **Arbitrary user-written `.bow` files cannot yet be compiled to native binaries.** The current native emitters are test-gated and scoped strictly to an internal verification fixture.
+> - **General-purpose native compilation** (compiling and running arbitrary `.bow` programs natively, followed by additional platforms in the [Native Target Roadmap](docs/TARGET_ROADMAP.md)) is the next major engineering phase.
 
 Try the current prototype from the repository root with Rust/rustup installed:
 
@@ -490,12 +502,14 @@ Current design areas include:
 
 ---
 
-### Sensor-monitoring reference application
+## Sensor-monitoring reference application
 
 [Sentinel 0](docs/SENTINEL.md) uses the interpreter to classify two deterministic
-Sensor readings and return a typed report, with explicit completion and bounded
+sensor readings and return a typed report, with explicit completion and bounded
 failure handling. Its guide gives the complete invocation, fixture selections,
-application-success convention and audit limitations.
+application-success convention, and audit limitations.
+
+---
 
 ## Prototype repository layout
 
@@ -508,12 +522,18 @@ application-success convention and audit limitations.
 │       ├── verify.yml
 │       └── docs.yml
 ├── assets/
+│   ├── diagrams/
+│   └── readme-banner.png
+├── legal/
+├── CONTRIBUTING.md
+├── LICENSE
+├── NOTICE
+├── TRADEMARKS.md
+├── THIRD_PARTY_NOTICES.md
 ├── Cargo.toml
 ├── Cargo.lock
 ├── rust-toolchain.toml
 ├── compiler/
-│   ├── diagrams/
-│   └── readme-banner.png
 ├── docs/
 ├── examples/
 │   ├── battery.bow
@@ -549,6 +569,13 @@ Your Markdown extension can render the README while all local assets remain avai
 
 Bowfin is young enough that **careful thinking matters more than churn**.
 
+Original externally authored code, tests, documentation, examples, artwork, and
+specification material require an executed contributor assignment agreement
+before intentional submission for incorporation or merge. Approved pre-existing
+third-party material remains under its upstream license and provenance. Start
+with [CONTRIBUTING.md](CONTRIBUTING.md); do not post signed agreements or personal
+information publicly.
+
 When contributing, favor:
 
 - precision over hype,
@@ -569,6 +596,21 @@ Areas where thoughtful contributors will eventually be valuable include:
 - documentation,
 - tooling,
 - and examples.
+
+---
+
+## License
+
+Bowfin is distributed under the
+[`Apache-2.0 WITH LLVM-exception`](LICENSE) license. The exception keeps
+Bowfin-generated object code practical to redistribute: when compilation embeds
+portions of Bowfin software, those embedded portions may be redistributed
+without complying with Apache 2.0 Sections 4(a), 4(b), and 4(d).
+
+The software license does not grant rights to use the Bowfin name or canonical
+logo as the identity of a modified or independent product. See [NOTICE](NOTICE),
+[TRADEMARKS.md](TRADEMARKS.md), and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ---
 

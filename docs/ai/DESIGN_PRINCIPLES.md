@@ -127,3 +127,144 @@ The accepted Stage I implementation selects no native design, makes no performan
 or new proof claim, and supplies no Stage N execution evidence. Independent review,
 owner acceptance and human merge are complete for Stage I. Any backend selection,
 Stage N authorization and later human merge remain separate decisions.
+
+## DP-017 — Write for the next person
+
+> A good Bowfin program should read like its author wanted the next person to
+> succeed. Cleverness should be possible only when it earns its complexity—and
+> the language should make gratuitous cleverness inconvenient.
+
+Bowfin should make clear code the path of least resistance. Language and
+toolchain design should prefer a small number of coherent spellings, visible
+effects and authority changes, canonical formatting, and abstractions that remove
+repetition without concealing behavior.
+
+Readability does not mean mandatory verbosity. Concision is valuable when it
+preserves the facts a maintainer needs to understand control flow, ownership,
+effects, failure, cost, and trust. Escape hatches and metaprogramming should be
+bounded, inspectable, and difficult to use as camouflage.
+
+When two designs are otherwise sound, prefer the one that helps an unfamiliar
+maintainer form the correct mental model with less hidden knowledge. Novelty,
+compression, or cleverness alone is not a benefit.
+
+### Human-readable project identifiers
+
+For future Bowfin project-working identifiers—findings, observations, checkpoints,
+evidence labels, and similar human-facing engineering references—avoid identifiers
+that require readers to distinguish the letter `O` from the digit `0`, especially
+when they appear together or adjacently. Do not presume that every contributor,
+reviewer, tool, or generated artifact uses a font that makes those glyphs visibly
+distinct; shared identifiers must remain unambiguous across typefaces and renderers.
+
+Choose a descriptive category word—or an abbreviation already defined in the
+surrounding record—and separate it visibly from an ordinary decimal sequence
+number. Examples include `FINDING-1`, `CHECKPOINT-2`, and `EVIDENCE-3`. These are
+illustrations, not a required naming scheme; a project record may use another clear
+form appropriate to its purpose. Avoid compact forms patterned like `O01`, or any
+form whose meaning or legibility depends on distinguishing ambiguous glyphs.
+
+Existing identifiers such as `RP-O01` remain unchanged for historical continuity
+and link stability. This is a project documentation and engineering-communication
+rule for human readability; it does not change Bowfin source-language lexical
+semantics or retroactively rename established authority.
+
+## DP-018 — One toolchain, one assurance story
+
+Bowfin presents one coherent language and toolchain. Internal compilers,
+verifiers, solvers, analyzers, backends, runtimes and qualified components may be
+independently implemented and written in any suitable language, but they remain
+subordinate to Bowfin's semantic authority, compatibility model, commands,
+diagnostics and evidence format.
+
+Ordinary users should not need to translate Bowfin into a component-specific
+dialect, coordinate separately versioned tools or reconcile incompatible
+assurance claims. Bowfin owns the supported workflow from source through build,
+test, verification, audit and execution.
+
+Integration may not conceal trust. Assurance-relevant output and audit must expose
+material component identity, versions, assumptions, provenance, unproved or
+dynamically checked obligations and the point at which Bowfin's guarantees stop.
+Expert component diagnostics may remain available without fragmenting the
+ordinary experience.
+
+Implementation plurality must not become semantic plurality. Replacing an
+internal component must preserve Bowfin-defined contracts and evidence
+requirements or be treated as an explicit architecture or language change.
+
+## DP-019 — Complexity must earn its place
+
+> **Simple intent must have simple syntax; dangerous intent must be visibly deliberate.**
+
+Bowfin source should expose domain meaning before implementation mechanism.
+Every syntactic burden, annotation, abstraction, and state transition must earn
+its cognitive cost by expressing a distinction that the programmer genuinely
+intends to control. Complexity introduced primarily to guide, appease, or
+outmaneuver the compiler is a language-design failure.
+
+Source is the programmer's control surface. Bowfin's language feel should
+preserve a perceptible and proportionate connection between programmer intent,
+source action, compiler feedback, and observable behavior. An ordinary-looking
+assignment must not conceal a change to inferred type identity, ownership,
+borrow duration, authority, or effect. When an operation has significant
+semantic consequences, its spelling and diagnostics should make them visible.
+
+Prefer named state over positional obscurity, established types over deferred
+inference traps, visible ownership and borrowing over punctuation puzzles, and
+progressive disclosure over mandatory ceremony. Advanced mechanisms are
+appropriate when the domain earns them; ordinary work should remain ordinary.
+
+This principle does not pretend that systems programming is simple or prohibit
+code that expresses real domain complexity. It rejects accidental complexity
+whose principal purpose is negotiating with toolchain machinery. Memory safety,
+type correctness, and successful compilation remain necessary but are not
+sufficient: code can satisfy the compiler and still fail as a human interface.
+
+The compiler, standard library, examples, and documentation should make the
+correct path the most legible one. A developer should not need to mentally
+simulate hidden inference, variance, destruction order, or remote constraints to
+understand the validity and consequences of a local source operation.
+
+## DP-020 — One compiler source, explicit host seams
+
+Bowfin maintains one authoritative compiler source tree and one semantic
+implementation across every supported compiler host. Linux, Windows, macOS, and
+any later host must not acquire separate compiler forks, duplicated semantic
+pipelines, or platform-specific interpretations of Bowfin source, approved MIR,
+obligations, evidence, diagnostics, or compatibility.
+
+Irreducible host differences belong behind narrow private adapters. Filesystem
+and process operations, executable identity and custody, tool discovery and
+invocation, loader integration, and host-specific evidence may use different
+mechanisms, but each adapter must satisfy the same explicit Bowfin-owned contract
+and fail closed when it cannot. Platform conditionals must not spread through the
+shared frontend, semantic analyses, approved-MIR authority, native planning, or
+backend-independent validation.
+
+Compiler-host portability, generated-code targets, cross-compilation, backend
+selection, runtime support, and qualification profiles are distinct dimensions.
+One source tree does not imply that every host supports every target or that
+matching source produces an accepted product without tuple-specific evidence.
+Supported combinations must be explicit, reproducible, and independently
+qualified. Exact adapter interfaces and the supported-host matrix require focused
+engineering decisions; this principle forbids solving them through compiler forks.
+
+## DP-021 — Protection by default, exceptions by named capability
+
+When Bowfin can provide a material safety or security property without requiring
+application-specific facts, ordinary code receives that protection by default.
+The programmer must not need to discover and select a special profile merely to
+avoid compiler-generated behavior that Bowfin already knows how to constrain.
+
+Relaxing one such property must name exactly which guarantee is being relaxed,
+appear both in the enclosing interface contract and at the precise source
+operation, and remain visible in diagnostics and audit evidence. A general
+suppression switch, wildcard capability, or bare escape block is not an acceptable
+substitute. The exception grants no unrelated authority and weakens no unrelated
+typing, ownership, effect, contract, target, or resource rule.
+
+Source authorization alone is insufficient when a backend, optimizer, assembler,
+or linker can reintroduce the prohibited behavior. The final emitted artifact must
+be checked against the selected target's qualified policy, and an unexpected
+violation must fail closed. This is the security-specific application of DP-019:
+dangerous intent must be deliberate, narrow, and independently auditable.

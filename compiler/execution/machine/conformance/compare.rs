@@ -2865,10 +2865,36 @@ fn validate<'a>(
     outcome: Option<Result<&ExecutionResult, &ExecutionError>>,
     control: Option<&replay::Controller>,
 ) -> Valid {
+    validate_records(
+        contract,
+        capture,
+        &capture.records,
+        scratch,
+        work,
+        limits,
+        outcome,
+        control,
+    )
+}
+
+// N1 can validate the predecessor's actual capture vocabulary separately
+// from explicitly tagged additional observations. The caller must validate
+// all removed N1 rows independently before it can seal an N1 view.
+#[allow(clippy::too_many_arguments)]
+fn validate_records<'a>(
+    contract: &'a contract::Contract<'a>,
+    capture: &Capture,
+    records: &[Record],
+    scratch: &mut Scratch,
+    work: &mut Work,
+    limits: ExecutionLimits,
+    outcome: Option<Result<&ExecutionResult, &ExecutionError>>,
+    control: Option<&replay::Controller>,
+) -> Valid {
     scratch.clear();
     let mut v = Validator {
         contract,
-        records: &capture.records,
+        records,
         at: 0,
         scratch,
         work,
@@ -3292,6 +3318,2135 @@ pub fn compare(a: &Session<'_>, b: &Session<'_>, limits: ComparisonLimits) -> Co
         Err(reason) => Comparison::Inconclusive(reason),
     }
 }
+
+// A local validation token borrows the actual capture for its whole lifetime.
+// It is intentionally not an N1 execution view: the N1-specific projection and
+// association must still be validated before semantic comparison is possible.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::execution) struct LocallyValidatedSession<'s, 'e> {
+    pub(super) session: &'s Session<'e>,
+    pub(super) capture: Ref<'s, Capture>,
+    /// Positions in the original borrowed capture, never indices into a
+    /// filtered scratch stream. N1 semantic projection must validate them.
+    #[cfg(test)]
+    pub(super) n1_indices: Vec<usize>,
+    /// Capture indices only: values remain borrowed from the original
+    /// invocation. These are not N1 slot generations or a view seal.
+    #[cfg(test)]
+    pub(super) n1_constructor_witnesses: Vec<N1ConstructorWitnessIndex>,
+    #[cfg(test)]
+    pub(super) n1_validation_work: usize,
+    #[cfg(test)]
+    pub(super) n1_retained_storage: usize,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn validate_one(
+    session: &Session<'_>,
+    capture: &Capture,
+    scratch: &mut Scratch,
+    work: &mut Work,
+    limits: ComparisonLimits,
+    control: Option<&replay::Controller>,
+) -> Valid {
+    if let Some(reason) = capture.incomplete {
+        return Err(reason);
+    }
+    if !capture.finished {
+        return Err(Incomplete::Pending);
+    }
+    protection(
+        Protection::Seal,
+        capture.sealed_count == Some(capture.records.len()),
+    )?;
+    if capture.records.len() > limits.records {
+        return Err(Incomplete::Records);
+    }
+    validate(
+        session.contract,
+        capture,
+        scratch,
+        work,
+        session.machine().limits,
+        session.primary(),
+        control,
+    )
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct N1ConstructorWitnessIndex {
+    pub(super) action: usize,
+    pub(super) cut: usize,
+    pub(super) operand: usize,
+    pub(super) removal: usize,
+    pub(super) builder: usize,
+    pub(super) ordinal: usize,
+    pub(super) pending: Option<usize>,
+}
+
+#[cfg(test)]
+struct N1PredecessorProjection {
+    predecessor: Vec<Record>,
+    // Every removed row remains identified by its original capture index.
+    indices: Vec<usize>,
+    constructor_witnesses: Vec<N1ConstructorWitnessIndex>,
+}
+
+#[cfg(test)]
+fn n1_value_matches_operand(words: [u64; 8], records: &[Record], operand: usize) -> bool {
+    let at = |delta: usize| {
+        operand
+            .checked_add(delta)
+            .and_then(|i| records.get(i))
+            .copied()
+    };
+    if at(0) != Some(Record::Operand) {
+        return false;
+    }
+    match words[2] {
+        1 => matches!(at(1), Some(Record::Bool(value)) if u64::from(value) == words[4]),
+        2 => {
+            matches!(at(1), Some(Record::Range(ty, value)) if ty.0 as u64 == words[3] && value as u64 == words[4])
+        }
+        3 => matches!(at(1), Some(Record::Raw(value)) if value as u64 == words[4]),
+        4 => matches!((at(1),at(2),at(3),at(4),at(5),at(6)), (
+            Some(Record::Meta(Part::Record, record)),
+            Some(Record::Meta(Part::Field, x)), Some(Record::Range(x_ty, x_value)),
+            Some(Record::Meta(Part::Field, left)), Some(Record::Range(left_ty, left_value)), Some(Record::End))
+            if record[0] == words[3] && x[0] == 0 && left[0] == 1
+                && x_ty.0 == 0 && left_ty.0 == 1
+                && x_value as u64 == words[4] && left_value as u64 == words[5]),
+        _ => false,
+    }
+}
+
+/// Validate only the framing and canonical scalar images of one private
+/// observed transition. Complete producer, slot-generation, queue and
+/// terminal proofs remain the responsibility of the N1 local replay.
+#[cfg(test)]
+fn n1_slot_image_shape(words: [u64; 8], state: u64, contract: &contract::Contract<'_>) -> bool {
+    if words[0] != 1 || words[6] != 0 || words[7] != 0 {
+        return false;
+    }
+    let ranges = contract.executable.program.ranges();
+    let in_range = |id: usize, bits: u64| {
+        ranges.get(id).is_some_and(|range| {
+            range.id.0 == id && (bits as i64) >= range.min && (bits as i64) <= range.max
+        })
+    };
+    if state != 1 {
+        return matches!(state, 0 | 2 | 3 | 4 | 5 | 255)
+            && words[1..6] == [0, u32::MAX as u64, 0, 0, 0];
+    }
+    match words[1] {
+        1 => words[2] == 0xffff_fffe && words[3] == 0 && words[4] <= 1 && words[5] == 0,
+        2 => {
+            words[3] == 0
+                && words[5] == 0
+                && (words[2] == 0xffff_fffd
+                    || (words[2] <= 2 && in_range(words[2] as usize, words[4])))
+        }
+        3 => {
+            words[2] == 0x8000_0000
+                && words[3] == 3
+                && in_range(0, words[4])
+                && in_range(1, words[5])
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct N1ObservedSlot {
+    frame: u64,
+    kind: u64,
+    place: u64,
+    state: u64,
+    image: [u64; 8],
+}
+
+/// Non-owning replay of actual predecessor slot/operand observations. Its
+/// fixed records are independently reconciled with every captured snapshot;
+/// it is not an N1 generation, operation-template, or semantic-view seal.
+#[cfg(test)]
+struct N1ObservedState {
+    slots: Vec<N1ObservedSlot>,
+    operands: Vec<[u64; 8]>,
+    capacity: usize,
+    drain: Option<(usize, usize)>,
+    intake: Option<(u64, usize, usize)>,
+}
+
+#[cfg(test)]
+#[allow(clippy::collapsible_if)]
+impl N1ObservedState {
+    fn apply(&mut self, h: [u64; 8], before: [u64; 8], after: [u64; 8], work: &mut Work) -> Valid {
+        let tag = h[1];
+        if self.drain.is_some() && tag != 12 {
+            return Err(Incomplete::InvalidState);
+        }
+        if self.intake.is_some() && !matches!(tag, 6 | 13) {
+            return Err(Incomplete::InvalidState);
+        }
+        match tag {
+            7 => {
+                require(
+                    h[4] as usize == self.operands.len() && self.operands.len() < self.capacity,
+                )?;
+                self.operands.push(after);
+            }
+            8 => {
+                require(
+                    h[4] as usize + 1 == self.operands.len()
+                        && self.operands.last() == Some(&before),
+                )?;
+                self.operands.pop();
+            }
+            12 => {
+                let index = usize::try_from(h[4]).map_err(|_| Incomplete::InvalidState)?;
+                let (start, next) = self.drain.unwrap_or((index, index));
+                require(index == next && self.operands.get(index) == Some(&before))?;
+                let next = next.checked_add(1).ok_or(Incomplete::Work)?;
+                if next == start.checked_add(2).ok_or(Incomplete::Work)? {
+                    require(next == self.operands.len())?;
+                    self.operands.truncate(start);
+                    self.drain = None;
+                } else {
+                    self.drain = Some((start, next));
+                }
+            }
+            13 => {
+                let (frame, start, count) = self.intake.take().ok_or(Incomplete::InvalidState)?;
+                require(
+                    h[2] == frame
+                        && h[4] as usize == start
+                        && h[5] as usize == count
+                        && start.checked_add(count) == Some(self.operands.len()),
+                )?;
+                self.operands.truncate(start);
+            }
+            10 => {
+                // Frame retirement is the actual physical removal. N1's
+                // semantic vacate/transfer events still need plan replay.
+                for _ in &self.slots {
+                    work.spend()?;
+                }
+                self.slots.retain(|slot| slot.frame != h[2]);
+            }
+            1..=6 | 9 | 11 => {
+                let mut found = None;
+                for (index, slot) in self.slots.iter().enumerate() {
+                    work.spend()?;
+                    if slot.frame == h[2] && slot.kind == h[3] && slot.place == h[4] {
+                        if found.replace(index).is_some() {
+                            return Err(Incomplete::InvalidState);
+                        }
+                    }
+                }
+                if matches!(tag, 1 | 6) {
+                    require(found.is_none() && self.slots.len() < self.capacity)?;
+                    if tag == 6 {
+                        let source = usize::try_from(h[5]).map_err(|_| Incomplete::InvalidState)?;
+                        require(self.operands.get(source) == Some(&after))?;
+                        let (frame, start, count) = self.intake.unwrap_or((h[2], source, 0));
+                        require(
+                            h[2] == frame
+                                && source == start.checked_add(count).ok_or(Incomplete::Work)?,
+                        )?;
+                        self.intake =
+                            Some((frame, start, count.checked_add(1).ok_or(Incomplete::Work)?));
+                    }
+                    self.slots.push(N1ObservedSlot {
+                        frame: h[2],
+                        kind: h[3],
+                        place: h[4],
+                        state: h[7],
+                        image: after,
+                    });
+                } else {
+                    let slot = self
+                        .slots
+                        .get_mut(found.ok_or(Incomplete::InvalidState)?)
+                        .ok_or(Incomplete::InvalidState)?;
+                    require(slot.state == h[6] && slot.image == before)?;
+                    if !matches!(tag, 2 | 11) {
+                        slot.state = h[7];
+                        slot.image = after;
+                    }
+                }
+            }
+            _ => return Err(Incomplete::InvalidState),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn n1_image_matches_value(image: [u64; 8], records: &[Record], value: usize) -> bool {
+    let at = |delta: usize| {
+        value
+            .checked_add(delta)
+            .and_then(|i| records.get(i))
+            .copied()
+    };
+    match image[1] {
+        1 => matches!(at(0), Some(Record::Bool(v)) if u64::from(v) == image[4]),
+        2 if image[2] == 0xffff_fffd => {
+            matches!(at(0), Some(Record::Raw(v)) if v as u64 == image[4])
+        }
+        2 => {
+            matches!(at(0), Some(Record::Range(id, v)) if id.0 as u64 == image[2] && v as u64 == image[4])
+        }
+        3 => matches!((at(0), at(1), at(2), at(3), at(4), at(5)), (
+            Some(Record::Meta(Part::Record, record)),
+            Some(Record::Meta(Part::Field, first)), Some(Record::Range(first_ty, first_value)),
+            Some(Record::Meta(Part::Field, second)), Some(Record::Range(second_ty, second_value)), Some(Record::End))
+            if record[0] == 0 && first[0] == 0 && second[0] == 1
+                && first_ty.0 == 0 && second_ty.0 == 1
+                && first_value as u64 == image[4] && second_value as u64 == image[5]),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+struct N1RecordMoveSource {
+    site: contract::Site,
+    origin: Origin,
+    cursor: usize,
+}
+
+#[cfg(test)]
+fn n1_record_move_source(
+    contract: &contract::Contract<'_>,
+    ordinal: usize,
+    expression: &TypedExpr,
+    work: &mut Work,
+) -> Valid<N1RecordMoveSource> {
+    work.spend()?;
+    let site = *contract
+        .sites()
+        .get(ordinal)
+        .ok_or(Incomplete::InvalidState)?;
+    require(site.role == contract::Role::Expression && site.origin == expression.span)?;
+    let mut source = None;
+    for (function_index, function) in contract.executable.mir.functions().iter().enumerate() {
+        work.spend()?;
+        if function.function() != site.function {
+            continue;
+        }
+        for (block_index, (block_id, block)) in function.blocks().enumerate() {
+            work.spend()?;
+            if block_id != site.block {
+                continue;
+            }
+            let (origin, cursor) = if let Some(statement) = block.statements().get(site.statement) {
+                (
+                    Origin {
+                        kind: OriginKind::Statement,
+                        span: contract::statement_span(statement),
+                    },
+                    site.statement.checked_add(1).ok_or(Incomplete::Work)?,
+                )
+            } else {
+                require(site.statement == block.statements().len())?;
+                work.spend()?;
+                let origin = *contract
+                    .executable
+                    .origins
+                    .get(function_index)
+                    .and_then(|origins| origins.get(block_index))
+                    .ok_or(Incomplete::InvalidState)?;
+                (origin, site.statement)
+            };
+            require(
+                source
+                    .replace(N1RecordMoveSource {
+                        site,
+                        origin,
+                        cursor,
+                    })
+                    .is_none(),
+            )?;
+        }
+    }
+    source.ok_or(Incomplete::InvalidState)
+}
+
+#[cfg(test)]
+thread_local! {
+    static N1_LET_COMMIT_GUARD_REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static N1_LET_DUPLICATE_REJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static N1_MISSING_WITNESS_AT_CUT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Restore the predecessor vocabulary in order. This is deliberately not an
+/// N1 replay proof: it validates the extra rows' bounded framing and immediate
+/// source associations, while N1 still has to prove their full queue, value,
+/// generation, transition, and terminal relationships before sealing a view.
+#[cfg(test)]
+#[allow(clippy::collapsible_if, clippy::type_complexity)]
+fn n1_predecessor_projection(
+    capture: &Capture,
+    contract: &contract::Contract<'_>,
+    limits: ComparisonLimits,
+    work: &mut Work,
+) -> Result<Option<N1PredecessorProjection>, Incomplete> {
+    N1_LET_COMMIT_GUARD_REACHED.with(|flag| flag.set(false));
+    N1_LET_DUPLICATE_REJECTED.with(|flag| flag.set(false));
+    N1_MISSING_WITNESS_AT_CUT.with(|flag| flag.set(None));
+    let Some(Record::Meta(Part::N1Marker, marker)) = capture.records.first().copied() else {
+        return Ok(None);
+    };
+    require(marker == [1, 0, 0, 0, 0, 0, 0, 0])?;
+    if capture.records.len() > limits.records {
+        return Err(Incomplete::Records);
+    }
+    // Count and filter are separate passes; both are charged.
+    work.0 = work
+        .0
+        .checked_sub(capture.records.len())
+        .ok_or(Incomplete::Work)?;
+    let mut count = 0usize;
+    let mut pushes = 0usize;
+    let mut transitions = 0usize;
+    let mut builders = 0usize;
+    let mut queue_record = false;
+    for record in &capture.records {
+        match *record {
+            Record::Meta(Part::N1QueuePush, _) => {
+                require(!queue_record)?;
+                queue_record = true;
+                pushes = pushes.checked_add(1).ok_or(Incomplete::Work)?;
+            }
+            Record::Meta(Part::N1QueueEnd, _) => {
+                require(queue_record)?;
+                queue_record = false;
+            }
+            Record::Meta(Part::N1SlotTransition, _) => {
+                transitions = transitions.checked_add(1).ok_or(Incomplete::Work)?;
+            }
+            Record::Meta(Part::N1Builder, _) => {
+                builders = builders.checked_add(1).ok_or(Incomplete::Work)?;
+                if builders > limits.nodes {
+                    return Err(Incomplete::Records);
+                }
+            }
+            _ => (),
+        }
+        if queue_record
+            || matches!(
+                record,
+                Record::Meta(
+                    Part::N1QueueEnd
+                        | Part::N1TaskOriginA
+                        | Part::N1TaskOriginB
+                        | Part::N1SlotTransition
+                        | Part::N1SlotBefore
+                        | Part::N1SlotAfter
+                        | Part::N1Marker
+                        | Part::N1Builder
+                        | Part::N1Pending
+                        | Part::N1ValueCut,
+                    _
+                )
+            )
+        {
+            count = count.checked_add(1).ok_or(Incomplete::Work)?;
+        }
+    }
+    require(!queue_record)?;
+    // Reject an insufficient observation budget before attempting either
+    // allocation. The post-allocation check below additionally accounts for
+    // an allocator returning more capacity than was requested.
+    let predecessor_len = capture
+        .records
+        .len()
+        .checked_sub(count)
+        .ok_or(Incomplete::Work)?;
+    let queue_capacity = pushes.min(limits.nodes);
+    let state_capacity = transitions.min(limits.nodes);
+    let minimum = predecessor_len
+        .checked_mul(size_of::<Record>())
+        .and_then(|n| {
+            count
+                .checked_mul(size_of::<usize>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            queue_capacity
+                .checked_mul(size_of::<(usize, usize, usize)>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            state_capacity
+                .checked_mul(size_of::<N1ObservedSlot>() + size_of::<[u64; 8]>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            builders
+                .checked_mul(size_of::<N1ConstructorWitnessIndex>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .ok_or(Incomplete::Work)?;
+    if minimum > limits.storage {
+        return Err(Incomplete::UncoveredState);
+    }
+    let mut predecessor = Vec::new();
+    let mut indices = Vec::new();
+    let mut queue: Vec<(usize, usize, usize)> = Vec::new();
+    let mut slots: Vec<N1ObservedSlot> = Vec::new();
+    let mut operands: Vec<[u64; 8]> = Vec::new();
+    let mut constructor_witnesses = Vec::new();
+    predecessor
+        .try_reserve_exact(predecessor_len)
+        .map_err(|_| Incomplete::Allocation)?;
+    indices
+        .try_reserve_exact(count)
+        .map_err(|_| Incomplete::Allocation)?;
+    queue
+        .try_reserve_exact(queue_capacity)
+        .map_err(|_| Incomplete::Allocation)?;
+    slots
+        .try_reserve_exact(state_capacity)
+        .map_err(|_| Incomplete::Allocation)?;
+    operands
+        .try_reserve_exact(state_capacity)
+        .map_err(|_| Incomplete::Allocation)?;
+    constructor_witnesses
+        .try_reserve_exact(builders)
+        .map_err(|_| Incomplete::Allocation)?;
+    let allocated = predecessor
+        .capacity()
+        .checked_mul(size_of::<Record>())
+        .and_then(|n| {
+            indices
+                .capacity()
+                .checked_mul(size_of::<usize>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            queue
+                .capacity()
+                .checked_mul(size_of::<(usize, usize, usize)>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            slots
+                .capacity()
+                .checked_mul(size_of::<N1ObservedSlot>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            operands
+                .capacity()
+                .checked_mul(size_of::<[u64; 8]>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            constructor_witnesses
+                .capacity()
+                .checked_mul(size_of::<N1ConstructorWitnessIndex>())
+                .and_then(|m| n.checked_add(m))
+        })
+        .ok_or(Incomplete::Work)?;
+    if allocated > limits.storage {
+        return Err(Incomplete::UncoveredState);
+    }
+    let mut observed = N1ObservedState {
+        slots,
+        operands,
+        capacity: state_capacity,
+        drain: None,
+        intake: None,
+    };
+    let mut action_frame = None;
+    let mut action_kind = None;
+    let mut action_destination: Option<(u64, hir::Place, Option<(hir::RecordId, hir::FieldId)>)> =
+        None;
+    let mut action_invoke: Option<(u64, u64)> = None;
+    let mut intake_count = 0usize;
+    let mut intake_truncated = false;
+    let mut commit_operand: Option<[u64; 8]> = None;
+    let mut commit_observed = false;
+    let mut selected_read_result = None;
+    let mut expected_read: Option<(u64, u64, u64, u64)> = None;
+    let mut selected_read_seen = false;
+    let mut record_move_source: Option<N1RecordMoveSource> = None;
+    let mut record_move_transition = None;
+    let mut record_move_frame_seen = false;
+    let mut expression_gate_passed = false;
+    let mut last_storage_affordable = None;
+    let mut return_value_pushed = false;
+    let mut return_frame_retired = false;
+    let mut short_left = None;
+    let mut short_pushes = 0usize;
+    let mut action_operand_index = None;
+    let mut record_action: Option<(u64, u64, [u64; 2])> = None;
+    let mut tail: [Option<(u64, u64)>; 2] = [None, None];
+    let mut tail_indices: [Option<usize>; 2] = [None, None];
+    let mut record_cut_index = None;
+    let mut record_removal_index = None;
+    let mut top_bool: Option<bool> = None;
+    let mut in_snapshot = false;
+    let mut storage_cut = false;
+    let mut storage_bytes = None;
+    let mut builder_required = false;
+    let mut builder_index = 0usize;
+    let mut builder_mask = 0u64;
+    let mut builder_values = [0u64; 2];
+    let mut pending_frame: Option<u64> = None;
+    let mut pending_words: Option<[u64; 8]> = None;
+    let mut pending_cut_seen = false;
+    let mut pending_affordable: Option<bool> = None;
+    let mut failed_publication = false;
+    let mut published_words: Option<[u64; 8]> = None;
+    let mut snapshot_cut: Option<Cut> = None;
+    let mut snapshot_terminal = false;
+    let mut last_operand_index = None;
+    let mut require_value_on_success = false;
+    let mut saw_value = false;
+    let mut skip_queue_until = None;
+    let mut snapshot_queue_index = 0usize;
+    let mut snapshot_origin_seen = false;
+    let mut snapshot_frame = None;
+    let mut snapshot_function = None;
+    let mut snapshot_slot_count = 0usize;
+    let mut snapshot_operand_count = 0usize;
+    let mut snapshot_start = None;
+    let mut last_snapshot = None;
+    let mut selected_origin = None;
+    let mut executing_task = None;
+    let mut seen_executing = false;
+    let mut root_push_seen = false;
+    let mut root_retired = false;
+    let mut root_delivery_ready = false;
+    let mut root_delivery_seen = false;
+    let mut root_delivery_image = None;
+    let mut expected_reinitialization: Option<(u64, u64, crate::lexer::Span)> = None;
+    let mut reinitialization_seen = false;
+    let mut continuing_drive_seen = false;
+    let mut let_commit_queued = false;
+    let mut lookup_cut_seen = false;
+    let mut lookup_snapshot = false;
+    let mut lookup_frame_seen = false;
+    let mut lookup_capacity = None;
+    let mut lookup_slot_count = 0usize;
+    let mut lookup_local_seen = false;
+    let mut reused_lookup_requires_witness = false;
+    for (index, record) in capture.records.iter().copied().enumerate() {
+        work.spend()?;
+        if record_move_transition == Some(index) {
+            require(
+                matches!(record, Record::Meta(Part::N1SlotTransition, words) if words[1] == 3),
+            )?;
+        }
+        if let Some(end) = skip_queue_until {
+            require(index <= end)?;
+            indices.push(index);
+            if index == end {
+                skip_queue_until = None;
+            }
+            continue;
+        }
+        match record {
+            Record::Meta(Part::N1QueuePush, words) => {
+                require(
+                    !in_snapshot
+                        && words == [1, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT],
+                )?;
+                if executing_task.is_some() && action_kind == Some(1) {
+                    require(expression_gate_passed)?;
+                }
+                if executing_task.is_some() && action_kind == Some(8) {
+                    require(short_left == Some(true) && short_pushes == 0)?;
+                    short_pushes = 1;
+                }
+                if executing_task.is_none() {
+                    require(!seen_executing && !root_push_seen && queue.is_empty())?;
+                    root_push_seen = true;
+                }
+                let origin = index.checked_add(1).ok_or(Incomplete::Work)?;
+                require(
+                    matches!(
+                        capture.records.get(origin),
+                        Some(Record::Meta(Part::N1TaskOriginA, _))
+                    ) && matches!(
+                        capture.records.get(origin + 1),
+                        Some(Record::Meta(Part::N1TaskOriginB, _))
+                    ),
+                )?;
+                let start = origin.checked_add(2).ok_or(Incomplete::Work)?;
+                let mut end = start;
+                loop {
+                    work.spend()?;
+                    match capture.records.get(end).copied() {
+                        Some(Record::Meta(Part::N1QueueEnd, end_words)) => {
+                            require(end_words == words)?;
+                            break;
+                        }
+                        Some(Record::Meta(
+                            Part::N1QueuePush
+                            | Part::N1Marker
+                            | Part::N1Builder
+                            | Part::N1Pending
+                            | Part::N1ValueCut,
+                            _,
+                        ))
+                        | None => return Err(Incomplete::InvalidState),
+                        _ => end = end.checked_add(1).ok_or(Incomplete::Work)?,
+                    }
+                }
+                require(
+                    end >= start.checked_add(3).ok_or(Incomplete::Work)?
+                        && matches!(capture.records.get(start), Some(Record::Continuation(_)))
+                        && matches!(
+                            capture.records.get(start + 1),
+                            Some(Record::Meta(Part::Task, _))
+                        )
+                        && capture.records.get(end - 1) == Some(&Record::End),
+                )?;
+                // A Drive reaches its Let only *after* scheduling its own
+                // continuing Drive. Bind that one earlier push to the actual
+                // selected frame and the original MIR statement origin; no
+                // Commit or initializer work may precede reinitialization.
+                if executing_task.is_some() && action_kind == Some(0) && !reinitialization_seen {
+                    if let Some((frame, _, span)) = expected_reinitialization {
+                        // Three eight-word descriptors plus frame and length.
+                        for _ in 0..26 {
+                            work.spend()?;
+                        }
+                        require(
+                            !continuing_drive_seen
+                                && !lookup_cut_seen
+                                && capture.records.get(origin)
+                                    == Some(&Record::Meta(
+                                        Part::N1TaskOriginA,
+                                        [
+                                            1,
+                                            2,
+                                            span.line as u64,
+                                            span.column as u64,
+                                            span.start as u64,
+                                            span.end as u64,
+                                            0,
+                                            0,
+                                        ],
+                                    ))
+                                && capture.records.get(origin + 1)
+                                    == Some(&Record::Meta(
+                                        Part::N1TaskOriginB,
+                                        [1, 0, 0, 0, 0, 0, 0, 0],
+                                    ))
+                                && capture.records.get(start) == Some(&Record::Continuation(frame))
+                                && capture.records.get(start + 1)
+                                    == Some(&Record::Meta(
+                                        Part::Task,
+                                        [0, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT],
+                                    ))
+                                && end == start.checked_add(3).ok_or(Incomplete::Work)?,
+                        )?;
+                        continuing_drive_seen = true;
+                    }
+                }
+                // The selected Let queues its Commit immediately after the
+                // reinitialization, although task allocation can first emit
+                // a fallible storage cut. Bind the actual push to the MIR
+                // statement rather than trusting the later task descriptor.
+                if executing_task.is_some() && action_kind == Some(0) && reinitialization_seen {
+                    if let Some((frame, local, span)) = expected_reinitialization {
+                        if !let_commit_queued {
+                            N1_LET_COMMIT_GUARD_REACHED.with(|flag| flag.set(true));
+                            for _ in 0..35 {
+                                work.spend()?;
+                            }
+                            require(
+                                capture.records.get(origin)
+                                    == Some(&Record::Meta(
+                                        Part::N1TaskOriginA,
+                                        [
+                                            1,
+                                            2,
+                                            span.line as u64,
+                                            span.column as u64,
+                                            span.start as u64,
+                                            span.end as u64,
+                                            0,
+                                            0,
+                                        ],
+                                    ))
+                                    && capture.records.get(origin + 1)
+                                        == Some(&Record::Meta(
+                                            Part::N1TaskOriginB,
+                                            [1, 0, 0, 0, 0, 0, 0, 0],
+                                        ))
+                                    && capture.records.get(start)
+                                        == Some(&Record::Continuation(frame))
+                                    && capture.records.get(start + 1)
+                                        == Some(&Record::Meta(
+                                            Part::Task,
+                                            [
+                                                11, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT,
+                                                ABSENT,
+                                            ],
+                                        ))
+                                    && capture.records.get(start + 2)
+                                        == Some(&Record::Destination(
+                                            frame,
+                                            hir::Place::Local(hir::LocalId(
+                                                usize::try_from(local)
+                                                    .map_err(|_| Incomplete::InvalidState)?,
+                                            )),
+                                            None,
+                                        ))
+                                    && end == start.checked_add(4).ok_or(Incomplete::Work)?,
+                            )?;
+                            let_commit_queued = true;
+                        } else {
+                            // Scheduling an initializer cannot enqueue another
+                            // Commit in this same Drive action.
+                            work.spend()?;
+                            if matches!(capture.records.get(start + 1),
+                                Some(Record::Meta(Part::Task, words)) if words[0] == 11)
+                            {
+                                N1_LET_DUPLICATE_REJECTED.with(|flag| flag.set(true));
+                            }
+                            require(!matches!(capture.records.get(start + 1),
+                                Some(Record::Meta(Part::Task, words)) if words[0] == 11))?;
+                        }
+                    }
+                }
+                if queue.len() == queue_capacity {
+                    return Err(Incomplete::UncoveredState);
+                }
+                queue.push((origin, start, end));
+                indices.push(index);
+                skip_queue_until = Some(end);
+            }
+            Record::Meta(Part::N1QueueEnd, _) => return Err(Incomplete::InvalidState),
+            Record::Meta(Part::N1TaskOriginA, _) => {
+                let second = index.checked_add(1).ok_or(Incomplete::Work)?;
+                require(matches!(
+                    capture.records.get(second),
+                    Some(Record::Meta(Part::N1TaskOriginB, _))
+                ))?;
+                let origin_pair = capture
+                    .records
+                    .get(index..index + 2)
+                    .ok_or(Incomplete::InvalidState)?;
+                if in_snapshot {
+                    let (origin, _, _) = *queue
+                        .get(snapshot_queue_index)
+                        .ok_or(Incomplete::InvalidState)?;
+                    require(
+                        !snapshot_origin_seen
+                            && capture.records.get(origin..origin + 2) == Some(origin_pair)
+                            && matches!(
+                                capture.records.get(index + 2),
+                                Some(Record::Continuation(_))
+                            ),
+                    )?;
+                    snapshot_origin_seen = true;
+                } else {
+                    require(
+                        selected_origin.is_none()
+                            && matches!(capture.records.get(index + 2), Some(Record::Executing)),
+                    )?;
+                    selected_origin = Some(index);
+                }
+                indices.push(index);
+                skip_queue_until = Some(second);
+            }
+            Record::Meta(Part::N1TaskOriginB, _) => return Err(Incomplete::InvalidState),
+            Record::Meta(Part::N1SlotTransition, header) => {
+                let root_delivery = header[1] == 8 && header[2] == ABSENT;
+                if reused_lookup_requires_witness {
+                    require(header[1] == 9)?;
+                }
+                require(
+                    !in_snapshot
+                        && (executing_task.is_some() || root_delivery)
+                        && header[0] == 1
+                        && (1..=13).contains(&header[1])
+                        && (header[2] != ABSENT || root_delivery)
+                        && header[3] <= 2
+                        && header[4] != ABSENT,
+                )?;
+                let next = index.checked_add(1).ok_or(Incomplete::Work)?;
+                let end = index.checked_add(2).ok_or(Incomplete::Work)?;
+                let Some(Record::Meta(Part::N1SlotBefore, before)) =
+                    capture.records.get(next).copied()
+                else {
+                    return Err(Incomplete::InvalidState);
+                };
+                let Some(Record::Meta(Part::N1SlotAfter, after)) =
+                    capture.records.get(end).copied()
+                else {
+                    return Err(Incomplete::InvalidState);
+                };
+                for _ in 0..6 {
+                    work.spend()?;
+                }
+                require(
+                    n1_slot_image_shape(before, header[6], contract)
+                        && n1_slot_image_shape(after, header[7], contract),
+                )?;
+                let tag = header[1];
+                let action = action_kind.ok_or(Incomplete::InvalidState)?;
+                if matches!(tag, 2 | 3 | 11) {
+                    require(expression_gate_passed)?;
+                }
+                if matches!(tag, 1 | 3 | 4 | 5 | 6 | 9 | 12 | 13) {
+                    require(last_storage_affordable == Some(true))?;
+                }
+                if tag == 3 {
+                    require(record_move_transition.take() == Some(index))?;
+                }
+                if tag == 7 {
+                    require(published_words.is_some())?;
+                }
+                if root_delivery {
+                    require(
+                        executing_task.is_none()
+                            && root_delivery_ready
+                            && !root_delivery_seen
+                            && queue.is_empty()
+                            && header[4] == 0
+                            && action == 14,
+                    )?;
+                    root_delivery_seen = true;
+                    root_delivery_image = Some(before);
+                }
+                let permitted_action = match tag {
+                    1 => matches!(action, 0 | 11),
+                    2 | 3 | 11 => action == 1,
+                    4 | 5 => action == 11,
+                    6 => action == 10,
+                    7 => matches!(action, 1 | 7 | 8 | 9 | 14),
+                    8 => matches!(action, 7 | 8 | 11 | 13 | 14),
+                    9 => action == 0,
+                    10 => action == 14,
+                    12 => action == 9,
+                    13 => action == 10,
+                    _ => false,
+                };
+                require(permitted_action)?;
+                if !root_delivery && !matches!(tag, 6 | 13) {
+                    require(action_frame == Some(header[2]))?;
+                }
+                match tag {
+                    1 => {
+                        require(
+                            matches!(header[3], 1 | 2)
+                                && header[5] == ABSENT
+                                && header[6] == 255
+                                && header[7] == 0,
+                        )?;
+                        match action {
+                            0 => require(
+                                continuing_drive_seen
+                                    && lookup_cut_seen
+                                    && !reinitialization_seen
+                                    && header[3] == 2
+                                    && expected_reinitialization
+                                        .map(|(frame, local, _)| (frame, local))
+                                        == Some((header[2], header[4])),
+                            )?,
+                            11 => {
+                                let (frame, place, _) =
+                                    action_destination.ok_or(Incomplete::InvalidState)?;
+                                let (kind, id) = match place {
+                                    hir::Place::Parameter(id) => (1, id.0 as u64),
+                                    hir::Place::Local(id) => (2, id.0 as u64),
+                                };
+                                require(
+                                    !commit_observed
+                                        && (header[2], header[3], header[4]) == (frame, kind, id),
+                                )?;
+                            }
+                            _ => return Err(Incomplete::InvalidState),
+                        }
+                    }
+                    2 => require(
+                        matches!(header[3], 1 | 2)
+                            && header[5] == ABSENT
+                            && header[6] == 1
+                            && header[7] == 1
+                            && before == after,
+                    )?,
+                    3 => require(
+                        matches!(header[3], 1 | 2)
+                            && header[5] == ABSENT
+                            && header[6] == 1
+                            && matches!(header[7], 2 | 3),
+                    )?,
+                    4 => require(
+                        matches!(header[3], 1 | 2)
+                            && header[5] == ABSENT
+                            && header[6] != 255
+                            && header[7] == 1,
+                    )?,
+                    5 => {
+                        require(
+                            matches!(header[3], 1 | 2)
+                                && header[5] < 2
+                                && header[6] == 1
+                                && header[7] == 1
+                                && before[1] == 3
+                                && after[1] == 3,
+                        )?;
+                        let other = if header[5] == 0 { 5 } else { 4 };
+                        require(before[other] == after[other])?;
+                    }
+                    6 => require(
+                        header[3] == 1 && header[5] != ABSENT && header[6] == 255 && header[7] == 1,
+                    )?,
+                    7 => require(
+                        header[3] == 0 && header[5] == ABSENT && header[6] == 255 && header[7] == 1,
+                    )?,
+                    8 => require(
+                        header[3] == 0 && header[5] == ABSENT && header[6] == 1 && header[7] == 255,
+                    )?,
+                    9 => require(
+                        header[3] == 2
+                            && header[5] == ABSENT
+                            && header[6] != 255
+                            && header[7] == 0
+                            && expected_reinitialization.map(|(frame, local, _)| (frame, local))
+                                == Some((header[2], header[4]))
+                            && continuing_drive_seen
+                            && lookup_cut_seen
+                            && !reinitialization_seen,
+                    )?,
+                    10 => require(
+                        header[3] == 0
+                            && header[4] == 0
+                            && header[5] != ABSENT
+                            && header[6] == 255
+                            && header[7] == 255
+                            && snapshot_frame == Some(header[2])
+                            && snapshot_function == Some(header[5])
+                            && return_value_pushed
+                            && !return_frame_retired,
+                    )?,
+                    11 => {
+                        require(
+                            matches!(header[3], 1 | 2)
+                                && header[5] < 2
+                                && header[6] == 1
+                                && header[7] == 1
+                                && before[1] == 3
+                                && after[1] == 2
+                                && after[2] == header[5]
+                                && after[4] == before[4 + header[5] as usize],
+                        )?;
+                    }
+                    12 => require(
+                        header[3] == 0
+                            && header[5] < 2
+                            && header[6] == 1
+                            && header[7] == 255
+                            && before[1] == 2
+                            && before[2] == header[5],
+                    )?,
+                    13 => require(
+                        header[3] == 0
+                            && header[5] > 0
+                            && header[5] != ABSENT
+                            && header[6] == 255
+                            && header[7] == 255,
+                    )?,
+                    _ => return Err(Incomplete::InvalidState),
+                }
+                if tag == 7 && action == 14 {
+                    require(!return_value_pushed)?;
+                    return_value_pushed = true;
+                }
+                if tag == 10 {
+                    return_frame_retired = true;
+                }
+                if tag == 6 {
+                    let (function, count) = action_invoke.ok_or(Incomplete::InvalidState)?;
+                    let function = FunctionId(
+                        usize::try_from(function).map_err(|_| Incomplete::InvalidState)?,
+                    );
+                    let definition = contract
+                        .executable
+                        .program
+                        .functions()
+                        .get(function.0)
+                        .and_then(|function| function.as_ordinary())
+                        .ok_or(Incomplete::InvalidState)?;
+                    require(definition.parameters.len() as u64 == count && !intake_truncated)?;
+                    let parameter = definition
+                        .parameters
+                        .get(intake_count)
+                        .ok_or(Incomplete::InvalidState)?;
+                    require(parameter.0 as u64 == header[4])?;
+                    intake_count = intake_count.checked_add(1).ok_or(Incomplete::Work)?;
+                }
+                if tag == 13 {
+                    require(!intake_truncated && intake_count == header[5] as usize)?;
+                    intake_truncated = true;
+                }
+                if tag == 12 {
+                    let (_, _, fields) = record_action.ok_or(Incomplete::InvalidState)?;
+                    require(
+                        builder_index < fields.len()
+                            && header[5] == fields[builder_index]
+                            && record_cut_index.is_some()
+                            && record_removal_index.is_none(),
+                    )?;
+                    record_removal_index = Some(index);
+                }
+                if tag == 9 {
+                    reinitialization_seen = true;
+                    reused_lookup_requires_witness = false;
+                }
+                if matches!(tag, 4 | 5) {
+                    require(!commit_observed)?;
+                    let operand = commit_operand.take().ok_or(Incomplete::InvalidState)?;
+                    let (frame, place, field) =
+                        action_destination.ok_or(Incomplete::InvalidState)?;
+                    let (kind, id) = match place {
+                        hir::Place::Parameter(id) => (1, id.0 as u64),
+                        hir::Place::Local(id) => (2, id.0 as u64),
+                    };
+                    require(header[2] == frame && header[3] == kind && header[4] == id)?;
+                    match (tag, field) {
+                        (4, None) => require(operand == after)?,
+                        (5, Some((record, field))) => require(
+                            record.0 == 0
+                                && field.0 as u64 == header[5]
+                                && operand[1] == 2
+                                && operand[2] == header[5]
+                                && operand[4] == after[4 + field.0],
+                        )?,
+                        _ => return Err(Incomplete::InvalidState),
+                    }
+                    commit_observed = true;
+                }
+                if tag == 8 && !root_delivery && action == 11 {
+                    if commit_operand.replace(before).is_some() {
+                        return Err(Incomplete::InvalidState);
+                    }
+                }
+                if matches!(tag, 2 | 3 | 11) {
+                    require(
+                        expected_read == Some((tag, header[3], header[4], header[5]))
+                            && !selected_read_seen,
+                    )?;
+                    selected_read_seen = true;
+                    let read_value = if tag == 3 { before } else { after };
+                    if selected_read_result.replace(read_value).is_some() {
+                        return Err(Incomplete::InvalidState);
+                    }
+                }
+                if tag == 7 && action == 1 {
+                    if let Some(read_value) = selected_read_result.take() {
+                        require(read_value == after)?;
+                    }
+                }
+                if tag == 10 && header[5] == contract.entry().0 as u64 {
+                    require(!root_retired)?;
+                    root_retired = true;
+                }
+                observed.apply(header, before, after, work)?;
+                indices.push(index);
+                skip_queue_until = Some(end);
+            }
+            Record::Meta(Part::N1SlotBefore | Part::N1SlotAfter, _) => {
+                return Err(Incomplete::InvalidState)
+            }
+            Record::Meta(Part::N1Marker, words) => {
+                require(index == 0 && words == [1, 0, 0, 0, 0, 0, 0, 0])?;
+                indices.push(index);
+            }
+            Record::Meta(Part::N1Builder, words) => {
+                require(!in_snapshot && storage_cut && words[0] == 1 && builder_index < 2)?;
+                let (frame, record_id, fields) = record_action.ok_or(Incomplete::InvalidState)?;
+                let (range_type, value) = tail[builder_index].ok_or(Incomplete::InvalidState)?;
+                let field = fields[builder_index];
+                require(field < 2 && builder_mask & (1 << field) == 0)?;
+                builder_mask |= 1 << field;
+                builder_values[field as usize] = value;
+                require(
+                    words
+                        == [
+                            1,
+                            frame,
+                            record_id,
+                            field,
+                            range_type,
+                            value,
+                            (builder_index + 1) as u64,
+                            builder_mask,
+                        ],
+                )?;
+                // Keep only positions in this borrowed capture. The source
+                // value remains the actual operand in the pre-drain snapshot;
+                // the later builder/final record cannot substitute for it.
+                let action = executing_task.ok_or(Incomplete::InvalidState)?;
+                let cut = record_cut_index.ok_or(Incomplete::InvalidState)?;
+                let operand = tail_indices[builder_index].ok_or(Incomplete::InvalidState)?;
+                let removal = record_removal_index
+                    .take()
+                    .ok_or(Incomplete::InvalidState)?;
+                require(
+                    cut < operand
+                        && operand < removal
+                        && removal < index
+                        && constructor_witnesses.len() < builders,
+                )?;
+                constructor_witnesses.push(N1ConstructorWitnessIndex {
+                    action,
+                    cut,
+                    operand,
+                    removal,
+                    builder: index,
+                    ordinal: builder_index,
+                    pending: None,
+                });
+                builder_index += 1;
+                indices.push(index);
+            }
+            Record::Meta(Part::N1Pending, words) => {
+                require(!in_snapshot && words[0] == 1 && words[7] == 0)?;
+                require(pending_frame.is_none() && published_words.is_none())?;
+                if record_move_source.is_some() {
+                    require(selected_read_seen && record_move_transition.is_none())?;
+                }
+                if builder_required {
+                    require(builder_index == 2)?;
+                }
+                require(action_frame == Some(words[1]))?;
+                match words[2] {
+                    1 => require(
+                        words[3] == ABSENT && words[4] <= 1 && words[5] == 0 && words[6] == 0,
+                    )?,
+                    2 => require(words[3] < 3 && words[5] == 0 && words[6] == 0)?,
+                    3 => require(words[3] == ABSENT && words[5] == 0 && words[6] == 0)?,
+                    4 => {
+                        require(words[3] == 0 && words[6] == 3)?;
+                        if let Some((frame, record, _)) = record_action {
+                            require(
+                                builder_index == 2
+                                    && builder_mask == 3
+                                    && words[1] == frame
+                                    && words[3] == record
+                                    && words[4] == builder_values[0]
+                                    && words[5] == builder_values[1],
+                            )?;
+                            let action = executing_task.ok_or(Incomplete::InvalidState)?;
+                            let start = constructor_witnesses
+                                .len()
+                                .checked_sub(2)
+                                .ok_or(Incomplete::InvalidState)?;
+                            for (ordinal, witness) in
+                                constructor_witnesses[start..].iter_mut().enumerate()
+                            {
+                                work.spend()?;
+                                require(
+                                    witness.action == action
+                                        && witness.ordinal == ordinal
+                                        && witness.pending.is_none(),
+                                )?;
+                                witness.pending = Some(index);
+                            }
+                        }
+                    }
+                    _ => return Err(Incomplete::InvalidState),
+                }
+                // Return and short-circuit directly transfer an actually
+                // observed predecessor operand. Check that provenance even
+                // if the following storage cut fails and the local is dropped.
+                if matches!(action_kind, Some(5 | 8 | 14)) {
+                    let operand = action_operand_index.ok_or(Incomplete::InvalidState)?;
+                    for _ in 0..7 {
+                        work.spend()?;
+                    }
+                    require(n1_value_matches_operand(words, &capture.records, operand))?;
+                }
+                require(matches!(
+                    capture.records.get(index + 1),
+                    Some(Record::Cut(Cut::Storage(_), ..))
+                ))?;
+                pending_frame = Some(words[1]);
+                pending_words = Some(words);
+                pending_cut_seen = false;
+                pending_affordable = None;
+                saw_value = true;
+                indices.push(index);
+            }
+            Record::Meta(Part::N1ValueCut, words) => {
+                require(!in_snapshot && pending_cut_seen && pending_frame == Some(words[1]))?;
+                require(words[0] == 1 && words[2] <= 1 && words[3..].iter().all(|n| *n == 0))?;
+                let affordable = pending_affordable.ok_or(Incomplete::InvalidState)?;
+                if !affordable {
+                    require(words[2] == 0)?;
+                }
+                failed_publication = words[2] == 0;
+                if words[2] == 1 {
+                    published_words = pending_words;
+                }
+                pending_frame = None;
+                pending_words = None;
+                pending_cut_seen = false;
+                pending_affordable = None;
+                indices.push(index);
+            }
+            other => {
+                match other {
+                    Record::Executing => {
+                        require(
+                            pending_frame.is_none()
+                                && published_words.is_none()
+                                && !failed_publication,
+                        )?;
+                        require(executing_task.replace(index).is_none())?;
+                        seen_executing = true;
+                        let (origin, start, end) = queue.pop().ok_or(Incomplete::InvalidState)?;
+                        let selected = selected_origin.take().ok_or(Incomplete::InvalidState)?;
+                        require(
+                            capture.records.get(selected..selected + 2)
+                                == capture.records.get(origin..origin + 2),
+                        )?;
+                        let length = end.checked_sub(start).ok_or(Incomplete::Work)?;
+                        let executing_start = index.checked_add(1).ok_or(Incomplete::Work)?;
+                        let executing_end = executing_start
+                            .checked_add(length)
+                            .ok_or(Incomplete::Work)?;
+                        let actual = capture
+                            .records
+                            .get(executing_start..executing_end)
+                            .ok_or(Incomplete::InvalidState)?;
+                        let pushed = capture
+                            .records
+                            .get(start..end)
+                            .ok_or(Incomplete::InvalidState)?;
+                        for (expected, actual) in pushed.iter().zip(actual) {
+                            work.spend()?;
+                            require(expected == actual)?;
+                        }
+                        if builder_required {
+                            require(builder_index == 2)?;
+                        }
+                        let Some(Record::Continuation(frame)) =
+                            capture.records.get(index + 1).copied()
+                        else {
+                            return Err(Incomplete::InvalidState);
+                        };
+                        action_frame = Some(frame);
+                        action_operand_index = last_operand_index;
+                        action_kind = None;
+                        action_destination = None;
+                        action_invoke = None;
+                        intake_count = 0;
+                        intake_truncated = false;
+                        expected_reinitialization = None;
+                        reinitialization_seen = false;
+                        continuing_drive_seen = false;
+                        let_commit_queued = false;
+                        lookup_cut_seen = false;
+                        lookup_snapshot = false;
+                        lookup_frame_seen = false;
+                        lookup_capacity = None;
+                        lookup_slot_count = 0;
+                        lookup_local_seen = false;
+                        reused_lookup_requires_witness = false;
+                        commit_operand = None;
+                        commit_observed = false;
+                        selected_read_result = None;
+                        expected_read = None;
+                        selected_read_seen = false;
+                        record_move_source = None;
+                        record_move_frame_seen = false;
+                        require(record_move_transition.is_none())?;
+                        expression_gate_passed = false;
+                        last_storage_affordable = None;
+                        return_value_pushed = false;
+                        return_frame_retired = false;
+                        short_left = None;
+                        short_pushes = 0;
+                        record_action = None;
+                        record_cut_index = None;
+                        record_removal_index = None;
+                        storage_cut = false;
+                        storage_bytes = None;
+                        builder_required = false;
+                        builder_index = 0;
+                        builder_mask = 0;
+                        builder_values = [0; 2];
+                        require_value_on_success = false;
+                        saw_value = false;
+                        if let Some(Record::Meta(Part::Task, task)) =
+                            capture.records.get(index + 2).copied()
+                        {
+                            action_kind = Some(task[0]);
+                            if task[0] == 0 {
+                                let (start, end) = last_snapshot.ok_or(Incomplete::InvalidState)?;
+                                let mut context = None;
+                                for record in capture
+                                    .records
+                                    .get(start..end)
+                                    .ok_or(Incomplete::InvalidState)?
+                                {
+                                    work.spend()?;
+                                    if let Record::Frame(actual, function, block, statement, _, _) =
+                                        *record
+                                    {
+                                        if actual == frame
+                                            && context
+                                                .replace((function, block, statement))
+                                                .is_some()
+                                        {
+                                            return Err(Incomplete::InvalidState);
+                                        }
+                                    }
+                                }
+                                let (function, block, statement) =
+                                    context.ok_or(Incomplete::InvalidState)?;
+                                let definition = contract
+                                    .executable
+                                    .function(function)
+                                    .map_err(|_| Incomplete::InvalidState)?;
+                                let mut selected_block = None;
+                                for (candidate, data) in definition.blocks() {
+                                    work.spend()?;
+                                    if candidate == block && selected_block.replace(data).is_some()
+                                    {
+                                        return Err(Incomplete::InvalidState);
+                                    }
+                                }
+                                let selected_block =
+                                    selected_block.ok_or(Incomplete::InvalidState)?;
+                                if let Some(crate::mir::Statement::Let { local, span, .. }) =
+                                    selected_block.statements().get(statement)
+                                {
+                                    expected_reinitialization =
+                                        Some((frame, local.0 as u64, *span));
+                                } else if statement > selected_block.statements().len() {
+                                    return Err(Incomplete::InvalidState);
+                                }
+                            }
+                            if task[0] == 11 {
+                                let Some(Record::Destination(frame, place, field)) =
+                                    capture.records.get(index + 3).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                action_destination = Some((frame, place, field));
+                            }
+                            if task[0] == 10 {
+                                action_invoke = Some((task[1], task[2]));
+                            }
+                            // These actual reached task kinds publish exactly one
+                            // ordinary value if they complete successfully. For
+                            // expressions bind the original contract ordinal; do
+                            // not derive a value from the expected ledger.
+                            require_value_on_success = matches!(task[0], 6 | 7 | 9 | 14);
+                            if matches!(task[0], 1 | 2) {
+                                let Some(Record::Expression(ordinal)) =
+                                    capture.records.get(index + 3).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                let mut expression = None;
+                                for (candidate, candidate_ordinal) in contract.expressions() {
+                                    work.spend()?;
+                                    if *candidate_ordinal == ordinal {
+                                        if expression.is_some() {
+                                            return Err(Incomplete::InvalidState);
+                                        }
+                                        expression = Some(*candidate);
+                                    }
+                                }
+                                let expression = expression.ok_or(Incomplete::InvalidState)?;
+                                expected_read = match &expression.kind {
+                                    ExprKind::Parameter(id) => Some((2, 1, id.0 as u64, ABSENT)),
+                                    ExprKind::Local(id) => Some((
+                                        if matches!(expression.ty, ExprType::Record(_)) {
+                                            3
+                                        } else {
+                                            2
+                                        },
+                                        2,
+                                        id.0 as u64,
+                                        ABSENT,
+                                    )),
+                                    ExprKind::CopyFieldRead {
+                                        owner,
+                                        record,
+                                        field,
+                                    } if record.0 == 0 => {
+                                        let (kind, id) = match owner {
+                                            hir::Place::Parameter(id) => (1, id.0 as u64),
+                                            hir::Place::Local(id) => (2, id.0 as u64),
+                                        };
+                                        Some((11, kind, id, field.0 as u64))
+                                    }
+                                    _ => None,
+                                };
+                                if matches!(expected_read, Some((3, ..))) {
+                                    require(task[0] == 1)?;
+                                    record_move_source = Some(n1_record_move_source(
+                                        contract, ordinal, expression, work,
+                                    )?);
+                                }
+                                require_value_on_success = matches!(
+                                    &expression.kind,
+                                    ExprKind::BoolLiteral(_)
+                                        | ExprKind::IntegerLiteral(_)
+                                        | ExprKind::FormedRangeLiteral(_)
+                                        | ExprKind::Parameter(_)
+                                        | ExprKind::Local(_)
+                                        | ExprKind::CopyFieldRead { .. }
+                                );
+                            }
+                            if matches!(task[0], 5 | 8) {
+                                let Some(Record::Binary(operator)) =
+                                    capture.records.get(index + 3).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                let value = top_bool.ok_or(Incomplete::InvalidState)?;
+                                if task[0] == 8 {
+                                    require(operator == BinaryOp::And)?;
+                                    short_left = Some(value);
+                                }
+                                require_value_on_success = match operator {
+                                    BinaryOp::And => !value,
+                                    BinaryOp::Or => value,
+                                    _ => return Err(Incomplete::InvalidState),
+                                };
+                            }
+                            if task[0] == 9 {
+                                let Some(Record::Meta(Part::Initializer, a)) =
+                                    capture.records.get(index + 3).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                let Some(Record::Expression(_)) =
+                                    capture.records.get(index + 4).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                let Some(Record::Meta(Part::Initializer, b)) =
+                                    capture.records.get(index + 5).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                let Some(Record::Expression(_)) =
+                                    capture.records.get(index + 6).copied()
+                                else {
+                                    return Err(Incomplete::InvalidState);
+                                };
+                                require(
+                                    a[1..].iter().all(|x| *x == ABSENT)
+                                        && b[1..].iter().all(|x| *x == ABSENT),
+                                )?;
+                                record_action = Some((frame, task[1], [a[0], b[0]]));
+                            }
+                        }
+                    }
+                    Record::Cut(cut, _, frames, origin, expression, terminal) => {
+                        require(observed.drain.is_none() && observed.intake.is_none())?;
+                        if let Some(source) = &record_move_source {
+                            if let Cut::Storage(bytes) = cut {
+                                if selected_read_seen {
+                                    require(pending_frame.is_some())?;
+                                } else {
+                                    // The source is still in its local at this zero-byte cut.
+                                    // A later publication cut or any other affordable storage
+                                    // request cannot authorize the Move.
+                                    require(
+                                        bytes == 0
+                                            && expression_gate_passed
+                                            && matches!(
+                                                snapshot_cut,
+                                                Some(Cut::ExpressionDepth(_))
+                                            )
+                                            && !terminal
+                                            && origin == source.origin.span
+                                            && expression == Some(source.site.origin)
+                                            && pending_frame.is_none()
+                                            && record_move_transition.is_none(),
+                                    )?;
+                                    record_move_frame_seen = false;
+                                }
+                            }
+                            if cut == Cut::Transition && expression_gate_passed {
+                                require(selected_read_seen && record_move_transition.is_none())?;
+                            }
+                        }
+                        if reused_lookup_requires_witness {
+                            N1_MISSING_WITNESS_AT_CUT.with(|flag| flag.set(Some(terminal)));
+                        }
+                        require(!reused_lookup_requires_witness)?;
+                        lookup_snapshot = false;
+                        if matches!(cut, Cut::Storage(_))
+                            && action_kind == Some(0)
+                            && expected_reinitialization.is_some()
+                            && continuing_drive_seen
+                            && !reinitialization_seen
+                        {
+                            require(!lookup_cut_seen)?;
+                            lookup_cut_seen = true;
+                            lookup_snapshot = true;
+                            lookup_frame_seen = false;
+                            lookup_capacity = None;
+                            lookup_slot_count = 0;
+                            lookup_local_seen = false;
+                        }
+                        if cut == Cut::Transition {
+                            require(executing_task.take().is_some())?;
+                        }
+                        if cut == Cut::Transition && action_kind == Some(11) && !terminal {
+                            require(commit_observed && commit_operand.is_none())?;
+                        }
+                        if cut == Cut::Transition && action_kind == Some(1) && !terminal {
+                            require(
+                                selected_read_result.is_none()
+                                    && expected_read.is_some() == selected_read_seen,
+                            )?;
+                        }
+                        if cut == Cut::Transition && action_kind == Some(0) && !terminal {
+                            require(expected_reinitialization.is_some() == reinitialization_seen)?;
+                            if expected_reinitialization.is_some() {
+                                require(let_commit_queued)?;
+                            }
+                        }
+                        if cut == Cut::Transition && action_kind == Some(10) && !terminal {
+                            let (_, count) = action_invoke.ok_or(Incomplete::InvalidState)?;
+                            require(
+                                intake_count as u64 == count && intake_truncated == (count != 0),
+                            )?;
+                        }
+                        if cut == Cut::Transition && action_kind == Some(14) && !terminal {
+                            require(return_value_pushed && return_frame_retired)?;
+                        }
+                        if cut == Cut::Transition && action_kind == Some(8) && !terminal {
+                            let left = short_left.ok_or(Incomplete::InvalidState)?;
+                            require(short_pushes == if left { 1 } else { 0 })?;
+                        }
+                        if cut == Cut::Transition
+                            && root_retired
+                            && action_kind == Some(14)
+                            && !terminal
+                            && frames == 0
+                            && queue.is_empty()
+                        {
+                            require(!root_delivery_ready)?;
+                            root_delivery_ready = true;
+                        }
+                        if cut == Cut::Transition && !terminal && require_value_on_success {
+                            require(saw_value)?;
+                        }
+                        if failed_publication {
+                            require(cut == Cut::Transition && terminal)?;
+                            failed_publication = false;
+                        }
+                        if builder_index == 1 {
+                            return Err(Incomplete::InvalidState);
+                        }
+                        if builder_required {
+                            require(builder_index == 2)?;
+                        }
+                        if pending_frame.is_some() {
+                            require(!pending_cut_seen && matches!(cut, Cut::Storage(_)))?;
+                            pending_cut_seen = true;
+                        }
+                        in_snapshot = true;
+                        snapshot_start = Some(index);
+                        snapshot_queue_index = 0;
+                        snapshot_origin_seen = false;
+                        snapshot_frame = None;
+                        snapshot_function = None;
+                        snapshot_slot_count = 0;
+                        snapshot_operand_count = 0;
+                        snapshot_cut = Some(cut);
+                        snapshot_terminal = terminal;
+                        last_operand_index = None;
+                        storage_cut = matches!(cut, Cut::Storage(_));
+                        last_storage_affordable = None;
+                        storage_bytes = match cut {
+                            Cut::Storage(bytes) => Some(bytes),
+                            _ => None,
+                        };
+                        tail = [None, None];
+                        tail_indices = [None, None];
+                        top_bool = None;
+                    }
+                    Record::Frame(frame, function, block, statement, ..) if in_snapshot => {
+                        if let Some(source) = &record_move_source {
+                            if storage_cut && !selected_read_seen && action_frame == Some(frame) {
+                                require(
+                                    !record_move_frame_seen
+                                        && (function, block, statement)
+                                            == (
+                                                source.site.function,
+                                                source.site.block,
+                                                source.cursor,
+                                            ),
+                                )?;
+                                record_move_frame_seen = true;
+                            }
+                        }
+                        if lookup_snapshot
+                            && expected_reinitialization
+                                .is_some_and(|(target, _, _)| target == frame)
+                        {
+                            require(!lookup_frame_seen)?;
+                            lookup_frame_seen = true;
+                        }
+                        snapshot_frame = Some(frame);
+                        snapshot_function = Some(function.0 as u64);
+                    }
+                    Record::FrameStorage(capacity) if in_snapshot && lookup_snapshot => {
+                        let (target, _, _) =
+                            expected_reinitialization.ok_or(Incomplete::InvalidState)?;
+                        if snapshot_frame == Some(target) {
+                            require(
+                                lookup_frame_seen && lookup_capacity.replace(capacity).is_none(),
+                            )?;
+                        }
+                    }
+                    Record::OriginKind(kind)
+                        if in_snapshot && storage_cut && !selected_read_seen =>
+                    {
+                        if let Some(source) = &record_move_source {
+                            require(kind == source.origin.kind)?;
+                        }
+                    }
+                    Record::Slot(place, state) if in_snapshot => {
+                        let frame = snapshot_frame.ok_or(Incomplete::InvalidState)?;
+                        let (kind, id) = match place {
+                            hir::Place::Parameter(id) => (1, id.0 as u64),
+                            hir::Place::Local(id) => (2, id.0 as u64),
+                        };
+                        let mut selected = None;
+                        for slot in &observed.slots {
+                            work.spend()?;
+                            if slot.frame == frame && slot.kind == kind && slot.place == id {
+                                if selected.replace(slot).is_some() {
+                                    return Err(Incomplete::InvalidState);
+                                }
+                            }
+                        }
+                        let slot = selected.ok_or(Incomplete::InvalidState)?;
+                        if lookup_snapshot {
+                            let (target, local, _) =
+                                expected_reinitialization.ok_or(Incomplete::InvalidState)?;
+                            if frame == target {
+                                require(lookup_capacity.is_some())?;
+                                lookup_slot_count =
+                                    lookup_slot_count.checked_add(1).ok_or(Incomplete::Work)?;
+                                if kind == 2 && id == local {
+                                    require(!lookup_local_seen)?;
+                                    lookup_local_seen = true;
+                                }
+                            }
+                        }
+                        require(slot.state == u64::from(state))?;
+                        if state == 1 {
+                            for _ in 0..6 {
+                                work.spend()?;
+                            }
+                            require(n1_image_matches_value(
+                                slot.image,
+                                &capture.records,
+                                index + 1,
+                            ))?;
+                        }
+                        snapshot_slot_count =
+                            snapshot_slot_count.checked_add(1).ok_or(Incomplete::Work)?;
+                    }
+                    Record::Operand if in_snapshot => {
+                        let image = *observed
+                            .operands
+                            .get(snapshot_operand_count)
+                            .ok_or(Incomplete::InvalidState)?;
+                        for _ in 0..6 {
+                            work.spend()?;
+                        }
+                        require(n1_image_matches_value(image, &capture.records, index + 1))?;
+                        snapshot_operand_count = snapshot_operand_count
+                            .checked_add(1)
+                            .ok_or(Incomplete::Work)?;
+                        last_operand_index = Some(index);
+                        tail[0] = tail[1];
+                        tail_indices[0] = tail_indices[1];
+                        tail_indices[1] = Some(index);
+                        tail[1] = match capture.records.get(index + 1) {
+                            Some(Record::Range(ty, value)) => Some((ty.0 as u64, *value as u64)),
+                            _ => None,
+                        };
+                        top_bool = match capture.records.get(index + 1) {
+                            Some(Record::Bool(value)) => Some(*value),
+                            _ => None,
+                        };
+                    }
+                    Record::Inventory(_, _, _, tasks, _) if in_snapshot => {
+                        require(tasks == queue.len())?;
+                    }
+                    Record::Continuation(_) if in_snapshot => {
+                        require(snapshot_origin_seen)?;
+                        snapshot_origin_seen = false;
+                        let (_, start, end) = *queue
+                            .get(snapshot_queue_index)
+                            .ok_or(Incomplete::InvalidState)?;
+                        let length = end.checked_sub(start).ok_or(Incomplete::Work)?;
+                        let actual_end = index.checked_add(length).ok_or(Incomplete::Work)?;
+                        let actual = capture
+                            .records
+                            .get(index..actual_end)
+                            .ok_or(Incomplete::InvalidState)?;
+                        let pushed = capture
+                            .records
+                            .get(start..end)
+                            .ok_or(Incomplete::InvalidState)?;
+                        for (expected, actual) in pushed.iter().zip(actual) {
+                            work.spend()?;
+                            require(expected == actual)?;
+                        }
+                        snapshot_queue_index = snapshot_queue_index
+                            .checked_add(1)
+                            .ok_or(Incomplete::Work)?;
+                    }
+                    Record::Accounting(execution, Some(storage)) if in_snapshot => {
+                        require(!snapshot_origin_seen && snapshot_queue_index == queue.len())?;
+                        require(
+                            snapshot_slot_count == observed.slots.len()
+                                && snapshot_operand_count == observed.operands.len(),
+                        )?;
+                        last_snapshot = Some((
+                            snapshot_start.take().ok_or(Incomplete::InvalidState)?,
+                            index,
+                        ));
+                        if let Some(Cut::ExpressionDepth(depth)) = snapshot_cut {
+                            if action_kind == Some(1) && depth <= execution.expression_depth {
+                                expression_gate_passed = true;
+                            }
+                        }
+                        if let Some(bytes) = storage_bytes {
+                            last_storage_affordable = Some(
+                                storage
+                                    .checked_add(bytes)
+                                    .is_some_and(|wanted| wanted <= execution.working_storage),
+                            );
+                            if record_move_source.is_some() && !selected_read_seen {
+                                require(
+                                    record_move_frame_seen && last_storage_affordable == Some(true),
+                                )?;
+                                // Accounting is followed by the buffer census and snapshot end.
+                                // The typed Move must immediately follow that whole snapshot.
+                                record_move_transition =
+                                    Some(index.checked_add(3).ok_or(Incomplete::Work)?);
+                            }
+                            if lookup_snapshot {
+                                let capacity = lookup_capacity.ok_or(Incomplete::InvalidState)?;
+                                let (target, _, _) =
+                                    expected_reinitialization.ok_or(Incomplete::InvalidState)?;
+                                let mut reference_capacity = 0usize;
+                                for slot in &observed.slots {
+                                    work.spend()?;
+                                    if slot.frame == target {
+                                        reference_capacity = reference_capacity
+                                            .checked_add(1)
+                                            .ok_or(Incomplete::Work)?;
+                                    }
+                                }
+                                // FC6 fixes the N1 reference trace: the initial
+                                // parameter slots use their count as capacity,
+                                // and each full exact growth adds one. This is
+                                // not a general allocator capacity guarantee;
+                                // native entry still requires the geometry probe.
+                                require(
+                                    lookup_frame_seen
+                                        && lookup_slot_count == reference_capacity
+                                        && capacity == reference_capacity,
+                                )?;
+                                let expected = if lookup_local_seen {
+                                    0
+                                } else {
+                                    contract.schedule().machine[3]
+                                };
+                                // Derive the request from the selected frame's
+                                // transition ledger and the approved schedule.
+                                for _ in 0..3 {
+                                    work.spend()?;
+                                }
+                                require(bytes == expected)?;
+                                if lookup_local_seen && last_storage_affordable == Some(true) {
+                                    reused_lookup_requires_witness = true;
+                                }
+                            }
+                        }
+                        if snapshot_cut == Some(Cut::Transition) {
+                            if let Some(published) = published_words.take() {
+                                require(!snapshot_terminal)?;
+                                let operand = last_operand_index.ok_or(Incomplete::InvalidState)?;
+                                // Charge bounded lookahead against the comparison budget.
+                                for _ in 0..7 {
+                                    work.spend()?;
+                                }
+                                require(n1_value_matches_operand(
+                                    published,
+                                    &capture.records,
+                                    operand,
+                                ))?;
+                            }
+                        }
+                        if pending_frame.is_some() && pending_cut_seen {
+                            let bytes = storage_bytes.ok_or(Incomplete::InvalidState)?;
+                            pending_affordable = Some(
+                                storage
+                                    .checked_add(bytes)
+                                    .is_some_and(|wanted| wanted <= execution.working_storage),
+                            );
+                        }
+                        if record_action.is_some() && builder_index == 0 {
+                            if let Some(bytes) = storage_bytes {
+                                builder_required = storage
+                                    .checked_add(bytes)
+                                    .is_some_and(|wanted| wanted <= execution.working_storage);
+                                record_cut_index = snapshot_start
+                                    .or_else(|| last_snapshot.map(|snapshot| snapshot.0));
+                            }
+                        }
+                        in_snapshot = false;
+                    }
+                    Record::Accounting(_, None) if in_snapshot => {
+                        return Err(Incomplete::InvalidState)
+                    }
+                    Record::Delivered => {
+                        require(root_delivery_seen)?;
+                        let image = root_delivery_image.take().ok_or(Incomplete::InvalidState)?;
+                        for _ in 0..6 {
+                            work.spend()?;
+                        }
+                        require(n1_image_matches_value(image, &capture.records, index + 1))?;
+                    }
+                    _ => (),
+                }
+                predecessor.push(other);
+            }
+        }
+    }
+    work.0 = work
+        .0
+        .checked_sub(constructor_witnesses.len())
+        .ok_or(Incomplete::Work)?;
+    require(record_move_transition.is_none())?;
+    require(
+        skip_queue_until.is_none()
+            && selected_origin.is_none()
+            && executing_task.is_none()
+            && root_delivery_image.is_none()
+            && !failed_publication
+            && !reused_lookup_requires_witness
+            && published_words.is_none()
+            && pending_frame.is_none()
+            && record_removal_index.is_none()
+            && builder_index != 1
+            && (!builder_required || builder_index == 2)
+            && indices.len() == count
+            && constructor_witnesses.len() == builders
+            && constructor_witnesses.iter().all(|w| w.pending.is_some()),
+    )?;
+    Ok(Some(N1PredecessorProjection {
+        predecessor,
+        indices,
+        constructor_witnesses,
+    }))
+}
+
+/// Validate one retained interpreter session without starting or advancing it.
+/// Approval is checked against an independently retained contract. The caller
+/// must still bind its own invocation nonce and perform the N1 projection.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn validate_single<'s, 'e>(
+    session: &'s Session<'e>,
+    expected: &contract::Contract<'e>,
+    limits: ComparisonLimits,
+) -> Result<LocallyValidatedSession<'s, 'e>, Incomplete> {
+    if !session.contract.same_approval(expected) || session.entry != expected.entry() {
+        return Err(Incomplete::Authority);
+    }
+    // Match the predecessor comparator's bounded admission before spending
+    // authority work or allocating projection scratch.
+    if limits.records == 0
+        || limits.records > 1_048_576
+        || limits.nodes == 0
+        || limits.nodes > 1_048_576
+        || limits.work == 0
+        || limits.work > 100_000_000
+        || limits.storage > 268_435_456
+    {
+        return Err(Incomplete::Admission);
+    }
+    let mut work = Work(limits.work);
+    let control = session
+        .machine()
+        .control
+        .try_borrow()
+        .map_err(|_| Incomplete::UncoveredState)?;
+    if let Some(control) = control.as_ref() {
+        work.0 = work
+            .0
+            .checked_sub(control.input_work())
+            .ok_or(Incomplete::Work)?;
+    }
+    let authority = session
+        .authority
+        .as_ref()
+        .ok_or(Incomplete::UncoveredState)?;
+    let authority_work = authority
+        .comparison_work()
+        .checked_mul(2)
+        .ok_or(Incomplete::Work)?;
+    work.0 = work.0.checked_sub(authority_work).ok_or(Incomplete::Work)?;
+    if !authority.equivalent(authority)? {
+        return Err(Incomplete::InvalidState);
+    }
+    let held = session
+        .machine()
+        .observation
+        .try_borrow()
+        .map_err(|_| Incomplete::UncoveredState)?;
+    let capture = std::cell::Ref::filter_map(held, |observation| observation.as_ref())
+        .map_err(|_| Incomplete::UncoveredState)?;
+    // Preserve the capture's first failure before inspecting any projection.
+    if let Some(reason) = capture.incomplete {
+        return Err(reason);
+    }
+    if !capture.finished {
+        return Err(Incomplete::Pending);
+    }
+    protection(
+        Protection::Seal,
+        capture.sealed_count == Some(capture.records.len()),
+    )?;
+    if capture.records.len() > limits.records {
+        return Err(Incomplete::Records);
+    }
+    #[cfg(test)]
+    let projection = n1_predecessor_projection(&capture, session.contract, limits, &mut work)?;
+    #[cfg(test)]
+    let mut scratch_limits = limits;
+    #[cfg(test)]
+    if let Some(ref projection) = projection {
+        let bytes = projection
+            .predecessor
+            .capacity()
+            .checked_mul(size_of::<Record>())
+            .and_then(|n| {
+                projection
+                    .indices
+                    .capacity()
+                    .checked_mul(size_of::<usize>())
+                    .and_then(|m| n.checked_add(m))
+            })
+            .and_then(|n| {
+                projection
+                    .constructor_witnesses
+                    .capacity()
+                    .checked_mul(size_of::<N1ConstructorWitnessIndex>())
+                    .and_then(|m| n.checked_add(m))
+            })
+            .ok_or(Incomplete::Work)?;
+        scratch_limits.storage = scratch_limits
+            .storage
+            .checked_sub(bytes)
+            .ok_or(Incomplete::UncoveredState)?;
+    }
+    #[cfg(test)]
+    let mut scratch = Scratch::new(scratch_limits, session.contract.schedule())?;
+    #[cfg(not(test))]
+    let mut scratch = Scratch::new(limits, session.contract.schedule())?;
+    #[cfg(test)]
+    if let Some(ref projection) = projection {
+        if let Some(reason) = capture.incomplete {
+            return Err(reason);
+        }
+        if !capture.finished {
+            return Err(Incomplete::Pending);
+        }
+        protection(
+            Protection::Seal,
+            capture.sealed_count == Some(capture.records.len()),
+        )?;
+        if capture.records.len() > limits.records {
+            return Err(Incomplete::Records);
+        }
+        validate_records(
+            session.contract,
+            &capture,
+            &projection.predecessor,
+            &mut scratch,
+            &mut work,
+            session.machine().limits,
+            session.primary(),
+            control.as_ref(),
+        )?;
+    } else {
+        validate_one(
+            session,
+            &capture,
+            &mut scratch,
+            &mut work,
+            limits,
+            control.as_ref(),
+        )?;
+    }
+    #[cfg(not(test))]
+    validate_one(
+        session,
+        &capture,
+        &mut scratch,
+        &mut work,
+        limits,
+        control.as_ref(),
+    )?;
+    #[cfg(test)]
+    let retained_storage = projection
+        .as_ref()
+        .map_or(Some(0), |value| {
+            value
+                .indices
+                .capacity()
+                .checked_mul(size_of::<usize>())
+                .and_then(|n| {
+                    value
+                        .constructor_witnesses
+                        .capacity()
+                        .checked_mul(size_of::<N1ConstructorWitnessIndex>())
+                        .and_then(|m| n.checked_add(m))
+                })
+        })
+        .ok_or(Incomplete::Work)?;
+    #[cfg(test)]
+    let validation_work = limits.work.checked_sub(work.0).ok_or(Incomplete::Work)?;
+    #[cfg(test)]
+    let (n1_indices, n1_constructor_witnesses) = projection.map_or_else(
+        || (Vec::new(), Vec::new()),
+        |p| (p.indices, p.constructor_witnesses),
+    );
+    Ok(LocallyValidatedSession {
+        session,
+        capture,
+        #[cfg(test)]
+        n1_indices,
+        #[cfg(test)]
+        n1_constructor_witnesses,
+        #[cfg(test)]
+        n1_validation_work: validation_work,
+        #[cfg(test)]
+        n1_retained_storage: retained_storage,
+    })
+}
+
 fn compare_inner(a: &Session<'_>, b: &Session<'_>, limits: ComparisonLimits) -> Valid<Comparison> {
     if !a.contract.same_approval(b.contract) || a.entry != b.entry {
         return Err(Incomplete::Authority);
@@ -3692,6 +5847,2318 @@ mod tests {
             compare(&a, &b, ComparisonLimits::default()),
             Comparison::Equal
         );
+    }
+    #[test]
+    fn single_session_validation_requires_a_complete_sealed_capture() {
+        let e =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let c =
+            contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default())
+                .unwrap();
+        let pending = Session::new(&c, ExecutionLimits::default(), Limits::default()).unwrap();
+        assert!(matches!(
+            validate_single(&pending, &c, ComparisonLimits::default()),
+            Err(Incomplete::Pending)
+        ));
+        let complete = run(&c);
+        let checked = validate_single(&complete, &c, ComparisonLimits::default()).unwrap();
+        assert!(std::ptr::eq(checked.session, &complete));
+        assert!(!checked.capture.records.is_empty());
+        drop(checked);
+        complete
+            .machine()
+            .observation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .sealed_count = Some(0);
+        assert!(matches!(
+            validate_single(&complete, &c, ComparisonLimits::default()),
+            Err(Incomplete::InvalidState)
+        ));
+    }
+
+    #[test]
+    fn local_trap_validation_is_independent_of_a_changed_or_removed_peer() {
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let observation = Limits {
+            records: 262_144,
+            work: 10_000_000,
+            storage: 67_108_864,
+            lineage: 128,
+        };
+        let mut fixed = Session::new(&contract, ExecutionLimits::default(), observation).unwrap();
+        assert!(fixed.advance().is_err());
+        assert!(validate_single(&fixed, &contract, ComparisonLimits::default()).is_ok());
+
+        let mut peer = Session::new(&contract, ExecutionLimits::default(), observation).unwrap();
+        assert!(peer.advance().is_err());
+        assert!(validate_single(&peer, &contract, ComparisonLimits::default()).is_ok());
+        {
+            let mut observation = peer.machine().observation.borrow_mut();
+            let capture = observation.as_mut().unwrap();
+            let mut changed = false;
+            for record in &mut capture.records {
+                if let Record::Trap(_, _, _, value) = record {
+                    *value = 1003;
+                    changed = true;
+                }
+            }
+            assert!(changed);
+        }
+        // A peer whose capture contradicts its own primary is invalid; its
+        // change or removal must not alter the fixed invocation's validity.
+        assert!(matches!(
+            validate_single(&peer, &contract, ComparisonLimits::default()),
+            Err(Incomplete::InvalidState)
+        ));
+        assert!(validate_single(&fixed, &contract, ComparisonLimits::default()).is_ok());
+        drop(peer);
+        assert!(validate_single(&fixed, &contract, ComparisonLimits::default()).is_ok());
+    }
+
+    #[test]
+    #[allow(unused_mut)]
+    fn n1_extra_rows_remain_bound_to_the_actual_capture_and_are_not_a_view() {
+        use crate::execution::native::carrier::NonceIssuer;
+        let e =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let c =
+            contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default())
+                .unwrap();
+        let mut issuer = NonceIssuer::new(1).unwrap();
+        let guard = super::super::n1::SyntheticCaptureGuard::arm_synthetic(
+            issuer.issue_synthetic().unwrap(),
+            ComparisonLimits::default().work,
+        )
+        .unwrap();
+        let session = run(&c);
+        let checked = validate_single(&session, &c, ComparisonLimits::default()).unwrap();
+        assert!(checked.n1_indices.len() >= 2);
+        assert_eq!(checked.n1_indices[0], 0);
+        drop(checked);
+        // A too-small budget rejects the local projection rather than growing
+        // unaccounted scratch or treating the result as a semantic mismatch.
+        let small = ComparisonLimits {
+            storage: 0,
+            ..ComparisonLimits::default()
+        };
+        assert!(matches!(
+            validate_single(&session, &c, small),
+            Err(Incomplete::UncoveredState)
+        ));
+        let mut capture = session.machine().observation.borrow_mut();
+        let row = capture
+            .as_mut()
+            .unwrap()
+            .records
+            .iter_mut()
+            .find(|r| matches!(r, Record::Meta(Part::N1Pending, _)))
+            .unwrap();
+        let Record::Meta(_, words) = row else {
+            unreachable!()
+        };
+        words[4] = 2; // Not a valid Bool payload.
+        drop(capture);
+        assert!(matches!(
+            validate_single(&session, &c, ComparisonLimits::default()),
+            Err(Incomplete::InvalidState)
+        ));
+        drop(guard);
+    }
+
+    #[test]
+    #[allow(clippy::drop_non_drop)]
+    fn n1_partial_trap_projection_uses_only_the_same_sessions_primary() {
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let expected_nonce = issued.value();
+        let guard = super::super::n1::SyntheticCaptureGuard::arm_synthetic(
+            issued,
+            ComparisonLimits::default().work,
+        )
+        .unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert!(session.advance().is_err());
+        let bound = guard
+            .validate(
+                &session,
+                &contract,
+                expected_nonce,
+                ComparisonLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(bound.observed_primary().unwrap().tag(), 3);
+        let activations = bound
+            .project_activations(16, 10_000_000, 67_108_864)
+            .unwrap();
+        let rows = activations.rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            (
+                rows[0].raw_frame,
+                rows[0].activation,
+                rows[0].function,
+                rows[0].parent_frame
+            ),
+            (0, 1, FunctionId(3), None)
+        );
+        assert_eq!(
+            (
+                rows[1].raw_frame,
+                rows[1].activation,
+                rows[1].function,
+                rows[1].parent_frame
+            ),
+            (1, 2, FunctionId(0), Some(0))
+        );
+        assert_eq!(
+            (
+                rows[2].raw_frame,
+                rows[2].activation,
+                rows[2].function,
+                rows[2].parent_frame
+            ),
+            (2, 3, FunctionId(1), Some(0))
+        );
+        let final_slots = bound
+            .project_final_slots(128, 10_000_000, 67_108_864)
+            .unwrap();
+        assert!(final_slots.rows().iter().any(|slot| matches!(
+            slot.value,
+            super::super::n1::FinalSlotValue::Range(hir::RangeTypeId(0), 999)
+        )));
+        assert!(matches!(
+            bound.project_final_slots(128, 1, 67_108_864),
+            Err(Incomplete::Work)
+        ));
+        let trap = bound.observed_trap(10_000_000).unwrap();
+        assert_eq!(trap.actual(), Some((hir::RangeTypeId(0), 0, 1000, 1002)));
+        assert!(matches!(
+            &trap.error().kind,
+            ErrorKind::RangeTrap { computed: 1002, .. }
+        ));
+        let terminal = bound
+            .project_terminal(262_144, 10_000_000, 67_108_864)
+            .unwrap();
+        assert_eq!(terminal.primary_tag, 3);
+        assert!(terminal.failed_cut.is_none());
+        assert!(terminal.final_cut.terminal);
+        let final_frame = terminal.final_frame.unwrap();
+        assert_eq!(
+            (
+                final_frame.raw_frame,
+                final_frame.function,
+                final_frame.block,
+                final_frame.parent_frame
+            ),
+            (2, FunctionId(1), crate::mir::BasicBlockId(0), Some(0))
+        );
+        let tasks = bound.project_tasks(4096, 10_000_000, 67_108_864).unwrap();
+        let binary = tasks.rows().last().unwrap();
+        assert!(matches!(
+            binary.kind,
+            super::super::n1::ObservedTaskKind::Binary {
+                operation: BinaryOp::Subtract,
+                ..
+            }
+        ));
+        assert_eq!(
+            binary.top_operands,
+            [
+                Some(super::super::n1::ObservedOperand::Range(
+                    hir::RangeTypeId(0),
+                    999
+                )),
+                Some(super::super::n1::ObservedOperand::Raw(-3)),
+            ]
+        );
+        // This token checks only the actual local trap fragment. It cannot
+        // construct an N1 view or stand in for event/producer validation.
+        drop(trap);
+        drop(bound);
+        {
+            let mut observation = session.machine().observation.borrow_mut();
+            let capture = observation.as_mut().unwrap();
+            let mut changed = false;
+            for record in &mut capture.records {
+                if let Record::Trap(_, _, _, value) = record {
+                    *value = 1003;
+                    changed = true;
+                }
+            }
+            assert!(changed);
+        }
+        // The same session's unchanged primary is authoritative: substituting
+        // its captured trap cannot be repaired by consulting a peer.
+        assert!(matches!(
+            guard.validate(
+                &session,
+                &contract,
+                expected_nonce,
+                ComparisonLimits::default()
+            ),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+    }
+
+    #[test]
+    fn n1_raw_literal_projection_borrows_its_own_capture() {
+        use super::super::n1::{ObservedValue, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("wide_trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert!(session.advance().is_err());
+        let index = {
+            let capture = session.capture();
+            capture
+                .records
+                .iter()
+                .position(|record| {
+                    matches!(record,
+                Record::Meta(Part::N1Pending, words) if words[2] == 3 && words[4] == 1)
+                })
+                .unwrap()
+        };
+        let bound = guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .unwrap();
+        match bound.observed_value(index, 10_000_000).unwrap() {
+            ObservedValue::Range { nominal, bits } => {
+                assert_eq!(nominal, 0xffff_fffd);
+                assert_eq!(*bits, 1);
+            }
+            _ => panic!("raw literal must project to its transient range"),
+        }
+        assert!(matches!(
+            bound.observed_value(index, 1),
+            Err(Incomplete::Work)
+        ));
+        assert!(matches!(
+            bound.observed_value(0, 10_000_000),
+            Err(Incomplete::InvalidState)
+        ));
+    }
+
+    #[test]
+    fn n1_publication_projection_retains_failed_right_literal_cut() {
+        use super::super::n1::{ObservedValue, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("wide_trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                steps: 100,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 951,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert!(session.advance().is_err());
+        let bound = guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .unwrap();
+        let publications = bound
+            .project_publications(4096, 10_000_000, 67_108_864)
+            .unwrap();
+        let last = publications.rows().last().unwrap();
+        assert!(!last.succeeded);
+        assert!(
+            last.pending_record < last.storage_cut_record
+                && last.storage_cut_record < last.result_record
+        );
+        assert!(
+            matches!(bound.observed_value(last.pending_record, 10_000_000),
+            Ok(ObservedValue::Range { nominal: 0xffff_fffd, bits }) if *bits == 1)
+        );
+        assert!(matches!(
+            bound.project_publications(4096, 1, 67_108_864),
+            Err(Incomplete::Work)
+        ));
+        assert!(matches!(
+            bound.project_publications(4096, 10_000_000, 0),
+            Err(Incomplete::UncoveredState)
+        ));
+    }
+
+    #[test]
+    fn n1_actual_queue_push_substitution_is_not_a_valid_local_capture() {
+        use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("short").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                steps: 4,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 544,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert!(session.advance().is_ok());
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+        let (value_index, original_value) = {
+            let mut observation = session.machine().observation.borrow_mut();
+            let capture = observation.as_mut().unwrap();
+            let marker = capture
+                .records
+                .iter()
+                .position(|record| {
+                    matches!(record,
+                Record::Meta(Part::N1SlotTransition, words) if words[1] == 7)
+                })
+                .unwrap();
+            let index = marker + 2;
+            let original = capture.records[index];
+            let Record::Meta(Part::N1SlotAfter, mut words) = original else {
+                panic!("actual push must have a fixed after image");
+            };
+            assert_eq!(words[1], 1); // false Bool publication
+                                     // The altered true value is individually well-shaped; it must
+                                     // fail against this same session's actual later operand snapshot.
+            words[4] = 1;
+            capture.records[index] = Record::Meta(Part::N1SlotAfter, words);
+            (index, original)
+        };
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+        session
+            .machine()
+            .observation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .records[value_index] = original_value;
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+        let (origin_index, original_origin) = {
+            let mut observation = session.machine().observation.borrow_mut();
+            let capture = observation.as_mut().unwrap();
+            let marker = capture
+                .records
+                .iter()
+                .position(|record| matches!(record, Record::Meta(Part::N1QueuePush, _)))
+                .unwrap();
+            let index = marker + 1;
+            let original = capture.records[index];
+            let Record::Meta(Part::N1TaskOriginA, mut words) = original else {
+                panic!("root Drive must retain its actual origin");
+            };
+            assert_eq!(words[6], 0);
+            words[6] = 1;
+            capture.records[index] = Record::Meta(Part::N1TaskOriginA, words);
+            (index, original)
+        };
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+        session
+            .machine()
+            .observation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .records[origin_index] = original_origin;
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+        {
+            let mut observation = session.machine().observation.borrow_mut();
+            let capture = observation.as_mut().unwrap();
+            let marker = capture
+                .records
+                .iter()
+                .position(|record| matches!(record, Record::Meta(Part::N1QueuePush, _)))
+                .unwrap();
+            let Some(Record::Continuation(frame)) = capture.records.get_mut(marker + 3) else {
+                panic!("queue push lacks its actual task descriptor");
+            };
+            *frame = frame.checked_add(1).unwrap();
+        }
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+    }
+
+    #[test]
+    fn n1_actual_noop_let_reinitialization_cannot_be_omitted() {
+        use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert!(session.advance().is_err());
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+        {
+            let mut observation = session.machine().observation.borrow_mut();
+            let capture = observation.as_mut().unwrap();
+            let index = capture
+                .records
+                .iter()
+                .position(|record| {
+                    matches!(record,
+                Record::Meta(Part::N1SlotTransition, words)
+                    if words[1] == 9 && words[6] == 0 && words[7] == 0)
+                })
+                .unwrap();
+            assert!(matches!(
+                capture.records.get(index + 1),
+                Some(Record::Meta(Part::N1SlotBefore, _))
+            ));
+            assert!(matches!(
+                capture.records.get(index + 2),
+                Some(Record::Meta(Part::N1SlotAfter, _))
+            ));
+            drop(capture.records.drain(index..index + 3));
+            // Isolate the omitted no-op transition guard, not the outer seal.
+            capture.sealed_count = Some(capture.records.len());
+        }
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+    }
+
+    #[test]
+    fn n1_let_continuing_drive_must_match_its_actual_frame_and_origin_once() {
+        use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert!(session.advance().is_err());
+        let mut held = session.machine().observation.borrow_mut();
+        let capture = held.as_mut().unwrap();
+        let limits = ComparisonLimits::default();
+        let check = |capture: &Capture| {
+            n1_predecessor_projection(capture, &contract, limits, &mut Work(limits.work))
+                .map(|projection| projection.is_some())
+        };
+        assert_eq!(check(capture), Ok(true));
+        let first_reinit = capture
+            .records
+            .iter()
+            .position(|record| {
+                matches!(record,
+            Record::Meta(Part::N1SlotTransition, words) if words[1] == 9)
+            })
+            .unwrap();
+        let push = (0..first_reinit).rev().find(|&index|
+            matches!(capture.records.get(index), Some(Record::Meta(Part::N1QueuePush, _)))
+            && matches!(capture.records.get(index + 4), Some(Record::Meta(Part::Task, words)) if words[0] == 0)
+        ).unwrap();
+        let end = (push + 1..first_reinit)
+            .find(|&index| matches!(capture.records[index], Record::Meta(Part::N1QueueEnd, _)))
+            .unwrap();
+        let original = capture.records.clone();
+
+        // The first push after reinitialization is the exact Commit derived
+        // from that Let, even when queue allocation produced an intervening
+        // storage cut. Test the push itself, not only its eventual consumer.
+        let commit = (first_reinit + 3..original.len())
+            .find(|&index| matches!(original[index], Record::Meta(Part::N1QueuePush, _)))
+            .unwrap();
+        let commit_end = (commit + 1..original.len())
+            .find(|&index| matches!(original[index], Record::Meta(Part::N1QueueEnd, _)))
+            .unwrap();
+        assert!(matches!(original[commit + 4], Record::Meta(Part::Task, words) if words[0] == 11));
+        let Record::Destination(commit_frame, commit_place, None) = original[commit + 5] else {
+            panic!("missing Let Commit destination");
+        };
+        let hir::Place::Local(commit_local) = commit_place else {
+            panic!("Let Commit did not target a local");
+        };
+
+        let redirected = hir::Place::Local(hir::LocalId(commit_local.0.checked_add(1).unwrap()));
+        capture.records[commit + 5] = Record::Destination(commit_frame, redirected, None);
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        assert!(N1_LET_COMMIT_GUARD_REACHED.with(std::cell::Cell::get));
+        capture.records.clone_from(&original);
+
+        // Redirect every later copy of this destination and its associated
+        // local-slot transitions too. The source-bound guard must still reject
+        // at the original push, before relying on those matching copies.
+        let mut copied_destinations = 0;
+        let mut slot_transitions = 0;
+        for record in &mut capture.records[commit + 5..] {
+            match record {
+                Record::Destination(frame, place, None)
+                    if *frame == commit_frame && *place == commit_place =>
+                {
+                    *place = redirected;
+                    copied_destinations += 1;
+                }
+                Record::Meta(Part::N1SlotTransition, words)
+                    if words[2] == commit_frame
+                        && words[3] == 2
+                        && words[4] == commit_local.0 as u64 =>
+                {
+                    words[4] = commit_local.0.checked_add(1).unwrap() as u64;
+                    slot_transitions += 1;
+                }
+                _ => (),
+            }
+        }
+        assert!(copied_destinations > 1 && slot_transitions > 0);
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        assert!(N1_LET_COMMIT_GUARD_REACHED.with(std::cell::Cell::get));
+        capture.records.clone_from(&original);
+
+        let wrong_frame = commit_frame.checked_add(1).unwrap();
+        capture.records[commit + 3] = Record::Continuation(wrong_frame);
+        capture.records[commit + 5] = Record::Destination(wrong_frame, commit_place, None);
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        assert!(N1_LET_COMMIT_GUARD_REACHED.with(std::cell::Cell::get));
+        capture.records.clone_from(&original);
+
+        let Record::Meta(Part::N1TaskOriginA, mut commit_origin) = original[commit + 1] else {
+            panic!("missing Commit origin");
+        };
+        commit_origin[4] = commit_origin[4].checked_add(1).unwrap();
+        capture.records[commit + 1] = Record::Meta(Part::N1TaskOriginA, commit_origin);
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        assert!(N1_LET_COMMIT_GUARD_REACHED.with(std::cell::Cell::get));
+        capture.records.clone_from(&original);
+
+        let Record::Meta(Part::Task, mut commit_task) = original[commit + 4] else {
+            panic!("missing Commit task");
+        };
+        commit_task[0] = 14;
+        capture.records[commit + 4] = Record::Meta(Part::Task, commit_task);
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        assert!(N1_LET_COMMIT_GUARD_REACHED.with(std::cell::Cell::get));
+        capture.records.clone_from(&original);
+
+        capture.records.splice(
+            commit_end + 1..commit_end + 1,
+            original[commit..=commit_end].iter().copied(),
+        );
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        assert!(N1_LET_DUPLICATE_REJECTED.with(std::cell::Cell::get));
+        capture.records.clone_from(&original);
+
+        let Record::Continuation(frame) = original[push + 3] else {
+            panic!("missing queued frame");
+        };
+        capture.records[push + 3] = Record::Continuation(frame.checked_add(1).unwrap());
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        capture.records.clone_from(&original);
+
+        let Record::Meta(Part::N1TaskOriginA, mut origin) = original[push + 1] else {
+            panic!("missing queued origin");
+        };
+        origin[4] = origin[4].checked_add(1).unwrap();
+        capture.records[push + 1] = Record::Meta(Part::N1TaskOriginA, origin);
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        capture.records.clone_from(&original);
+
+        let Record::Meta(Part::Task, mut task) = original[push + 4] else {
+            panic!("missing queued task");
+        };
+        task[0] = 14; // A same-frame Return is not the continuing Drive.
+        capture.records[push + 4] = Record::Meta(Part::Task, task);
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        capture.records.clone_from(&original);
+
+        let duplicate = original[push..=end].to_vec();
+        capture.records.splice(end + 1..end + 1, duplicate);
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        capture.records.clone_from(&original);
+
+        // Preserve a structurally plausible successful prefix while changing
+        // only its first selected Let lookup request. The correct size must
+        // come from that frame's slots and approved schedule, not the row.
+        let lookup = (end + 1..first_reinit)
+            .find(|&index| matches!(original[index], Record::Cut(Cut::Storage(_), ..)))
+            .unwrap();
+        let Record::Cut(Cut::Storage(bytes), fuel, frames, span, expression, terminal) =
+            original[lookup]
+        else {
+            unreachable!()
+        };
+        capture.records[lookup] = Record::Cut(
+            Cut::Storage(bytes.checked_add(1).unwrap()),
+            fuel,
+            frames,
+            span,
+            expression,
+            terminal,
+        );
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        capture.records.clone_from(&original);
+
+        // Co-mutate the cut and accounting to match a forged spare slot.
+        // The expected reference capacity comes from the independent slot
+        // transition ledger, not this snapshot's capacity claim.
+        let accounting = (lookup + 1..first_reinit)
+            .find(|&index| matches!(original[index], Record::Accounting(_, Some(_))))
+            .unwrap();
+        let selected_frame = (lookup + 1..accounting)
+            .find(|&index| {
+                matches!(original[index],
+            Record::Frame(id, ..) if id == frame)
+            })
+            .unwrap();
+        let frame_storage = selected_frame + 1;
+        assert!(matches!(original[frame_storage], Record::FrameStorage(0)));
+        assert_eq!(bytes, contract.schedule().machine[3]);
+        let Record::Accounting(execution, Some(storage)) = original[accounting] else {
+            unreachable!()
+        };
+        capture.records[lookup] =
+            Record::Cut(Cut::Storage(0), fuel, frames, span, expression, terminal);
+        capture.records[frame_storage] = Record::FrameStorage(1);
+        capture.records[accounting] =
+            Record::Accounting(execution, Some(storage.checked_add(bytes).unwrap()));
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        drop(held);
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+        let mut held = session.machine().observation.borrow_mut();
+        let capture = held.as_mut().unwrap();
+        capture.records.clone_from(&original);
+
+        // Move the actual reinitialization triplet ahead of the continuing
+        // Drive. This preserves its bytes but violates the machine ordering.
+        let reinitialization = original[first_reinit..first_reinit + 3].to_vec();
+        capture.records.drain(first_reinit..first_reinit + 3);
+        capture.records.splice(push..push, reinitialization);
+        assert!(matches!(check(capture), Err(Incomplete::InvalidState)));
+        capture.records.clone_from(&original);
+        assert_eq!(check(capture), Ok(true));
+        capture.records[lookup] = Record::Cut(
+            Cut::Storage(bytes.checked_add(1).unwrap()),
+            fuel,
+            frames,
+            span,
+            expression,
+            terminal,
+        );
+        drop(held);
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+        {
+            let mut held = session.machine().observation.borrow_mut();
+            held.as_mut().unwrap().records[lookup] = original[lookup];
+        }
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+        drop(guard);
+    }
+
+    #[test]
+    fn n1_failed_first_let_lookup_keeps_the_continuing_drive_without_reinitialization() {
+        use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(2).unwrap();
+        let run_limits = Limits {
+            records: 262_144,
+            work: 10_000_000,
+            storage: 67_108_864,
+            lineage: 128,
+        };
+
+        // Derive the first actual Let lookup's attempted growth from a
+        // separate successful prefix; never change a limit mid-invocation.
+        let (before, requested, expected_drive) = {
+            let guard = SyntheticCaptureGuard::arm_synthetic(
+                issuer.issue_synthetic().unwrap(),
+                ComparisonLimits::default().work,
+            )
+            .unwrap();
+            let mut session =
+                Session::new(&contract, ExecutionLimits::default(), run_limits).unwrap();
+            assert!(session.advance().is_err());
+            let capture = session.capture();
+            let reinit = capture
+                .records
+                .iter()
+                .position(|record| {
+                    matches!(record,
+                Record::Meta(Part::N1SlotTransition, words) if words[1] == 9)
+                })
+                .unwrap();
+            let drive = (0..reinit).rev().find(|&index|
+                matches!(capture.records.get(index), Some(Record::Meta(Part::N1QueuePush, _)))
+                && matches!(capture.records.get(index + 4), Some(Record::Meta(Part::Task, words)) if words[0] == 0)
+            ).unwrap();
+            let end = (drive + 1..reinit)
+                .find(|&index| matches!(capture.records[index], Record::Meta(Part::N1QueueEnd, _)))
+                .unwrap();
+            let expected_drive = capture.records[drive..=end].to_vec();
+            let (cut, requested) = (end + 1..reinit)
+                .find_map(|index| match capture.records[index] {
+                    Record::Cut(Cut::Storage(bytes), ..) => Some((index, bytes)),
+                    _ => None,
+                })
+                .unwrap();
+            let before = capture.records[cut + 1..reinit]
+                .iter()
+                .find_map(|record| match record {
+                    Record::Accounting(_, Some(storage)) => Some(*storage),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                requested > 0,
+                "first Let must require slot growth for this control"
+            );
+            drop(capture);
+            drop(guard);
+            (before, requested, expected_drive)
+        };
+        let limit = before
+            .checked_add(requested)
+            .and_then(|value| value.checked_sub(1))
+            .unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                working_storage: limit,
+                ..ExecutionLimits::default()
+            },
+            run_limits,
+        )
+        .unwrap();
+        assert!(session.advance().is_err());
+        {
+            let capture = session.capture();
+            let drive = capture
+                .records
+                .windows(expected_drive.len())
+                .position(|records| records == expected_drive.as_slice())
+                .expect("the actual first-Let continuing Drive must be reached");
+            assert!(!capture.records.iter().any(|record| matches!(record,
+                Record::Meta(Part::N1SlotTransition, words) if words[1] == 9)));
+            let cut = (drive + expected_drive.len()..capture.records.len())
+                .find(|&index| matches!(capture.records[index], Record::Cut(Cut::Storage(_), ..)))
+                .unwrap();
+            assert!(
+                matches!(capture.records[cut], Record::Cut(Cut::Storage(bytes), ..) if bytes == requested)
+            );
+            let actual = capture.records[cut + 1..]
+                .iter()
+                .find_map(|item| match item {
+                    Record::Accounting(_, Some(storage)) => Some(*storage),
+                    _ => None,
+                });
+            assert_eq!(actual, Some(before));
+            assert!(capture
+                .records
+                .iter()
+                .any(|record| matches!(record, Record::Limit("working storage"))));
+        }
+        // The valid terminal prefix has no invented reinitialization witness.
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+    }
+
+    #[test]
+    fn n1_failed_commit_allocation_retains_the_let_reinitialization() {
+        use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
+
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(2).unwrap();
+        let run_limits = Limits {
+            records: 262_144,
+            work: 10_000_000,
+            storage: 67_108_864,
+            lineage: 128,
+        };
+
+        // Observe the real post-reinitialization queue-growth request first;
+        // the second invocation fixes its limit before execution begins.
+        let (before, requested) = {
+            let guard = SyntheticCaptureGuard::arm_synthetic(
+                issuer.issue_synthetic().unwrap(),
+                ComparisonLimits::default().work,
+            )
+            .unwrap();
+            let mut session =
+                Session::new(&contract, ExecutionLimits::default(), run_limits).unwrap();
+            assert!(session.advance().is_err());
+            let capture = session.capture();
+            let reinit = capture
+                .records
+                .iter()
+                .position(|record| {
+                    matches!(record,
+                Record::Meta(Part::N1SlotTransition, words) if words[1] == 9)
+                })
+                .unwrap();
+            let commit = (reinit + 3..capture.records.len())
+                .find(|&index| matches!(capture.records[index], Record::Meta(Part::N1QueuePush, _)))
+                .unwrap();
+            assert!(matches!(capture.records[commit + 4],
+                Record::Meta(Part::Task, words) if words[0] == 11));
+            let cut = (reinit + 3..commit).find(|&index|
+                matches!(capture.records[index], Record::Cut(Cut::Storage(bytes), ..) if bytes > 0))
+                .expect("fixture must reach an actual Commit queue-growth request");
+            let Record::Cut(Cut::Storage(requested), ..) = capture.records[cut] else {
+                unreachable!()
+            };
+            let before = capture.records[cut + 1..commit]
+                .iter()
+                .find_map(|record| match record {
+                    Record::Accounting(_, Some(storage)) => Some(*storage),
+                    _ => None,
+                })
+                .unwrap();
+            drop(capture);
+            drop(guard);
+            (before, requested)
+        };
+        let limit = before
+            .checked_add(requested)
+            .and_then(|n| n.checked_sub(1))
+            .unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                working_storage: limit,
+                ..ExecutionLimits::default()
+            },
+            run_limits,
+        )
+        .unwrap();
+        assert!(session.advance().is_err());
+        {
+            let capture = session.capture();
+            let reinit = capture
+                .records
+                .iter()
+                .position(|record| {
+                    matches!(record,
+                Record::Meta(Part::N1SlotTransition, words) if words[1] == 9)
+                })
+                .unwrap();
+            let cut = (reinit + 3..capture.records.len())
+                .find(|&index| {
+                    matches!(capture.records[index],
+                    Record::Cut(Cut::Storage(bytes), ..) if bytes == requested)
+                })
+                .unwrap();
+            let actual_before = capture.records[cut + 1..]
+                .iter()
+                .find_map(|record| match record {
+                    Record::Accounting(_, Some(storage)) => Some(*storage),
+                    _ => None,
+                });
+            assert_eq!(actual_before, Some(before));
+            assert!(!capture.records[reinit + 3..]
+                .iter()
+                .any(|record| matches!(record, Record::Meta(Part::N1QueuePush, _))));
+            assert!(capture
+                .records
+                .iter()
+                .any(|record| matches!(record, Record::Limit("working storage"))));
+        }
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+    }
+
+    #[test]
+    fn n1_reused_next_lookup_requires_zero_bytes_and_retains_its_witness_before_fuel_stop() {
+        use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("compute").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(2).unwrap();
+        {
+            let issued = issuer.issue_synthetic().unwrap();
+            let nonce = issued.value();
+            let guard =
+                SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work)
+                    .unwrap();
+            let mut session = Session::new(
+                &contract,
+                ExecutionLimits {
+                    steps: 37,
+                    call_depth: 2,
+                    expression_depth: 2,
+                    working_storage: 1328,
+                    ..ExecutionLimits::default()
+                },
+                Limits {
+                    records: 262_144,
+                    work: 10_000_000,
+                    storage: 67_108_864,
+                    lineage: 128,
+                },
+            )
+            .unwrap();
+            assert!(session.advance().is_err());
+            assert!(guard
+                .validate(&session, &contract, nonce, ComparisonLimits::default())
+                .is_ok());
+        }
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                steps: 38,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 1328,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert!(session.advance().is_err());
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+        let (lookup, reinit, saved) = {
+            let capture = session.capture();
+            let witnesses: Vec<_> = capture
+                .records
+                .iter()
+                .enumerate()
+                .filter_map(|(index, record)| match record {
+                    Record::Meta(Part::N1SlotTransition, words)
+                        if words[1] == 9 && words[3] == 2 && words[4] == 1 =>
+                    {
+                        Some(index)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(witnesses.len(), 2);
+            let reinit = witnesses[1];
+            let drive = (witnesses[0] + 1..reinit).rev().find(|&index|
+                matches!(capture.records.get(index), Some(Record::Meta(Part::N1QueuePush, _)))
+                && matches!(capture.records.get(index + 4), Some(Record::Meta(Part::Task, words)) if words[0] == 0)
+            ).unwrap();
+            let end = (drive + 1..reinit)
+                .find(|&index| matches!(capture.records[index], Record::Meta(Part::N1QueueEnd, _)))
+                .unwrap();
+            let lookup = (end + 1..reinit)
+                .find(|&index| matches!(capture.records[index], Record::Cut(Cut::Storage(_), ..)))
+                .unwrap();
+            assert!(matches!(
+                capture.records[lookup],
+                Record::Cut(Cut::Storage(0), ..)
+            ));
+            (lookup, reinit, capture.records[lookup])
+        };
+        {
+            let mut held = session.machine().observation.borrow_mut();
+            let capture = held.as_mut().unwrap();
+            let Record::Cut(Cut::Storage(_), fuel, frames, span, expression, terminal) = saved
+            else {
+                unreachable!()
+            };
+            capture.records[lookup] =
+                Record::Cut(Cut::Storage(1), fuel, frames, span, expression, terminal);
+        }
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+        {
+            let mut held = session.machine().observation.borrow_mut();
+            let capture = held.as_mut().unwrap();
+            capture.records[lookup] = saved;
+            assert!(matches!(
+                capture.records.get(reinit + 1),
+                Some(Record::Meta(Part::N1SlotBefore, _))
+            ));
+            assert!(matches!(
+                capture.records.get(reinit + 2),
+                Some(Record::Meta(Part::N1SlotAfter, _))
+            ));
+            capture.records.drain(reinit..reinit + 3);
+            // Preserve outer seal so the source-order/witness guard is tested.
+            capture.sealed_count = Some(capture.records.len());
+        }
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+        // This unmodified omission is rejected earlier by the continuing-Drive
+        // ordering guard. It does not isolate the pre-cut witness guard.
+        assert_eq!(N1_MISSING_WITNESS_AT_CUT.with(std::cell::Cell::get), None);
+
+        // Isolate that guard with a synthetic terminal transition immediately
+        // after the affordable lookup. This is a deliberately malformed
+        // negative prefix, not evidence of an actual machine observation.
+        {
+            let mut held = session.machine().observation.borrow_mut();
+            let capture = held.as_mut().unwrap();
+            let Record::Cut(_, fuel, frames, span, expression, _) = saved else {
+                unreachable!()
+            };
+            capture.records.insert(
+                reinit,
+                Record::Cut(Cut::Transition, fuel, frames, span, expression, true),
+            );
+            capture.sealed_count = Some(capture.records.len());
+        }
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(super::super::n1::BindingError::Incomplete(
+                Incomplete::InvalidState
+            ))
+        ));
+        assert_eq!(
+            N1_MISSING_WITNESS_AT_CUT.with(std::cell::Cell::get),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn n1_actual_root_record_move_requires_its_own_lookup_cut() {
+        use super::super::n1::{BindingError, ObservedCutKind, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let root = executable.entry("compute").unwrap();
+        let contract =
+            contract::Contract::extract(&executable, root, contract::Limits::default()).unwrap();
+        let definition = executable.function(root).unwrap();
+        let mut returns = definition
+            .blocks()
+            .filter_map(|(_, block)| match block.terminator() {
+                Terminator::Return { value } => Some(value),
+                _ => None,
+            });
+        let return_value = returns.next().unwrap();
+        assert!(returns.next().is_none());
+        let ExprKind::Local(local) = &return_value.kind else {
+            panic!("expected the original root record local");
+        };
+        let local = *local;
+        let (_, site) = contract
+            .expressions()
+            .iter()
+            .find(|(expression, _)| std::ptr::eq(*expression, return_value))
+            .unwrap();
+
+        for fuel in [1674, 1675] {
+            // Interpreter evidence contains full snapshots, including queued
+            // task descriptors and live values, at every observed cut.
+            let limits = ComparisonLimits {
+                records: 524_288,
+                work: 50_000_000,
+                storage: 134_217_728,
+                ..ComparisonLimits::default()
+            };
+            let issuer = NonceIssuer::new(1).unwrap();
+            let issued = issuer.issue_synthetic().unwrap();
+            let nonce = issued.value();
+            let guard = SyntheticCaptureGuard::arm_synthetic(issued, limits.work).unwrap();
+            let mut session = Session::new(
+                &contract,
+                ExecutionLimits {
+                    steps: fuel,
+                    call_depth: 2,
+                    expression_depth: 2,
+                    working_storage: 1328,
+                    ..ExecutionLimits::default()
+                },
+                Limits {
+                    records: limits.records,
+                    work: limits.work,
+                    storage: limits.storage,
+                    lineage: 128,
+                },
+            )
+            .unwrap();
+            if fuel == 1674 {
+                let failure = session.advance().unwrap_err();
+                assert!(matches!(failure.kind, ErrorKind::ConfiguredLimit("steps")));
+                assert_eq!(failure.expression, Some(return_value.span));
+                assert_eq!(session.completeness(), Ok(()));
+                let bound = guard.validate(&session, &contract, nonce, limits).unwrap();
+                let terminal = bound
+                    .project_terminal(limits.records, limits.work, limits.storage)
+                    .unwrap();
+                assert_eq!(terminal.primary_tag, 4);
+                assert_eq!(terminal.failed_cut.unwrap().fuel_observed, 1674);
+                continue;
+            }
+            assert!(matches!(session.advance().unwrap(),
+                ExecutionResult::Value(RuntimeValue::Record { fields, .. }) if
+                    fields.iter().any(|(field, value)| field.0 == 0 && value.value == 140)
+                        && fields.iter().any(|(field, value)| field.0 == 1 && value.value == 0)));
+            assert_eq!(session.completeness(), Ok(()));
+            {
+                let bound = guard.validate(&session, &contract, nonce, limits).unwrap();
+                let cuts = bound
+                    .project_cuts(limits.records, limits.work, limits.storage)
+                    .unwrap();
+                let mut census = [0; 4];
+                for cut in cuts.rows() {
+                    let dimension = match cut.kind {
+                        ObservedCutKind::Fuel => 0,
+                        ObservedCutKind::Depth => 1,
+                        ObservedCutKind::ExpressionDepth(_) => 2,
+                        ObservedCutKind::Storage(_) => 3,
+                        _ => continue,
+                    };
+                    census[dimension] += 1;
+                }
+                // EV2 section 4 specifies this nominal census for compute.
+                assert_eq!(census, [1675, 66, 1092, 1425]);
+                assert_eq!(census.iter().sum::<usize>(), 4258);
+            }
+            let original = session.capture().records.clone();
+            let eval = original
+                .windows(4)
+                .position(|window| {
+                    matches!(window, [Record::Executing, Record::Continuation(_),
+                    Record::Meta(Part::Task, task), Record::Expression(expression)]
+                    if task[0] == 1 && expression == site)
+                })
+                .unwrap();
+            let moved = (eval + 4..original.len())
+                .find(|&index| {
+                    matches!(original[index], Record::Meta(Part::N1SlotTransition, row)
+                    if row[1] == 3 && row[3] == 2 && row[4] == local.0 as u64)
+                })
+                .unwrap();
+            let lookup = (eval + 4..moved)
+                .find(|&index| matches!(original[index], Record::Cut(Cut::Storage(0), ..)))
+                .unwrap();
+            let operand_publication = (moved + 3..original.len())
+                .find(|&index| matches!(original[index], Record::Cut(Cut::Storage(_), ..)))
+                .unwrap();
+            let return_publication = (operand_publication + 1..original.len())
+                .find(|&index| matches!(original[index], Record::Cut(Cut::Storage(_), ..)))
+                .unwrap();
+            let storage = |cut: usize| {
+                let Record::Cut(Cut::Storage(delta), ..) = original[cut] else {
+                    unreachable!()
+                };
+                let (accounting, before) = original
+                    .iter()
+                    .enumerate()
+                    .skip(cut + 1)
+                    .find_map(|(index, record)| match *record {
+                        Record::Accounting(_, Some(before)) => Some((index, before)),
+                        _ => None,
+                    })
+                    .unwrap();
+                (before, delta, accounting + 3)
+            };
+            assert!(
+                lookup < moved
+                    && moved < operand_publication
+                    && operand_publication < return_publication
+            );
+            assert_eq!(storage(lookup), (1264, 0, moved));
+            assert_eq!(
+                (
+                    storage(operand_publication).0,
+                    storage(operand_publication).1
+                ),
+                (1216, 48)
+            );
+            assert_eq!(
+                (storage(return_publication).0, storage(return_publication).1),
+                (1216, 48)
+            );
+            let source_slot = (lookup + 1..moved)
+                .find(|&index| original[index] == Record::Slot(hir::Place::Local(local), 1))
+                .unwrap();
+
+            let Record::Cut(_, steps, frames, origin, expression, terminal) = original[lookup]
+            else {
+                unreachable!()
+            };
+            let mutations = [
+                "omit",
+                "duplicate",
+                "after Move",
+                "wrong delta",
+                "wrong origin",
+                "wrong expression",
+                "wrong local",
+                "wrong custody",
+                "substitute operand publication",
+                "substitute Return publication",
+            ];
+            for mutation in mutations {
+                {
+                    let mut observation = session.machine().observation.borrow_mut();
+                    let capture = observation.as_mut().unwrap();
+                    let rows = &mut capture.records;
+                    rows.clear();
+                    assert!(original.len() + (moved - lookup) <= rows.capacity());
+                    rows.extend_from_slice(&original);
+                    match mutation {
+                        "omit" => drop(rows.drain(lookup..moved)),
+                        "duplicate" => {
+                            drop(rows.splice(moved..moved, original[lookup..moved].iter().copied()))
+                        }
+                        "after Move" => rows[lookup..moved + 3].rotate_left(moved - lookup),
+                        "wrong delta" => {
+                            rows[lookup] = Record::Cut(
+                                Cut::Storage(1),
+                                steps,
+                                frames,
+                                origin,
+                                expression,
+                                terminal,
+                            )
+                        }
+                        "wrong origin" => {
+                            rows[lookup] = Record::Cut(
+                                Cut::Storage(0),
+                                steps,
+                                frames,
+                                return_value.span,
+                                expression,
+                                terminal,
+                            )
+                        }
+                        "wrong expression" => {
+                            rows[lookup] =
+                                Record::Cut(Cut::Storage(0), steps, frames, origin, None, terminal)
+                        }
+                        "wrong local" => {
+                            let Record::Meta(Part::N1SlotTransition, mut words) = rows[moved]
+                            else {
+                                unreachable!()
+                            };
+                            words[4] += 1;
+                            rows[moved] = Record::Meta(Part::N1SlotTransition, words);
+                        }
+                        "wrong custody" => {
+                            rows[source_slot] = Record::Slot(hir::Place::Local(local), 2)
+                        }
+                        _ => {
+                            let donor = if mutation == "substitute operand publication" {
+                                operand_publication
+                            } else {
+                                assert_eq!(mutation, "substitute Return publication");
+                                return_publication
+                            };
+                            drop(rows.splice(
+                                lookup..moved,
+                                original[donor..storage(donor).2].iter().copied(),
+                            ));
+                        }
+                    }
+                    // Preserve outer framing so the malformed relation reaches local validation.
+                    let mut stamp = 0;
+                    for record in rows.iter_mut() {
+                        if let Record::Inventory(index, ..) = record {
+                            *index = stamp;
+                            stamp += 1;
+                        }
+                    }
+                    capture.sealed_count = Some(rows.len());
+                    assert!(
+                        matches!(
+                            n1_predecessor_projection(
+                                capture,
+                                &contract,
+                                limits,
+                                &mut Work(limits.work)
+                            ),
+                            Err(Incomplete::InvalidState)
+                        ),
+                        "{mutation}"
+                    );
+                }
+                assert!(
+                    matches!(
+                        guard.validate(&session, &contract, nonce, limits),
+                        Err(BindingError::Incomplete(Incomplete::InvalidState))
+                    ),
+                    "{mutation}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn n1_task_projection_observes_short_circuit_without_inventing_rhs_work() {
+        use super::super::n1::{ObservedTaskKind, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("short").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let left = contract
+            .expressions()
+            .iter()
+            .find_map(|(expression, ordinal)| {
+                matches!(&expression.kind, ExprKind::BoolLiteral(false)).then_some(*ordinal)
+            })
+            .unwrap();
+        let rhs = contract
+            .expressions()
+            .iter()
+            .find_map(|(expression, ordinal)| {
+                matches!(
+                    &expression.kind,
+                    ExprKind::Binary {
+                        op: BinaryOp::Equal,
+                        ..
+                    }
+                )
+                .then_some(*ordinal)
+            })
+            .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            session.advance().unwrap(),
+            &ExecutionResult::Value(RuntimeValue::Bool(false))
+        );
+        let bound = guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .unwrap();
+        let tasks = bound.project_tasks(4096, 10_000_000, 67_108_864).unwrap();
+        let activations = bound
+            .project_activations(16, 10_000_000, 67_108_864)
+            .unwrap();
+        assert_eq!(activations.rows().len(), 1);
+        assert_eq!(activations.rows()[0].raw_frame, 0);
+        assert_eq!(activations.rows()[0].activation, 1);
+        assert_eq!(activations.rows()[0].parent_frame, None);
+        assert_eq!(activations.rows()[0].function, FunctionId(4));
+        let selected = tasks
+            .iter()
+            .find(|task| {
+                matches!(task.kind,
+            ObservedTaskKind::Eval { expression, .. } if expression == left)
+            })
+            .unwrap();
+        assert_eq!(selected.function, FunctionId(4));
+        assert_eq!(selected.block, crate::mir::BasicBlockId(0));
+        assert_eq!(selected.frame, 0); // predecessor frame identity, not an N1 activation
+        assert!(selected.enqueued_record < selected.record_index);
+        assert!(selected
+            .enqueued_by_task_record
+            .is_some_and(|owner| owner < selected.enqueued_record));
+        assert!(!tasks.iter().any(|task| matches!(task.kind, ObservedTaskKind::Eval { expression, .. } if expression == rhs)));
+        assert!(!tasks
+            .iter()
+            .any(|task| matches!(task.kind, ObservedTaskKind::Invoke { .. })));
+        assert!(matches!(
+            bound.project_tasks(4096, 1, 67_108_864),
+            Err(Incomplete::Work)
+        ));
+        assert!(matches!(
+            bound.project_tasks(1, 10_000_000, 67_108_864),
+            Err(Incomplete::Records)
+        ));
+        assert!(matches!(
+            bound.project_tasks(4096, 10_000_000, 0),
+            Err(Incomplete::UncoveredState)
+        ));
+    }
+
+    #[test]
+    fn n1_failed_fuel_still_retains_the_selected_task_observation() {
+        use super::super::n1::{ObservedTaskKind, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("short").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let left = contract
+            .expressions()
+            .iter()
+            .find_map(|(expression, ordinal)| {
+                matches!(&expression.kind, ExprKind::BoolLiteral(false)).then_some(*ordinal)
+            })
+            .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                steps: 3,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 544,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert!(session.advance().is_err());
+        {
+            let capture = session.capture();
+            assert!(!capture.records.iter().any(|record| matches!(record,
+                Record::Meta(Part::N1Pending, words) if words[2] == 1)));
+        }
+        let bound = guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .unwrap();
+        assert_eq!(bound.observed_primary().unwrap().tag(), 4);
+        let tasks = bound.project_tasks(4096, 10_000_000, 67_108_864).unwrap();
+        assert!(tasks.iter().any(|task| matches!(task.kind, ObservedTaskKind::Eval { expression, .. } if expression == left)));
+        let terminal = bound
+            .project_terminal(4096, 10_000_000, 67_108_864)
+            .unwrap();
+        assert_eq!(terminal.primary_tag, 4);
+        let failed = terminal.failed_cut.unwrap();
+        assert_eq!(failed.kind, super::super::n1::ObservedCutKind::Fuel);
+        assert_eq!(failed.fuel_observed, 3);
+        // A factual selected task does not grant publication or completion.
+    }
+
+    #[test]
+    fn n1_storage_stop_preserves_the_attempted_high_water() {
+        use super::super::n1::{ObservedCutKind, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("short").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits {
+                steps: 4,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 543,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert!(session.advance().is_err());
+        let bound = guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .unwrap();
+        let terminal = bound
+            .project_terminal(4096, 10_000_000, 67_108_864)
+            .unwrap();
+        assert_eq!(terminal.primary_tag, 7);
+        assert_eq!(terminal.attempted_storage_high, 544);
+        let cut = terminal.failed_cut.unwrap();
+        assert_eq!(cut.kind, ObservedCutKind::Storage(48));
+        assert_eq!(cut.actual_storage, 496);
+        // These are local cut facts, not a view seal or a queue proof.
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn n1_same_capture_successful_depth_maxima_are_not_attempted_depths() {
+        use super::super::n1::{ObservedCutKind, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        // Independently specified FA4 positives. These check a partial local
+        // projection; they do not establish an N1 view, ledger or native pass.
+        let rows: [(&str, u64, usize, usize, usize, u32, u32, u32); 15] = [
+            ("short", 4, 2, 1, 544, 1, 1, 6),
+            ("short", 3, 2, 2, 544, 1, 1, 4),
+            ("short", 4, 1, 2, 544, 1, 2, 2),
+            ("short", 4, 2, 2, 544, 1, 2, 2),
+            ("short", 4, 2, 2, 543, 1, 2, 7),
+            ("wide_trap", 8, 1, 2, 952, 1, 2, 5),
+            ("wide_trap", 8, 2, 1, 952, 1, 1, 6),
+            ("wide_trap", 7, 2, 2, 952, 2, 2, 4),
+            ("wide_trap", 8, 2, 2, 719, 2, 2, 7),
+            ("wide_trap", 8, 2, 2, 951, 2, 2, 7),
+            ("wide_trap", 8, 2, 2, 952, 2, 2, 3),
+            ("trap", 18, 1, 2, 1_264, 1, 1, 5),
+            ("trap", 18, 2, 1, 1_264, 2, 1, 6),
+            ("compute", 1_675, 1, 2, 1_328, 1, 1, 5),
+            ("compute", 1_675, 2, 1, 1_328, 2, 1, 6),
+        ];
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let issuer = NonceIssuer::new(rows.len()).unwrap();
+        for (root, fuel, call_limit, expression_limit, storage, call_max, expression_max, tag) in
+            rows
+        {
+            let contract = contract::Contract::extract(
+                &executable,
+                executable.entry(root).unwrap(),
+                contract::Limits::default(),
+            )
+            .unwrap();
+            let issued = issuer.issue_synthetic().unwrap();
+            let nonce = issued.value();
+            let guard =
+                SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work)
+                    .unwrap();
+            let mut session = Session::new(
+                &contract,
+                ExecutionLimits {
+                    steps: fuel,
+                    call_depth: call_limit,
+                    expression_depth: expression_limit,
+                    working_storage: storage,
+                    ..ExecutionLimits::default()
+                },
+                Limits {
+                    records: 262_144,
+                    work: 10_000_000,
+                    storage: 67_108_864,
+                    lineage: 128,
+                },
+            )
+            .unwrap();
+            let result = session.advance();
+            if tag == 2 {
+                assert!(result.is_ok(), "{root}");
+            } else {
+                assert!(result.is_err(), "{root}");
+            }
+            let bound = guard
+                .validate(&session, &contract, nonce, ComparisonLimits::default())
+                .unwrap();
+            let terminal = bound
+                .project_terminal(4096, 10_000_000, 67_108_864)
+                .unwrap();
+            assert_eq!(
+                (
+                    terminal.primary_tag,
+                    terminal.successful_call_depth_max,
+                    terminal.successful_expression_depth_max
+                ),
+                (tag, call_max, expression_max),
+                "{root}"
+            );
+            if tag == 5 {
+                let cut = terminal.failed_cut.unwrap();
+                assert_eq!((cut.kind, cut.frame_count), (ObservedCutKind::Depth, 1));
+                if root == "wide_trap" {
+                    let frame = terminal.final_frame.unwrap();
+                    assert_eq!(
+                        (
+                            frame.raw_frame,
+                            frame.function,
+                            frame.block,
+                            frame.parent_frame
+                        ),
+                        (0, FunctionId(6), crate::mir::BasicBlockId(0), None)
+                    );
+                }
+            }
+            if tag == 6 {
+                assert_eq!(
+                    terminal.failed_cut.unwrap().kind,
+                    ObservedCutKind::ExpressionDepth(2)
+                );
+            }
+            if root == "wide_trap" && storage == 951 {
+                let cut = terminal.failed_cut.unwrap();
+                assert_eq!(
+                    (cut.kind, cut.actual_storage),
+                    (ObservedCutKind::Storage(48), 904)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn n1_fa4_same_capture_depths_do_not_depend_on_a_changed_or_removed_peer() {
+        use super::super::n1::SyntheticCaptureGuard;
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = include_str!("../../../tests/bed_038_n1_data/computational.bow");
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let peer_contract = contract::Contract::extract(
+            &executable,
+            executable.entry("short").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let local_contract = contract::Contract::extract(
+            &executable,
+            executable.entry("wide_trap").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(2).unwrap();
+        // Establish the peer from its own completed capture first. The peer
+        // is never consulted when validating the later local capture.
+        let peer = {
+            let issued = issuer.issue_synthetic().unwrap();
+            let nonce = issued.value();
+            let guard =
+                SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work)
+                    .unwrap();
+            let mut session = Session::new(
+                &peer_contract,
+                ExecutionLimits {
+                    steps: 4,
+                    call_depth: 2,
+                    expression_depth: 2,
+                    working_storage: 544,
+                    ..ExecutionLimits::default()
+                },
+                Limits {
+                    records: 262_144,
+                    work: 10_000_000,
+                    storage: 67_108_864,
+                    lineage: 128,
+                },
+            )
+            .unwrap();
+            assert!(session.advance().is_ok());
+            assert!(guard
+                .validate(&session, &peer_contract, nonce, ComparisonLimits::default())
+                .is_ok());
+            session
+        };
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut local = Session::new(
+            &local_contract,
+            ExecutionLimits {
+                steps: 8,
+                call_depth: 2,
+                expression_depth: 2,
+                working_storage: 951,
+                ..ExecutionLimits::default()
+            },
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        assert!(local.advance().is_err());
+        let local_depths = || {
+            let bound = guard
+                .validate(&local, &local_contract, nonce, ComparisonLimits::default())
+                .unwrap();
+            let terminal = bound
+                .project_terminal(4096, 10_000_000, 67_108_864)
+                .unwrap();
+            (
+                terminal.primary_tag,
+                terminal.successful_call_depth_max,
+                terminal.successful_expression_depth_max,
+                terminal.attempted_storage_high,
+            )
+        };
+        let original = local_depths();
+        assert_eq!(original, (7, 2, 2, 952));
+        let before = peer.capture().records.len();
+        assert!(before > 0);
+        peer.machine()
+            .observation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .records
+            .clear();
+        assert_eq!(peer.capture().records.len(), 0); // proves mutation was not a no-op
+        assert_eq!(local_depths(), original);
+        drop(peer);
+        assert_eq!(local_depths(), original);
+        // These are predecessor-local facts, not a sealed N1 correspondence.
+    }
+
+    #[test]
+    fn n1_bound_capture_is_not_invalidated_by_a_peer_session() {
+        use super::super::n1::{BindingError, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let fixed = run(&contract);
+        assert!(guard
+            .validate(&fixed, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+        let peer = run(&contract);
+        assert!(matches!(
+            guard.validate(&peer, &contract, nonce, ComparisonLimits::default()),
+            Err(BindingError::AssociationRejected)
+        ));
+        peer.machine()
+            .observation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .records
+            .clear();
+        assert!(guard
+            .validate(&fixed, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+        drop(peer);
+        assert!(guard
+            .validate(&fixed, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+    }
+
+    #[test]
+    fn n1_same_session_observation_borrow_failure_remains_incomplete() {
+        use super::super::n1::{BindingError, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let session = run(&contract);
+        {
+            let bound = guard
+                .validate(&session, &contract, nonce, ComparisonLimits::default())
+                .unwrap();
+            assert_eq!(bound.observed_primary().unwrap().tag(), 2);
+        }
+        let borrowed = session.machine().observation.borrow();
+        super::super::n1::record_pending(
+            &session.machine().observation,
+            &session.machine().n1_observation_failed,
+            None,
+            None,
+        );
+        drop(borrowed);
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(BindingError::Incomplete(Incomplete::UncoveredState))
+        ));
+    }
+
+    #[test]
+    fn n1_validation_borrow_conflicts_are_incomplete_without_mutation() {
+        use super::super::n1::{BindingError, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let session = run(&contract);
+        {
+            let observation = session.machine().observation.borrow_mut();
+            assert!(matches!(
+                guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+                Err(BindingError::Incomplete(Incomplete::UncoveredState))
+            ));
+            drop(observation);
+        }
+        {
+            let control = session.machine().control.borrow_mut();
+            assert!(matches!(
+                guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+                Err(BindingError::Incomplete(Incomplete::UncoveredState))
+            ));
+            drop(control);
+        }
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+    }
+
+    #[test]
+    fn n1_nonce_log_scans_are_bounded_and_charged() {
+        use super::super::n1::{BindingError, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(2).unwrap();
+        let first = issuer.issue_synthetic().unwrap();
+        let second = issuer.issue_synthetic().unwrap();
+        let nonce = second.value();
+        assert!(matches!(
+            SyntheticCaptureGuard::arm_synthetic(first, 1),
+            Err(BindingError::Incomplete(Incomplete::Work))
+        ));
+        let guard = SyntheticCaptureGuard::arm_synthetic(second, 2).unwrap();
+        let session = run(&contract);
+        for work in [1, 2] {
+            assert!(matches!(
+                guard.validate(
+                    &session,
+                    &contract,
+                    nonce,
+                    ComparisonLimits {
+                        work,
+                        ..ComparisonLimits::default()
+                    }
+                ),
+                Err(BindingError::Incomplete(Incomplete::Work))
+            ));
+        }
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+    }
+
+    #[test]
+    fn n1_capture_identity_stays_fixed_and_replaced_buffer_is_rejected() {
+        use super::super::n1::{BindingError, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let executable =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let contract = contract::Contract::extract(
+            &executable,
+            executable.entry("demo").unwrap(),
+            contract::Limits::default(),
+        )
+        .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let mut session = Session::new(
+            &contract,
+            ExecutionLimits::default(),
+            Limits {
+                records: 262_144,
+                work: 10_000_000,
+                storage: 67_108_864,
+                lineage: 128,
+            },
+        )
+        .unwrap();
+        let (original, initial_len) = {
+            let capture = session.capture();
+            assert!(capture.records.capacity() >= capture.limits.records);
+            (capture.records.as_ptr() as usize, capture.records.len())
+        };
+        session.advance().unwrap();
+        {
+            let capture = session.capture();
+            assert!(capture.records.len() > initial_len);
+            assert_eq!(capture.records.as_ptr() as usize, original);
+        }
+        assert!(guard
+            .validate(&session, &contract, nonce, ComparisonLimits::default())
+            .is_ok());
+        {
+            let mut observer = session.machine().observation.borrow_mut();
+            let capture = observer.as_mut().unwrap();
+            let replacement = capture.records.clone();
+            let previous = std::mem::replace(&mut capture.records, replacement);
+            assert_ne!(capture.records.as_ptr(), previous.as_ptr());
+        }
+        assert!(matches!(
+            guard.validate(&session, &contract, nonce, ComparisonLimits::default()),
+            Err(BindingError::AssociationRejected)
+        ));
+    }
+
+    #[test]
+    fn n1_pending_values_must_match_the_actual_published_operand() {
+        let value = [Record::Operand, Record::Bool(true)];
+        let mut pending = [1, 7, 1, ABSENT, 1, 0, 0, 0];
+        assert!(n1_value_matches_operand(pending, &value, 0));
+        pending[4] = 0;
+        assert!(!n1_value_matches_operand(pending, &value, 0));
+        let range = [Record::Operand, Record::Range(hir::RangeTypeId(1), 64)];
+        let range_pending = [1, 7, 2, 1, 64, 0, 0, 0];
+        assert!(n1_value_matches_operand(range_pending, &range, 0));
+        assert!(!n1_value_matches_operand(
+            [1, 7, 2, 0, 64, 0, 0, 0],
+            &range,
+            0
+        ));
+    }
+
+    #[test]
+    fn n1_coordinated_pending_and_cut_row_omission_is_not_a_valid_projection() {
+        use crate::execution::native::carrier::NonceIssuer;
+        let e =
+            prepare_execution("fn demo()->bool{return true;}", AdmissionLimits::default()).unwrap();
+        let c =
+            contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default())
+                .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let guard = super::super::n1::SyntheticCaptureGuard::arm_synthetic(
+            issuer.issue_synthetic().unwrap(),
+            ComparisonLimits::default().work,
+        )
+        .unwrap();
+        let session = run(&c);
+        let mut observer = session.machine().observation.borrow_mut();
+        let capture = observer.as_mut().unwrap();
+        capture
+            .records
+            .retain(|r| !matches!(r, Record::Meta(Part::N1Pending | Part::N1ValueCut, _)));
+        // Model coordinated corruption of the seal as well as the two rows.
+        capture.sealed_count = Some(capture.records.len());
+        drop(observer);
+        assert!(matches!(
+            validate_single(&session, &c, ComparisonLimits::default()),
+            Err(Incomplete::InvalidState)
+        ));
+        drop(guard);
+    }
+
+    #[test]
+    fn n1_record_builder_rows_are_required_after_a_successful_cut() {
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = "type A=range 0..10;type B=range 0..10;record R{x:A,y:B}fn demo()->R{return R{y:1,x:2};}";
+        let e = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let c =
+            contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default())
+                .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let guard = super::super::n1::SyntheticCaptureGuard::arm_synthetic(
+            issuer.issue_synthetic().unwrap(),
+            ComparisonLimits::default().work,
+        )
+        .unwrap();
+        let session = run(&c);
+        assert!(validate_single(&session, &c, ComparisonLimits::default()).is_ok());
+        let mut observer = session.machine().observation.borrow_mut();
+        let capture = observer.as_mut().unwrap();
+        capture
+            .records
+            .retain(|r| !matches!(r, Record::Meta(Part::N1Builder, _)));
+        capture.sealed_count = Some(capture.records.len());
+        drop(observer);
+        assert!(matches!(
+            validate_single(&session, &c, ComparisonLimits::default()),
+            Err(Incomplete::InvalidState)
+        ));
+        drop(guard);
+    }
+
+    #[test]
+    fn n1_constructor_witnesses_require_actual_predrain_operands() {
+        use super::super::n1::{ObservedTaskKind, SyntheticCaptureGuard};
+        use crate::execution::native::carrier::NonceIssuer;
+        let source = "type A=range 0..10;type B=range 0..10;record R{x:A,y:B}fn demo()->R{return R{y:1,x:2};}";
+        let e = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let c =
+            contract::Contract::extract(&e, e.entry("demo").unwrap(), contract::Limits::default())
+                .unwrap();
+        let issuer = NonceIssuer::new(1).unwrap();
+        let issued = issuer.issue_synthetic().unwrap();
+        let nonce = issued.value();
+        let guard =
+            SyntheticCaptureGuard::arm_synthetic(issued, ComparisonLimits::default().work).unwrap();
+        let session = run(&c);
+        let missing_operand = {
+            let bound = guard
+                .validate(&session, &c, nonce, ComparisonLimits::default())
+                .unwrap();
+            let tasks = bound.project_tasks(4096, 10_000_000, 67_108_864).unwrap();
+            let action = tasks
+                .iter()
+                .find(|task| matches!(task.kind, ObservedTaskKind::Record { .. }))
+                .unwrap()
+                .record_index;
+            let (children, charged) = bound.constructor_children(action, 10_000_000).unwrap();
+            assert!(charged >= 128);
+            assert_eq!(
+                (
+                    children[0].ordinal,
+                    children[0].field.0,
+                    children[0].nominal.0,
+                    *children[0].value
+                ),
+                (0, 1, 1, 1)
+            );
+            assert_eq!(
+                (
+                    children[1].ordinal,
+                    children[1].field.0,
+                    children[1].nominal.0,
+                    *children[1].value
+                ),
+                (1, 0, 0, 2)
+            );
+            assert_eq!(children[0].pending_record, children[1].pending_record);
+            assert!(bound.constructor_children(action, 1).is_err());
+            assert!(bound.constructor_children(action + 1, 10_000_000).is_err());
+            children[0].operand_record
+        };
+        // Keep builder and pending/final-record rows while removing one
+        // actual pre-drain operand witness. A final-record-only adapter must
+        // not recover a valid local observation from the surviving values.
+        let mut observer = session.machine().observation.borrow_mut();
+        let capture = observer.as_mut().unwrap();
+        assert!(matches!(capture.records[missing_operand], Record::Operand));
+        capture.records.remove(missing_operand);
+        assert!(capture
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::Meta(Part::N1Pending, words) if words[2] == 4)));
+        capture.sealed_count = Some(capture.records.len());
+        drop(observer);
+        assert!(guard
+            .validate(&session, &c, nonce, ComparisonLimits::default())
+            .is_err());
     }
     #[test]
     fn valid_wrong_delivered_bool_is_different_from_the_independent_true_oracle() {
