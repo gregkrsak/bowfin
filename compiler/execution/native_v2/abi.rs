@@ -29,9 +29,11 @@ pub(in crate::execution) const LLVM_DATALAYOUT_X86_64_LINUX_GNU: &str =
 
 /// Maximum call-trace frames retained in `BowfinExecCtx`, matching
 /// `ExecutionLimits::MAX.trace_depth`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const TRACE_CALL_SITES_CAPACITY: usize = 64;
 
 /// Sentinel stored in `BowfinExecCtx::stop_site_id` before a trap or limit stop.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const NO_SITE_ID: u32 = u32::MAX;
 
 /// Sentinel stored in `BowfinStopSiteV2::range_id` for non-range-trap sites.
@@ -50,6 +52,7 @@ pub(in crate::execution) fn ret_type_symbol(id: FunctionId) -> String {
 }
 
 /// Fixed 32-bit status tag returned by every generated `bowfin_fn_<id>` entry.
+#[cfg_attr(not(test), allow(dead_code))]
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::execution) enum BowfinStatus {
@@ -64,6 +67,7 @@ pub(in crate::execution) enum BowfinStatus {
     InternalIntegrity = 8,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl BowfinStatus {
     pub(in crate::execution) const fn code(self) -> u32 {
         self as u32
@@ -89,10 +93,12 @@ impl BowfinStatus {
 /// an opaque 64-bit custody-table handle (`slot_index` in low 32 bits,
 /// `generation` in high 32 bits). Passing opaque handles keeps
 /// `const BowfinArgs_<id> *` invariant across Stage N2A and Stage N2B.
+#[cfg_attr(not(test), allow(dead_code))]
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::execution) struct BowfinResourceHandleV2(pub(in crate::execution) u64);
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl BowfinResourceHandleV2 {
     pub(in crate::execution) const NULL: Self = Self(0);
 
@@ -185,6 +191,7 @@ impl BowfinCallSiteV2 {
 
 /// Split a signed 128-bit mathematical trap witness into `(lo, hi)` 64-bit
 /// scalars without putting a 16-byte-aligned `__int128` field in `BowfinExecCtx`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const fn split_trap_value(computed: i128) -> (u64, i64) {
     let bits = computed as u128;
     let lo = bits as u64;
@@ -193,6 +200,7 @@ pub(in crate::execution) const fn split_trap_value(computed: i128) -> (u64, i64)
 }
 
 /// Reconstruct the signed 128-bit mathematical trap witness from `(lo, hi)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const fn reconstruct_trap_value(lo: u64, hi: i64) -> i128 {
     let bits = (lo as u128) | (((hi as u64) as u128) << 64);
     bits as i128
@@ -204,6 +212,7 @@ pub(in crate::execution) const fn reconstruct_trap_value(lo: u64, hi: i64) -> i1
 /// Alignment is pinned to 8 bytes across both 32-bit and 64-bit targets by
 /// avoiding raw 128-bit fields and making every internal alignment boundary
 /// explicit.
+#[cfg_attr(not(test), allow(dead_code))]
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::execution) struct BowfinExecCtx {
@@ -231,6 +240,7 @@ pub(in crate::execution) struct BowfinExecCtx {
     pub(in crate::execution) reserved_flags: u32,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl BowfinExecCtx {
     pub(in crate::execution) const fn zeroed() -> Self {
         Self {

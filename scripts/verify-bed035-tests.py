@@ -22,10 +22,12 @@ STAGE_N1_IGNORED_COUNT = 55
 STAGE_N1_IGNORED_SHA256 = "18446a714d14fe0dbb02bc612f164c391e1a5c29291d7d90ff0d5ac032add11e"
 STAGE_N1_COMPLETE_COUNT = 2816
 STAGE_N1_COMPLETE_SHA256 = "4b68b09be80278d9d1773d8274560861146a7af733d701c923b565ea7961c5eb"
-STAGE_N2A_ADDITIONS_COUNT = 13
-STAGE_N2A_ADDITIONS_SHA256 = "52d53463e4ea3656c62a42684b7008863fe3f03f918b4f65762dcc6b7743a804"
-STAGE_N2A_COMPLETE_COUNT = 2829
-STAGE_N2A_COMPLETE_SHA256 = "9515a034b7aa4d4cd05ecc40fa9ee656c11da6a05cf70f3b7c538749cfc41624"
+STAGE_N2A_ADDITIONS_COUNT = 17
+STAGE_N2A_ADDITIONS_SHA256 = "0d5da8f35e20ceea28ab30a01e672352d7fed3eeb5532bbd22082992a96e8984"
+STAGE_N2A_IGNORED_COUNT = 5
+STAGE_N2A_IGNORED_SHA256 = "c18218df0e8abd877a67f6c5b82542e22eb8db13db5f720befb217270f92c139"
+STAGE_N2A_COMPLETE_COUNT = 2833
+STAGE_N2A_COMPLETE_SHA256 = "9d28d41a884eead4c66221dd169053d87533cb76f082d718146936c1de3879e3"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -104,28 +106,43 @@ for line in Path(sys.argv[1]).read_text().splitlines():
 assert current is None and len(targets) == len(groups) == len(ignored_groups), "incomplete Cargo profile"
 actual = {}
 stage_n1_ignored = set()
+stage_n2a_ignored = set()
 for target, group, ignored_group in zip(targets, groups, ignored_groups):
     if target != "lib.rs":
         assert not ignored_group, f"unexpected ignored tests in {target}"
     for name, outcome in ignored_group:
         identity = target + "::" + name
-        assert identity not in actual and identity not in stage_n1_ignored, "duplicate identity: " + identity
+        assert (
+            identity not in actual
+            and identity not in stage_n1_ignored
+            and identity not in stage_n2a_ignored
+        ), "duplicate identity: " + identity
         assert outcome == "ignored", identity + ": " + outcome
-        assert identity.startswith("lib.rs::execution::native::"), "unexpected ignored identity: " + identity
-        stage_n1_ignored.add(identity)
+        if identity.startswith("lib.rs::execution::native::"):
+            stage_n1_ignored.add(identity)
+        elif identity.startswith("lib.rs::execution::native_v2::"):
+            stage_n2a_ignored.add(identity)
+        else:
+            raise AssertionError("unexpected ignored identity: " + identity)
     for name, outcome in group:
         identity = target + "::" + name
-        assert identity not in actual and identity not in stage_n1_ignored, "duplicate identity: " + identity
+        assert (
+            identity not in actual
+            and identity not in stage_n1_ignored
+            and identity not in stage_n2a_ignored
+        ), "duplicate identity: " + identity
         assert outcome == "ok", identity + ": " + outcome
         actual[identity] = outcome
 
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
+assert len(stage_n2a_ignored) == STAGE_N2A_IGNORED_COUNT, "unexpected Stage N2A ignored control count"
+assert inventory_digest(stage_n2a_ignored) == STAGE_N2A_IGNORED_SHA256, "changed Stage N2A ignored control inventory"
 stage_n2a_complete_actual = actual
 stage_n2a_additions = {identity for identity in stage_n2a_complete_actual if is_stage_n2a_addition(identity)}
 assert len(stage_n2a_additions) == STAGE_N2A_ADDITIONS_COUNT, "unexpected Stage N2A active addition count"
 assert inventory_digest(stage_n2a_additions) == STAGE_N2A_ADDITIONS_SHA256, "changed Stage N2A active addition inventory"
-assert not (stage_n2a_additions & stage_n1_ignored), "Stage N2A active and Stage N1 ignored inventories overlap"
+assert not (stage_n2a_additions & (stage_n1_ignored | stage_n2a_ignored)), "Stage N2A active and ignored inventories overlap"
 actual = {identity: outcome for identity, outcome in stage_n2a_complete_actual.items() if identity not in stage_n2a_additions}
 groups = [
     [(name, outcome) for name, outcome in group if target + "::" + name not in stage_n2a_additions]
@@ -396,7 +413,9 @@ assert len(stage_n2a_complete_actual) == STAGE_N1_COMPLETE_COUNT + STAGE_N2A_ADD
 assert inventory_digest(stage_n2a_complete_actual) == STAGE_N2A_COMPLETE_SHA256
 print(
     f"BED-038 Stage N2A complete-profile reconciliation: {STAGE_N1_COMPLETE_COUNT} exact Stage N1 predecessors + "
-    f"{STAGE_N2A_ADDITIONS_COUNT} Stage N2A active additions = {STAGE_N2A_COMPLETE_COUNT} passed across 40 distinct Cargo targets"
+    f"{STAGE_N2A_ADDITIONS_COUNT} Stage N2A active additions = {STAGE_N2A_COMPLETE_COUNT} passed across 40 distinct Cargo targets; "
+    f"{STAGE_N2A_IGNORED_COUNT} pinned Stage N2A #[ignore] toolchain-backed differential controls"
 )
 print(f"BED-038 Stage N2A additions SHA-256: {inventory_digest(stage_n2a_additions)}")
+print(f"BED-038 Stage N2A ignored controls SHA-256: {inventory_digest(stage_n2a_ignored)}")
 print(f"BED-038 Stage N2A complete inventory SHA-256: {inventory_digest(stage_n2a_complete_actual)}")

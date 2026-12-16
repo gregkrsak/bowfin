@@ -1,0 +1,1657 @@
+//! BED-038 Stage N2A-2 (`#152`) emitter, zero-`libc`, and 3-way differential
+//! verification suite (Interpreter vs. Direct LLVM `-O0` vs. Restricted C17/GCC `-O0`).
+
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::execution::{
+    execute, execution_observations, machine_steps, prepare_execution,
+    reset_execution_observations, AdmissionLimits, CallTrace, CheckedExecutable, ErrorKind,
+    ExecutionError, ExecutionLimits, ExecutionResult,
+};
+use crate::hir::{FunctionId, RangeTypeId};
+
+use super::abi::{
+    reconstruct_trap_value, BowfinStatus, BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU,
+    NO_RANGE_ID, NO_SITE_ID, TARGET_TRIPLE_X86_64_LINUX_GNU,
+};
+use super::emit_c::emit_c17;
+use super::emit_llvm::emit_llvm_ir;
+use super::plan::NativePlanV2;
+use super::tests::{ELIGIBLE_EXAMPLE_SPECS, STAGE_N1_FIXTURE_SOURCE};
+use super::{
+    prepare_named_native_module_v2, NativeEmitErrorV2, PreparedNativeModuleV2, BOWFIN_RT_V2_C,
+    BOWFIN_RT_V2_H,
+};
+
+static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const FORBIDDEN_RAW_LIBC_IDENTIFIERS: &[&str] = &[
+    "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vfprintf", "puts", "fputs", "putchar",
+    "fputc", "fwrite", "fread", "fopen", "fclose", "fflush", "write", "read", "open", "close",
+    "malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "memcmp", "strlen",
+    "strcmp", "strncmp", "strcpy", "strncpy", "abort", "exit", "_exit", "_Exit", "system",
+    "getenv", "dlopen", "dlsym",
+];
+
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(prefix: &str) -> Self {
+        let seq = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = env::temp_dir().join(format!("bowfin-n2a2-{prefix}-{pid}-{seq}"));
+        fs::create_dir_all(&dir).expect("create Stage N2A-2 scratch dir");
+        Self { path: dir }
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn examples_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("examples")
+}
+
+fn audit_llvm_ir_zero_libc_and_abi(ir: &str, plan: &NativePlanV2, label: &str) {
+    assert!(
+        ir.contains(&format!(
+            "target datalayout = \"{LLVM_DATALAYOUT_X86_64_LINUX_GNU}\""
+        )),
+        "{label}: missing frozen LLVM datalayout"
+    );
+    assert!(
+        ir.contains(&format!(
+            "target triple = \"{TARGET_TRIPLE_X86_64_LINUX_GNU}\""
+        )),
+        "{label}: missing frozen target triple"
+    );
+    assert!(
+        ir.contains("module asm \".section \\22.note.GNU-stack\\22,\\22\\22,@progbits\"")
+            && ir.contains("module asm \".previous\""),
+        "{label}: missing .note.GNU-stack module asm directive"
+    );
+    assert!(
+        !ir.contains("@llvm.memcpy")
+            && !ir.contains("@llvm.memmove")
+            && !ir.contains("@llvm.memset"),
+        "{label}: emitted LLVM IR must not depend on llvm.mem* intrinsics"
+    );
+    assert!(
+        !ir.contains("define i32 @main(") && !ir.contains("@main("),
+        "{label}: emitted LLVM IR must not define or call OS main()"
+    );
+
+    for line in ir.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("declare ") {
+            let at_pos = trimmed.find('@').expect("declare symbol @");
+            let sym_rest = &trimmed[at_pos + 1..];
+            let end_pos = sym_rest.find('(').expect("declare (");
+            let sym = &sym_rest[..end_pos];
+            assert!(
+                sym.starts_with("bowfin_rt_v2_"),
+                "{label}: unauthorized external declaration `@{sym}` in emitted LLVM IR"
+            );
+        }
+        if let Some(idx) = trimmed.find("call ") {
+            let after_call = &trimmed[idx..];
+            if let Some(at_pos) = after_call.find('@') {
+                let sym_rest = &after_call[at_pos + 1..];
+                let end_pos = sym_rest.find('(').expect("call (");
+                let sym = &sym_rest[..end_pos];
+                assert!(
+                    sym.starts_with("bowfin_rt_v2_") || sym.starts_with("bowfin_fn_"),
+                    "{label}: unauthorized call target `@{sym}` in emitted LLVM IR"
+                );
+            }
+        }
+    }
+
+    for func in &plan.functions {
+        let expected_def = format!(
+            "define i32 @{}(ptr %ctx, ptr %args, ptr %out_ret) nounwind {{",
+            func.symbol
+        );
+        assert!(
+            ir.contains(&expected_def),
+            "{label}: missing uniform BowfinAbiV2 LLVM definition for `{}`",
+            func.symbol
+        );
+    }
+}
+
+/// Strip C block comments and string literals before scanning identifier tokens
+/// so Bowfin function/record names inside rodata string literals (e.g. `"open"`)
+/// are not confused with C identifier tokens.
+fn strip_c_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i += 2;
+            out.push(' ');
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            out.push_str("\"\"");
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn audit_c17_zero_libc_and_abi(c_src: &str, plan: &NativePlanV2, label: &str) {
+    assert!(
+        c_src.contains("#include \"bowfin_rt_v2.h\""),
+        "{label}: missing #include \"bowfin_rt_v2.h\""
+    );
+    assert!(
+        c_src.contains("__extension__ typedef __int128 bowfin_i128;"),
+        "{label}: missing __extension__ typedef __int128 bowfin_i128;"
+    );
+
+    for line in c_src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#include") {
+            assert_eq!(
+                trimmed, "#include \"bowfin_rt_v2.h\"",
+                "{label}: unauthorized #include `{trimmed}` in emitted Restricted C17"
+            );
+        }
+    }
+
+    let stripped = strip_c_comments_and_strings(c_src);
+    let tokens: BTreeSet<&str> = stripped
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .filter(|tok| !tok.is_empty())
+        .collect();
+
+    for &forbidden in FORBIDDEN_RAW_LIBC_IDENTIFIERS {
+        assert!(
+            !tokens.contains(forbidden),
+            "{label}: forbidden raw libc identifier `{forbidden}` present in emitted Restricted C17"
+        );
+    }
+    assert!(
+        !tokens.contains("main"),
+        "{label}: emitted Restricted C17 must not define or reference OS main()"
+    );
+
+    for func in &plan.functions {
+        let proto = format!(
+            "BowfinStatus {}(\n    BowfinExecCtx *ctx,\n    const {} *args,\n    {} *out_ret\n)",
+            func.symbol, func.args_symbol, func.ret_symbol
+        );
+        assert!(
+            c_src.contains(&proto),
+            "{label}: missing uniform BowfinAbiV2 C17 signature for `{}`",
+            func.symbol
+        );
+    }
+}
+
+#[test]
+fn runtime_adapter_sources_match_frozen_abi_v2_layout_and_status_codes() {
+    // Verify `bowfin_rt_v2.h` includes ONLY ISO C17 freestanding headers.
+    let includes: Vec<&str> = BOWFIN_RT_V2_H
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("#include"))
+        .collect();
+    assert_eq!(includes, vec!["#include <stddef.h>", "#include <stdint.h>"]);
+
+    for expected_snippet in [
+        "#define BOWFIN_ABI_V2_VERSION UINT32_C(2)",
+        "BOWFIN_STATUS_OK = 0u",
+        "BOWFIN_STATUS_TRAP_RANGE = 1u",
+        "BOWFIN_STATUS_TRAP_ARITH = 2u",
+        "BOWFIN_STATUS_LIMIT_FUEL = 3u",
+        "BOWFIN_STATUS_LIMIT_CALL_DEPTH = 4u",
+        "BOWFIN_STATUS_LIMIT_EXPR_DEPTH = 5u",
+        "BOWFIN_STATUS_LIMIT_STORAGE = 6u",
+        "BOWFIN_STATUS_HOST_FAILURE = 7u",
+        "BOWFIN_STATUS_INTERNAL_INTEGRITY = 8u",
+        "_Static_assert(_Alignof(BowfinExecCtx) == 8u",
+        "_Static_assert(sizeof(BowfinExecCtx) == 352u",
+        "offsetof(BowfinExecCtx, fuel_remaining) == 0u",
+        "offsetof(BowfinExecCtx, fuel_spent) == 8u",
+        "offsetof(BowfinExecCtx, call_depth) == 16u",
+        "offsetof(BowfinExecCtx, call_depth_limit) == 20u",
+        "offsetof(BowfinExecCtx, expr_depth_limit) == 24u",
+        "offsetof(BowfinExecCtx, stop_site_id) == 28u",
+        "offsetof(BowfinExecCtx, trap_value_lo) == 32u",
+        "offsetof(BowfinExecCtx, trap_value_hi) == 40u",
+        "offsetof(BowfinExecCtx, trace_limit) == 48u",
+        "offsetof(BowfinExecCtx, trace_len) == 52u",
+        "offsetof(BowfinExecCtx, trace_truncated) == 56u",
+        "offsetof(BowfinExecCtx, trace_pad) == 57u",
+        "offsetof(BowfinExecCtx, trace_align_pad) == 60u",
+        "offsetof(BowfinExecCtx, trace_call_sites) == 64u",
+        "offsetof(BowfinExecCtx, cleanup_frame_head) == 320u",
+        "offsetof(BowfinExecCtx, custody_table) == 328u",
+        "offsetof(BowfinExecCtx, host_ops) == 336u",
+        "offsetof(BowfinExecCtx, terminal_state_tag) == 344u",
+        "offsetof(BowfinExecCtx, reserved_flags) == 348u",
+    ] {
+        assert!(
+            BOWFIN_RT_V2_H.contains(expected_snippet),
+            "bowfin_rt_v2.h missing frozen ABI assertion `{expected_snippet}`"
+        );
+    }
+    assert!(BOWFIN_RT_V2_C.contains("bowfin_rt_v2_invoke_root"));
+    assert!(BOWFIN_RT_V2_C.contains("bowfin_rt_v2_host_main"));
+}
+
+#[test]
+fn emitters_consume_validated_plan_and_are_deterministic_across_all_4_n1_roots_and_31_examples() {
+    let n1_exec = prepare_execution(STAGE_N1_FIXTURE_SOURCE, AdmissionLimits::default())
+        .expect("prepare Stage N1 computational fixture");
+    for root in ["compute", "trap", "short", "wide_trap"] {
+        let prepared = prepare_named_native_module_v2(&n1_exec, root)
+            .unwrap_or_else(|e| panic!("prepare Stage N1 `{root}`: {e}"));
+        let validated = prepared.validated().expect("validate Stage N1 root");
+        let ir_a = emit_llvm_ir(&validated).expect("emit_llvm_ir A");
+        let ir_b = prepared
+            .emit_llvm_ir()
+            .expect("PreparedNativeModuleV2::emit_llvm_ir");
+        assert_eq!(ir_a, ir_b, "non-deterministic LLVM IR on `{root}`");
+
+        let c_a = emit_c17(&validated).expect("emit_c17 A");
+        let c_b = prepared
+            .emit_c17()
+            .expect("PreparedNativeModuleV2::emit_c17");
+        assert_eq!(c_a, c_b, "non-deterministic Restricted C17 on `{root}`");
+    }
+
+    let ex_dir = examples_dir();
+    for &(file_name, direct_roots, driver_suffix, _) in ELIGIBLE_EXAMPLE_SPECS {
+        let source = fs::read_to_string(ex_dir.join(file_name)).expect("read example");
+        if !direct_roots.is_empty() {
+            let exec =
+                prepare_execution(&source, AdmissionLimits::default()).expect("prepare direct");
+            for &root in direct_roots {
+                let prepared = prepare_named_native_module_v2(&exec, root).expect("prepare");
+                let ir_1 = prepared.emit_llvm_ir().expect("emit llvm 1");
+                let ir_2 = prepared.emit_llvm_ir().expect("emit llvm 2");
+                assert_eq!(ir_1, ir_2);
+                let c_1 = prepared.emit_c17().expect("emit c 1");
+                let c_2 = prepared.emit_c17().expect("emit c 2");
+                assert_eq!(c_1, c_2);
+            }
+        }
+
+        let wrapped = format!("{source}\n{driver_suffix}\n");
+        let exec =
+            prepare_execution(&wrapped, AdmissionLimits::default()).expect("prepare wrapped");
+        let prepared =
+            prepare_named_native_module_v2(&exec, "__n2a_driver").expect("prepare wrapped module");
+        let ir_1 = prepared.emit_llvm_ir().expect("emit wrapped llvm 1");
+        let ir_2 = prepared.emit_llvm_ir().expect("emit wrapped llvm 2");
+        assert_eq!(ir_1, ir_2);
+        let c_1 = prepared.emit_c17().expect("emit wrapped c 1");
+        let c_2 = prepared.emit_c17().expect("emit wrapped c 2");
+        assert_eq!(c_1, c_2);
+    }
+}
+
+#[test]
+fn negative_emitted_llvm_and_c17_contain_zero_raw_libc_references_across_entire_corpus() {
+    let n1_exec = prepare_execution(STAGE_N1_FIXTURE_SOURCE, AdmissionLimits::default())
+        .expect("prepare Stage N1 computational fixture");
+    for root in ["compute", "trap", "short", "wide_trap"] {
+        let prepared = prepare_named_native_module_v2(&n1_exec, root).expect("prepare");
+        let ir = prepared.emit_llvm_ir().expect("emit llvm");
+        let c_src = prepared.emit_c17().expect("emit c17");
+        let label = format!("stage_n1::{root}");
+        audit_llvm_ir_zero_libc_and_abi(&ir, prepared.plan(), &label);
+        audit_c17_zero_libc_and_abi(&c_src, prepared.plan(), &label);
+    }
+
+    let ex_dir = examples_dir();
+    for &(file_name, direct_roots, driver_suffix, _) in ELIGIBLE_EXAMPLE_SPECS {
+        let source = fs::read_to_string(ex_dir.join(file_name)).expect("read example");
+        if !direct_roots.is_empty() {
+            let exec =
+                prepare_execution(&source, AdmissionLimits::default()).expect("prepare direct");
+            for &root in direct_roots {
+                let prepared = prepare_named_native_module_v2(&exec, root).expect("prepare");
+                let ir = prepared.emit_llvm_ir().expect("emit llvm");
+                let c_src = prepared.emit_c17().expect("emit c17");
+                let label = format!("{file_name}::{root}");
+                audit_llvm_ir_zero_libc_and_abi(&ir, prepared.plan(), &label);
+                audit_c17_zero_libc_and_abi(&c_src, prepared.plan(), &label);
+            }
+        }
+
+        let wrapped = format!("{source}\n{driver_suffix}\n");
+        let exec =
+            prepare_execution(&wrapped, AdmissionLimits::default()).expect("prepare wrapped");
+        let prepared =
+            prepare_named_native_module_v2(&exec, "__n2a_driver").expect("prepare wrapped");
+        let ir = prepared.emit_llvm_ir().expect("emit llvm");
+        let c_src = prepared.emit_c17().expect("emit c17");
+        let label = format!("{file_name}::__n2a_driver");
+        audit_llvm_ir_zero_libc_and_abi(&ir, prepared.plan(), &label);
+        audit_c17_zero_libc_and_abi(&c_src, prepared.plan(), &label);
+    }
+}
+
+#[test]
+fn negative_prepared_module_rejects_emission_if_underlying_plan_is_tampered() {
+    let exec = prepare_execution(STAGE_N1_FIXTURE_SOURCE, AdmissionLimits::default()).unwrap();
+    let mut prepared: PreparedNativeModuleV2<'_> =
+        prepare_named_native_module_v2(&exec, "compute").unwrap();
+    prepared.plan.abi_version = BOWFIN_ABI_V2_VERSION + 1;
+
+    let Err(err_llvm @ NativeEmitErrorV2::Validate(_)) = prepared.emit_llvm_ir() else {
+        panic!("tampered PreparedNativeModuleV2 must fail validation before LLVM emission");
+    };
+    assert!(err_llvm.to_string().contains("BowfinAbiV2 version"));
+
+    let Err(err_c @ NativeEmitErrorV2::Validate(_)) = prepared.emit_c17() else {
+        panic!("tampered PreparedNativeModuleV2 must fail validation before C17 emission");
+    };
+    assert!(err_c.to_string().contains("BowfinAbiV2 version"));
+}
+
+// ============================================================================
+// Authentic Host Toolchain (`llc-18`/`llc` + `gcc`) & 3-Way Differential Suite
+// ============================================================================
+
+struct AuthenticToolchain {
+    llc: PathBuf,
+    gcc: PathBuf,
+    scratch: ScratchDir,
+    rt_obj: PathBuf,
+}
+
+impl AuthenticToolchain {
+    fn resolve_and_stage(label: &str) -> Self {
+        let llc = resolve_authentic_llc();
+        let gcc = resolve_authentic_gcc();
+        let scratch = ScratchDir::new(label);
+
+        let rt_h = scratch.path.join("bowfin_rt_v2.h");
+        let rt_c = scratch.path.join("bowfin_rt_v2.c");
+        let rt_obj = scratch.path.join("bowfin_rt_v2.o");
+        fs::write(&rt_h, BOWFIN_RT_V2_H).expect("stage bowfin_rt_v2.h");
+        fs::write(&rt_c, BOWFIN_RT_V2_C).expect("stage bowfin_rt_v2.c");
+
+        let out = Command::new(&gcc)
+            .args([
+                "-std=c17",
+                "-O0",
+                "-m64",
+                "-fPIC",
+                "-fno-strict-aliasing",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-c",
+            ])
+            .arg(&rt_c)
+            .arg("-o")
+            .arg(&rt_obj)
+            .output()
+            .expect("compile bowfin_rt_v2.c with authentic gcc");
+        assert!(
+            out.status.success(),
+            "bowfin_rt_v2.c failed strict GCC C17 compile:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        Self {
+            llc,
+            gcc,
+            scratch,
+            rt_obj,
+        }
+    }
+
+    fn compile_both_backends(
+        &self,
+        prepared: &PreparedNativeModuleV2<'_>,
+        stem: &str,
+    ) -> (PathBuf, PathBuf) {
+        let ir = prepared.emit_llvm_ir().expect("emit Direct LLVM IR");
+        let c_src = prepared.emit_c17().expect("emit Restricted C17");
+        audit_llvm_ir_zero_libc_and_abi(&ir, prepared.plan(), stem);
+        audit_c17_zero_libc_and_abi(&c_src, prepared.plan(), stem);
+
+        let ll_path = self.scratch.path.join(format!("{stem}.ll"));
+        let llvm_obj = self.scratch.path.join(format!("{stem}.llvm.o"));
+        let llvm_bin = self.scratch.path.join(format!("{stem}_llvm"));
+
+        let c_path = self.scratch.path.join(format!("{stem}.c"));
+        let c_obj = self.scratch.path.join(format!("{stem}.c.o"));
+        let c_bin = self.scratch.path.join(format!("{stem}_c"));
+
+        fs::write(&ll_path, &ir).expect("write .ll");
+        fs::write(&c_path, &c_src).expect("write .c");
+
+        // 1. Direct LLVM object emission via `llc` (zero Clang frontend).
+        let llc_out = Command::new(&self.llc)
+            .args([
+                "-O0",
+                "-mtriple=x86_64-unknown-linux-gnu",
+                "-mcpu=x86-64",
+                "-relocation-model=pic",
+                "-code-model=small",
+                "-filetype=obj",
+            ])
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&llvm_obj)
+            .output()
+            .expect("invoke authentic llc");
+        assert!(
+            llc_out.status.success(),
+            "`{stem}` Direct LLVM llc failed:\n{}",
+            String::from_utf8_lossy(&llc_out.stderr)
+        );
+        audit_compiled_object_elf(&llvm_obj, &format!("{stem}.llvm.o"));
+
+        // 2. Restricted C17 object emission via authentic `gcc`.
+        let gcc_c_out = Command::new(&self.gcc)
+            .args([
+                "-std=c17",
+                "-O0",
+                "-m64",
+                "-fPIC",
+                "-fno-strict-aliasing",
+                "-I",
+            ])
+            .arg(&self.scratch.path)
+            .args(["-Wall", "-Wextra", "-Werror", "-c"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&c_obj)
+            .output()
+            .expect("invoke authentic gcc -c");
+        assert!(
+            gcc_c_out.status.success(),
+            "`{stem}` Restricted C17 gcc failed:\n{}",
+            String::from_utf8_lossy(&gcc_c_out.stderr)
+        );
+        audit_compiled_object_elf(&c_obj, &format!("{stem}.c.o"));
+
+        // 3. Hardened link for both executables (`-Wl,-z,relro,-z,now,-z,noexecstack`).
+        for (obj, bin, tag) in [
+            (&llvm_obj, &llvm_bin, "llvm-link"),
+            (&c_obj, &c_bin, "c17-link"),
+        ] {
+            let link_out = Command::new(&self.gcc)
+                .args(["-m64", "-Wl,-z,relro,-z,now,-z,noexecstack"])
+                .arg(obj)
+                .arg(&self.rt_obj)
+                .arg("-o")
+                .arg(bin)
+                .output()
+                .expect("link native executable");
+            assert!(
+                link_out.status.success(),
+                "`{stem}` ({tag}) link failed:\n{}",
+                String::from_utf8_lossy(&link_out.stderr)
+            );
+        }
+
+        (llvm_bin, c_bin)
+    }
+}
+
+fn resolve_authentic_llc() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Some(custom) = env::var_os("BOWFIN_LLC") {
+        candidates.push(PathBuf::from(custom));
+    }
+    for cand in [
+        "llc-18",
+        "/usr/bin/llc-18",
+        "/usr/lib/llvm-18/bin/llc",
+        "llc",
+    ] {
+        candidates.push(PathBuf::from(cand));
+    }
+    for cand in candidates {
+        if let Ok(out) = Command::new(&cand).arg("--version").output() {
+            if out.status.success() {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if text.contains("LLVM version") {
+                    return cand;
+                }
+            }
+        }
+    }
+    panic!("authentic `llc` (`BOWFIN_LLC` / `llc-18` / `llc`) not found on host");
+}
+
+fn resolve_authentic_gcc() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Some(custom) = env::var_os("BOWFIN_GCC") {
+        candidates.push(PathBuf::from(custom));
+    }
+    for cand in ["gcc-14", "/usr/bin/gcc-14", "gcc", "/usr/bin/gcc"] {
+        candidates.push(PathBuf::from(cand));
+    }
+    for cand in candidates {
+        if let Ok(out) = Command::new(&cand).arg("-v").output() {
+            if out.status.success() {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("gcc version") && !lower.contains("clang version") {
+                    return cand;
+                }
+            }
+        }
+    }
+    panic!("authentic GNU `gcc` (`BOWFIN_GCC` / `gcc-14` / `gcc`, non-Clang) not found on host");
+}
+
+/// Audit compiled `.llvm.o` and `.c.o` ELF objects directly to verify:
+/// 1. `.note.GNU-stack` section is present and has NO executable (`X`) flag.
+/// 2. Every undefined external symbol (`nm -u`) belongs strictly to
+///    `bowfin_rt_v2_*` (or `_GLOBAL_OFFSET_TABLE_`), proving zero implicit
+///    `memcpy`/`memset` or raw `libc` references even at the ELF object level.
+fn audit_compiled_object_elf(obj_path: &Path, label: &str) {
+    if let Ok(readelf) = Command::new("readelf").arg("-SW").arg(obj_path).output() {
+        assert!(readelf.status.success(), "{label}: readelf -SW failed");
+        let text = String::from_utf8_lossy(&readelf.stdout);
+        let stack_line = text
+            .lines()
+            .find(|l| l.contains(".note.GNU-stack"))
+            .unwrap_or_else(|| panic!("{label}: missing .note.GNU-stack ELF section:\n{text}"));
+        assert!(
+            !stack_line.contains(" X") && !stack_line.contains("WX") && !stack_line.contains("AX"),
+            "{label}: .note.GNU-stack must not carry executable flag: `{stack_line}`"
+        );
+    }
+
+    if let Ok(nm) = Command::new("nm").arg("-u").arg(obj_path).output() {
+        assert!(nm.status.success(), "{label}: nm -u failed");
+        let text = String::from_utf8_lossy(&nm.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let sym = trimmed.split_whitespace().last().unwrap_or("");
+            assert!(
+                sym.starts_with("bowfin_rt_v2_")
+                    || sym == "_GLOBAL_OFFSET_TABLE_"
+                    || sym == "__stack_chk_fail"
+                    || sym == "__stack_chk_fail_local",
+                "{label}: unauthorized undefined ELF symbol `{sym}` in generated object"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativeReceipt {
+    status: u32,
+    exit_code: i32,
+    fuel_remaining: u64,
+    fuel_spent: u64,
+    call_depth: u32,
+    n2b_zeroed: bool,
+    stop_site_id: u32,
+    trap_value_lo: u64,
+    trap_value_hi: i64,
+    trace_len: u32,
+    trace_truncated: bool,
+    trace_call_sites: Vec<u32>,
+    rendered: String,
+    cli_exit_code: i32,
+    cli_stdout: String,
+    cli_stderr: String,
+}
+
+fn run_native_binary_with_zero_interpreter_proof(
+    bin: &Path,
+    limits: ExecutionLimits,
+    engine_label: &str,
+) -> NativeReceipt {
+    let limit_args = [
+        "--steps".to_owned(),
+        limits.steps.to_string(),
+        "--call-depth".to_owned(),
+        limits.call_depth.to_string(),
+        "--expr-depth".to_owned(),
+        limits.expression_depth.to_string(),
+        "--trace-depth".to_owned(),
+        limits.trace_depth.to_string(),
+        "--rendered-output".to_owned(),
+        limits.rendered_output.to_string(),
+    ];
+
+    // 1. Run structured `--machine-receipt` invocation while proving interpreter counters == 0.
+    reset_execution_observations();
+    let receipt_out = Command::new(bin)
+        .arg("--machine-receipt")
+        .args(&limit_args)
+        .output()
+        .unwrap_or_else(|e| panic!("{engine_label}: spawn receipt run failed: {e}"));
+    assert_eq!(
+        machine_steps(),
+        0,
+        "{engine_label}: interpreter machine_steps() must stay 0 during native execution"
+    );
+    assert_eq!(
+        execution_observations(),
+        (0, 0),
+        "{engine_label}: interpreter (ENTRY_CHECKS, MACHINE_STARTS) must stay (0, 0) during native execution"
+    );
+
+    // 2. Run normal user-facing CLI invocation while proving interpreter counters == 0.
+    reset_execution_observations();
+    let cli_out = Command::new(bin)
+        .args(&limit_args)
+        .output()
+        .unwrap_or_else(|e| panic!("{engine_label}: spawn CLI run failed: {e}"));
+    assert_eq!(
+        machine_steps(),
+        0,
+        "{engine_label}: interpreter machine_steps() must stay 0 during native CLI execution"
+    );
+    assert_eq!(
+        execution_observations(),
+        (0, 0),
+        "{engine_label}: interpreter (ENTRY_CHECKS, MACHINE_STARTS) must stay (0, 0) during native CLI execution"
+    );
+
+    let receipt_text = String::from_utf8(receipt_out.stdout).expect("utf8 receipt stdout");
+    let (header_part, rendered_with_nl) = receipt_text
+        .split_once("\n---RENDERED---\n")
+        .unwrap_or_else(|| panic!("{engine_label}: malformed receipt:\n{receipt_text}"));
+    let rendered = rendered_with_nl
+        .strip_suffix('\n')
+        .unwrap_or(rendered_with_nl)
+        .to_owned();
+
+    let mut status = None;
+    let mut exit_code = None;
+    let mut fuel_remaining = None;
+    let mut fuel_spent = None;
+    let mut call_depth = None;
+    let mut n2b_zeroed = None;
+    let mut stop_site_id = None;
+    let mut trap_value_lo = None;
+    let mut trap_value_hi = None;
+    let mut trace_len = None;
+    let mut trace_truncated = None;
+    let mut trace_call_sites = Vec::new();
+
+    for line in header_part.lines() {
+        let (k, v) = line.split_once('=').expect("k=v receipt line");
+        match k {
+            "status" => status = Some(v.parse::<u32>().unwrap()),
+            "exit_code" => exit_code = Some(v.parse::<i32>().unwrap()),
+            "fuel_remaining" => fuel_remaining = Some(v.parse::<u64>().unwrap()),
+            "fuel_spent" => fuel_spent = Some(v.parse::<u64>().unwrap()),
+            "call_depth" => call_depth = Some(v.parse::<u32>().unwrap()),
+            "n2b_zeroed" => n2b_zeroed = Some(v == "1"),
+            "stop_site_id" => stop_site_id = Some(v.parse::<u32>().unwrap()),
+            "trap_value_lo" => trap_value_lo = Some(v.parse::<u64>().unwrap()),
+            "trap_value_hi" => trap_value_hi = Some(v.parse::<i64>().unwrap()),
+            "trace_len" => trace_len = Some(v.parse::<u32>().unwrap()),
+            "trace_truncated" => trace_truncated = Some(v != "0"),
+            "trace_call_sites" => {
+                if !v.is_empty() {
+                    trace_call_sites = v
+                        .split(',')
+                        .map(|item| item.parse::<u32>().unwrap())
+                        .collect();
+                }
+            }
+            other => panic!("unexpected receipt key `{other}`"),
+        }
+    }
+
+    let cli_exit_code = cli_out.status.code().expect("process exit code");
+    let receipt_proc_code = receipt_out.status.code().expect("receipt exit code");
+    assert_eq!(cli_exit_code, receipt_proc_code);
+
+    NativeReceipt {
+        status: status.unwrap(),
+        exit_code: exit_code.unwrap(),
+        fuel_remaining: fuel_remaining.unwrap(),
+        fuel_spent: fuel_spent.unwrap(),
+        call_depth: call_depth.unwrap(),
+        n2b_zeroed: n2b_zeroed.unwrap(),
+        stop_site_id: stop_site_id.unwrap(),
+        trap_value_lo: trap_value_lo.unwrap(),
+        trap_value_hi: trap_value_hi.unwrap(),
+        trace_len: trace_len.unwrap(),
+        trace_truncated: trace_truncated.unwrap(),
+        trace_call_sites,
+        rendered,
+        cli_exit_code,
+        cli_stdout: String::from_utf8(cli_out.stdout).unwrap(),
+        cli_stderr: String::from_utf8(cli_out.stderr).unwrap(),
+    }
+}
+
+/// Execute Interpreter, Direct LLVM (`-O0`), and Restricted C17/GCC (`-O0`) on
+/// identical `(executable, entry, limits)` and assert exact 3-way parity across
+/// status codes, values, 128-bit trap witnesses, spans, call traces, fuel
+/// accounting, zeroed Stage N2B slots, and `render.rs` output bytes.
+/// Returns `fuel_spent` observed by the native execution context.
+fn assert_three_way_run(
+    executable: &CheckedExecutable,
+    plan: &NativePlanV2,
+    entry: FunctionId,
+    llvm_bin: &Path,
+    c_bin: &Path,
+    limits: ExecutionLimits,
+    case_label: &str,
+) -> u64 {
+    // 1. Run Reference Interpreter and confirm its step counter actually advances.
+    reset_execution_observations();
+    let interp_res = execute(executable, entry, limits);
+    let interp_task_steps = machine_steps();
+    let (entry_checks, machine_starts) = execution_observations();
+    assert_eq!(
+        (entry_checks, machine_starts),
+        (1, 1),
+        "{case_label}: reference interpreter must record (1, 1) start observation"
+    );
+    assert!(
+        interp_task_steps > 0 || interp_res.is_err(),
+        "{case_label}: reference interpreter executed"
+    );
+
+    // 2. Run Direct LLVM (`-O0`) and Restricted C17/GCC (`-O0`), proving
+    // interpreter counters stay `(0, 0)` and `0` during both native executions.
+    let llvm_rec = run_native_binary_with_zero_interpreter_proof(
+        llvm_bin,
+        limits,
+        &format!("{case_label} [Direct LLVM -O0]"),
+    );
+    let c_rec = run_native_binary_with_zero_interpreter_proof(
+        c_bin,
+        limits,
+        &format!("{case_label} [Restricted C17 -O0]"),
+    );
+
+    // 3. Direct LLVM (`-O0`) and Restricted C17/GCC (`-O0`) receipts must be 100% identical!
+    assert_eq!(
+        llvm_rec, c_rec,
+        "{case_label}: Direct LLVM (-O0) and Restricted C17 (-O0) diverged"
+    );
+    assert_eq!(
+        llvm_rec.call_depth, 0,
+        "{case_label}: native call_depth must return to 0 after completion or unwind"
+    );
+    assert!(
+        llvm_rec.n2b_zeroed,
+        "{case_label}: Stage N2B custody slots in BowfinExecCtx must remain zeroed"
+    );
+    assert_eq!(
+        llvm_rec.fuel_remaining + llvm_rec.fuel_spent,
+        limits.steps,
+        "{case_label}: fuel conservation violated"
+    );
+    assert_eq!(llvm_rec.trace_call_sites.len(), llvm_rec.trace_len as usize);
+
+    // 4. Compare native receipt and rendered CLI streams against Reference Interpreter.
+    match &interp_res {
+        Ok(exec_val) => {
+            assert_eq!(
+                llvm_rec.status,
+                BowfinStatus::Ok.code(),
+                "{case_label}: interpreter succeeded ({exec_val:?}) but native stopped with status={} ({})",
+                llvm_rec.status,
+                llvm_rec.rendered
+            );
+            assert_eq!(llvm_rec.stop_site_id, NO_SITE_ID);
+            assert_eq!(llvm_rec.trace_len, 0);
+            assert!(!llvm_rec.trace_truncated);
+
+            match executable.render_result(exec_val, limits.rendered_output) {
+                Ok(expected_text) => {
+                    assert_eq!(llvm_rec.exit_code, 0);
+                    assert_eq!(llvm_rec.cli_exit_code, 0);
+                    assert_eq!(llvm_rec.rendered, expected_text, "{case_label}");
+                    assert_eq!(
+                        llvm_rec.cli_stdout,
+                        format!("{expected_text}\n"),
+                        "{case_label}: CLI stdout mismatch"
+                    );
+                    assert_eq!(
+                        llvm_rec.cli_stderr, "",
+                        "{case_label}: CLI stderr non-empty"
+                    );
+                }
+                Err(render_err) => {
+                    let expected_err = executable
+                        .render_error(&render_err, limits.rendered_output)
+                        .unwrap_or_else(|_| {
+                            "error: diagnostic rendering allowance exhausted [truncated]".to_owned()
+                        });
+                    assert_eq!(llvm_rec.exit_code, 1);
+                    assert_eq!(llvm_rec.cli_exit_code, 1);
+                    assert_eq!(llvm_rec.rendered, expected_err, "{case_label}");
+                    assert_eq!(llvm_rec.cli_stdout, "");
+                    assert_eq!(llvm_rec.cli_stderr, format!("{expected_err}\n"));
+                }
+            }
+        }
+        Err(interp_err) => {
+            assert_eq!(llvm_rec.exit_code, 1);
+            assert_eq!(llvm_rec.cli_exit_code, 1);
+            assert_eq!(llvm_rec.cli_stdout, "");
+
+            let expected_status = match &interp_err.kind {
+                ErrorKind::RangeTrap { .. } => BowfinStatus::TrapRange,
+                ErrorKind::ConfiguredLimit("steps") => BowfinStatus::LimitFuel,
+                ErrorKind::ConfiguredLimit("call depth") => BowfinStatus::LimitCallDepth,
+                ErrorKind::ConfiguredLimit("expression depth") => BowfinStatus::LimitExprDepth,
+                other => panic!("{case_label}: unexpected interpreter ErrorKind `{other:?}`"),
+            };
+            assert_eq!(
+                llvm_rec.status,
+                expected_status.code(),
+                "{case_label}: BowfinStatus mismatch vs interpreter `{interp_err:?}`"
+            );
+
+            // Verify stop-site descriptor coordinates (origin, expression, range_id).
+            let site = plan
+                .stop_sites
+                .get(llvm_rec.stop_site_id as usize)
+                .unwrap_or_else(|| panic!("{case_label}: invalid stop_site_id"));
+            assert_eq!(
+                (site.op_line as usize, site.op_col as usize),
+                (interp_err.origin.line, interp_err.origin.column),
+                "{case_label}: stop-site operation span mismatch"
+            );
+            match interp_err.expression {
+                Some(expr_span) => {
+                    assert_eq!(site.has_expr, 1, "{case_label}: expected has_expr == 1");
+                    assert_eq!(
+                        (site.expr_line as usize, site.expr_col as usize),
+                        (expr_span.line, expr_span.column),
+                        "{case_label}: stop-site expression span mismatch"
+                    );
+                }
+                None => {
+                    assert_eq!(site.has_expr, 0, "{case_label}: expected has_expr == 0");
+                }
+            }
+
+            if let ErrorKind::RangeTrap { ty, computed, .. } = interp_err.kind {
+                assert_eq!(
+                    site.range_id as usize, ty.0,
+                    "{case_label}: RangeTrap RangeTypeId mismatch"
+                );
+                let native_computed =
+                    reconstruct_trap_value(llvm_rec.trap_value_lo, llvm_rec.trap_value_hi);
+                assert_eq!(
+                    native_computed, computed,
+                    "{case_label}: 128-bit RangeTrap witness mismatch"
+                );
+            } else {
+                assert_eq!(site.range_id, NO_RANGE_ID);
+            }
+
+            // Verify innermost-first call trace and truncation bit.
+            let native_trace: Vec<(FunctionId, usize, usize)> = llvm_rec
+                .trace_call_sites
+                .iter()
+                .map(|&cs_id| {
+                    let row = &plan.call_sites[cs_id as usize];
+                    (
+                        FunctionId(row.callee_function_id as usize),
+                        row.call_line as usize,
+                        row.call_col as usize,
+                    )
+                })
+                .collect();
+            let interp_trace: Vec<(FunctionId, usize, usize)> = interp_err
+                .trace
+                .iter()
+                .map(|t: &CallTrace| (t.function, t.call_site.line, t.call_site.column))
+                .collect();
+            assert_eq!(
+                native_trace, interp_trace,
+                "{case_label}: call trace mismatch"
+            );
+            assert_eq!(
+                llvm_rec.trace_truncated, interp_err.trace_truncated,
+                "{case_label}: trace_truncated mismatch"
+            );
+
+            // Verify byte-for-byte identical diagnostic rendering (including bounded fallback).
+            let expected_err_text = executable
+                .render_error(interp_err, limits.rendered_output)
+                .expect("render::error within valid rendered_output limit");
+            assert_eq!(
+                llvm_rec.rendered, expected_err_text,
+                "{case_label}: rendered diagnostic mismatch"
+            );
+            assert_eq!(
+                llvm_rec.cli_stderr,
+                format!("{expected_err_text}\n"),
+                "{case_label}: CLI stderr mismatch"
+            );
+        }
+    }
+
+    llvm_rec.fuel_spent
+}
+
+fn verify_root_default_exact_and_n_minus_1_fuel(
+    tc: &AuthenticToolchain,
+    executable: &CheckedExecutable,
+    root_name: &str,
+    stem: &str,
+) -> u64 {
+    let entry_id = executable.entry(root_name).expect("entry FunctionId");
+    let prepared = prepare_named_native_module_v2(executable, root_name).expect("prepare module");
+    let (llvm_bin, c_bin) = tc.compile_both_backends(&prepared, stem);
+
+    let default_limits = ExecutionLimits::default();
+    let exact_fuel = assert_three_way_run(
+        executable,
+        prepared.plan(),
+        entry_id,
+        &llvm_bin,
+        &c_bin,
+        default_limits,
+        &format!("{stem}@default"),
+    );
+    assert!(
+        exact_fuel >= 2,
+        "{stem}: every Bowfin root charges >= 2 fuel (entry + terminator)"
+    );
+
+    // Exact (`N`) logical fuel must NOT trigger fuel exhaustion.
+    let exact_limits = ExecutionLimits {
+        steps: exact_fuel,
+        ..default_limits
+    };
+    let spent_at_exact = assert_three_way_run(
+        executable,
+        prepared.plan(),
+        entry_id,
+        &llvm_bin,
+        &c_bin,
+        exact_limits,
+        &format!("{stem}@exact_fuel({exact_fuel})"),
+    );
+    assert_eq!(spent_at_exact, exact_fuel);
+
+    // `N - 1` logical fuel MUST trigger `ConfiguredLimit("steps")` / `LimitFuel` identically.
+    let minus_one_limits = ExecutionLimits {
+        steps: exact_fuel - 1,
+        ..default_limits
+    };
+    let interp_minus_one = execute(executable, entry_id, minus_one_limits);
+    assert!(
+        matches!(
+            interp_minus_one,
+            Err(ExecutionError {
+                kind: ErrorKind::ConfiguredLimit("steps"),
+                ..
+            })
+        ),
+        "{stem}: steps = {} (`N - 1`) must exhaust logical fuel in interpreter",
+        exact_fuel - 1
+    );
+    let spent_minus_one = assert_three_way_run(
+        executable,
+        prepared.plan(),
+        entry_id,
+        &llvm_bin,
+        &c_bin,
+        minus_one_limits,
+        &format!("{stem}@n_minus_1_fuel({})", exact_fuel - 1),
+    );
+    assert_eq!(spent_minus_one, exact_fuel - 1);
+
+    // `steps = 1` boundary: root entry preflight consumes 1 fuel, then first statement/terminator stops.
+    let step_one_limits = ExecutionLimits {
+        steps: 1,
+        ..default_limits
+    };
+    let spent_one = assert_three_way_run(
+        executable,
+        prepared.plan(),
+        entry_id,
+        &llvm_bin,
+        &c_bin,
+        step_one_limits,
+        &format!("{stem}@steps_1"),
+    );
+    assert_eq!(spent_one, 1);
+
+    exact_fuel
+}
+
+#[test]
+#[ignore = "requires authentic llc (BOWFIN_LLC / llc-18 / llc) and gcc (BOWFIN_GCC / gcc); run with --ignored"]
+fn three_way_stage_n1_fixture_all_four_roots_default_exact_and_n_minus_1_fuel() {
+    let tc = AuthenticToolchain::resolve_and_stage("n1-roots");
+    let executable = prepare_execution(STAGE_N1_FIXTURE_SOURCE, AdmissionLimits::default())
+        .expect("prepare Stage N1 computational fixture");
+
+    for root in ["compute", "trap", "short", "wide_trap"] {
+        let fuel = verify_root_default_exact_and_n_minus_1_fuel(
+            &tc,
+            &executable,
+            root,
+            &format!("n1_{root}"),
+        );
+        // Sanity check expected primary outcomes at default limits.
+        let outcome = execute(
+            &executable,
+            executable.entry(root).unwrap(),
+            ExecutionLimits::default(),
+        );
+        match root {
+            "compute" => {
+                assert_eq!(
+                    executable.render_result(&outcome.unwrap(), 4096).unwrap(),
+                    "State { x: Word(140), left: Steps(0) }"
+                );
+                assert!(fuel > 20);
+            }
+            "short" => {
+                assert_eq!(
+                    executable.render_result(&outcome.unwrap(), 4096).unwrap(),
+                    "Bool(false)"
+                );
+            }
+            "trap" => {
+                let err = outcome.unwrap_err();
+                assert_eq!(
+                    err.kind,
+                    ErrorKind::RangeTrap {
+                        ty: RangeTypeId(0),
+                        min: 0,
+                        max: 1000,
+                        computed: 1002,
+                    }
+                );
+            }
+            "wide_trap" => {
+                let err = outcome.unwrap_err();
+                assert_eq!(
+                    err.kind,
+                    ErrorKind::RangeTrap {
+                        ty: RangeTypeId(2),
+                        min: i64::MIN,
+                        max: i64::MAX,
+                        computed: i128::from(i64::MIN) - 1,
+                    }
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires authentic llc (BOWFIN_LLC / llc-18 / llc) and gcc (BOWFIN_GCC / gcc); run with --ignored"]
+fn three_way_all_31_eligible_examples_default_exact_and_n_minus_1_fuel() {
+    let tc = AuthenticToolchain::resolve_and_stage("examples-31");
+    let ex_dir = examples_dir();
+    assert_eq!(ELIGIBLE_EXAMPLE_SPECS.len(), 31);
+
+    let mut verified_programs = 0usize;
+    for (idx, &(file_name, direct_roots, driver_suffix, _)) in
+        ELIGIBLE_EXAMPLE_SPECS.iter().enumerate()
+    {
+        let source = fs::read_to_string(ex_dir.join(file_name)).expect("read example");
+        let safe_stem = file_name.trim_end_matches(".bow");
+
+        if !direct_roots.is_empty() {
+            let direct_exec =
+                prepare_execution(&source, AdmissionLimits::default()).expect("prepare direct");
+            for &root in direct_roots {
+                verify_root_default_exact_and_n_minus_1_fuel(
+                    &tc,
+                    &direct_exec,
+                    root,
+                    &format!("ex_{idx}_{safe_stem}_direct_{root}"),
+                );
+                verified_programs += 1;
+            }
+        }
+
+        let wrapped = format!("{source}\n{driver_suffix}\n");
+        let wrapped_exec =
+            prepare_execution(&wrapped, AdmissionLimits::default()).expect("prepare wrapped");
+        verify_root_default_exact_and_n_minus_1_fuel(
+            &tc,
+            &wrapped_exec,
+            "__n2a_driver",
+            &format!("ex_{idx}_{safe_stem}_driver"),
+        );
+        verified_programs += 1;
+    }
+
+    // 5 direct 0-arg roots (`full`, `demo`, `loop_demo`, `trap_demo`, `enabled`, `make_ticket`, `fresh_ticket` = 7 direct roots across 5 files) + 31 full-closure drivers = 38 distinct native roots.
+    assert_eq!(verified_programs, 38);
+}
+
+#[test]
+#[ignore = "requires authentic llc (BOWFIN_LLC / llc-18 / llc) and gcc (BOWFIN_GCC / gcc); run with --ignored"]
+fn three_way_call_depth_and_trace_truncation_exact_and_n_minus_1_boundaries() {
+    let tc = AuthenticToolchain::resolve_and_stage("call-depth");
+    let valid_source = r#"
+type Depth = range 0..32;
+
+fn mk(v: Depth) -> Depth {
+    return v;
+}
+
+fn touch_void(v: &mut Depth) {
+    *v = *v - 0;
+}
+
+fn dive(rem: Depth, sink: &mut Depth) -> Depth {
+    if rem == 0 {
+        let done = *sink;
+        touch_void(sink);
+        return done;
+    }
+    *sink = *sink - -1;
+    return dive(rem - 1, sink);
+}
+
+fn root_dive() -> Depth {
+    let mut acc = mk(0);
+    return dive(5, &mut acc);
+}
+
+fn root_void_call() {
+    let mut d = mk(0);
+    touch_void(&mut d);
+}
+"#;
+    let executable =
+        prepare_execution(valid_source, AdmissionLimits::default()).expect("compile call-depth");
+
+    // `root_dive` (depth 1) -> `dive(5)` (2) -> `dive(4)` (3) -> `dive(3)` (4) ->
+    // `dive(2)` (5) -> `dive(1)` (6) -> `dive(0)` (7) -> `touch_void` (8).
+    // Exact required `call_depth` is `8`!
+    let dive_entry = executable.entry("root_dive").unwrap();
+    let dive_prep = prepare_named_native_module_v2(&executable, "root_dive").unwrap();
+    let (dive_llvm, dive_c) = tc.compile_both_backends(&dive_prep, "call_depth_dive");
+
+    let defaults = ExecutionLimits::default();
+    assert_three_way_run(
+        &executable,
+        dive_prep.plan(),
+        dive_entry,
+        &dive_llvm,
+        &dive_c,
+        ExecutionLimits {
+            call_depth: 8,
+            ..defaults
+        },
+        "call_depth@exact_8",
+    );
+    assert!(execute(
+        &executable,
+        dive_entry,
+        ExecutionLimits {
+            call_depth: 8,
+            ..defaults
+        }
+    )
+    .is_ok());
+
+    // `call_depth = 7` (`D - 1`) fails on `touch_void(sink)` (`Statement::CallNoValue`, `expression: None`)
+    // with 7 active caller frames on the call stack!
+    let lim_7_full_trace = ExecutionLimits {
+        call_depth: 7,
+        trace_depth: 16,
+        ..defaults
+    };
+    let err_7 = execute(&executable, dive_entry, lim_7_full_trace).unwrap_err();
+    assert_eq!(err_7.kind, ErrorKind::ConfiguredLimit("call depth"));
+    assert_eq!(err_7.expression, None);
+    assert_eq!(err_7.trace.len(), 7);
+    assert!(!err_7.trace_truncated);
+    assert_three_way_run(
+        &executable,
+        dive_prep.plan(),
+        dive_entry,
+        &dive_llvm,
+        &dive_c,
+        lim_7_full_trace,
+        "call_depth@d_minus_1_7_full_trace",
+    );
+
+    // `call_depth = 7` with `trace_depth = 3` truncates to the 3 innermost frames!
+    let lim_7_trunc_3 = ExecutionLimits {
+        call_depth: 7,
+        trace_depth: 3,
+        ..defaults
+    };
+    let err_trunc = execute(&executable, dive_entry, lim_7_trunc_3).unwrap_err();
+    assert_eq!(err_trunc.trace.len(), 3);
+    assert!(err_trunc.trace_truncated);
+    assert_three_way_run(
+        &executable,
+        dive_prep.plan(),
+        dive_entry,
+        &dive_llvm,
+        &dive_c,
+        lim_7_trunc_3,
+        "call_depth@d_minus_1_7_trunc_3",
+    );
+
+    // `call_depth = 6` fails on `dive(rem - 1, sink)` (`ExprKind::Call`, `expression: Some(...)`)!
+    let lim_6 = ExecutionLimits {
+        call_depth: 6,
+        trace_depth: 4,
+        ..defaults
+    };
+    let err_6 = execute(&executable, dive_entry, lim_6).unwrap_err();
+    assert_eq!(err_6.kind, ErrorKind::ConfiguredLimit("call depth"));
+    assert!(err_6.expression.is_some());
+    assert_three_way_run(
+        &executable,
+        dive_prep.plan(),
+        dive_entry,
+        &dive_llvm,
+        &dive_c,
+        lim_6,
+        "call_depth@expr_call_6_trunc_4",
+    );
+
+    // `call_depth = 1` boundary on both `root_dive` (`ExprKind::Call` to `mk(0)`)
+    // and `root_void_call` (`Statement::CallNoValue` when `call_depth = 1` after `mk` vs at `mk`).
+    assert_three_way_run(
+        &executable,
+        dive_prep.plan(),
+        dive_entry,
+        &dive_llvm,
+        &dive_c,
+        ExecutionLimits {
+            call_depth: 1,
+            ..defaults
+        },
+        "call_depth@1_on_mk",
+    );
+
+    let void_entry = executable.entry("root_void_call").unwrap();
+    let void_prep = prepare_named_native_module_v2(&executable, "root_void_call").unwrap();
+    let (void_llvm, void_c) = tc.compile_both_backends(&void_prep, "call_depth_void");
+    assert_three_way_run(
+        &executable,
+        void_prep.plan(),
+        void_entry,
+        &void_llvm,
+        &void_c,
+        ExecutionLimits {
+            call_depth: 2,
+            ..defaults
+        },
+        "root_void_call@exact_2",
+    );
+    assert_three_way_run(
+        &executable,
+        void_prep.plan(),
+        void_entry,
+        &void_llvm,
+        &void_c,
+        ExecutionLimits {
+            call_depth: 1,
+            ..defaults
+        },
+        "root_void_call@d_minus_1_1",
+    );
+}
+
+#[test]
+#[ignore = "requires authentic llc (BOWFIN_LLC / llc-18 / llc) and gcc (BOWFIN_GCC / gcc); run with --ignored"]
+fn three_way_expression_depth_and_fuel_precedence_exact_and_n_minus_1_boundaries() {
+    let tc = AuthenticToolchain::resolve_and_stage("expr-depth");
+    // Depth breakdown of `return !(!(!(!(true && (10 <= 20)))));`:
+    // depth 1: outer `!`
+    // depth 2: second `!`
+    // depth 3: third `!`
+    // depth 4: fourth `!`
+    // depth 5: `true && (10 <= 20)`
+    // depth 6: `true` (LHS) and `10 <= 20` (RHS)
+    // depth 7: `10` and `20` inside `10 <= 20`!
+    let source = r#"
+fn nested_expr() -> bool {
+    return !(!(!(!(true && (10 <= 20)))));
+}
+"#;
+    let executable =
+        prepare_execution(source, AdmissionLimits::default()).expect("compile expr-depth");
+    let entry = executable.entry("nested_expr").unwrap();
+    let prepared = prepare_named_native_module_v2(&executable, "nested_expr").unwrap();
+    let (llvm_bin, c_bin) = tc.compile_both_backends(&prepared, "expr_depth_nested");
+
+    let defaults = ExecutionLimits::default();
+
+    // Exact `expression_depth = 7` succeeds across all 3 engines.
+    let total_fuel = assert_three_way_run(
+        &executable,
+        prepared.plan(),
+        entry,
+        &llvm_bin,
+        &c_bin,
+        ExecutionLimits {
+            expression_depth: 7,
+            ..defaults
+        },
+        "expr_depth@exact_7",
+    );
+    assert_eq!(
+        execute(
+            &executable,
+            entry,
+            ExecutionLimits {
+                expression_depth: 7,
+                ..defaults
+            }
+        )
+        .unwrap(),
+        ExecutionResult::Value(crate::execution::RuntimeValue::Bool(true))
+    );
+
+    // `expression_depth = 6` (`E - 1`) stops with `ConfiguredLimit("expression depth")` on `10`!
+    let lim_e_minus_1 = ExecutionLimits {
+        expression_depth: 6,
+        ..defaults
+    };
+    let err_e6 = execute(&executable, entry, lim_e_minus_1).unwrap_err();
+    assert_eq!(err_e6.kind, ErrorKind::ConfiguredLimit("expression depth"));
+    let fuel_at_e6_stop = assert_three_way_run(
+        &executable,
+        prepared.plan(),
+        entry,
+        &llvm_bin,
+        &c_bin,
+        lim_e_minus_1,
+        "expr_depth@e_minus_1_6",
+    );
+    assert!(fuel_at_e6_stop < total_fuel);
+
+    // Precedence tie-break (`Machine::expression` charges fuel BEFORE checking expression_depth):
+    // With `expression_depth = 6` AND `steps = fuel_at_e6_stop - 1`, all 3 engines MUST report
+    // `ConfiguredLimit("steps")` (`LimitFuel`), NOT `expression depth`!
+    let tie_fuel_wins = ExecutionLimits {
+        steps: fuel_at_e6_stop - 1,
+        expression_depth: 6,
+        ..defaults
+    };
+    let err_tie_fuel = execute(&executable, entry, tie_fuel_wins).unwrap_err();
+    assert_eq!(err_tie_fuel.kind, ErrorKind::ConfiguredLimit("steps"));
+    assert_three_way_run(
+        &executable,
+        prepared.plan(),
+        entry,
+        &llvm_bin,
+        &c_bin,
+        tie_fuel_wins,
+        "expr_depth@fuel_precedes_depth_tiebreak",
+    );
+
+    // And with one more fuel unit (`steps = fuel_at_e6_stop`, `expression_depth = 6`),
+    // fuel succeeds on `10` and `expression depth` immediately triggers!
+    let tie_depth_wins = ExecutionLimits {
+        steps: fuel_at_e6_stop,
+        expression_depth: 6,
+        ..defaults
+    };
+    let err_tie_depth = execute(&executable, entry, tie_depth_wins).unwrap_err();
+    assert_eq!(
+        err_tie_depth.kind,
+        ErrorKind::ConfiguredLimit("expression depth")
+    );
+    assert_three_way_run(
+        &executable,
+        prepared.plan(),
+        entry,
+        &llvm_bin,
+        &c_bin,
+        tie_depth_wins,
+        "expr_depth@depth_after_fuel_tiebreak",
+    );
+}
+
+#[test]
+#[ignore = "requires authentic llc (BOWFIN_LLC / llc-18 / llc) and gcc (BOWFIN_GCC / gcc); run with --ignored"]
+fn three_way_range_and_128_bit_subtraction_trap_and_output_limit_boundaries() {
+    let tc = AuthenticToolchain::resolve_and_stage("range-128-traps");
+    let source = r#"
+type Signed = range -50..50;
+type Full64 = range -9223372036854775808..9223372036854775807;
+record Pair { first_decl: Signed, second_decl: Signed }
+
+fn mk_signed(v: Signed) -> Signed { return v; }
+fn mk_full(v: Full64) -> Full64 { return v; }
+
+fn exact_min_ok() -> Signed { return mk_signed(-20) - 30; }
+fn under_min_trap() -> Signed { return mk_signed(-20) - 31; }
+fn exact_max_ok() -> Signed { return mk_signed(20) - -30; }
+fn over_max_trap() -> Signed { return mk_signed(20) - -31; }
+
+fn full64_extremes_ok() -> bool {
+    let lo = mk_full(-9223372036854775807) - 1;
+    let hi = mk_full(9223372036854775807) - 0;
+    return lo <= hi;
+}
+
+fn trap_max_minus_min_pos_128() -> Full64 {
+    let hi = mk_full(9223372036854775807);
+    let lo = mk_full(-9223372036854775807) - 1;
+    return hi - lo;
+}
+
+fn trap_min_minus_max_neg_128() -> Full64 {
+    let lo = mk_full(-9223372036854775807) - 1;
+    let hi = mk_full(9223372036854775807);
+    return lo - hi;
+}
+
+fn fail_a() -> Signed { return mk_signed(40) - -20; }
+fn fail_b() -> Signed { return mk_signed(-40) - 20; }
+
+fn written_record_init_trap_order() -> Pair {
+    return Pair { second_decl: fail_a(), first_decl: fail_b() };
+}
+
+fn deep_trap_chain(d: Signed) -> Signed {
+    if d == 0 {
+        return fail_b();
+    }
+    return deep_trap_chain(d - 1);
+}
+
+fn trigger_deep_trap() -> Signed {
+    return deep_trap_chain(5);
+}
+"#;
+    let executable =
+        prepare_execution(source, AdmissionLimits::default()).expect("compile range-128-traps");
+
+    for root in [
+        "exact_min_ok",
+        "under_min_trap",
+        "exact_max_ok",
+        "over_max_trap",
+        "full64_extremes_ok",
+        "trap_max_minus_min_pos_128",
+        "trap_min_minus_max_neg_128",
+        "written_record_init_trap_order",
+        "trigger_deep_trap",
+    ] {
+        verify_root_default_exact_and_n_minus_1_fuel(
+            &tc,
+            &executable,
+            root,
+            &format!("trap_suite_{root}"),
+        );
+    }
+
+    // Confirm exact 128-bit positive and negative mathematical witnesses.
+    let pos_err = execute(
+        &executable,
+        executable.entry("trap_max_minus_min_pos_128").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        pos_err.kind,
+        ErrorKind::RangeTrap {
+            computed,
+            ..
+        } if computed == i128::from(i64::MAX) - i128::from(i64::MIN)
+    ));
+
+    let neg_err = execute(
+        &executable,
+        executable.entry("trap_min_minus_max_neg_128").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        neg_err.kind,
+        ErrorKind::RangeTrap {
+            computed,
+            ..
+        } if computed == i128::from(i64::MIN) - i128::from(i64::MAX)
+    ));
+
+    // Confirm written record initializer order traps in `fail_a()` (+60), not `fail_b()` (-60).
+    let order_err = execute(
+        &executable,
+        executable.entry("written_record_init_trap_order").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        order_err.kind,
+        ErrorKind::RangeTrap { computed: 60, .. }
+    ));
+
+    // Confirm deep trap call-trace truncation AND rendered-output exact/L-1 boundary parity!
+    let deep_entry = executable.entry("trigger_deep_trap").unwrap();
+    let deep_prep = prepare_named_native_module_v2(&executable, "trigger_deep_trap").unwrap();
+    let (deep_llvm, deep_c) = tc.compile_both_backends(&deep_prep, "deep_trap_render_bounds");
+
+    let trunc_limits = ExecutionLimits {
+        trace_depth: 3,
+        ..ExecutionLimits::default()
+    };
+    assert_three_way_run(
+        &executable,
+        deep_prep.plan(),
+        deep_entry,
+        &deep_llvm,
+        &deep_c,
+        trunc_limits,
+        "deep_trap@trace_depth_3",
+    );
+
+    let full_diag = executable
+        .render_error(
+            &execute(&executable, deep_entry, trunc_limits).unwrap_err(),
+            65_536,
+        )
+        .unwrap();
+    let exact_len = full_diag.len();
+
+    // `rendered_output = exact_len` renders the full diagnostic; `exact_len - 1` triggers
+    // `error: diagnostic truncated at <line>:<col>` identically across all 3 engines!
+    assert_three_way_run(
+        &executable,
+        deep_prep.plan(),
+        deep_entry,
+        &deep_llvm,
+        &deep_c,
+        ExecutionLimits {
+            rendered_output: exact_len,
+            ..trunc_limits
+        },
+        "deep_trap@rendered_output_exact",
+    );
+    assert_three_way_run(
+        &executable,
+        deep_prep.plan(),
+        deep_entry,
+        &deep_llvm,
+        &deep_c,
+        ExecutionLimits {
+            rendered_output: exact_len - 1,
+            ..trunc_limits
+        },
+        "deep_trap@rendered_output_minus_1_fallback",
+    );
+
+    // Also verify `rendered_output` exact `L` vs `L - 1` on a successful value (`Signed(-50)` = 11 bytes).
+    let ok_entry = executable.entry("exact_min_ok").unwrap();
+    let ok_prep = prepare_named_native_module_v2(&executable, "exact_min_ok").unwrap();
+    let (ok_llvm, ok_c) = tc.compile_both_backends(&ok_prep, "ok_render_bounds");
+    assert_three_way_run(
+        &executable,
+        ok_prep.plan(),
+        ok_entry,
+        &ok_llvm,
+        &ok_c,
+        ExecutionLimits {
+            rendered_output: 11,
+            ..ExecutionLimits::default()
+        },
+        "exact_min_ok@rendered_output_11",
+    );
+    assert_three_way_run(
+        &executable,
+        ok_prep.plan(),
+        ok_entry,
+        &ok_llvm,
+        &ok_c,
+        ExecutionLimits {
+            rendered_output: 10,
+            ..ExecutionLimits::default()
+        },
+        "exact_min_ok@rendered_output_10_overflow",
+    );
+}

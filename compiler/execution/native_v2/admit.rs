@@ -100,14 +100,17 @@ impl NativeRejectionReport {
         self.sites[0]
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::execution) fn sites(&self) -> &[RejectionSite] {
         &self.sites
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::execution) fn truncated(&self) -> bool {
         self.truncated
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::execution) fn has_reason(&self, expected: RejectionReason) -> bool {
         self.sites.iter().any(|site| site.reason == expected)
     }
