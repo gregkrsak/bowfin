@@ -437,7 +437,8 @@ their performance results are treated as comparable.
 > contract subset.
 >
 > The prototype does not yet provide the complete planned ownership, verification,
-> runtime, standard-library, package, or native-code-generation systems.
+> runtime, standard-library, or package systems (see the native codegen caution
+> below).
 >
 > The badges at the top of this README are **live GitHub Actions status badges**
 > for this repository's `build`, `tests`, `verify`, and `docs` workflows.
@@ -447,10 +448,10 @@ their performance results are treated as comparable.
 > [!CAUTION]
 > **Native code generation is currently an internal foundation — not a user-facing compiler yet.**
 >
-> The repository now includes an initial Stage N1 native codegen foundation (Direct LLVM and Restricted C backends, a triple-checked `x86_64` Linux private ABI, linear trap custody, and hardened test verification). However:
+> The repository includes an initial native codegen foundation (Direct LLVM and Restricted C backends, a triple-checked `x86_64` Linux private ABI, linear trap custody, and hardened test verification). However:
 >
 > - **There is no `bowfin build` CLI command yet.** The `bowfin` binary currently supports `check`, `verify`, `run` (interpreter), and `audit`.
-> - **Arbitrary user-written `.bow` files cannot yet be compiled to native binaries.** The Stage N1 native emitters are currently test-gated and scoped strictly to an internal verification fixture.
+> - **Arbitrary user-written `.bow` files cannot yet be compiled to native binaries.** The current native emitters are test-gated and scoped strictly to an internal verification fixture.
 > - **General-purpose native compilation** (compiling and running arbitrary `.bow` programs natively, followed by additional platforms in the [Native Target Roadmap](docs/TARGET_ROADMAP.md)) is the next major engineering phase.
 
 Try the current prototype from the repository root with Rust/rustup installed:
@@ -501,12 +502,14 @@ Current design areas include:
 
 ---
 
-### Sensor-monitoring reference application
+## Sensor-monitoring reference application
 
 [Sentinel 0](docs/SENTINEL.md) uses the interpreter to classify two deterministic
-Sensor readings and return a typed report, with explicit completion and bounded
+sensor readings and return a typed report, with explicit completion and bounded
 failure handling. Its guide gives the complete invocation, fixture selections,
-application-success convention and audit limitations.
+application-success convention, and audit limitations.
+
+---
 
 ## Prototype repository layout
 
@@ -519,6 +522,8 @@ application-success convention and audit limitations.
 │       ├── verify.yml
 │       └── docs.yml
 ├── assets/
+│   ├── diagrams/
+│   └── readme-banner.png
 ├── legal/
 ├── CONTRIBUTING.md
 ├── LICENSE
@@ -529,8 +534,6 @@ application-success convention and audit limitations.
 ├── Cargo.lock
 ├── rust-toolchain.toml
 ├── compiler/
-│   ├── diagrams/
-│   └── readme-banner.png
 ├── docs/
 ├── examples/
 │   ├── battery.bow
