@@ -364,6 +364,18 @@ pub(in crate::execution) fn emit_c17(
         return Err(CEmitErrorV2::new(None, "unsupported target triple"));
     }
 
+    if validated
+        .executable()
+        .program
+        .functions()
+        .get(plan.root.entry.0)
+        .is_none()
+    {
+        return Err(CEmitErrorV2::new(
+            None,
+            "root entry missing from HIR program",
+        ));
+    }
     let root_fn = find_function(plan, plan.root.entry, None)?;
     if !root_fn.parameters.is_empty() {
         return Err(CEmitErrorV2::new(
@@ -789,7 +801,7 @@ fn emit_rodata_metadata_c(
     Ok(())
 }
 
-fn compute_reachable_blocks(func: &PlanFunctionV2) -> Vec<bool> {
+pub(super) fn compute_reachable_blocks(func: &PlanFunctionV2) -> Vec<bool> {
     let mut reachable = vec![false; func.blocks.len()];
     let entry = func.entry_block.0 as usize;
     if entry >= func.blocks.len() {
@@ -1480,11 +1492,23 @@ fn emit_call_c(
     };
 
     let ret_expr = if let Some(dst_tid) = dst {
+        if callee_fn.return_type.is_none() {
+            return Err(CEmitErrorV2::new(
+                Some(func.id),
+                "CallValue targets no-value callee",
+            ));
+        }
         let dst_ty = resolve_temp_type(func, dst_tid)?;
         let _ = writeln!(out, "        {} call_ret;", callee_fn.ret_symbol);
         emit_c_zero_init(out, plan, func.id, "call_ret.value", dst_ty, "        ")?;
         "&call_ret".to_owned()
     } else {
+        if callee_fn.return_type.is_some() {
+            return Err(CEmitErrorV2::new(
+                Some(func.id),
+                "CallVoid targets value-returning callee",
+            ));
+        }
         "NULL".to_owned()
     };
 

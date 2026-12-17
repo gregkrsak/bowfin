@@ -544,12 +544,14 @@ static int bowfin_render_stop_error(
     if (out->fail_kind == BOWFIN_RENDER_LIMIT) {
         BowfinOutputBuf fallback;
         if (!bowfin_out_init(&fallback, out->limit)) {
+            out->fail_kind = fallback.fail_kind;
             return 0;
         }
         if (!bowfin_out_push_cstr(&fallback, "error: diagnostic truncated at ") ||
             !bowfin_out_push_u32(&fallback, op_line) ||
             !bowfin_out_push_cstr(&fallback, ":") ||
             !bowfin_out_push_u32(&fallback, op_col)) {
+            out->fail_kind = fallback.fail_kind;
             bowfin_out_free(&fallback);
             return 0;
         }
@@ -652,7 +654,7 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
             heap_ret = calloc(1u, need);
             if (heap_ret == NULL) {
                 fprintf(stderr, "error: detected host/tool failure: return buffer allocation\n");
-                return 1;
+                return 2;
             }
             ret_ptr = heap_ret;
         }
@@ -670,31 +672,33 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
     if (status == BOWFIN_STATUS_OK) {
         rendered_ok = bowfin_render_ok_result(&rendered, meta, ret_ptr);
         if (!rendered_ok) {
-            /* Match render::Output::finish() -> run_reporting::report() when value rendering hits rendered_output limit. */
-            bowfin_out_free(&rendered);
-            (void)bowfin_out_init(&rendered, rendered_output);
-            if (rendered.fail_kind == BOWFIN_RENDER_OK) {
-                if (bowfin_out_push_cstr(
-                        &rendered,
-                        "error: configured tool limit exhausted: rendered output "
-                        "(not a nontermination proof)\n  operation at 1:1"
-                    )) {
-                    rendered_ok = 1;
-                } else {
-                    bowfin_out_free(&rendered);
-                    (void)bowfin_out_init(&rendered, rendered_output);
-                    if (bowfin_out_push_cstr(&rendered, "error: diagnostic truncated at 1:1")) {
+            if (rendered.fail_kind == BOWFIN_RENDER_LIMIT) {
+                /* Match render::Output::finish() -> run_reporting::report() when value rendering hits rendered_output limit. */
+                bowfin_out_free(&rendered);
+                (void)bowfin_out_init(&rendered, rendered_output);
+                if (rendered.fail_kind == BOWFIN_RENDER_OK) {
+                    if (bowfin_out_push_cstr(
+                            &rendered,
+                            "error: configured tool limit exhausted: rendered output "
+                            "(not a nontermination proof)\n  operation at 1:1"
+                        )) {
                         rendered_ok = 1;
+                    } else if (rendered.fail_kind == BOWFIN_RENDER_LIMIT) {
+                        bowfin_out_free(&rendered);
+                        (void)bowfin_out_init(&rendered, rendered_output);
+                        if (bowfin_out_push_cstr(&rendered, "error: diagnostic truncated at 1:1")) {
+                            rendered_ok = 1;
+                        }
                     }
                 }
             }
-            exit_code = 1;
+            exit_code = (rendered.fail_kind == BOWFIN_RENDER_HOST) ? 2 : 1;
         } else {
             exit_code = 0;
         }
     } else {
         rendered_ok = bowfin_render_stop_error(&rendered, meta, &ctx, status);
-        exit_code = 1;
+        exit_code = (status == BOWFIN_STATUS_HOST_FAILURE) ? 2 : 1;
     }
 
     {
@@ -706,7 +710,13 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
                 "error: detected host/tool failure: render allocation [diagnostic unavailable]";
             exit_code = 2;
         } else if (rendered.fail_kind == BOWFIN_RENDER_LIMIT) {
-            final_text = "error: diagnostic rendering allowance exhausted [truncated]";
+            if (status == BOWFIN_STATUS_HOST_FAILURE) {
+                final_text =
+                    "error: detected host/tool failure [diagnostic truncated: rendering allowance exhausted]";
+                exit_code = 2;
+            } else {
+                final_text = "error: diagnostic rendering allowance exhausted [truncated]";
+            }
         } else {
             final_text =
                 "error: diagnostic rendering integrity failure [diagnostic unavailable]";
@@ -740,8 +750,9 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
                 return 2;
             }
         } else {
-            fprintf(stderr, "%s\n", final_text);
-            (void)fflush(stderr);
+            if (fprintf(stderr, "%s\n", final_text) < 0 || fflush(stderr) != 0) {
+                exit_code = 2;
+            }
         }
     }
 
