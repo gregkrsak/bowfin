@@ -1,4 +1,8 @@
-use std::{env, fs, process};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process,
+};
 
 #[cfg(test)]
 use bowfin_compiler::{ast, hir, lexer, parse_source_with_facts};
@@ -47,6 +51,10 @@ fn run() -> Result<(), i32> {
 
     if command == "run" || command == "audit" {
         return run_execution(args, command == "audit");
+    }
+
+    if command == "build" {
+        return run_build(args);
     }
 
     if command != "check" && command != "verify" {
@@ -191,6 +199,98 @@ fn print_compatibility_role() {
     }
 }
 
+fn parse_profile_selection(
+    profile: Option<String>,
+    scenario: Option<String>,
+    grants: Option<String>,
+    sensor_limit: Option<String>,
+    entry: &str,
+    audit: bool,
+) -> Result<Option<bowfin_compiler::trusted::Selection>, i32> {
+    if let Some(profile) = profile {
+        use bowfin_compiler::trusted::{Grants, Scenario, Selection};
+        if profile != "sensor-demo" {
+            eprintln!("error: unknown profile");
+            return Err(2);
+        }
+        let scenario = match scenario.as_deref().unwrap_or("sample") {
+            "sample" => Scenario::Sample,
+            "no-sensor" => Scenario::NoSensor,
+            "open-io-failure" => Scenario::OpenIoFailure,
+            "no-sample" => Scenario::NoSample,
+            "read-io-failure" => Scenario::ReadIoFailure,
+            "finish-io-failure" => Scenario::FinishIoFailure,
+            "finish-partial-io-failure" => Scenario::FinishPartialIoFailure,
+            "warning" => Scenario::Warning,
+            "critical" => Scenario::Critical,
+            _ => {
+                eprintln!("error: unknown fixed fixture scenario");
+                return Err(2);
+            }
+        };
+        let grants = match grants.as_deref().unwrap_or("all") {
+            "all" => Grants::ALL,
+            "none" => Grants::NONE,
+            "finish-release" => Grants {
+                open: false,
+                read: false,
+                release: true,
+                finish: true,
+            },
+            "open-finish-release" => Grants {
+                open: true,
+                read: false,
+                release: true,
+                finish: true,
+            },
+            "open-release" => Grants {
+                open: true,
+                read: false,
+                release: true,
+                finish: false,
+            },
+            "read-release" => Grants {
+                open: false,
+                read: true,
+                release: true,
+                finish: false,
+            },
+            "release" => Grants {
+                open: false,
+                read: false,
+                release: true,
+                finish: false,
+            },
+            _ => {
+                eprintln!("error: unknown fixed grant selection");
+                return Err(2);
+            }
+        };
+        let limit = match sensor_limit.as_deref().unwrap_or("16").parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("error: invalid Sensor limit");
+                return Err(2);
+            }
+        };
+        match Selection::sensor_demo(scenario, grants, &[entry])
+            .and_then(|s| s.with_sensor_limit(limit))
+        {
+            Ok(s) => Ok(Some(s)),
+            Err(_) => {
+                eprintln!("error: invalid bounded profile configuration");
+                Err(2)
+            }
+        }
+    } else {
+        if audit || scenario.is_some() || grants.is_some() || sensor_limit.is_some() {
+            eprintln!("error: profile options and audit require --profile sensor-demo");
+            return Err(2);
+        }
+        Ok(None)
+    }
+}
+
 fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<(), i32> {
     use execution::{AdmissionLimits, ExecutionLimits};
     let Some(path) = args.next() else {
@@ -305,88 +405,8 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
         eprintln!("error: configured run limit is zero or exceeds supported maximum");
         return Err(2);
     }
-    let selection = if let Some(profile) = profile {
-        use bowfin_compiler::trusted::{Grants, Scenario, Selection};
-        if profile != "sensor-demo" {
-            eprintln!("error: unknown profile");
-            return Err(2);
-        }
-        let scenario = match scenario.as_deref().unwrap_or("sample") {
-            "sample" => Scenario::Sample,
-            "no-sensor" => Scenario::NoSensor,
-            "open-io-failure" => Scenario::OpenIoFailure,
-            "no-sample" => Scenario::NoSample,
-            "read-io-failure" => Scenario::ReadIoFailure,
-            "finish-io-failure" => Scenario::FinishIoFailure,
-            "finish-partial-io-failure" => Scenario::FinishPartialIoFailure,
-            "warning" => Scenario::Warning,
-            "critical" => Scenario::Critical,
-            _ => {
-                eprintln!("error: unknown fixed fixture scenario");
-                return Err(2);
-            }
-        };
-        let grants = match grants.as_deref().unwrap_or("all") {
-            "all" => Grants::ALL,
-            "none" => Grants::NONE,
-            "finish-release" => Grants {
-                open: false,
-                read: false,
-                release: true,
-                finish: true,
-            },
-            "open-finish-release" => Grants {
-                open: true,
-                read: false,
-                release: true,
-                finish: true,
-            },
-            "open-release" => Grants {
-                open: true,
-                read: false,
-                release: true,
-                finish: false,
-            },
-            "read-release" => Grants {
-                open: false,
-                read: true,
-                release: true,
-                finish: false,
-            },
-            "release" => Grants {
-                open: false,
-                read: false,
-                release: true,
-                finish: false,
-            },
-            _ => {
-                eprintln!("error: unknown fixed grant selection");
-                return Err(2);
-            }
-        };
-        let limit = match sensor_limit.as_deref().unwrap_or("16").parse::<usize>() {
-            Ok(n) => n,
-            Err(_) => {
-                eprintln!("error: invalid Sensor limit");
-                return Err(2);
-            }
-        };
-        match Selection::sensor_demo(scenario, grants, &[&entry])
-            .and_then(|s| s.with_sensor_limit(limit))
-        {
-            Ok(s) => Some(s),
-            Err(_) => {
-                eprintln!("error: invalid bounded profile configuration");
-                return Err(2);
-            }
-        }
-    } else {
-        if audit || scenario.is_some() || grants.is_some() || sensor_limit.is_some() {
-            eprintln!("error: profile options and audit require --profile sensor-demo");
-            return Err(2);
-        }
-        None
-    };
+    let selection =
+        parse_profile_selection(profile, scenario, grants, sensor_limit, &entry, audit)?;
     let file = match fs::File::open(&path) {
         Ok(f) => f,
         Err(_) => {
@@ -483,6 +503,382 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
         },
         Err(error) => report_gated_error(&artifact, error, execution.rendered_output),
     }
+}
+
+fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
+    use execution::{
+        admit_native_build, AdmissionLimits, NativeBackend, NativeBuildError, NativeBuildRequest,
+        NativeOutputMode, NativeRejectionDiagnostic,
+    };
+
+    let mut args = args.peekable();
+    let Some(path) = args.next() else {
+        eprintln!(
+            "usage: {COMMAND} build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm | --emit-c) [-o <output>]"
+        );
+        print_compatibility_role();
+        return Err(2);
+    };
+
+    let mut admission = AdmissionLimits::default();
+    let mut entry = None;
+    let mut experimental_native = false;
+    let mut backend = None;
+    let mut emit_llvm = false;
+    let mut emit_c = false;
+    let mut inline_output: Option<PathBuf> = None;
+    let mut explicit_output: Option<PathBuf> = None;
+    let mut llc_override: Option<PathBuf> = None;
+    let mut gcc_override: Option<PathBuf> = None;
+    let mut profile = None;
+    let mut scenario = None;
+    let mut grants = None;
+    let mut sensor_limit = None;
+    let mut lint = lint_reporting::Settings::default();
+    let mut level_seen = false;
+    let mut capacity_seen = false;
+    let mut flags = std::collections::BTreeSet::new();
+
+    for _ in 0..32 {
+        let Some(flag) = args.next() else {
+            break;
+        };
+        let dedup_key = if flag == "--output" {
+            "-o".to_owned()
+        } else {
+            flag.clone()
+        };
+        if flag.len() > 64 || !flags.insert(dedup_key) {
+            eprintln!("error: invalid or repeated build option");
+            return Err(2);
+        }
+
+        if flag == "--experimental-native" {
+            experimental_native = true;
+            continue;
+        }
+
+        if flag == "--emit-llvm" || flag == "--emit-c" {
+            if flag == "--emit-llvm" {
+                emit_llvm = true;
+            } else {
+                emit_c = true;
+            }
+            if let Some(peeked) = args.peek() {
+                if !peeked.starts_with('-') {
+                    let val = args.next().unwrap();
+                    if val.is_empty() || val.len() > 4096 || inline_output.is_some() {
+                        eprintln!("error: invalid or duplicate build output path");
+                        return Err(2);
+                    }
+                    inline_output = Some(PathBuf::from(val));
+                }
+            }
+            continue;
+        }
+
+        let Some(value) = args.next() else {
+            eprintln!("error: missing build option value");
+            return Err(2);
+        };
+        if lint_option(
+            &flag,
+            &value,
+            &mut lint,
+            &mut level_seen,
+            &mut capacity_seen,
+        )? {
+            continue;
+        }
+        if matches!(
+            flag.as_str(),
+            "--profile" | "--scenario" | "--grants" | "--sensor-limit"
+        ) {
+            if value.len() > 128 {
+                eprintln!("error: profile option too long");
+                return Err(2);
+            }
+            match flag.as_str() {
+                "--profile" => profile = Some(value),
+                "--scenario" => scenario = Some(value),
+                "--grants" => grants = Some(value),
+                _ => sensor_limit = Some(value),
+            }
+            continue;
+        }
+        match flag.as_str() {
+            "--function" => {
+                if value.is_empty() || value.len() > AdmissionLimits::MAX.identifier_bytes {
+                    eprintln!("error: selected function name exceeds supported maximum");
+                    return Err(2);
+                }
+                entry = Some(value);
+                continue;
+            }
+            "--backend" => {
+                backend = match value.as_str() {
+                    "llvm" => Some(NativeBackend::Llvm),
+                    "c" => Some(NativeBackend::C),
+                    _ => {
+                        eprintln!("error: unknown native backend (expected `llvm` or `c`)");
+                        return Err(2);
+                    }
+                };
+                continue;
+            }
+            "-o" | "--output" => {
+                if value.is_empty() || value.len() > 4096 {
+                    eprintln!("error: invalid build output path");
+                    return Err(2);
+                }
+                explicit_output = Some(PathBuf::from(value));
+                continue;
+            }
+            "--llc" => {
+                if value.is_empty() || value.len() > 4096 {
+                    eprintln!("error: invalid --llc binary path");
+                    return Err(2);
+                }
+                llc_override = Some(PathBuf::from(value));
+                continue;
+            }
+            "--gcc" => {
+                if value.is_empty() || value.len() > 4096 {
+                    eprintln!("error: invalid --gcc binary path");
+                    return Err(2);
+                }
+                gcc_override = Some(PathBuf::from(value));
+                continue;
+            }
+            _ => {}
+        }
+
+        let n: u64 = match value.parse() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("error: invalid or overflowing build limit");
+                return Err(2);
+            }
+        };
+        let size = match usize::try_from(n) {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("error: overflowing build limit");
+                return Err(2);
+            }
+        };
+        match flag.as_str() {
+            "--max-source-bytes" => admission.source_bytes = size,
+            "--max-tokens" => admission.tokens = size,
+            "--max-identifier-bytes" => admission.identifier_bytes = size,
+            "--max-frontend-work" => admission.frontend_work = n,
+            "--max-traversal-depth" => admission.traversal_depth = size,
+            "--max-alias-depth" => admission.alias_depth = size,
+            "--max-alias-work" => admission.alias_work = n,
+            "--max-admission-storage" => admission.working_storage = size,
+            "--max-diagnostic-storage" => admission.diagnostic_storage = size,
+            "--max-output-bytes" => admission.rendered_output = size,
+            _ => {
+                eprintln!("error: unknown build option");
+                return Err(2);
+            }
+        }
+    }
+
+    if args.next().is_some() {
+        eprintln!("error: too many build options");
+        return Err(2);
+    }
+    if !experimental_native {
+        eprintln!(
+            "error: native compilation is experimental in Stage N2A; pass --experimental-native (or use `{COMMAND} run` for interpreter execution)"
+        );
+        return Err(2);
+    }
+    let Some(entry) = entry else {
+        eprintln!("error: build requires --function <name>");
+        return Err(2);
+    };
+    if emit_llvm && emit_c {
+        eprintln!("error: --emit-llvm and --emit-c cannot be combined");
+        return Err(2);
+    }
+    let mode = if emit_llvm {
+        if backend == Some(NativeBackend::C) {
+            eprintln!("error: --emit-llvm conflicts with --backend c");
+            return Err(2);
+        }
+        NativeOutputMode::EmitLlvmIr
+    } else if emit_c {
+        if backend == Some(NativeBackend::Llvm) {
+            eprintln!("error: --emit-c conflicts with --backend llvm");
+            return Err(2);
+        }
+        NativeOutputMode::EmitC17
+    } else if let Some(b) = backend {
+        NativeOutputMode::Executable(b)
+    } else {
+        eprintln!("error: build requires --backend <llvm|c>, --emit-llvm, or --emit-c");
+        return Err(2);
+    };
+
+    if inline_output.is_some() && explicit_output.is_some() {
+        eprintln!("error: output path specified more than once");
+        return Err(2);
+    }
+    let output_path = match inline_output.or(explicit_output) {
+        Some(p) => p,
+        None => derive_default_build_output(&path, mode)?,
+    };
+    if paths_collide(Path::new(&path), &output_path) {
+        eprintln!("error: output path collides with input source path");
+        return Err(2);
+    }
+    if admission.validate().is_err() {
+        eprintln!("error: configured build limit is zero or exceeds supported maximum");
+        return Err(2);
+    }
+
+    let selection =
+        parse_profile_selection(profile, scenario, grants, sensor_limit, &entry, false)?;
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(_) => {
+            eprintln!("error: detected host/tool failure: source input");
+            return Err(2);
+        }
+    };
+    let prepared =
+        execution::prepare_execution_from_reader_with_facts(file, admission, selection.as_ref());
+    let (artifact, facts) = match prepared {
+        Ok(e) => e.into_parts(),
+        Err(e) => {
+            return run_reporting::preparation_error(
+                &e,
+                admission.rendered_output,
+                std::io::stderr().lock(),
+            );
+        }
+    };
+
+    let report_rejection = |diag: &NativeRejectionDiagnostic| -> Result<(), i32> {
+        let mut msg = format!(
+            "error: Stage N2A native admission rejected `{path}` (entry `{entry}`): {} at {}:{}",
+            diag.primary_reason, diag.primary_line, diag.primary_column
+        );
+        for site in &diag.sites {
+            match &site.function_name {
+                Some(fn_name) => {
+                    msg.push_str(&format!(
+                        "\n  site: fn `{fn_name}` at {}:{}: {}",
+                        site.line, site.column, site.reason
+                    ));
+                }
+                None => {
+                    msg.push_str(&format!(
+                        "\n  site: at {}:{}: {}",
+                        site.line, site.column, site.reason
+                    ));
+                }
+            }
+        }
+        if diag.truncated {
+            msg.push_str("\n  [additional rejection sites truncated]");
+        }
+        if diag.involves_stage_n2b {
+            msg.push_str(&format!(
+                "\nhelp: Stage N2A (--experimental-native) compiles only resource-free functions with empty effects (EffectSet::EMPTY); use `{COMMAND} run {path} --function {entry}` to execute Stage N2B features in the reference interpreter"
+            ));
+        } else {
+            msg.push_str(
+                "\nhelp: Stage N2A (--experimental-native) compiles only resource-free ordinary functions with empty effects (EffectSet::EMPTY)",
+            );
+        }
+        execution::write_output(std::io::stderr().lock(), &msg).map_err(|_| 2)?;
+        Err(1)
+    };
+
+    let session = match admit_native_build(&artifact, &entry) {
+        Ok(session) => session,
+        Err(NativeBuildError::Execution(err)) => {
+            return run_reporting::execution_error(
+                &artifact,
+                &err,
+                admission.rendered_output,
+                std::io::stderr().lock(),
+            );
+        }
+        Err(NativeBuildError::Rejected(diag)) => return report_rejection(&diag),
+        Err(NativeBuildError::Internal(msg)) => {
+            let text = format!("error: native codegen internal failure: {msg}");
+            execution::write_output(std::io::stderr().lock(), &text).map_err(|_| 2)?;
+            return Err(1);
+        }
+        Err(NativeBuildError::Toolchain(msg)) => {
+            let text = format!("error: detected host/tool failure: {msg}");
+            execution::write_output(std::io::stderr().lock(), &text).map_err(|_| 2)?;
+            return Err(2);
+        }
+    };
+
+    debug_assert_eq!(session.root_function_name(), entry);
+    lint_gate(&facts, &path, lint).map_err(lint_status)?;
+
+    let request = NativeBuildRequest {
+        mode,
+        output_path,
+        llc_override,
+        gcc_override,
+    };
+    match session.finish(&request) {
+        Ok(()) => Ok(()),
+        Err(NativeBuildError::Toolchain(msg)) => {
+            let text = format!("error: detected host/tool failure: {msg}");
+            execution::write_output(std::io::stderr().lock(), &text).map_err(|_| 2)?;
+            Err(2)
+        }
+        Err(NativeBuildError::Internal(msg)) => {
+            let text = format!("error: native codegen internal failure: {msg}");
+            execution::write_output(std::io::stderr().lock(), &text).map_err(|_| 2)?;
+            Err(1)
+        }
+        Err(NativeBuildError::Execution(err)) => run_reporting::execution_error(
+            &artifact,
+            &err,
+            admission.rendered_output,
+            std::io::stderr().lock(),
+        ),
+        Err(NativeBuildError::Rejected(diag)) => report_rejection(&diag),
+    }
+}
+
+fn derive_default_build_output(
+    input_path: &str,
+    mode: execution::NativeOutputMode,
+) -> Result<PathBuf, i32> {
+    let Some(stem) = Path::new(input_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    else {
+        eprintln!("error: unable to derive output filename; specify -o <output>");
+        return Err(2);
+    };
+    Ok(match mode {
+        execution::NativeOutputMode::EmitLlvmIr => PathBuf::from(format!("{stem}.ll")),
+        execution::NativeOutputMode::EmitC17 => PathBuf::from(format!("{stem}.c")),
+        execution::NativeOutputMode::Executable(_) => PathBuf::from(stem),
+    })
+}
+
+fn paths_collide(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
 }
 
 // These controls are CLI policy only; semantic preparation never parses them.

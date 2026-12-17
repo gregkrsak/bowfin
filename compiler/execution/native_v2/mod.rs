@@ -20,6 +20,7 @@
 
 pub(in crate::execution) mod abi;
 pub(in crate::execution) mod admit;
+pub(in crate::execution) mod driver;
 pub(in crate::execution) mod emit_c;
 pub(in crate::execution) mod emit_llvm;
 pub(in crate::execution) mod plan;
@@ -30,23 +31,20 @@ use std::fmt;
 use crate::execution::{CheckedExecutable, ExecutionError};
 use crate::hir::FunctionId;
 
-use self::admit::{admit_entry, admit_named_entry, AdmittedProgramV2, NativeAdmitError};
+use self::admit::{admit_entry, AdmittedProgramV2, NativeAdmitError};
 use self::emit_c::{emit_c17, CEmitErrorV2};
 use self::emit_llvm::{emit_llvm_ir, LlvmEmitErrorV2};
 use self::plan::{lower_plan, NativePlanV2};
 use self::validate::{validate_plan, PlanValidationError, ValidatedNativePlanV2};
 
-/// Embedded `bowfin_rt_v2.h` freestanding ABI header staged by the `#153`
+/// Embedded `bowfin_rt_v2.h` freestanding ABI header staged by the Stage N2A
 /// native toolchain driver and 3-way differential verification harness.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const BOWFIN_RT_V2_H: &str = include_str!("bowfin_rt_v2.h");
 
 /// Embedded `bowfin_rt_v2.c` replaceable host runtime adapter staged by the
-/// `#153` native toolchain driver and 3-way differential verification harness.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Stage N2A native toolchain driver and 3-way differential verification harness.
 pub(in crate::execution) const BOWFIN_RT_V2_C: &str = include_str!("bowfin_rt_v2.c");
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(in crate::execution) enum NativePrepareErrorV2 {
     Admit(NativeAdmitError),
@@ -64,7 +62,6 @@ impl fmt::Display for NativePrepareErrorV2 {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(in crate::execution) enum NativeEmitErrorV2 {
     Validate(PlanValidationError),
@@ -83,14 +80,12 @@ impl fmt::Display for NativeEmitErrorV2 {
 }
 
 /// Owned bundle pairing an `AdmittedProgramV2` and its lowered `NativePlanV2`
-/// after passing 1-to-1 MIR validation. Consumed by `#153` CLI `bowfin build`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// after passing 1-to-1 MIR validation. Consumed by `driver` and CLI `bowfin build`.
 pub(in crate::execution) struct PreparedNativeModuleV2<'a> {
     admitted: AdmittedProgramV2<'a>,
     plan: NativePlanV2,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<'a> PreparedNativeModuleV2<'a> {
     pub(in crate::execution) fn admitted(&self) -> &AdmittedProgramV2<'a> {
         &self.admitted
@@ -117,7 +112,6 @@ impl<'a> PreparedNativeModuleV2<'a> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) fn prepare_native_module_v2(
     executable: &CheckedExecutable,
     entry: FunctionId,
@@ -128,16 +122,14 @@ pub(in crate::execution) fn prepare_native_module_v2(
     Ok(PreparedNativeModuleV2 { admitted, plan })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) fn prepare_named_native_module_v2<'a>(
     executable: &'a CheckedExecutable,
     entry_name: &str,
 ) -> Result<PreparedNativeModuleV2<'a>, NativePrepareErrorV2> {
-    let admitted =
-        admit_named_entry(executable, entry_name).map_err(NativePrepareErrorV2::Admit)?;
-    let plan = lower_plan(&admitted).map_err(NativePrepareErrorV2::Lower)?;
-    let _ = validate_plan(&admitted, &plan).map_err(NativePrepareErrorV2::Validate)?;
-    Ok(PreparedNativeModuleV2 { admitted, plan })
+    let entry = executable
+        .entry(entry_name)
+        .map_err(|e| NativePrepareErrorV2::Admit(NativeAdmitError::Entry(e)))?;
+    prepare_native_module_v2(executable, entry)
 }
 
 #[cfg(test)]
