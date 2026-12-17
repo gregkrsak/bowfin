@@ -82,11 +82,13 @@ impl From<ExecutionError> for PlanValidationError {
 
 /// Sealed witness proving `plan` has been verified 1-to-1 against `admitted`.
 pub(in crate::execution) struct ValidatedNativePlanV2<'p, 'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     executable: &'a CheckedExecutable,
     plan: &'p NativePlanV2,
 }
 
 impl<'p, 'a> ValidatedNativePlanV2<'p, 'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::execution) fn executable(&self) -> &'a CheckedExecutable {
         self.executable
     }

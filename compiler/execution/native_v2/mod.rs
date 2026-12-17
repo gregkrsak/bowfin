@@ -1,6 +1,5 @@
-//! BED-038 Stage N2A production native lowering foundation (`native_v2`).
+//! BED-038 Stage N2A production native lowering and codegen (`native_v2`).
 //!
-//! Stage N2A-1 (`#151`) establishes:
 //! - [`abi`]: Frozen Stage N2.0 `BowfinAbiV2` status codes, custody-ready
 //!   `BowfinExecCtx`, static stop/call-site descriptors, and opaque Stage N2B
 //!   `BowfinResourceHandleV2`.
@@ -10,17 +9,19 @@
 //!   evaluation order, short-circuit diamonds, and fuel/depth/range-trap sites.
 //! - [`validate`]: Two-pass SSA-dominance/type-soundness and 1-to-1 MIR cursor
 //!   correspondence validator minting [`ValidatedNativePlanV2`].
+//! - [`emit_llvm`]: Program-specific Direct LLVM IR (`-O0`) emitter over
+//!   [`ValidatedNativePlanV2`] (`x86_64-unknown-linux-gnu`, `.note.GNU-stack`,
+//!   zero raw `libc` symbols).
+//! - [`emit_c`]: Program-specific Restricted C17 (`-O0`) emitter over
+//!   [`ValidatedNativePlanV2`] (authentic `gcc`, zero raw `libc` symbols).
 //!
 //! Stage N1 (`compiler/execution/native/`) remains untouched alongside this
 //! module tree as an immutable regression witness.
 
-// Stage N2A-1 precedes PR 2 (`#152` emitters) and PR 3 (`#153` CLI wiring);
-// silence dead_code only in non-test builds so `cargo test` / `clippy --tests`
-// still enforce zero unused items inside `native_v2`.
-#![cfg_attr(not(test), allow(dead_code))]
-
 pub(in crate::execution) mod abi;
 pub(in crate::execution) mod admit;
+pub(in crate::execution) mod emit_c;
+pub(in crate::execution) mod emit_llvm;
 pub(in crate::execution) mod plan;
 pub(in crate::execution) mod validate;
 
@@ -30,9 +31,22 @@ use crate::execution::{CheckedExecutable, ExecutionError};
 use crate::hir::FunctionId;
 
 use self::admit::{admit_entry, admit_named_entry, AdmittedProgramV2, NativeAdmitError};
+use self::emit_c::{emit_c17, CEmitErrorV2};
+use self::emit_llvm::{emit_llvm_ir, LlvmEmitErrorV2};
 use self::plan::{lower_plan, NativePlanV2};
 use self::validate::{validate_plan, PlanValidationError, ValidatedNativePlanV2};
 
+/// Embedded `bowfin_rt_v2.h` freestanding ABI header staged by the `#153`
+/// native toolchain driver and 3-way differential verification harness.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::execution) const BOWFIN_RT_V2_H: &str = include_str!("bowfin_rt_v2.h");
+
+/// Embedded `bowfin_rt_v2.c` replaceable host runtime adapter staged by the
+/// `#153` native toolchain driver and 3-way differential verification harness.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::execution) const BOWFIN_RT_V2_C: &str = include_str!("bowfin_rt_v2.c");
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(in crate::execution) enum NativePrepareErrorV2 {
     Admit(NativeAdmitError),
@@ -50,13 +64,33 @@ impl fmt::Display for NativePrepareErrorV2 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(in crate::execution) enum NativeEmitErrorV2 {
+    Validate(PlanValidationError),
+    Llvm(LlvmEmitErrorV2),
+    C17(CEmitErrorV2),
+}
+
+impl fmt::Display for NativeEmitErrorV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Validate(err) => write!(f, "{err}"),
+            Self::Llvm(err) => write!(f, "{err}"),
+            Self::C17(err) => write!(f, "{err}"),
+        }
+    }
+}
+
 /// Owned bundle pairing an `AdmittedProgramV2` and its lowered `NativePlanV2`
-/// after passing 1-to-1 MIR validation.
+/// after passing 1-to-1 MIR validation. Consumed by `#153` CLI `bowfin build`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) struct PreparedNativeModuleV2<'a> {
     admitted: AdmittedProgramV2<'a>,
     plan: NativePlanV2,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl<'a> PreparedNativeModuleV2<'a> {
     pub(in crate::execution) fn admitted(&self) -> &AdmittedProgramV2<'a> {
         &self.admitted
@@ -71,8 +105,19 @@ impl<'a> PreparedNativeModuleV2<'a> {
     pub(in crate::execution) fn plan(&self) -> &NativePlanV2 {
         &self.plan
     }
+
+    pub(in crate::execution) fn emit_llvm_ir(&self) -> Result<String, NativeEmitErrorV2> {
+        let validated = self.validated().map_err(NativeEmitErrorV2::Validate)?;
+        emit_llvm_ir(&validated).map_err(NativeEmitErrorV2::Llvm)
+    }
+
+    pub(in crate::execution) fn emit_c17(&self) -> Result<String, NativeEmitErrorV2> {
+        let validated = self.validated().map_err(NativeEmitErrorV2::Validate)?;
+        emit_c17(&validated).map_err(NativeEmitErrorV2::C17)
+    }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) fn prepare_native_module_v2(
     executable: &CheckedExecutable,
     entry: FunctionId,
@@ -83,6 +128,7 @@ pub(in crate::execution) fn prepare_native_module_v2(
     Ok(PreparedNativeModuleV2 { admitted, plan })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) fn prepare_named_native_module_v2<'a>(
     executable: &'a CheckedExecutable,
     entry_name: &str,
@@ -93,6 +139,9 @@ pub(in crate::execution) fn prepare_named_native_module_v2<'a>(
     let _ = validate_plan(&admitted, &plan).map_err(NativePrepareErrorV2::Validate)?;
     Ok(PreparedNativeModuleV2 { admitted, plan })
 }
+
+#[cfg(test)]
+mod differential_tests;
 
 #[cfg(test)]
 mod tests {
@@ -320,15 +369,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn all_31_eligible_examples_admit_lower_and_validate_with_complete_filesystem_census() {
-        let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace root")
-            .join("examples");
+    pub(super) const STAGE_N1_FIXTURE_SOURCE: &str = STAGE_N1_FIXTURE;
 
-        // (filename, direct_zero_arg_roots, optional_driver_exercising_all_ordinary_fns, expected_total_ordinary_fns)
-        let eligible_specs: &[(&str, &[&str], &str, usize)] = &[
+    // (filename, direct_zero_arg_roots, driver_exercising_all_ordinary_fns, expected_total_ordinary_fns)
+    pub(super) const ELIGIBLE_EXAMPLE_SPECS: &[(&str, &[&str], &str, usize)] = &[
             (
                 "borrow_values.bow",
                 &[],
@@ -516,6 +560,14 @@ mod tests {
                 2,
             ),
         ];
+
+    #[test]
+    fn all_31_eligible_examples_admit_lower_and_validate_with_complete_filesystem_census() {
+        let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("examples");
+        let eligible_specs = ELIGIBLE_EXAMPLE_SPECS;
 
         assert_eq!(eligible_specs.len(), 31);
 
