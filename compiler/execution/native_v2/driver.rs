@@ -1,0 +1,790 @@
+//! Pinned `x86_64-unknown-linux-gnu` native compilation driver (`driver.rs`).
+//!
+//! Orchestrates:
+//! - Stage N2A transitive fail-closed admission, ANF [`NativePlanV2`](super::plan::NativePlanV2)
+//!   lowering, and 1-to-1 MIR correspondence validation via [`admit_native_build`].
+//! - Tool-free `--emit-llvm` and `--emit-c` offline textual artifact emission
+//!   (requiring zero installed `llc-18` or `gcc` binaries).
+//! - Direct LLVM (`-O0`) object compilation via pinned `llc-18` (zero Clang
+//!   frontend), linked with staged `bowfin_rt_v2.{h,c}` via authentic GNU `gcc`
+//!   (`-Wl,-z,relro,-z,now,-z,noexecstack`).
+//! - Restricted C17 (`-O0`) compilation and hardened linking via authentic GNU
+//!   `gcc` (`-std=c17 -O0 -m64 -fPIC -fno-strict-aliasing -Wall -Wextra -Werror`,
+//!   probed via `-v` and `-dM -E` to reject `cc` or Clang wrappers).
+//!
+//! Per TC-001 (`scripts/verify-rustc-164250.py`), all structs and enums in this
+//! module are concrete types with zero generic bounds.
+
+use std::env;
+use std::fmt;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::execution::{CheckedExecutable, ExecutionError};
+
+use super::admit::{NativeAdmitError, NativeRejectionReport, RejectionReason};
+use super::{
+    prepare_named_native_module_v2, NativePrepareErrorV2, PreparedNativeModuleV2, BOWFIN_RT_V2_C,
+    BOWFIN_RT_V2_H,
+};
+
+static DRIVER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Pinned Stage N2A native compilation backend (`x86_64-unknown-linux-gnu`, `-O0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeBackend {
+    /// Direct LLVM IR (`-O0`) compiled via pinned `llc-18` (no Clang frontend)
+    /// and linked with `bowfin_rt_v2.c` via authentic GNU `gcc`.
+    Llvm,
+    /// Human-readable 5-section Restricted C17 (`-O0`) compiled and linked via
+    /// authentic GNU `gcc` (no `cc` inference or Clang substitution).
+    C,
+}
+
+/// Requested output artifact mode for `bowfin build --experimental-native`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeOutputMode {
+    /// Compile and link a standalone `x86_64-unknown-linux-gnu` native ELF binary.
+    Executable(NativeBackend),
+    /// Emit Direct LLVM IR (`.ll`) offline without requiring `llc-18` or `gcc`.
+    EmitLlvmIr,
+    /// Emit 5-section Restricted C17 (`.c`) offline without requiring `gcc` or `llc-18`.
+    EmitC17,
+}
+
+/// Concrete configuration for completing an admitted Stage N2A native build.
+#[derive(Clone, Debug)]
+pub struct NativeBuildRequest {
+    pub mode: NativeOutputMode,
+    pub output_path: PathBuf,
+    pub llc_override: Option<PathBuf>,
+    pub gcc_override: Option<PathBuf>,
+}
+
+/// One source rejection coordinate inside [`NativeRejectionDiagnostic`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeRejectionSiteSummary {
+    pub function_name: Option<String>,
+    pub line: usize,
+    pub column: usize,
+    pub reason: &'static str,
+}
+
+/// Bounded Stage N2A fail-closed admission diagnostic surfaced to CLI callers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeRejectionDiagnostic {
+    pub primary_line: usize,
+    pub primary_column: usize,
+    pub primary_reason: &'static str,
+    pub sites: Vec<NativeRejectionSiteSummary>,
+    pub truncated: bool,
+    pub involves_stage_n2b: bool,
+}
+
+/// Outcome failure classification for Stage N2A native build preparation and driver execution.
+#[derive(Debug)]
+pub enum NativeBuildError {
+    /// Entry lookup, contract extraction, or preparation integrity failure
+    /// rendered via `run_reporting::execution_error` (exit code `1` or `2`).
+    Execution(ExecutionError),
+    /// Fail-closed Stage N2A rejection for Stage N2B or ineligible constructs (exit code `1`).
+    Rejected(NativeRejectionDiagnostic),
+    /// Internal plan-validation or emitter invariant failure (exit code `1`).
+    Internal(String),
+    /// Host toolchain resolution, compiler/linker invocation, or output I/O failure (exit code `2`).
+    Toolchain(String),
+}
+
+impl fmt::Display for NativeBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Execution(err) => write!(f, "{err}"),
+            Self::Rejected(diag) => write!(
+                f,
+                "Stage N2A native admission rejected at {}:{}: {}",
+                diag.primary_line, diag.primary_column, diag.primary_reason
+            ),
+            Self::Internal(msg) => write!(f, "native codegen internal failure: {msg}"),
+            Self::Toolchain(msg) => write!(f, "detected host/tool failure: {msg}"),
+        }
+    }
+}
+
+/// Linear single-use witness proving `executable` and `entry_name` passed full
+/// Stage N2A fail-closed admission, ANF plan lowering, and 1-to-1 MIR validation.
+pub struct NativeBuildSession<'a> {
+    prepared: PreparedNativeModuleV2<'a>,
+}
+
+impl<'a> NativeBuildSession<'a> {
+    /// Canonical root entry function name verified in the admitted closure.
+    pub fn root_function_name(&self) -> &str {
+        let entry_id = self.prepared.admitted().entry();
+        debug_assert_eq!(self.prepared.plan().root.entry, entry_id);
+        &self.prepared.plan().functions[0].name
+    }
+
+    /// Consume the admitted session and materialize the requested artifact.
+    pub fn finish(self, request: &NativeBuildRequest) -> Result<(), NativeBuildError> {
+        match request.mode {
+            NativeOutputMode::EmitLlvmIr => {
+                let ir = self
+                    .prepared
+                    .emit_llvm_ir()
+                    .map_err(|e| NativeBuildError::Internal(e.to_string()))?;
+                write_file_atomically(&request.output_path, ir.as_bytes(), false)
+            }
+            NativeOutputMode::EmitC17 => {
+                let c_src = self
+                    .prepared
+                    .emit_c17()
+                    .map_err(|e| NativeBuildError::Internal(e.to_string()))?;
+                write_file_atomically(&request.output_path, c_src.as_bytes(), false)
+            }
+            NativeOutputMode::Executable(backend) => {
+                compile_native_executable(&self.prepared, backend, request)
+            }
+        }
+    }
+}
+
+/// Admit `entry_name` over `executable`, lower `NativePlanV2`, and verify 1-to-1
+/// MIR correspondence before running any CLI lint gate or invoking host tools.
+pub fn admit_native_build<'a>(
+    executable: &'a CheckedExecutable,
+    entry_name: &str,
+) -> Result<NativeBuildSession<'a>, NativeBuildError> {
+    let prepared = match prepare_named_native_module_v2(executable, entry_name) {
+        Ok(prepared) => prepared,
+        Err(NativePrepareErrorV2::Admit(NativeAdmitError::Entry(err)))
+        | Err(NativePrepareErrorV2::Admit(NativeAdmitError::Integrity(err)))
+        | Err(NativePrepareErrorV2::Lower(err)) => return Err(NativeBuildError::Execution(err)),
+        Err(NativePrepareErrorV2::Admit(NativeAdmitError::Rejected(report))) => {
+            return Err(NativeBuildError::Rejected(summarize_rejection(
+                executable, &report,
+            )));
+        }
+        Err(NativePrepareErrorV2::Validate(err)) => {
+            return Err(NativeBuildError::Internal(err.to_string()));
+        }
+    };
+    Ok(NativeBuildSession { prepared })
+}
+
+fn summarize_rejection(
+    executable: &CheckedExecutable,
+    report: &NativeRejectionReport,
+) -> NativeRejectionDiagnostic {
+    let primary = report.primary();
+    let program = &executable.program;
+    let sites = report
+        .sites()
+        .iter()
+        .map(|site| {
+            let function_name = site
+                .function
+                .and_then(|fn_id| program.functions().get(fn_id.0))
+                .map(|f| f.name().to_owned());
+            NativeRejectionSiteSummary {
+                function_name,
+                line: site.span.line,
+                column: site.span.column,
+                reason: site.reason.label(),
+            }
+        })
+        .collect();
+
+    let stage_n2b_reasons = [
+        RejectionReason::TrustedProfile,
+        RejectionReason::NonEmptyEffects,
+        RejectionReason::CleanupFlowPresent,
+        RejectionReason::TemporariesFlowPresent,
+        RejectionReason::ResultType,
+        RejectionReason::ResourceType,
+        RejectionReason::BindResult,
+        RejectionReason::ReplaceOwned,
+        RejectionReason::MatchTerminator,
+        RejectionReason::PropagateTerminator,
+        RejectionReason::ForwardErrorTerminator,
+        RejectionReason::ResultConstruct,
+        RejectionReason::TrustedCall,
+    ];
+    let involves_stage_n2b = stage_n2b_reasons.iter().any(|r| report.has_reason(*r));
+
+    NativeRejectionDiagnostic {
+        primary_line: primary.span.line,
+        primary_column: primary.span.column,
+        primary_reason: primary.reason.label(),
+        sites,
+        truncated: report.truncated(),
+        involves_stage_n2b,
+    }
+}
+
+struct ScratchWorkspace {
+    dir: PathBuf,
+}
+
+impl ScratchWorkspace {
+    fn new(tag: &str) -> Result<Self, NativeBuildError> {
+        let seq = DRIVER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = env::temp_dir().join(format!("bowfin-n2a-driver-{tag}-{pid}-{seq}"));
+        fs::create_dir_all(&dir).map_err(|e| {
+            NativeBuildError::Toolchain(format!(
+                "failed to create native build scratch workspace `{}`: {e}",
+                dir.display()
+            ))
+        })?;
+        Ok(Self { dir })
+    }
+}
+
+impl Drop for ScratchWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn compile_native_executable(
+    prepared: &PreparedNativeModuleV2<'_>,
+    backend: NativeBackend,
+    request: &NativeBuildRequest,
+) -> Result<(), NativeBuildError> {
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        return Err(NativeBuildError::Toolchain(
+            "Stage N2A executable linking requires an `x86_64-unknown-linux-gnu` host \
+             (use `--emit-llvm` or `--emit-c` for offline source inspection)"
+                .to_owned(),
+        ));
+    }
+
+    let gcc = resolve_authentic_gcc(request.gcc_override.as_deref())
+        .map_err(NativeBuildError::Toolchain)?;
+
+    let scratch = ScratchWorkspace::new(match backend {
+        NativeBackend::Llvm => "llvm",
+        NativeBackend::C => "c17",
+    })?;
+
+    let rt_h = scratch.dir.join("bowfin_rt_v2.h");
+    let rt_c = scratch.dir.join("bowfin_rt_v2.c");
+    let rt_obj = scratch.dir.join("bowfin_rt_v2.o");
+    fs::write(&rt_h, BOWFIN_RT_V2_H).map_err(|e| {
+        NativeBuildError::Toolchain(format!("failed to stage `bowfin_rt_v2.h`: {e}"))
+    })?;
+    fs::write(&rt_c, BOWFIN_RT_V2_C).map_err(|e| {
+        NativeBuildError::Toolchain(format!("failed to stage `bowfin_rt_v2.c`: {e}"))
+    })?;
+
+    let module_obj = scratch.dir.join("bowfin_module_v2.o");
+    match backend {
+        NativeBackend::Llvm => {
+            let llc = resolve_pinned_llc(request.llc_override.as_deref())
+                .map_err(NativeBuildError::Toolchain)?;
+            let ir = prepared
+                .emit_llvm_ir()
+                .map_err(|e| NativeBuildError::Internal(e.to_string()))?;
+            let ll_path = scratch.dir.join("bowfin_module_v2.ll");
+            fs::write(&ll_path, ir.as_bytes()).map_err(|e| {
+                NativeBuildError::Toolchain(format!("failed to stage emitted LLVM IR: {e}"))
+            })?;
+
+            run_checked_tool(
+                Command::new(&llc)
+                    .args([
+                        "-O0",
+                        "-mtriple=x86_64-unknown-linux-gnu",
+                        "-mcpu=x86-64",
+                        "-relocation-model=pic",
+                        "-code-model=small",
+                        "-filetype=obj",
+                    ])
+                    .arg(&ll_path)
+                    .arg("-o")
+                    .arg(&module_obj),
+                "llc-18 Direct LLVM object compilation",
+            )?;
+        }
+        NativeBackend::C => {
+            let c_src = prepared
+                .emit_c17()
+                .map_err(|e| NativeBuildError::Internal(e.to_string()))?;
+            let c_path = scratch.dir.join("bowfin_module_v2.c");
+            fs::write(&c_path, c_src.as_bytes()).map_err(|e| {
+                NativeBuildError::Toolchain(format!("failed to stage emitted Restricted C17: {e}"))
+            })?;
+
+            compile_c17_object(
+                &gcc,
+                &scratch.dir,
+                &c_path,
+                &module_obj,
+                "Restricted C17 module",
+            )?;
+        }
+    }
+
+    compile_c17_object(
+        &gcc,
+        &scratch.dir,
+        &rt_c,
+        &rt_obj,
+        "bowfin_rt_v2 host runtime adapter",
+    )?;
+
+    let staged_exe = scratch.dir.join("bowfin_native_exe");
+    run_checked_tool(
+        Command::new(&gcc)
+            .args(["-m64", "-Wl,-z,relro,-z,now,-z,noexecstack"])
+            .arg(&module_obj)
+            .arg(&rt_obj)
+            .arg("-o")
+            .arg(&staged_exe),
+        "hardened native executable link",
+    )?;
+
+    let exe_bytes = fs::read(&staged_exe).map_err(|e| {
+        NativeBuildError::Toolchain(format!("failed to read linked native executable: {e}"))
+    })?;
+    write_file_atomically(&request.output_path, &exe_bytes, true)
+}
+
+fn compile_c17_object(
+    gcc: &Path,
+    include_dir: &Path,
+    src_path: &Path,
+    obj_path: &Path,
+    unit_label: &str,
+) -> Result<(), NativeBuildError> {
+    run_checked_tool(
+        Command::new(gcc)
+            .args([
+                "-std=c17",
+                "-O0",
+                "-m64",
+                "-fPIC",
+                "-fno-strict-aliasing",
+                "-I",
+            ])
+            .arg(include_dir)
+            .args(["-Wall", "-Wextra", "-Werror", "-c"])
+            .arg(src_path)
+            .arg("-o")
+            .arg(obj_path),
+        &format!("authentic gcc C17 compilation ({unit_label})"),
+    )
+}
+
+fn run_checked_tool(cmd: &mut Command, step_label: &str) -> Result<(), NativeBuildError> {
+    let out = cmd
+        .output()
+        .map_err(|e| NativeBuildError::Toolchain(format!("failed to spawn {step_label}: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr
+            .lines()
+            .next()
+            .unwrap_or("non-zero exit status")
+            .trim();
+        return Err(NativeBuildError::Toolchain(format!(
+            "{step_label} failed ({detail})"
+        )));
+    }
+    Ok(())
+}
+
+fn write_file_atomically(
+    output_path: &Path,
+    bytes: &[u8],
+    executable: bool,
+) -> Result<(), NativeBuildError> {
+    if output_path.as_os_str().is_empty() {
+        return Err(NativeBuildError::Toolchain("empty output path".to_owned()));
+    }
+    let parent = match output_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let seq = DRIVER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let staging = parent.join(format!(".bowfin-stage-{pid}-{seq}.tmp"));
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = fs::File::create(&staging)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::rename(&staging, output_path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&staging);
+        return Err(NativeBuildError::Toolchain(format!(
+            "failed to write output artifact `{}`: {err}",
+            output_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve an authentic `llc` binary targeting `x86_64-unknown-linux-gnu`.
+///
+/// - Precedence: explicit `cli_override` (`--llc`) > `BOWFIN_LLC` env var >
+///   pinned default LLVM 18 search (`llc-18`, `/usr/bin/llc-18`,
+///   `/usr/lib/llvm-18/bin/llc`, `llc`).
+/// - When neither `cli_override` nor `BOWFIN_LLC` is provided, the candidate
+///   MUST report LLVM major version `18.` (`LLVM version 18.`).
+/// - Explicit overrides are NEVER silently bypassed on failure and MUST still
+///   be genuine `llc` binaries with `x86-64` registered (never `clang`).
+pub(super) fn resolve_pinned_llc(cli_override: Option<&Path>) -> Result<PathBuf, String> {
+    let env_override = env::var_os("BOWFIN_LLC").filter(|v| !v.is_empty());
+    resolve_pinned_llc_with_env(cli_override, env_override.as_deref().map(Path::new))
+}
+
+fn resolve_pinned_llc_with_env(
+    cli_override: Option<&Path>,
+    env_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = cli_override {
+        return verify_llc_candidate(explicit, false).map(|()| explicit.to_path_buf());
+    }
+    if let Some(from_env) = env_override {
+        return verify_llc_candidate(from_env, false).map(|()| from_env.to_path_buf());
+    }
+
+    for raw in [
+        "llc-18",
+        "/usr/bin/llc-18",
+        "/usr/lib/llvm-18/bin/llc",
+        "llc",
+    ] {
+        let cand = Path::new(raw);
+        if verify_llc_candidate(cand, true).is_ok() {
+            return Ok(cand.to_path_buf());
+        }
+    }
+
+    Err(
+        "pinned LLVM 18 static compiler (`llc-18`) not found; install `llvm-18` or specify `--llc <path>` / `BOWFIN_LLC`"
+            .to_owned(),
+    )
+}
+
+fn verify_llc_candidate(cand: &Path, require_llvm_18: bool) -> Result<(), String> {
+    let out = Command::new(cand)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "unable to execute `llc` candidate `{}`: {e}",
+                cand.display()
+            )
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "`llc` candidate `{}` exited with non-zero status on `--version`",
+            cand.display()
+        ));
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("clang version") {
+        return Err(format!(
+            "`llc` candidate `{}` is a Clang frontend; Stage N2A Direct LLVM forbids Clang",
+            cand.display()
+        ));
+    }
+    if !text.contains("LLVM version") || !text.contains("Registered Targets:") {
+        return Err(format!(
+            "`llc` candidate `{}` did not report an authentic LLVM `llc --version` banner",
+            cand.display()
+        ));
+    }
+    if !text.contains("x86-64") {
+        return Err(format!(
+            "`llc` candidate `{}` does not list `x86-64` in Registered Targets",
+            cand.display()
+        ));
+    }
+    if require_llvm_18 && !text.contains("LLVM version 18.") {
+        return Err(format!(
+            "`llc` candidate `{}` is not pinned LLVM 18",
+            cand.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve an authentic GNU `gcc` compiler/linker (rejecting `cc` inference and
+/// Clang/AppleClang wrappers via both `-v` and `-x c -E -dM -`).
+pub(super) fn resolve_authentic_gcc(cli_override: Option<&Path>) -> Result<PathBuf, String> {
+    let env_override = env::var_os("BOWFIN_GCC").filter(|v| !v.is_empty());
+    resolve_authentic_gcc_with_env(cli_override, env_override.as_deref().map(Path::new))
+}
+
+fn resolve_authentic_gcc_with_env(
+    cli_override: Option<&Path>,
+    env_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = cli_override {
+        return verify_gcc_candidate(explicit).map(|()| explicit.to_path_buf());
+    }
+    if let Some(from_env) = env_override {
+        return verify_gcc_candidate(from_env).map(|()| from_env.to_path_buf());
+    }
+
+    for raw in [
+        "gcc",
+        "/usr/bin/gcc",
+        "gcc-14",
+        "/usr/bin/gcc-14",
+        "gcc-13",
+        "/usr/bin/gcc-13",
+        "gcc-12",
+        "/usr/bin/gcc-12",
+    ] {
+        let cand = Path::new(raw);
+        if verify_gcc_candidate(cand).is_ok() {
+            return Ok(cand.to_path_buf());
+        }
+    }
+
+    Err(
+        "authentic GNU `gcc` (non-Clang) not found; install `gcc` or specify `--gcc <path>` / `BOWFIN_GCC`"
+            .to_owned(),
+    )
+}
+
+fn verify_gcc_candidate(cand: &Path) -> Result<(), String> {
+    if cand.file_name().and_then(|s| s.to_str()) == Some("cc") {
+        return Err(format!(
+            "`gcc` candidate `{}` uses generic `cc` alias; Stage N2A requires authentic GNU `gcc`",
+            cand.display()
+        ));
+    }
+
+    let v_out = Command::new(cand)
+        .arg("-v")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "unable to execute `gcc` candidate `{}`: {e}",
+                cand.display()
+            )
+        })?;
+    if !v_out.status.success() {
+        return Err(format!(
+            "`gcc` candidate `{}` exited with non-zero status on `-v`",
+            cand.display()
+        ));
+    }
+    let v_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&v_out.stdout),
+        String::from_utf8_lossy(&v_out.stderr)
+    )
+    .to_ascii_lowercase();
+    if !v_text.contains("gcc version")
+        || v_text.contains("clang version")
+        || v_text.contains("apple llvm")
+    {
+        return Err(format!(
+            "`gcc` candidate `{}` is not authentic GNU `gcc` (Clang/`cc` substitution is forbidden)",
+            cand.display()
+        ));
+    }
+
+    let dm_out = Command::new(cand)
+        .args(["-x", "c", "-E", "-dM", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "unable to probe predefined macros on `gcc` candidate `{}`: {e}",
+                cand.display()
+            )
+        })?;
+    if !dm_out.status.success() {
+        return Err(format!(
+            "`gcc` candidate `{}` failed predefined C macro probe",
+            cand.display()
+        ));
+    }
+    let macros = String::from_utf8_lossy(&dm_out.stdout);
+    if !macros.contains("#define __GNUC__") || macros.contains("#define __clang__") {
+        return Err(format!(
+            "`gcc` candidate `{}` defines `__clang__` or lacks `__GNUC__`",
+            cand.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::execution::{prepare_execution, AdmissionLimits};
+
+    use super::{
+        admit_native_build, resolve_authentic_gcc_with_env, resolve_pinned_llc_with_env,
+        NativeBackend, NativeBuildError, NativeBuildRequest, NativeOutputMode, ScratchWorkspace,
+    };
+
+    #[test]
+    fn tool_free_emit_llvm_and_emit_c_succeed_even_with_broken_toolchain_overrides() {
+        let source = include_str!("../../../examples/ordinary_run.bow");
+        let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
+        let scratch = ScratchWorkspace::new("tool-free-emit").expect("scratch");
+
+        let nonexistent_llc = scratch.dir.join("missing-llc-18");
+        let nonexistent_gcc = scratch.dir.join("missing-gcc");
+        let out_ll = scratch.dir.join("ordinary_demo.ll");
+        let out_c = scratch.dir.join("ordinary_demo.c");
+
+        let session_ll = admit_native_build(&exec, "demo").expect("admit llvm");
+        assert_eq!(session_ll.root_function_name(), "demo");
+        session_ll
+            .finish(&NativeBuildRequest {
+                mode: NativeOutputMode::EmitLlvmIr,
+                output_path: out_ll.clone(),
+                llc_override: Some(nonexistent_llc.clone()),
+                gcc_override: Some(nonexistent_gcc.clone()),
+            })
+            .expect("tool-free --emit-llvm must never probe llc or gcc");
+
+        let ll_text = fs::read_to_string(&out_ll).expect("read .ll");
+        assert!(ll_text.contains("target triple = \"x86_64-unknown-linux-gnu\""));
+        assert!(ll_text.contains(".note.GNU-stack"));
+
+        let session_c = admit_native_build(&exec, "demo").expect("admit c17");
+        session_c
+            .finish(&NativeBuildRequest {
+                mode: NativeOutputMode::EmitC17,
+                output_path: out_c.clone(),
+                llc_override: Some(nonexistent_llc),
+                gcc_override: Some(nonexistent_gcc),
+            })
+            .expect("tool-free --emit-c must never probe llc or gcc");
+
+        let c_text = fs::read_to_string(&out_c).expect("read .c");
+        for section in [
+            "Section 1: Runtime Include & 128-Bit Integer Typedefs",
+            "Section 2: Nominal Record Struct Definitions",
+            "Section 3: Function ABI Structs & BowfinAbiV2 Prototypes",
+            "Section 4: Function Definitions",
+            "Section 5: Root Invocation Thunk & Static Rodata Metadata Tables",
+        ] {
+            assert!(
+                c_text.contains(section),
+                "emitted C17 missing 5-section banner `{section}`"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn toolchain_probes_reject_clang_cc_non_18_llc_and_missing_overrides() {
+        let scratch = ScratchWorkspace::new("probe-guards").expect("scratch");
+
+        let write_script = |name: &str, body: &str| {
+            let p = scratch.dir.join(name);
+            fs::write(&p, body).expect("write fake tool script");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+            p
+        };
+
+        // 1. Fake Clang pretending to be llc or gcc must be rejected.
+        let fake_clang = write_script(
+            "fake-clang",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-v\" ]; then\n  echo 'Debian clang version 18.1.8'\n  echo 'Registered Targets: x86-64'\n  exit 0\nfi\necho '#define __clang__ 1'\necho '#define __GNUC__ 4'\n",
+        );
+        let llc_clang_err =
+            resolve_pinned_llc_with_env(Some(&fake_clang), None).expect_err("reject clang as llc");
+        assert!(llc_clang_err.contains("Clang frontend"));
+        let gcc_clang_err = resolve_authentic_gcc_with_env(Some(&fake_clang), None)
+            .expect_err("reject clang as gcc");
+        assert!(gcc_clang_err.contains("not authentic GNU `gcc`"));
+
+        // 2. Fake wrapper hiding `clang` in `-v` but defining `__clang__` in `-dM -E` must be rejected.
+        let sneaky_clang = write_script(
+            "sneaky-gcc",
+            "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then\n  echo 'gcc version 12.2.0'\n  exit 0\nfi\necho '#define __GNUC__ 12'\necho '#define __clang__ 1'\n",
+        );
+        let sneaky_err = resolve_authentic_gcc_with_env(Some(&sneaky_clang), None)
+            .expect_err("reject sneaky __clang__ wrapper");
+        assert!(sneaky_err.contains("__clang__"));
+
+        // 3. Generic `cc` filename must be rejected even as an override.
+        let cc_alias = write_script(
+            "cc",
+            "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then echo 'gcc version 12.2.0'; exit 0; fi\necho '#define __GNUC__ 12'\n",
+        );
+        let cc_err =
+            resolve_authentic_gcc_with_env(Some(&cc_alias), None).expect_err("reject cc alias");
+        assert!(cc_err.contains("generic `cc` alias"));
+
+        // 4. Mock LLVM 16 `llc` is rejected under default LLVM 18 requirement,
+        //    but accepted when explicitly supplied via `--llc` or `BOWFIN_LLC`.
+        let fake_llc_16 = write_script(
+            "fake-llc-16",
+            "#!/bin/sh\necho 'Debian LLVM version 16.0.6'\necho '  Registered Targets:'\necho '    x86-64 - 64-bit X86'\n",
+        );
+        assert!(super::verify_llc_candidate(&fake_llc_16, true).is_err());
+        assert!(resolve_pinned_llc_with_env(Some(&fake_llc_16), None).is_ok());
+        assert!(resolve_pinned_llc_with_env(None, Some(&fake_llc_16)).is_ok());
+
+        // 5. Missing explicit override fails closed without falling back to system binaries.
+        let missing = scratch.dir.join("does-not-exist");
+        assert!(resolve_pinned_llc_with_env(None, Some(&missing)).is_err());
+        assert!(resolve_authentic_gcc_with_env(None, Some(&missing)).is_err());
+
+        // 6. Executable build with invalid override returns `NativeBuildError::Toolchain`.
+        let source = include_str!("../../../examples/ordinary_run.bow");
+        let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
+        let session = admit_native_build(&exec, "demo").expect("admit");
+        let err = session
+            .finish(&NativeBuildRequest {
+                mode: NativeOutputMode::Executable(NativeBackend::Llvm),
+                output_path: scratch.dir.join("never_created"),
+                llc_override: Some(fake_clang),
+                gcc_override: None,
+            })
+            .expect_err("must reject clang override in executable build");
+        assert!(matches!(err, NativeBuildError::Toolchain(_)));
+    }
+
+    #[test]
+    fn rejection_summary_identifies_stage_n2b_and_function_coordinates() {
+        let source = include_str!("../../../examples/result_propagation.bow");
+        let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
+        let Err(NativeBuildError::Rejected(diag)) = admit_native_build(&exec, "demo") else {
+            panic!("result_propagation.bow must reject in Stage N2A");
+        };
+        assert!(diag.involves_stage_n2b);
+        assert!(!diag.truncated);
+        assert!(!diag.sites.is_empty());
+        assert!(diag
+            .sites
+            .iter()
+            .any(|s| s.function_name.as_deref() == Some("demo")));
+    }
+}
