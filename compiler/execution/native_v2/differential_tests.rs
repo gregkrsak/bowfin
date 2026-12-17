@@ -19,10 +19,12 @@ use super::abi::{
     reconstruct_trap_value, BowfinStatus, BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU,
     NO_RANGE_ID, NO_SITE_ID, TARGET_TRIPLE_X86_64_LINUX_GNU,
 };
-use super::emit_c::emit_c17;
+use super::driver::{resolve_authentic_gcc as driver_resolve_gcc, resolve_pinned_llc};
+use super::emit_c::{compute_reachable_blocks, emit_c17};
 use super::emit_llvm::emit_llvm_ir;
-use super::plan::NativePlanV2;
+use super::plan::{CallSiteId, NativePlanV2, PlanOpV2, TempId};
 use super::tests::{ELIGIBLE_EXAMPLE_SPECS, STAGE_N1_FIXTURE_SOURCE};
+use super::validate::ValidatedNativePlanV2;
 use super::{
     prepare_named_native_module_v2, NativeEmitErrorV2, PreparedNativeModuleV2, BOWFIN_RT_V2_C,
     BOWFIN_RT_V2_H,
@@ -623,59 +625,11 @@ impl AuthenticToolchain {
 }
 
 fn resolve_authentic_llc() -> PathBuf {
-    let mut candidates = Vec::new();
-    if let Some(custom) = env::var_os("BOWFIN_LLC") {
-        candidates.push(PathBuf::from(custom));
-    }
-    for cand in [
-        "llc-18",
-        "/usr/bin/llc-18",
-        "/usr/lib/llvm-18/bin/llc",
-        "llc",
-    ] {
-        candidates.push(PathBuf::from(cand));
-    }
-    for cand in candidates {
-        if let Ok(out) = Command::new(&cand).arg("--version").output() {
-            if out.status.success() {
-                let text = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                if text.contains("LLVM version") {
-                    return cand;
-                }
-            }
-        }
-    }
-    panic!("authentic `llc` (`BOWFIN_LLC` / `llc-18` / `llc`) not found on host");
+    resolve_pinned_llc(None).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn resolve_authentic_gcc() -> PathBuf {
-    let mut candidates = Vec::new();
-    if let Some(custom) = env::var_os("BOWFIN_GCC") {
-        candidates.push(PathBuf::from(custom));
-    }
-    for cand in ["gcc-14", "/usr/bin/gcc-14", "gcc", "/usr/bin/gcc"] {
-        candidates.push(PathBuf::from(cand));
-    }
-    for cand in candidates {
-        if let Ok(out) = Command::new(&cand).arg("-v").output() {
-            if out.status.success() {
-                let text = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                let lower = text.to_ascii_lowercase();
-                if lower.contains("gcc version") && !lower.contains("clang version") {
-                    return cand;
-                }
-            }
-        }
-    }
-    panic!("authentic GNU `gcc` (`BOWFIN_GCC` / `gcc-14` / `gcc`, non-Clang) not found on host");
+    driver_resolve_gcc(None).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Audit compiled `.llvm.o` and `.c.o` ELF objects directly to verify:
@@ -684,36 +638,42 @@ fn resolve_authentic_gcc() -> PathBuf {
 ///    `bowfin_rt_v2_*` (or `_GLOBAL_OFFSET_TABLE_`), proving zero implicit
 ///    `memcpy`/`memset` or raw `libc` references even at the ELF object level.
 fn audit_compiled_object_elf(obj_path: &Path, label: &str) {
-    if let Ok(readelf) = Command::new("readelf").arg("-SW").arg(obj_path).output() {
-        assert!(readelf.status.success(), "{label}: readelf -SW failed");
-        let text = String::from_utf8_lossy(&readelf.stdout);
-        let stack_line = text
-            .lines()
-            .find(|l| l.contains(".note.GNU-stack"))
-            .unwrap_or_else(|| panic!("{label}: missing .note.GNU-stack ELF section:\n{text}"));
-        assert!(
-            !stack_line.contains(" X") && !stack_line.contains("WX") && !stack_line.contains("AX"),
-            "{label}: .note.GNU-stack must not carry executable flag: `{stack_line}`"
-        );
-    }
+    let readelf = Command::new("readelf")
+        .arg("-SW")
+        .arg(obj_path)
+        .output()
+        .expect("invoke readelf -SW for ELF stack audit");
+    assert!(readelf.status.success(), "{label}: readelf -SW failed");
+    let text = String::from_utf8_lossy(&readelf.stdout);
+    let stack_line = text
+        .lines()
+        .find(|l| l.contains(".note.GNU-stack"))
+        .unwrap_or_else(|| panic!("{label}: missing .note.GNU-stack ELF section:\n{text}"));
+    assert!(
+        !stack_line.contains(" X") && !stack_line.contains("WX") && !stack_line.contains("AX"),
+        "{label}: .note.GNU-stack must not carry executable flag: `{stack_line}`"
+    );
 
-    if let Ok(nm) = Command::new("nm").arg("-u").arg(obj_path).output() {
-        assert!(nm.status.success(), "{label}: nm -u failed");
-        let text = String::from_utf8_lossy(&nm.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let sym = trimmed.split_whitespace().last().unwrap_or("");
-            assert!(
-                sym.starts_with("bowfin_rt_v2_")
-                    || sym == "_GLOBAL_OFFSET_TABLE_"
-                    || sym == "__stack_chk_fail"
-                    || sym == "__stack_chk_fail_local",
-                "{label}: unauthorized undefined ELF symbol `{sym}` in generated object"
-            );
+    let nm = Command::new("nm")
+        .arg("-u")
+        .arg(obj_path)
+        .output()
+        .expect("invoke nm -u for ELF symbol audit");
+    assert!(nm.status.success(), "{label}: nm -u failed");
+    let text = String::from_utf8_lossy(&nm.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
+        let sym = trimmed.split_whitespace().last().unwrap_or("");
+        assert!(
+            sym.starts_with("bowfin_rt_v2_")
+                || sym == "_GLOBAL_OFFSET_TABLE_"
+                || sym == "__stack_chk_fail"
+                || sym == "__stack_chk_fail_local",
+            "{label}: unauthorized undefined ELF symbol `{sym}` in generated object"
+        );
     }
 }
 
@@ -1746,5 +1706,287 @@ fn trigger_deep_trap() -> Signed {
             ..ExecutionLimits::default()
         },
         "exact_min_ok@rendered_output_10_overflow",
+    );
+}
+
+#[test]
+fn emitter_dead_block_filtering_parity_and_defensive_call_void_guard() {
+    use super::plan::{PlanBlockId, PlanBlockV2, PlanTerminatorV2};
+
+    let source = r#"
+// Dead-block and call-return-arity parity check.
+fn noop() {}
+fn val() -> bool { return true; }
+fn entry_with_dead_join() -> bool {
+    noop();
+    while val() {
+        if val() {
+            break;
+        } else {
+            return false;
+        }
+    }
+    return val();
+}
+"#;
+    let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
+    let prepared = prepare_named_native_module_v2(&exec, "entry_with_dead_join").expect("n2a");
+
+    // Inject an unreachable PlanBlockV2 carrying a CallVoid before the reachable blocks'
+    // calls (or at the tail) and verify both emitters omit dead blocks identically
+    // while keeping reachable call-scratch slot ordinals aligned.
+    let noop_id = prepared
+        .plan()
+        .functions
+        .iter()
+        .find(|f| f.name == "noop")
+        .expect("noop fn")
+        .id;
+    let mut plan_with_dead = prepared.plan().clone();
+    let dead_bid = u32::try_from(plan_with_dead.functions[0].blocks.len()).unwrap();
+    plan_with_dead.functions[0].blocks.push(PlanBlockV2 {
+        id: PlanBlockId(dead_bid),
+        mir_block: crate::mir::BasicBlockId(0),
+        is_mir_entry: false,
+        ops: vec![PlanOpV2::CallVoid {
+            callee: noop_id,
+            args: Vec::new(),
+            call_site: CallSiteId(0),
+        }],
+        terminator: PlanTerminatorV2::ReturnValue { value: TempId(0) },
+    });
+
+    let reachable = compute_reachable_blocks(&plan_with_dead.functions[0]);
+    assert_eq!(reachable.last().copied(), Some(false));
+    assert!(reachable.contains(&false));
+
+    let forged_dead = ValidatedNativePlanV2::forge_for_emitter_test(&exec, &plan_with_dead);
+    let ir = emit_llvm_ir(&forged_dead).expect("emit llvm with dead block");
+    let c_src = emit_c17(&forged_dead).expect("emit c17 with dead block");
+    for (b_idx, is_reach) in reachable.iter().enumerate() {
+        let llvm_lbl = format!("plan_bb_{b_idx}:");
+        let c_lbl = format!("plan_bb_{b_idx}: ;");
+        assert_eq!(
+            ir.contains(&llvm_lbl),
+            *is_reach,
+            "LLVM dead-block filtering mismatch on plan_bb_{b_idx}"
+        );
+        assert_eq!(
+            c_src.contains(&c_lbl),
+            *is_reach,
+            "C17 dead-block filtering mismatch on plan_bb_{b_idx}"
+        );
+    }
+
+    // Defensive N2A2-M02 guard: `CallVoid` targeting value-returning `val()` must be rejected by both emitters.
+    let val_fn_id = prepared
+        .plan()
+        .functions
+        .iter()
+        .find(|f| f.name == "val")
+        .expect("val fn")
+        .id;
+    let noop_fn_id = prepared
+        .plan()
+        .functions
+        .iter()
+        .find(|f| f.name == "noop")
+        .expect("noop fn")
+        .id;
+
+    let mut bad_void_plan = prepared.plan().clone();
+    let replaced_void = bad_void_plan.functions[0].blocks[0]
+        .ops
+        .iter_mut()
+        .any(|op| {
+            if let PlanOpV2::CallVoid { callee, .. } = op {
+                *callee = val_fn_id;
+                true
+            } else {
+                false
+            }
+        });
+    assert!(replaced_void);
+    let forged_void = ValidatedNativePlanV2::forge_for_emitter_test(&exec, &bad_void_plan);
+    let llvm_err = emit_llvm_ir(&forged_void).expect_err("LLVM must reject CallVoid on value fn");
+    assert!(llvm_err
+        .to_string()
+        .contains("CallVoid targets value-returning callee"));
+    let c_err = emit_c17(&forged_void).expect_err("C17 must reject CallVoid on value fn");
+    assert!(c_err
+        .to_string()
+        .contains("CallVoid targets value-returning callee"));
+
+    // Symmetric guard: `CallValue` targeting no-value `noop()` must also be rejected by both emitters.
+    let mut bad_val_plan = prepared.plan().clone();
+    bad_val_plan.functions[0].blocks[0]
+        .ops
+        .push(PlanOpV2::CallValue {
+            dst: TempId(0),
+            callee: noop_fn_id,
+            args: Vec::new(),
+            call_site: CallSiteId(0),
+        });
+    let forged_val = ValidatedNativePlanV2::forge_for_emitter_test(&exec, &bad_val_plan);
+    let llvm_val_err =
+        emit_llvm_ir(&forged_val).expect_err("LLVM must reject CallValue on no-value fn");
+    assert!(llvm_val_err
+        .to_string()
+        .contains("CallValue targets no-value callee"));
+    let c_val_err = emit_c17(&forged_val).expect_err("C17 must reject CallValue on no-value fn");
+    assert!(c_val_err
+        .to_string()
+        .contains("CallValue targets no-value callee"));
+}
+
+#[test]
+#[ignore = "requires authentic gcc (BOWFIN_GCC / gcc); run with --ignored"]
+fn runtime_adapter_host_failure_exit_code_and_render_fallback_guards() {
+    let gcc = resolve_authentic_gcc();
+    let scratch = ScratchDir::new("rt-m01-guards");
+    let rt_h = scratch.path.join("bowfin_rt_v2.h");
+    let rt_c = scratch.path.join("bowfin_rt_v2.c");
+    let harness_c = scratch.path.join("harness_m01.c");
+    let harness_bin = scratch.path.join("harness_m01");
+
+    fs::write(&rt_h, BOWFIN_RT_V2_H).expect("write bowfin_rt_v2.h");
+    fs::write(&rt_c, BOWFIN_RT_V2_C).expect("write bowfin_rt_v2.c");
+
+    let c_driver = r#"#include "bowfin_rt_v2.h"
+#include <string.h>
+
+static int g_mode = 0;
+
+static BowfinStatus test_root_thunk(BowfinExecCtx *ctx, void *out_ret) {
+    (void)out_ret;
+    if (g_mode == 1) {
+        ctx->stop_site_id = 0u;
+        return BOWFIN_STATUS_HOST_FAILURE;
+    }
+    return BOWFIN_STATUS_OK;
+}
+
+static const BowfinStopSiteV2 k_sites[1] = {
+    { 7u, 3u, 0u, 0u, 0u, BOWFIN_V2_NO_RANGE_ID }
+};
+
+static const BowfinCallSiteV2 k_calls[1] = {
+    { 0u, 7u, 3u }
+};
+
+static const BowfinFunctionMetaV2 k_fns[1] = {
+    { 0u, 4u, "root" }
+};
+
+int main(int argc, char **argv) {
+    BowfinModuleMetaV2 meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.abi_version = BOWFIN_ABI_V2_VERSION;
+    meta.root_function_id = 0u;
+    meta.root_fuel_site_id = 0u;
+    meta.root_call_depth_site_id = 0u;
+    meta.root_call_site_id = 0u;
+    meta.root_ret_kind = BOWFIN_RET_KIND_VOID;
+    meta.root_ret_type_id = BOWFIN_V2_NO_RANGE_ID;
+    meta.root_ret_bytes = 0u;
+    meta.stop_site_count = 1u;
+    meta.call_site_count = 1u;
+    meta.function_count = 1u;
+    meta.root_thunk = test_root_thunk;
+    meta.stop_sites = k_sites;
+    meta.call_sites = k_calls;
+    meta.functions = k_fns;
+
+    if (argc >= 2 && strcmp(argv[1], "--mode-host") == 0) {
+        g_mode = 1;
+        argv[1] = argv[0];
+        return bowfin_rt_v2_host_main(argc - 1, argv + 1, &meta);
+    }
+    if (argc >= 2 && strcmp(argv[1], "--mode-bad-ret-kind") == 0) {
+        g_mode = 0;
+        meta.root_ret_kind = 99u;
+        meta.root_ret_bytes = 8u;
+        argv[1] = argv[0];
+        return bowfin_rt_v2_host_main(argc - 1, argv + 1, &meta);
+    }
+    return 99;
+}
+"#;
+    fs::write(&harness_c, c_driver).expect("write harness_m01.c");
+
+    let out = Command::new(&gcc)
+        .args([
+            "-std=c17",
+            "-O0",
+            "-m64",
+            "-fPIC",
+            "-fno-strict-aliasing",
+            "-DBOWFIN_RT_V2_NO_MAIN",
+            "-I",
+        ])
+        .arg(&scratch.path)
+        .args([
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wl,-z,relro,-z,now,-z,noexecstack",
+        ])
+        .arg(&harness_c)
+        .arg(&rt_c)
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("compile N2A2-M01 runtime harness");
+    assert!(
+        out.status.success(),
+        "N2A2-M01 harness compile failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 1. Host failure at full allowance -> exit code 2 + full diagnostic.
+    let full = Command::new(&harness_bin)
+        .arg("--mode-host")
+        .output()
+        .expect("run host full");
+    assert_eq!(full.status.code(), Some(2));
+    assert!(full.stdout.is_empty());
+    let full_err = String::from_utf8_lossy(&full.stderr);
+    assert!(
+        full_err
+            .starts_with("error: detected host/tool failure: native runtime\n  operation at 7:3"),
+        "unexpected full host error: {full_err}"
+    );
+
+    // 2. Host failure at medium allowance (40 bytes) -> exit code 2 + bounded truncated span.
+    let med = Command::new(&harness_bin)
+        .args(["--mode-host", "--rendered-output", "40"])
+        .output()
+        .expect("run host medium");
+    assert_eq!(med.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&med.stderr),
+        "error: diagnostic truncated at 7:3\n"
+    );
+
+    // 3. Host failure at tiny allowance (10 bytes) -> exit code 2 + host-specific emergency string.
+    let tiny = Command::new(&harness_bin)
+        .args(["--mode-host", "--rendered-output", "10"])
+        .output()
+        .expect("run host tiny");
+    assert_eq!(tiny.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&tiny.stderr),
+        "error: detected host/tool failure [diagnostic truncated: rendering allowance exhausted]\n"
+    );
+
+    // 4. BOWFIN_STATUS_OK with BOWFIN_RENDER_INTEGRITY -> guarded from BOWFIN_RENDER_LIMIT overwrite!
+    let bad_ret = Command::new(&harness_bin)
+        .arg("--mode-bad-ret-kind")
+        .output()
+        .expect("run bad ret kind");
+    assert_eq!(bad_ret.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&bad_ret.stderr),
+        "error: diagnostic rendering integrity failure [diagnostic unavailable]\n"
     );
 }

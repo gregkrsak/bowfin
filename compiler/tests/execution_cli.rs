@@ -149,3 +149,495 @@ fn propagation_cli_nominal_failure_mismatch_is_frontend_class_one() {
         .contains("or return failure payload type mismatch"));
     assert!(output.stdout.is_empty());
 }
+
+const N2A_COMMANDS: [(&str, &str); 2] = [
+    (env!("CARGO_BIN_EXE_bowfin"), "bowfin"),
+    (env!("CARGO_BIN_EXE_klyxr"), "klyxr"),
+];
+
+struct CliScratchDir(std::path::PathBuf);
+
+impl CliScratchDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("bowfin-n2a3-cli-{tag}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create CLI scratch dir");
+        Self(dir)
+    }
+}
+
+impl Drop for CliScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn example_path(name: &str) -> String {
+    format!("{}/../examples/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn stage_n2a_cli_build_emit_llvm_and_emit_c_offline_and_klyxr_parity() {
+    let scratch = CliScratchDir::new("emit-offline");
+    let ordinary = example_path("ordinary_run.bow");
+    let missing_llc = scratch.0.join("no-such-llc-18");
+    let missing_gcc = scratch.0.join("no-such-gcc");
+
+    for (bin, cmd_name) in N2A_COMMANDS {
+        let ll_inline = scratch.0.join(format!("{cmd_name}_inline.ll"));
+        let ll_flag_o = scratch.0.join(format!("{cmd_name}_flag_o.ll"));
+        let c_inline = scratch.0.join(format!("{cmd_name}_inline.c"));
+        let c_flag_o = scratch.0.join(format!("{cmd_name}_flag_o.c"));
+
+        // 1. Offline `--emit-llvm <path>` with broken BOWFIN_LLC / BOWFIN_GCC env vars.
+        let out_ll_1 = Command::new(bin)
+            .env("BOWFIN_LLC", &missing_llc)
+            .env("BOWFIN_GCC", &missing_gcc)
+            .args([
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--emit-llvm",
+                ll_inline.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_ll_1.status.success(),
+            "{cmd_name} --emit-llvm failed: {}",
+            String::from_utf8_lossy(&out_ll_1.stderr)
+        );
+        assert!(out_ll_1.stdout.is_empty());
+        assert!(out_ll_1.stderr.is_empty());
+
+        // 2. Offline `--backend llvm --emit-llvm -o <path>`.
+        let out_ll_2 = Command::new(bin)
+            .env("BOWFIN_LLC", &missing_llc)
+            .env("BOWFIN_GCC", &missing_gcc)
+            .args([
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--backend",
+                "llvm",
+                "--emit-llvm",
+                "-o",
+                ll_flag_o.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out_ll_2.status.success());
+        let ir_1 = fs::read_to_string(&ll_inline).unwrap();
+        let ir_2 = fs::read_to_string(&ll_flag_o).unwrap();
+        assert_eq!(ir_1, ir_2);
+        assert!(ir_1.contains("target triple = \"x86_64-unknown-linux-gnu\""));
+        assert!(ir_1.contains(".note.GNU-stack"));
+
+        // 3. Offline `--emit-c <path>` and `--backend c --emit-c -o <path>`.
+        let out_c_1 = Command::new(bin)
+            .env("BOWFIN_LLC", &missing_llc)
+            .env("BOWFIN_GCC", &missing_gcc)
+            .args([
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--emit-c",
+                c_inline.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_c_1.status.success(),
+            "{cmd_name} --emit-c failed: {}",
+            String::from_utf8_lossy(&out_c_1.stderr)
+        );
+        assert!(out_c_1.stdout.is_empty());
+        assert!(out_c_1.stderr.is_empty());
+
+        let out_c_2 = Command::new(bin)
+            .env("BOWFIN_LLC", &missing_llc)
+            .env("BOWFIN_GCC", &missing_gcc)
+            .args([
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--backend",
+                "c",
+                "--emit-c",
+                "-o",
+                c_flag_o.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out_c_2.status.success());
+        let c_1 = fs::read_to_string(&c_inline).unwrap();
+        let c_2 = fs::read_to_string(&c_flag_o).unwrap();
+        assert_eq!(c_1, c_2);
+        for sec in [
+            "Section 1: Runtime Include & 128-Bit Integer Typedefs",
+            "Section 2: Nominal Record Struct Definitions",
+            "Section 3: Function ABI Structs & BowfinAbiV2 Prototypes",
+            "Section 4: Function Definitions",
+            "Section 5: Root Invocation Thunk & Static Rodata Metadata Tables",
+        ] {
+            assert!(c_1.contains(sec), "missing C17 section `{sec}`");
+        }
+    }
+
+    // 4. Default derived `<stem>.ll` and `<stem>.c` when `-o` is omitted.
+    let cwd_dir = scratch.0.join("default_cwd");
+    fs::create_dir_all(&cwd_dir).unwrap();
+    for (flag, ext) in [("--emit-llvm", "ll"), ("--emit-c", "c")] {
+        let out = Command::new(N2A_COMMANDS[0].0)
+            .current_dir(&cwd_dir)
+            .args([
+                "build",
+                &ordinary,
+                "--function",
+                "loop_demo",
+                "--experimental-native",
+                flag,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(cwd_dir.join(format!("ordinary_run.{ext}")).is_file());
+    }
+}
+
+#[test]
+fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
+    let scratch = CliScratchDir::new("quarantine-and-n2b");
+    let ordinary = example_path("ordinary_run.bow");
+
+    for (bin, cmd_name) in N2A_COMMANDS {
+        // `build` with no args prints build usage (+ compatibility role on `klyxr`) and exits 2.
+        let bare_build = Command::new(bin).arg("build").output().unwrap();
+        assert_eq!(bare_build.status.code(), Some(2));
+        let bare_err = String::from_utf8_lossy(&bare_build.stderr);
+        assert!(bare_err.starts_with(&format!("usage: {cmd_name} build <file.bow>")));
+        if cmd_name == "klyxr" {
+            assert!(bare_err.contains("klyxr is the compatibility command for bowfin"));
+        }
+
+        // Missing `--experimental-native` fails closed with exit code 2.
+        let no_exp = Command::new(bin)
+            .args([
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--backend",
+                "llvm",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(no_exp.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&no_exp.stderr).contains("--experimental-native"));
+
+        // Conflicting or malformed option combinations exit 2.
+        for bad_args in [
+            vec![
+                "build",
+                &ordinary,
+                "--experimental-native",
+                "--backend",
+                "llvm",
+            ],
+            vec![
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+            ],
+            vec![
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--backend",
+                "clang",
+            ],
+            vec![
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--backend",
+                "c",
+                "--emit-llvm",
+            ],
+            vec![
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--backend",
+                "llvm",
+                "--emit-c",
+            ],
+            vec![
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--emit-llvm",
+                "--emit-c",
+            ],
+            vec![
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--emit-c",
+                "-o",
+                &ordinary,
+            ],
+        ] {
+            let res = Command::new(bin).args(&bad_args).output().unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(2),
+                "expected exit 2 for {bad_args:?}, got {:?}",
+                res.status.code()
+            );
+        }
+
+        // `--deny commentless-source` blocks output creation with exit code 1.
+        let commentless = scratch.0.join(format!("{cmd_name}_nocomment.bow"));
+        let denied_out = scratch.0.join(format!("{cmd_name}_denied.c"));
+        fs::write(&commentless, "fn demo() -> bool { return true; }\n").unwrap();
+        let deny_res = Command::new(bin)
+            .args([
+                "build",
+                commentless.to_str().unwrap(),
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--emit-c",
+                "-o",
+                denied_out.to_str().unwrap(),
+                "--deny",
+                "commentless-source",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(deny_res.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&deny_res.stderr).starts_with("error[commentless-source]"));
+        assert!(!denied_out.exists());
+
+        // Non-N2A / Stage N2B programs fail closed with exit code 1 and guidance to `<cmd> run`.
+        let n2b_cases: &[(&str, &str, &[&str], &str)] = &[
+            (
+                "owned_replacement.bow",
+                "demo",
+                &[],
+                "MIR Statement::ReplaceOwned deferred to Stage N2B",
+            ),
+            (
+                "result_handling.bow",
+                "demo",
+                &[],
+                "Result type deferred to Stage N2B",
+            ),
+            (
+                "result_propagation.bow",
+                "demo",
+                &[],
+                "Result type deferred to Stage N2B",
+            ),
+            (
+                "explicit_effects.bow",
+                "demo",
+                &[],
+                "non-empty effect set deferred to Stage N2B",
+            ),
+            (
+                "trusted_sensor.bow",
+                "sample",
+                &["--profile", "sensor-demo"],
+                "deferred to Stage N2B",
+            ),
+        ];
+
+        for (file_name, entry_fn, extra_flags, expected_reason) in n2b_cases {
+            let src_path = example_path(file_name);
+            let never_out = scratch.0.join(format!("{cmd_name}_{file_name}.ll"));
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                "build",
+                &src_path,
+                "--function",
+                entry_fn,
+                "--experimental-native",
+                "--emit-llvm",
+                "-o",
+                never_out.to_str().unwrap(),
+            ]);
+            cmd.args(*extra_flags);
+            let res = cmd.output().unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{cmd_name} build {file_name} must exit 1"
+            );
+            assert!(res.stdout.is_empty());
+            assert!(!never_out.exists());
+            let err_text = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                err_text.contains("Stage N2A native admission rejected"),
+                "missing rejection header on {file_name}: {err_text}"
+            );
+            assert!(
+                err_text.contains(expected_reason),
+                "missing `{expected_reason}` on {file_name}: {err_text}"
+            );
+            assert!(
+                err_text.contains(&format!("{cmd_name} run {src_path} --function {entry_fn}")),
+                "missing `{cmd_name} run` guidance on {file_name}: {err_text}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires pinned llc-18 (or BOWFIN_LLC) and authentic gcc (or BOWFIN_GCC); run with --ignored"]
+fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
+    let scratch = CliScratchDir::new("native-exe-smoke");
+    let ordinary = example_path("ordinary_run.bow");
+
+    // Also include a NoValue root source file to exercise void return native CLI binaries.
+    let void_bow = scratch.0.join("void_smoke.bow");
+    fs::write(
+        &void_bow,
+        "// Stage N2A CLI NoValue smoke test.\ntype Small = range 0..10;\nfn mk(v: Small) -> Small { return v; }\nfn touch(x: &mut Small) { *x = *x - 1; }\nfn void_root() { let mut v = mk(5); touch(&mut v); }\n",
+    )
+    .unwrap();
+
+    let cases: &[(&str, &str, i32, &str, &str)] = &[
+        (
+            &ordinary,
+            "demo",
+            0,
+            "Pair { first: Percent(89), second: Percent(90) }\n",
+            "",
+        ),
+        (&ordinary, "loop_demo", 0, "Percent(0)\n", ""),
+        (&ordinary, "trap_demo", 1, "", "computed -101"),
+        (void_bow.to_str().unwrap(), "void_root", 0, "NoValue\n", ""),
+    ];
+
+    for (idx, &(src_path, entry_fn, expected_code, expected_out, expected_err_sub)) in
+        cases.iter().enumerate()
+    {
+        // Reference `bowfin run` baseline.
+        let interp = Command::new(N2A_COMMANDS[0].0)
+            .args(["run", src_path, "--function", entry_fn])
+            .output()
+            .unwrap();
+        assert_eq!(interp.status.code(), Some(expected_code));
+        assert_eq!(String::from_utf8_lossy(&interp.stdout), expected_out);
+        if expected_code == 0 {
+            assert!(interp.stderr.is_empty());
+        } else {
+            assert!(String::from_utf8_lossy(&interp.stderr).contains(expected_err_sub));
+        }
+
+        for &(cli_bin, cmd_name) in &N2A_COMMANDS {
+            for backend in ["llvm", "c"] {
+                let exe_path = scratch
+                    .0
+                    .join(format!("bin_{idx}_{cmd_name}_{entry_fn}_{backend}"));
+                let build_out = Command::new(cli_bin)
+                    .args([
+                        "build",
+                        src_path,
+                        "--function",
+                        entry_fn,
+                        "--experimental-native",
+                        "--backend",
+                        backend,
+                        "-o",
+                        exe_path.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    build_out.status.success(),
+                    "{cmd_name} build ({backend}) failed on {entry_fn}:\n{}",
+                    String::from_utf8_lossy(&build_out.stderr)
+                );
+                assert!(build_out.stdout.is_empty());
+                assert!(build_out.stderr.is_empty());
+                assert!(exe_path.is_file());
+
+                // Audit ELF program headers (`GNU_STACK` non-executable + `GNU_RELRO`) and `BIND_NOW`.
+                let phdrs = Command::new("readelf")
+                    .args(["-lW", exe_path.to_str().unwrap()])
+                    .output()
+                    .expect("invoke readelf -lW on linked native binary");
+                assert!(phdrs.status.success());
+                let phdr_text = String::from_utf8_lossy(&phdrs.stdout);
+                assert!(
+                    phdr_text.contains("GNU_RELRO"),
+                    "missing GNU_RELRO segment in {exe_path:?}:\n{phdr_text}"
+                );
+                let stack_seg = phdr_text
+                    .lines()
+                    .find(|l| l.contains("GNU_STACK"))
+                    .unwrap_or_else(|| panic!("missing GNU_STACK segment:\n{phdr_text}"));
+                assert!(
+                    !stack_seg.contains("RWE") && !stack_seg.contains(" E "),
+                    "executable stack detected in {exe_path:?}: `{stack_seg}`"
+                );
+
+                let dyn_sec = Command::new("readelf")
+                    .args(["-dW", exe_path.to_str().unwrap()])
+                    .output()
+                    .expect("invoke readelf -dW on linked native binary");
+                assert!(dyn_sec.status.success());
+                let dyn_text = String::from_utf8_lossy(&dyn_sec.stdout);
+                assert!(
+                    dyn_text.contains("BIND_NOW") || dyn_text.contains("NOW"),
+                    "missing BIND_NOW (-z now) in {exe_path:?}:\n{dyn_text}"
+                );
+
+                // Run the compiled native binary directly and verify exact stream & exit-code parity with `bowfin run`!
+                let native_out = Command::new(&exe_path).output().unwrap();
+                assert_eq!(native_out.status.code(), interp.status.code());
+                assert_eq!(native_out.stdout, interp.stdout);
+                assert_eq!(native_out.stderr, interp.stderr);
+
+                // Verify fuel-exhaustion parity at `--steps 1` vs `bowfin run --max-steps 1`.
+                let interp_step1 = Command::new(cli_bin)
+                    .args(["run", src_path, "--function", entry_fn, "--max-steps", "1"])
+                    .output()
+                    .unwrap();
+                let native_step1 = Command::new(&exe_path)
+                    .args(["--steps", "1"])
+                    .output()
+                    .unwrap();
+                assert_eq!(native_step1.status.code(), Some(1));
+                assert_eq!(native_step1.status.code(), interp_step1.status.code());
+                assert_eq!(native_step1.stdout, interp_step1.stdout);
+                assert_eq!(native_step1.stderr, interp_step1.stderr);
+            }
+        }
+    }
+}
