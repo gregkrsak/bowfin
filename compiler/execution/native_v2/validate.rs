@@ -704,6 +704,18 @@ fn validate_function_soundness(
         }
     }
 
+    if reachable.contains(&false) {
+        let dead_block = reachable
+            .iter()
+            .position(|&r| !r)
+            .map(|idx| plan_fn.blocks[idx].id);
+        return Err(PlanValidationError::new(
+            Some(fn_id),
+            dead_block,
+            "unreachable PlanBlockV2 in function CFG",
+        ));
+    }
+
     let mut avail_temps_in = vec![vec![true; temp_len]; block_len];
     let mut avail_temps_out = vec![vec![true; temp_len]; block_len];
     let mut avail_sc_in = vec![vec![true; sc_len]; block_len];
@@ -1109,8 +1121,15 @@ fn validate_function_soundness(
                 } => {
                     let (lty, mutable) = lookup_place_in_fn(plan_fn, Place::Local(*local))
                         .ok_or_else(|| err("WriteLocal unknown local"))?;
-                    if !*is_init && !mutable {
-                        return Err(err("WriteLocal assignment to immutable local"));
+                    if !*is_init {
+                        if !mutable {
+                            return Err(err("WriteLocal assignment to immutable local"));
+                        }
+                        if !matches!(lty, PlanTypeV2::Bool | PlanTypeV2::Range(_)) {
+                            return Err(err(
+                                "WriteLocal reassignment requires Bool or Range local in Stage N2A",
+                            ));
+                        }
                     }
                     if temp_ty(*src, &live_in_block)? != lty {
                         return Err(err("WriteLocal RHS type mismatch"));

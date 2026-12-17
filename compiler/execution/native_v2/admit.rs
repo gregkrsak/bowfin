@@ -900,7 +900,9 @@ fn check_local_write(
         );
         return;
     };
-    if require_mutable && !local.mutable {
+    if require_mutable
+        && (!local.mutable || !matches!(local.ty, ValueType::Bool | ValueType::Range(_)))
+    {
         collector.record(
             RejectionReason::MalformedMirCoordinate,
             Some(fn_id),
@@ -1699,5 +1701,137 @@ mod tests {
             &mut c_rec,
         );
         assert_eq!(c_rec.sites[0].reason, RejectionReason::InvalidRecordLayout);
+    }
+
+    #[test]
+    fn direct_mir_assign_restricts_mutable_reassignment_to_bool_and_range() {
+        let source = r#"
+type Percent = range 0..100;
+record Pair { a: Percent, b: Percent }
+fn demo() -> bool {
+    let mut rec = Pair { a: 1, b: 2 };
+    let mut flag = false;
+    let mut pct = rec.a;
+    flag = true;
+    pct = 20;
+    let r = &pct;
+    rec.a = *r;
+    return flag && (rec.a == 20);
+}
+"#;
+        let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
+        let fn_id = executable.entry("demo").unwrap();
+        let ordinary = executable.program.function(fn_id).as_ordinary().unwrap();
+        let bb = BasicBlockId(0);
+        let span = Span {
+            line: 1,
+            column: 1,
+            start: 0,
+            end: 1,
+        };
+
+        let find_local = |name: &str| {
+            executable
+                .program
+                .locals()
+                .iter()
+                .find(|l| l.function == fn_id && l.name == name)
+                .unwrap()
+                .id
+        };
+        let flag_id = find_local("flag");
+        let pct_id = find_local("pct");
+        let rec_id = find_local("rec");
+        let ref_id = find_local("r");
+
+        // Mutable Bool and Range reassignments are admitted.
+        let bool_rhs = TypedExpr {
+            kind: ExprKind::BoolLiteral(true),
+            ty: ExprType::Bool,
+            span,
+        };
+        let mut c_ok = Collector::new();
+        inspect_statement(
+            &executable,
+            &[fn_id],
+            fn_id,
+            bb,
+            ordinary,
+            &Statement::Assign {
+                local: flag_id,
+                value: bool_rhs,
+                span,
+            },
+            &mut c_ok,
+        );
+        let range_rhs = TypedExpr {
+            kind: ExprKind::FormedRangeLiteral(5),
+            ty: ExprType::Range(RangeTypeId(0)),
+            span,
+        };
+        inspect_statement(
+            &executable,
+            &[fn_id],
+            fn_id,
+            bb,
+            ordinary,
+            &Statement::Assign {
+                local: pct_id,
+                value: range_rhs,
+                span,
+            },
+            &mut c_ok,
+        );
+        assert!(c_ok.sites.is_empty());
+
+        // Synthetic Statement::Assign to a mutable Record local must fail closed.
+        let rec_rhs = TypedExpr {
+            kind: ExprKind::Local(rec_id),
+            ty: ExprType::Record(RecordId(0)),
+            span,
+        };
+        let mut c_rec_assign = Collector::new();
+        inspect_statement(
+            &executable,
+            &[fn_id],
+            fn_id,
+            bb,
+            ordinary,
+            &Statement::Assign {
+                local: rec_id,
+                value: rec_rhs,
+                span,
+            },
+            &mut c_rec_assign,
+        );
+        assert!(c_rec_assign
+            .sites
+            .iter()
+            .any(|s| s.reason == RejectionReason::MalformedMirCoordinate));
+
+        // Synthetic Statement::Assign to a reference local must also fail closed.
+        let ref_rhs = TypedExpr {
+            kind: ExprKind::Local(ref_id),
+            ty: ExprType::from(executable.program.local(ref_id).ty),
+            span,
+        };
+        let mut c_ref_assign = Collector::new();
+        inspect_statement(
+            &executable,
+            &[fn_id],
+            fn_id,
+            bb,
+            ordinary,
+            &Statement::Assign {
+                local: ref_id,
+                value: ref_rhs,
+                span,
+            },
+            &mut c_ref_assign,
+        );
+        assert!(c_ref_assign
+            .sites
+            .iter()
+            .any(|s| s.reason == RejectionReason::MalformedMirCoordinate));
     }
 }
