@@ -517,6 +517,112 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
 }
 
 #[test]
+fn stage_n2a_cli_build_honors_max_output_bytes_on_rejections_and_tool_failures() {
+    let scratch = CliScratchDir::new("max-output-bytes");
+    let result_handling = example_path("result_handling.bow");
+    let ordinary = example_path("ordinary_run.bow");
+    let missing_llc = scratch
+        .0
+        .join("intentionally-missing-llc-18-binary-with-a-very-long-path-name-exceeding-64-bytes");
+
+    for (bin, cmd_name) in N2A_COMMANDS {
+        // 1. N2A3-M02: Stage N2A rejection with `--max-output-bytes 64` stays strictly <= 64 bytes.
+        let never_ll = scratch.0.join(format!("{cmd_name}_bounded_reject.ll"));
+        let rej_64 = Command::new(bin)
+            .args([
+                "build",
+                &result_handling,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--emit-llvm",
+                "-o",
+                never_ll.to_str().unwrap(),
+                "--max-output-bytes",
+                "64",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(rej_64.status.code(), Some(1));
+        assert!(rej_64.stdout.is_empty());
+        assert!(!never_ll.exists());
+        assert!(
+            !rej_64.stderr.is_empty() && rej_64.stderr.len() <= 64,
+            "{cmd_name} rejection stderr exceeded 64 bytes ({} bytes): {:?}",
+            rej_64.stderr.len(),
+            String::from_utf8_lossy(&rej_64.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&rej_64.stderr).starts_with("error: diagnostic truncated at "),
+            "unexpected bounded rejection diagnostic: {:?}",
+            String::from_utf8_lossy(&rej_64.stderr)
+        );
+
+        // 2. Host/toolchain failure with `--max-output-bytes 64` also stays strictly <= 64 bytes
+        //    while preserving exit code 2.
+        if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            let never_exe = scratch.0.join(format!("{cmd_name}_bounded_tool"));
+            let tool_64 = Command::new(bin)
+                .args([
+                    "build",
+                    &ordinary,
+                    "--function",
+                    "demo",
+                    "--experimental-native",
+                    "--backend",
+                    "llvm",
+                    "--llc",
+                    missing_llc.to_str().unwrap(),
+                    "--gcc",
+                    missing_llc.to_str().unwrap(),
+                    "-o",
+                    never_exe.to_str().unwrap(),
+                    "--max-output-bytes",
+                    "64",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(tool_64.status.code(), Some(2));
+            assert!(tool_64.stdout.is_empty());
+            assert!(!never_exe.exists());
+            assert!(
+                !tool_64.stderr.is_empty() && tool_64.stderr.len() <= 64,
+                "{cmd_name} toolchain stderr exceeded 64 bytes ({} bytes): {:?}",
+                tool_64.stderr.len(),
+                String::from_utf8_lossy(&tool_64.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&tool_64.stderr),
+                "error: diagnostic truncated at 1:1\n"
+            );
+        }
+
+        // 3. Tiny emergency allowance (`--max-output-bytes 16`) matches `run_reporting.rs`
+        //    emergency truncation strings and exit codes.
+        let rej_16 = Command::new(bin)
+            .args([
+                "build",
+                &result_handling,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--emit-llvm",
+                "-o",
+                never_ll.to_str().unwrap(),
+                "--max-output-bytes",
+                "16",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(rej_16.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&rej_16.stderr),
+            "error: diagnostic rendering allowance exhausted [truncated]\n"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires pinned llc-18 (or BOWFIN_LLC) and authentic gcc (or BOWFIN_GCC); run with --ignored"]
 fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
     let scratch = CliScratchDir::new("native-exe-smoke");
@@ -587,7 +693,25 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
                 assert!(build_out.stderr.is_empty());
                 assert!(exe_path.is_file());
 
-                // Audit ELF program headers (`GNU_STACK` non-executable + `GNU_RELRO`) and `BIND_NOW`.
+                // Audit ELF file header (`ET_DYN` PIE via `-pie`), program headers (`GNU_STACK`
+                // non-executable + `GNU_RELRO`), and dynamic `BIND_NOW`.
+                let ehdr = Command::new("readelf")
+                    .args(["-h", exe_path.to_str().unwrap()])
+                    .output()
+                    .expect("invoke readelf -h on linked native binary");
+                assert!(ehdr.status.success());
+                let ehdr_text = String::from_utf8_lossy(&ehdr.stdout);
+                let type_line = ehdr_text
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| l.starts_with("Type:"))
+                    .unwrap_or_else(|| {
+                        panic!("missing ELF Type header in {exe_path:?}:\n{ehdr_text}")
+                    });
+                assert!(
+                    type_line.contains("DYN"),
+                    "expected ET_DYN PIE executable in {exe_path:?}, got `{type_line}`"
+                );
                 let phdrs = Command::new("readelf")
                     .args(["-lW", exe_path.to_str().unwrap()])
                     .output()

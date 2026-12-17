@@ -761,41 +761,54 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         }
     };
 
+    let allowance = admission.rendered_output;
     let report_rejection = |diag: &NativeRejectionDiagnostic| -> Result<(), i32> {
         let mut msg = format!(
             "error: Stage N2A native admission rejected `{path}` (entry `{entry}`): {} at {}:{}",
             diag.primary_reason, diag.primary_line, diag.primary_column
         );
-        for site in &diag.sites {
-            match &site.function_name {
-                Some(fn_name) => {
-                    msg.push_str(&format!(
-                        "\n  site: fn `{fn_name}` at {}:{}: {}",
-                        site.line, site.column, site.reason
-                    ));
+        if msg.len() < allowance {
+            for site in &diag.sites {
+                if msg.len() >= allowance {
+                    break;
                 }
-                None => {
-                    msg.push_str(&format!(
-                        "\n  site: at {}:{}: {}",
-                        site.line, site.column, site.reason
-                    ));
+                match &site.function_name {
+                    Some(fn_name) => {
+                        msg.push_str(&format!(
+                            "\n  site: fn `{fn_name}` at {}:{}: {}",
+                            site.line, site.column, site.reason
+                        ));
+                    }
+                    None => {
+                        msg.push_str(&format!(
+                            "\n  site: at {}:{}: {}",
+                            site.line, site.column, site.reason
+                        ));
+                    }
                 }
             }
         }
-        if diag.truncated {
+        if msg.len() < allowance && diag.truncated {
             msg.push_str("\n  [additional rejection sites truncated]");
         }
-        if diag.involves_stage_n2b {
-            msg.push_str(&format!(
-                "\nhelp: Stage N2A (--experimental-native) compiles only resource-free functions with empty effects (EffectSet::EMPTY); use `{COMMAND} run {path} --function {entry}` to execute Stage N2B features in the reference interpreter"
-            ));
-        } else {
-            msg.push_str(
-                "\nhelp: Stage N2A (--experimental-native) compiles only resource-free ordinary functions with empty effects (EffectSet::EMPTY)",
-            );
+        if msg.len() < allowance {
+            if diag.involves_stage_n2b {
+                msg.push_str(&format!(
+                    "\nhelp: Stage N2A (--experimental-native) compiles only resource-free functions with empty effects (EffectSet::EMPTY); use `{COMMAND} run {path} --function {entry}` to execute Stage N2B features in the reference interpreter"
+                ));
+            } else {
+                msg.push_str(
+                    "\nhelp: Stage N2A (--experimental-native) compiles only resource-free ordinary functions with empty effects (EffectSet::EMPTY)",
+                );
+            }
         }
-        execution::write_output(std::io::stderr().lock(), &msg).map_err(|_| 2)?;
-        Err(1)
+        write_bounded_build_diagnostic(
+            &msg,
+            diag.primary_line,
+            diag.primary_column,
+            allowance,
+            false,
+        )
     };
 
     let session = match admit_native_build(&artifact, &entry) {
@@ -804,20 +817,18 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             return run_reporting::execution_error(
                 &artifact,
                 &err,
-                admission.rendered_output,
+                allowance,
                 std::io::stderr().lock(),
             );
         }
         Err(NativeBuildError::Rejected(diag)) => return report_rejection(&diag),
         Err(NativeBuildError::Internal(msg)) => {
             let text = format!("error: native codegen internal failure: {msg}");
-            execution::write_output(std::io::stderr().lock(), &text).map_err(|_| 2)?;
-            return Err(1);
+            return write_bounded_build_diagnostic(&text, 1, 1, allowance, false);
         }
         Err(NativeBuildError::Toolchain(msg)) => {
             let text = format!("error: detected host/tool failure: {msg}");
-            execution::write_output(std::io::stderr().lock(), &text).map_err(|_| 2)?;
-            return Err(2);
+            return write_bounded_build_diagnostic(&text, 1, 1, allowance, true);
         }
     };
 
@@ -834,22 +845,43 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         Ok(()) => Ok(()),
         Err(NativeBuildError::Toolchain(msg)) => {
             let text = format!("error: detected host/tool failure: {msg}");
-            execution::write_output(std::io::stderr().lock(), &text).map_err(|_| 2)?;
-            Err(2)
+            write_bounded_build_diagnostic(&text, 1, 1, allowance, true)
         }
         Err(NativeBuildError::Internal(msg)) => {
             let text = format!("error: native codegen internal failure: {msg}");
-            execution::write_output(std::io::stderr().lock(), &text).map_err(|_| 2)?;
-            Err(1)
+            write_bounded_build_diagnostic(&text, 1, 1, allowance, false)
         }
-        Err(NativeBuildError::Execution(err)) => run_reporting::execution_error(
-            &artifact,
-            &err,
-            admission.rendered_output,
-            std::io::stderr().lock(),
-        ),
+        Err(NativeBuildError::Execution(err)) => {
+            run_reporting::execution_error(&artifact, &err, allowance, std::io::stderr().lock())
+        }
         Err(NativeBuildError::Rejected(diag)) => report_rejection(&diag),
     }
+}
+
+fn write_bounded_build_diagnostic(
+    full_text: &str,
+    line: usize,
+    column: usize,
+    allowance: usize,
+    is_host: bool,
+) -> Result<(), i32> {
+    let exit_code = if is_host { 2 } else { 1 };
+    if full_text.len() < allowance {
+        execution::write_output(std::io::stderr().lock(), full_text).map_err(|_| 2)?;
+        return Err(exit_code);
+    }
+    let truncated = format!("error: diagnostic truncated at {line}:{column}");
+    if truncated.len() < allowance {
+        execution::write_output(std::io::stderr().lock(), &truncated).map_err(|_| 2)?;
+        return Err(exit_code);
+    }
+    let emergency = if is_host {
+        "error: detected host/tool failure [diagnostic truncated: rendering allowance exhausted]"
+    } else {
+        "error: diagnostic rendering allowance exhausted [truncated]"
+    };
+    execution::write_output(std::io::stderr().lock(), emergency).map_err(|_| 2)?;
+    Err(exit_code)
 }
 
 fn derive_default_build_output(

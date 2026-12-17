@@ -6,8 +6,8 @@
 //! - Tool-free `--emit-llvm` and `--emit-c` offline textual artifact emission
 //!   (requiring zero installed `llc-18` or `gcc` binaries).
 //! - Direct LLVM (`-O0`) object compilation via pinned `llc-18` (zero Clang
-//!   frontend), linked with staged `bowfin_rt_v2.{h,c}` via authentic GNU `gcc`
-//!   (`-Wl,-z,relro,-z,now,-z,noexecstack`).
+//!   frontend), linked as a hardened PIE with staged `bowfin_rt_v2.{h,c}` via
+//!   authentic GNU `gcc` (`-pie -Wl,-z,relro,-z,now,-z,noexecstack`).
 //! - Restricted C17 (`-O0`) compilation and hardened linking via authentic GNU
 //!   `gcc` (`-std=c17 -O0 -m64 -fPIC -fno-strict-aliasing -Wall -Wextra -Werror`,
 //!   probed via `-v` and `-dM -E` to reject `cc` or Clang wrappers).
@@ -32,6 +32,12 @@ use super::{
 };
 
 static DRIVER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Bounded retry ceiling when creating exclusive scratch directories or staging files.
+const MAX_EXCLUSIVE_CREATE_ATTEMPTS: usize = 256;
+
+/// Maximum UTF-8 bytes of first-line stderr detail captured from external tools.
+const MAX_TOOL_STDERR_DETAIL_BYTES: usize = 256;
 
 /// Pinned Stage N2A native compilation backend (`x86_64-unknown-linux-gnu`, `-O0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,16 +236,39 @@ struct ScratchWorkspace {
 
 impl ScratchWorkspace {
     fn new(tag: &str) -> Result<Self, NativeBuildError> {
-        let seq = DRIVER_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self::new_in(&env::temp_dir(), tag, &DRIVER_SEQ)
+    }
+
+    fn new_in(
+        base_dir: &Path,
+        tag: &str,
+        seq_counter: &AtomicU64,
+    ) -> Result<Self, NativeBuildError> {
         let pid = std::process::id();
-        let dir = env::temp_dir().join(format!("bowfin-n2a-driver-{tag}-{pid}-{seq}"));
-        fs::create_dir_all(&dir).map_err(|e| {
-            NativeBuildError::Toolchain(format!(
-                "failed to create native build scratch workspace `{}`: {e}",
-                dir.display()
-            ))
-        })?;
-        Ok(Self { dir })
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for _ in 0..MAX_EXCLUSIVE_CREATE_ATTEMPTS {
+            let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+            let dir = base_dir.join(format!("bowfin-n2a-driver-{tag}-{pid}-{seq}"));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(NativeBuildError::Toolchain(format!(
+                        "failed to create native build scratch workspace `{}`: {err}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        Err(NativeBuildError::Toolchain(format!(
+            "failed to create native build scratch workspace in `{}`: exhausted exclusive creation attempts",
+            base_dir.display()
+        )))
     }
 }
 
@@ -339,7 +368,7 @@ fn compile_native_executable(
     let staged_exe = scratch.dir.join("bowfin_native_exe");
     run_checked_tool(
         Command::new(&gcc)
-            .args(["-m64", "-Wl,-z,relro,-z,now,-z,noexecstack"])
+            .args(["-m64", "-pie", "-Wl,-z,relro,-z,now,-z,noexecstack"])
             .arg(&module_obj)
             .arg(&rt_obj)
             .arg("-o")
@@ -379,17 +408,29 @@ fn compile_c17_object(
     )
 }
 
+fn summarize_tool_stderr(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let detail = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("non-zero exit status");
+    if detail.len() <= MAX_TOOL_STDERR_DETAIL_BYTES {
+        return detail.to_owned();
+    }
+    let mut end = MAX_TOOL_STDERR_DETAIL_BYTES;
+    while end > 0 && !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &detail[..end])
+}
+
 fn run_checked_tool(cmd: &mut Command, step_label: &str) -> Result<(), NativeBuildError> {
     let out = cmd
         .output()
         .map_err(|e| NativeBuildError::Toolchain(format!("failed to spawn {step_label}: {e}")))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let detail = stderr
-            .lines()
-            .next()
-            .unwrap_or("non-zero exit status")
-            .trim();
+        let detail = summarize_tool_stderr(&out.stderr);
         return Err(NativeBuildError::Toolchain(format!(
             "{step_label} failed ({detail})"
         )));
@@ -402,6 +443,15 @@ fn write_file_atomically(
     bytes: &[u8],
     executable: bool,
 ) -> Result<(), NativeBuildError> {
+    write_file_atomically_with_seq(output_path, bytes, executable, &DRIVER_SEQ)
+}
+
+fn write_file_atomically_with_seq(
+    output_path: &Path,
+    bytes: &[u8],
+    executable: bool,
+    seq_counter: &AtomicU64,
+) -> Result<(), NativeBuildError> {
     if output_path.as_os_str().is_empty() {
         return Err(NativeBuildError::Toolchain("empty output path".to_owned()));
     }
@@ -409,12 +459,36 @@ fn write_file_atomically(
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let seq = DRIVER_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let staging = parent.join(format!(".bowfin-stage-{pid}-{seq}.tmp"));
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+
+    let mut opened = None;
+    for _ in 0..MAX_EXCLUSIVE_CREATE_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".bowfin-stage-{pid}-{seq}.tmp"));
+        match open_opts.open(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(NativeBuildError::Toolchain(format!(
+                    "failed to write output artifact `{}`: {err}",
+                    output_path.display()
+                )));
+            }
+        }
+    }
+    let Some((staging, mut file)) = opened else {
+        return Err(NativeBuildError::Toolchain(format!(
+            "failed to write output artifact `{}`: exhausted exclusive staging attempts",
+            output_path.display()
+        )));
+    };
 
     let write_res = (|| -> Result<(), std::io::Error> {
-        let mut file = fs::File::create(&staging)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -786,5 +860,125 @@ mod tests {
             .sites
             .iter()
             .any(|s| s.function_name.as_deref() == Some("demo")));
+    }
+
+    #[test]
+    fn exclusive_scratch_workspace_and_atomic_staging_resist_preexisting_collisions() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let outer = ScratchWorkspace::new("exclusive-outer").expect("outer scratch");
+        #[cfg(unix)]
+        {
+            let outer_mode = fs::metadata(&outer.dir)
+                .expect("outer meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                outer_mode, 0o700,
+                "ScratchWorkspace must create mode 0o700 on Unix"
+            );
+        }
+
+        let pid = std::process::id();
+
+        // 1. Pre-populate sequence 0 (directory) and sequence 1 (file or symlink) so
+        //    ScratchWorkspace::new_in must retry exclusively onto sequence 2.
+        let ws_seq = AtomicU64::new(0);
+        let pre_dir_0 = outer.dir.join(format!("bowfin-n2a-driver-retry-{pid}-0"));
+        let pre_entry_1 = outer.dir.join(format!("bowfin-n2a-driver-retry-{pid}-1"));
+        fs::create_dir(&pre_dir_0).expect("pre-create seq 0 dir");
+        fs::write(pre_dir_0.join("keep.txt"), "untouched").expect("seed keep.txt");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outer.dir.join("dangling-target"), &pre_entry_1)
+                .expect("pre-create seq 1 symlink");
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&pre_entry_1, "occupied").expect("pre-create seq 1 file");
+        }
+
+        let inner =
+            ScratchWorkspace::new_in(&outer.dir, "retry", &ws_seq).expect("exclusive retry");
+        assert_eq!(
+            inner.dir,
+            outer.dir.join(format!("bowfin-n2a-driver-retry-{pid}-2"))
+        );
+        assert_eq!(ws_seq.load(Ordering::Relaxed), 3);
+        #[cfg(unix)]
+        {
+            let inner_mode = fs::metadata(&inner.dir)
+                .expect("inner meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(inner_mode, 0o700);
+        }
+        assert_eq!(
+            fs::read_to_string(pre_dir_0.join("keep.txt")).expect("keep.txt intact"),
+            "untouched"
+        );
+
+        // 2. Pre-populate `.bowfin-stage-{pid}-0.tmp` (file) and `.bowfin-stage-{pid}-1.tmp`
+        //    (symlink on Unix) and verify `write_file_atomically_with_seq` skips both without
+        //    clobbering or following symlinks.
+        let stage_seq = AtomicU64::new(0);
+        let pre_stage_0 = outer.dir.join(format!(".bowfin-stage-{pid}-0.tmp"));
+        let pre_stage_1 = outer.dir.join(format!(".bowfin-stage-{pid}-1.tmp"));
+        let victim = outer.dir.join("victim.txt");
+        fs::write(&pre_stage_0, "do-not-truncate").expect("seed pre_stage_0");
+        fs::write(&victim, "victim-intact").expect("seed victim");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&victim, &pre_stage_1).expect("symlink pre_stage_1");
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&pre_stage_1, "do-not-truncate-1").expect("seed pre_stage_1");
+        }
+
+        let final_out = outer.dir.join("emitted_output.bin");
+        super::write_file_atomically_with_seq(&final_out, b"atomic-payload", true, &stage_seq)
+            .expect("atomic write after skipping collisions");
+        assert_eq!(stage_seq.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            fs::read(&final_out).expect("read final_out"),
+            b"atomic-payload"
+        );
+        assert_eq!(
+            fs::read_to_string(&pre_stage_0).expect("pre_stage_0 intact"),
+            "do-not-truncate"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).expect("victim intact"),
+            "victim-intact"
+        );
+        #[cfg(unix)]
+        {
+            let out_mode = fs::metadata(&final_out)
+                .expect("out meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(out_mode, 0o755);
+        }
+    }
+
+    #[test]
+    fn tool_stderr_summary_caps_oversized_diagnostics_on_utf8_char_boundaries() {
+        assert_eq!(super::summarize_tool_stderr(b""), "non-zero exit status");
+        assert_eq!(
+            super::summarize_tool_stderr(b"   \n  llc-18: error: invalid instruction  \nsecond"),
+            "llc-18: error: invalid instruction"
+        );
+
+        // Place a 3-byte UTF-8 smart quote (`\u{2018}` = E2 80 98) straddling byte 256.
+        let mut long_line = "a".repeat(super::MAX_TOOL_STDERR_DETAIL_BYTES - 1);
+        long_line.push('\u{2018}');
+        long_line.push_str(&"b".repeat(4096));
+        let summary = super::summarize_tool_stderr(long_line.as_bytes());
+        assert!(summary.ends_with("..."));
+        assert!(summary.len() <= super::MAX_TOOL_STDERR_DETAIL_BYTES + 3);
     }
 }
