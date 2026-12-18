@@ -4,7 +4,7 @@ record Battery {
     charge: Percent
 }
 
-verified fn consume(battery: &mut Battery, amount: Percent)
+verified function consume(battery: &mutable Battery, amount: Percent)
     requires amount <= battery.charge
     ensures battery.charge == old(battery.charge) - amount
 {

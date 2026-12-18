@@ -1,10 +1,10 @@
 type Percent = range 0..100;
 
 // Ordinary frontend/MIR example: no execution or numerical proof is claimed.
-fn update(flag: bool, value: Percent, replacement: Percent) -> Percent {
-    let mut owned = value;
+function update(flag: bool, value: Percent, replacement: Percent) -> Percent {
+    let mutable owned = value;
     if flag {
-        let access = &mut owned;
+        let access = &mutable owned;
         *access = replacement;
         if flag {
             let observed = *access;

@@ -1,0 +1,1446 @@
+//! Program-specific Direct LLVM IR (`-O0`) emitter over sealed [`ValidatedNativePlanV2`].
+//!
+//! Consumes only [`ValidatedNativePlanV2`] (never raw MIR or unvalidated
+//! [`NativePlanV2`]) and emits self-contained textual LLVM IR targeting
+//! `x86_64-unknown-linux-gnu` (`llc-18`, zero Clang frontend dependency) with:
+//! - explicit `.note.GNU-stack` non-executable stack section directive,
+//! - uniform [`BowfinAbiV2`](super::abi) three-pointer entry signatures,
+//! - field-by-field scalar record transfers so `-O0` codegen never synthesizes
+//!   implicit `memcpy` or `memset` calls,
+//! - zero raw `libc` symbols (only `@bowfin_rt_v2_*` runtime primitives and
+//!   `@bowfin_v2_module_meta` static `rodata` tables).
+//!
+//! Per TC-001 (`scripts/verify-rustc-164250.py`), all structs and enums in this
+//! module are concrete types with zero generic bounds.
+
+use std::fmt::{self, Write as _};
+
+use crate::hir::{
+    FieldId, FunctionId, LocalId, ParameterId, Place, RangeTypeId, RecordId, ReferentType,
+};
+
+use super::abi::{
+    BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU, NO_RANGE_ID,
+    TARGET_TRIPLE_X86_64_LINUX_GNU,
+};
+use super::emit_c::compute_reachable_blocks;
+use super::plan::{
+    NativePlanV2, NumericCmpOp, PlanFunctionV2, PlanOpV2, PlanRangeDeclV2, PlanRecordDeclV2,
+    PlanTerminatorV2, PlanTypeV2, TempId,
+};
+use super::validate::ValidatedNativePlanV2;
+
+pub(in crate::execution) const BOWFIN_RET_KIND_VOID: u32 = 0;
+pub(in crate::execution) const BOWFIN_RET_KIND_BOOL: u32 = 1;
+pub(in crate::execution) const BOWFIN_RET_KIND_RANGE: u32 = 2;
+pub(in crate::execution) const BOWFIN_RET_KIND_RECORD: u32 = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::execution) struct LlvmEmitErrorV2 {
+    function: Option<FunctionId>,
+    message: &'static str,
+}
+
+impl LlvmEmitErrorV2 {
+    fn new(function: Option<FunctionId>, message: &'static str) -> Self {
+        Self { function, message }
+    }
+
+    pub(in crate::execution) fn message(&self) -> &'static str {
+        self.message
+    }
+}
+
+impl fmt::Display for LlvmEmitErrorV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.function {
+            Some(fn_id) => write!(
+                f,
+                "Stage N2A Direct LLVM emission failed in fn#{}: {}",
+                fn_id.0, self.message
+            ),
+            None => write!(f, "Stage N2A Direct LLVM emission failed: {}", self.message),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CallScratchSlot {
+    ord: usize,
+    callee: FunctionId,
+    has_args: bool,
+    has_ret: bool,
+}
+
+struct StringPoolLlvm {
+    defs: String,
+    entries: Vec<(String, usize, usize)>,
+}
+
+impl StringPoolLlvm {
+    fn new() -> Self {
+        Self {
+            defs: String::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, text: &str) -> (String, usize) {
+        if let Some((_, sym, byte_len)) = self
+            .entries
+            .iter()
+            .map(|(s, idx, len)| (s.as_str(), format!("@bowfin_v2_str_{idx}"), *len))
+            .zip(self.entries.iter())
+            .find_map(|((s, sym, len), _)| (s == text).then_some((s, sym, len)))
+        {
+            return (sym, byte_len);
+        }
+        let idx = self.entries.len();
+        let sym = format!("@bowfin_v2_str_{idx}");
+        let array_len = text.len() + 1;
+        let escaped = escape_llvm_bytes(text.as_bytes());
+        let _ = writeln!(
+            self.defs,
+            "{sym} = private unnamed_addr constant [{array_len} x i8] c\"{escaped}\\00\", align 1"
+        );
+        self.entries.push((text.to_owned(), idx, text.len()));
+        (sym, text.len())
+    }
+}
+
+fn escape_llvm_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 8);
+    for &b in bytes {
+        if (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\' {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "\\{b:02X}");
+        }
+    }
+    out
+}
+
+fn llvm_storage_type(ty: PlanTypeV2) -> Result<String, &'static str> {
+    match ty {
+        PlanTypeV2::Bool => Ok("i8".to_owned()),
+        PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) => Ok("i64".to_owned()),
+        PlanTypeV2::Record(rid) => Ok(format!("%BowfinRec_{}", rid.0)),
+        PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => Ok("ptr".to_owned()),
+    }
+}
+
+fn llvm_type_align(ty: PlanTypeV2) -> u32 {
+    match ty {
+        PlanTypeV2::Bool => 1,
+        PlanTypeV2::IntLiteral
+        | PlanTypeV2::Range(_)
+        | PlanTypeV2::Record(_)
+        | PlanTypeV2::SharedRef(_)
+        | PlanTypeV2::MutableRef(_) => 8,
+    }
+}
+
+fn find_range(
+    plan: &NativePlanV2,
+    range: RangeTypeId,
+    fn_id: Option<FunctionId>,
+) -> Result<&PlanRangeDeclV2, LlvmEmitErrorV2> {
+    plan.ranges
+        .iter()
+        .find(|r| r.id == range)
+        .ok_or_else(|| LlvmEmitErrorV2::new(fn_id, "unregistered RangeTypeId in plan"))
+}
+
+fn find_record(
+    plan: &NativePlanV2,
+    record: RecordId,
+    fn_id: Option<FunctionId>,
+) -> Result<&PlanRecordDeclV2, LlvmEmitErrorV2> {
+    plan.records
+        .iter()
+        .find(|r| r.id == record)
+        .ok_or_else(|| LlvmEmitErrorV2::new(fn_id, "unregistered RecordId in plan"))
+}
+
+fn find_field_decl_index(
+    plan: &NativePlanV2,
+    record: RecordId,
+    field: FieldId,
+    fn_id: Option<FunctionId>,
+) -> Result<u32, LlvmEmitErrorV2> {
+    let rec = find_record(plan, record, fn_id)?;
+    rec.fields
+        .iter()
+        .find(|f| f.id == field)
+        .map(|f| f.decl_index)
+        .ok_or_else(|| LlvmEmitErrorV2::new(fn_id, "unknown FieldId in record layout"))
+}
+
+fn find_function(
+    plan: &NativePlanV2,
+    callee: FunctionId,
+    fn_id: Option<FunctionId>,
+) -> Result<&PlanFunctionV2, LlvmEmitErrorV2> {
+    plan.functions
+        .iter()
+        .find(|f| f.id == callee)
+        .ok_or_else(|| LlvmEmitErrorV2::new(fn_id, "callee missing from plan.functions"))
+}
+
+fn find_param_slot(
+    func: &PlanFunctionV2,
+    pid: ParameterId,
+) -> Result<(usize, PlanTypeV2), LlvmEmitErrorV2> {
+    func.parameters
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.id == pid)
+        .map(|(idx, p)| (idx, p.ty))
+        .ok_or_else(|| LlvmEmitErrorV2::new(Some(func.id), "unknown ParameterId"))
+}
+
+fn find_local_slot(
+    func: &PlanFunctionV2,
+    lid: LocalId,
+) -> Result<(usize, PlanTypeV2), LlvmEmitErrorV2> {
+    func.locals
+        .iter()
+        .enumerate()
+        .find(|(_, l)| l.id == lid)
+        .map(|(idx, l)| (idx, l.ty))
+        .ok_or_else(|| LlvmEmitErrorV2::new(Some(func.id), "unknown LocalId"))
+}
+
+fn resolve_place_ptr(
+    func: &PlanFunctionV2,
+    place: Place,
+) -> Result<(String, PlanTypeV2), LlvmEmitErrorV2> {
+    match place {
+        Place::Parameter(pid) => {
+            let (idx, ty) = find_param_slot(func, pid)?;
+            Ok((format!("%param_{idx}"), ty))
+        }
+        Place::Local(lid) => {
+            let (idx, ty) = find_local_slot(func, lid)?;
+            Ok((format!("%local_{idx}"), ty))
+        }
+    }
+}
+
+fn resolve_temp_type(func: &PlanFunctionV2, tid: TempId) -> Result<PlanTypeV2, LlvmEmitErrorV2> {
+    func.temps
+        .get(tid.0 as usize)
+        .map(|t| t.ty)
+        .ok_or_else(|| LlvmEmitErrorV2::new(Some(func.id), "TempId out of bounds"))
+}
+
+struct SsaCounter {
+    next: usize,
+}
+
+impl SsaCounter {
+    fn new() -> Self {
+        Self { next: 0 }
+    }
+
+    fn reg(&mut self, prefix: &str) -> String {
+        let id = self.next;
+        self.next += 1;
+        format!("%{prefix}_{id}")
+    }
+
+    fn label(&mut self, prefix: &str) -> String {
+        let id = self.next;
+        self.next += 1;
+        format!("{prefix}_{id}")
+    }
+}
+
+fn emit_zero_init_slot(
+    out: &mut String,
+    plan: &NativePlanV2,
+    fn_id: FunctionId,
+    slot_ptr: &str,
+    ty: PlanTypeV2,
+    ssa: &mut SsaCounter,
+) -> Result<(), LlvmEmitErrorV2> {
+    match ty {
+        PlanTypeV2::Bool => {
+            let _ = writeln!(out, "  store i8 0, ptr {slot_ptr}, align 1");
+        }
+        PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) => {
+            let _ = writeln!(out, "  store i64 0, ptr {slot_ptr}, align 8");
+        }
+        PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => {
+            let _ = writeln!(out, "  store ptr null, ptr {slot_ptr}, align 8");
+        }
+        PlanTypeV2::Record(rid) => {
+            let rec = find_record(plan, rid, Some(fn_id))?;
+            for f_idx in 0..rec.fields.len() {
+                let fptr = ssa.reg("zrec");
+                let _ = writeln!(
+                    out,
+                    "  {fptr} = getelementptr %BowfinRec_{}, ptr {slot_ptr}, i32 0, i32 {f_idx}",
+                    rid.0
+                );
+                let _ = writeln!(out, "  store i64 0, ptr {fptr}, align 8");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_copy_value_between_ptrs(
+    out: &mut String,
+    plan: &NativePlanV2,
+    fn_id: FunctionId,
+    src_ptr: &str,
+    dst_ptr: &str,
+    ty: PlanTypeV2,
+    ssa: &mut SsaCounter,
+) -> Result<(), LlvmEmitErrorV2> {
+    match ty {
+        PlanTypeV2::Bool => {
+            let v = ssa.reg("b");
+            let _ = writeln!(out, "  {v} = load i8, ptr {src_ptr}, align 1");
+            let _ = writeln!(out, "  store i8 {v}, ptr {dst_ptr}, align 1");
+        }
+        PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) => {
+            let v = ssa.reg("i");
+            let _ = writeln!(out, "  {v} = load i64, ptr {src_ptr}, align 8");
+            let _ = writeln!(out, "  store i64 {v}, ptr {dst_ptr}, align 8");
+        }
+        PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => {
+            let v = ssa.reg("p");
+            let _ = writeln!(out, "  {v} = load ptr, ptr {src_ptr}, align 8");
+            let _ = writeln!(out, "  store ptr {v}, ptr {dst_ptr}, align 8");
+        }
+        PlanTypeV2::Record(rid) => {
+            let rec = find_record(plan, rid, Some(fn_id))?;
+            for f_idx in 0..rec.fields.len() {
+                let sfp = ssa.reg("srf");
+                let dfp = ssa.reg("drf");
+                let fv = ssa.reg("rfv");
+                let _ = writeln!(
+                    out,
+                    "  {sfp} = getelementptr %BowfinRec_{}, ptr {src_ptr}, i32 0, i32 {f_idx}",
+                    rid.0
+                );
+                let _ = writeln!(out, "  {fv} = load i64, ptr {sfp}, align 8");
+                let _ = writeln!(
+                    out,
+                    "  {dfp} = getelementptr %BowfinRec_{}, ptr {dst_ptr}, i32 0, i32 {f_idx}",
+                    rid.0
+                );
+                let _ = writeln!(out, "  store i64 {fv}, ptr {dfp}, align 8");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Emit complete Direct LLVM IR (`-O0`) for a sealed [`ValidatedNativePlanV2`].
+pub(in crate::execution) fn emit_llvm_ir(
+    validated: &ValidatedNativePlanV2<'_, '_>,
+) -> Result<String, LlvmEmitErrorV2> {
+    let plan = validated.plan();
+    if plan.abi_version != BOWFIN_ABI_V2_VERSION {
+        return Err(LlvmEmitErrorV2::new(
+            None,
+            "unsupported BowfinAbiV2 version",
+        ));
+    }
+    if plan.target_triple != TARGET_TRIPLE_X86_64_LINUX_GNU {
+        return Err(LlvmEmitErrorV2::new(None, "unsupported target triple"));
+    }
+    if plan.llvm_datalayout != LLVM_DATALAYOUT_X86_64_LINUX_GNU {
+        return Err(LlvmEmitErrorV2::new(None, "unsupported LLVM datalayout"));
+    }
+
+    if validated
+        .executable()
+        .program
+        .functions()
+        .get(plan.root.entry.0)
+        .is_none()
+    {
+        return Err(LlvmEmitErrorV2::new(
+            None,
+            "root entry missing from HIR program",
+        ));
+    }
+    let root_fn = find_function(plan, plan.root.entry, None)?;
+    if !root_fn.parameters.is_empty() {
+        return Err(LlvmEmitErrorV2::new(
+            Some(root_fn.id),
+            "root entry function must take zero parameters",
+        ));
+    }
+
+    let mut out = String::with_capacity(16_384);
+    let _ = writeln!(
+        out,
+        "; BED-038 Stage N2A Direct LLVM IR (BowfinAbiV2 v{})",
+        plan.abi_version
+    );
+    let _ = writeln!(out, "target datalayout = \"{}\"", plan.llvm_datalayout);
+    let _ = writeln!(out, "target triple = \"{}\"\n", plan.target_triple);
+    let _ = writeln!(
+        out,
+        "module asm \".section \\22.note.GNU-stack\\22,\\22\\22,@progbits\""
+    );
+    let _ = writeln!(out, "module asm \".previous\"\n");
+
+    // Fixed ABI & metadata struct declarations.
+    let _ = writeln!(
+        out,
+        "%BowfinStopSiteV2 = type {{ i32, i32, i32, i32, i32, i32 }}"
+    );
+    let _ = writeln!(out, "%BowfinCallSiteV2 = type {{ i32, i32, i32 }}");
+    let _ = writeln!(
+        out,
+        "%BowfinRangeMetaV2 = type {{ i32, i32, ptr, i64, i64 }}"
+    );
+    let _ = writeln!(
+        out,
+        "%BowfinFieldMetaV2 = type {{ i32, i32, i32, i32, ptr }}"
+    );
+    let _ = writeln!(
+        out,
+        "%BowfinRecordMetaV2 = type {{ i32, i32, i32, i32, ptr, ptr }}"
+    );
+    let _ = writeln!(out, "%BowfinFunctionMetaV2 = type {{ i32, i32, ptr }}");
+    let _ = writeln!(
+        out,
+        "%BowfinModuleMetaV2 = type {{ i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr }}\n"
+    );
+
+    // Nominal record structs.
+    for rec in &plan.records {
+        if rec.fields.is_empty() {
+            return Err(LlvmEmitErrorV2::new(None, "empty record in Stage N2A plan"));
+        }
+        let fields_ir = vec!["i64"; rec.fields.len()].join(", ");
+        let _ = writeln!(out, "%BowfinRec_{} = type {{ {fields_ir} }}", rec.id.0);
+    }
+
+    // Per-function BowfinArgs_<id> and BowfinRet_<id> structs.
+    for func in &plan.functions {
+        if func.parameters.is_empty() {
+            let _ = writeln!(out, "%{} = type {{ i8 }}", func.args_symbol);
+        } else {
+            let mut param_tys = Vec::with_capacity(func.parameters.len());
+            for p in &func.parameters {
+                let ir_ty =
+                    llvm_storage_type(p.ty).map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
+                param_tys.push(ir_ty);
+            }
+            let _ = writeln!(
+                out,
+                "%{} = type {{ {} }}",
+                func.args_symbol,
+                param_tys.join(", ")
+            );
+        }
+
+        match func.return_type {
+            None => {
+                let _ = writeln!(out, "%{} = type {{ i8 }}", func.ret_symbol);
+            }
+            Some(ret_ty) => {
+                let ir_ty = llvm_storage_type(ret_ty)
+                    .map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
+                let _ = writeln!(out, "%{} = type {{ {ir_ty} }}", func.ret_symbol);
+            }
+        }
+    }
+    let _ = writeln!(out);
+
+    // Runtime primitive declarations (bowfin_rt_v2 boundary only; zero raw libc).
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_charge_fuel(ptr, i32, i32) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_check_expr_depth(ptr, i32, i32) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_check_call_depth(ptr, i32) nounwind"
+    );
+    let _ = writeln!(out, "declare i32 @bowfin_rt_v2_enter_frame(ptr) nounwind");
+    let _ = writeln!(
+        out,
+        "declare void @bowfin_rt_v2_leave_frame_ok(ptr) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare void @bowfin_rt_v2_leave_frame_err(ptr, i32) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_trap_range(ptr, i32, i64, i64) nounwind\n"
+    );
+
+    // Static rodata metadata tables.
+    emit_rodata_metadata(&mut out, plan, root_fn)?;
+
+    // Emit every function in the transitive closure.
+    for func in &plan.functions {
+        emit_function_ir(&mut out, plan, func)?;
+    }
+
+    // Emit internal root thunk invoked by bowfin_rt_v2_invoke_root without C UB casts.
+    let _ = writeln!(
+        out,
+        "define internal i32 @bowfin_v2_root_thunk(ptr %ctx, ptr %out_ret) nounwind {{"
+    );
+    let _ = writeln!(out, "entry:");
+    if root_fn.return_type.is_some() {
+        let _ = writeln!(
+            out,
+            "  %st = call i32 @{}(ptr %ctx, ptr null, ptr %out_ret)",
+            root_fn.symbol
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  %st = call i32 @{}(ptr %ctx, ptr null, ptr null)",
+            root_fn.symbol
+        );
+    }
+    let _ = writeln!(out, "  ret i32 %st");
+    let _ = writeln!(out, "}}");
+
+    Ok(out)
+}
+
+fn emit_rodata_metadata(
+    out: &mut String,
+    plan: &NativePlanV2,
+    root_fn: &PlanFunctionV2,
+) -> Result<(), LlvmEmitErrorV2> {
+    let mut pool = StringPoolLlvm::new();
+
+    let mut range_rows = Vec::with_capacity(plan.ranges.len());
+    for r in &plan.ranges {
+        let rid =
+            u32::try_from(r.id.0).map_err(|_| LlvmEmitErrorV2::new(None, "range_id overflow"))?;
+        let (sym, len) = pool.intern(&r.name);
+        let nlen = u32::try_from(len)
+            .map_err(|_| LlvmEmitErrorV2::new(None, "range name_len overflow"))?;
+        range_rows.push(format!(
+            "%BowfinRangeMetaV2 {{ i32 {rid}, i32 {nlen}, ptr {sym}, i64 {}, i64 {} }}",
+            r.min, r.max
+        ));
+    }
+
+    let mut field_tables = String::new();
+    let mut record_rows = Vec::with_capacity(plan.records.len());
+    for rec in &plan.records {
+        let rec_id = u32::try_from(rec.id.0)
+            .map_err(|_| LlvmEmitErrorV2::new(None, "record_id overflow"))?;
+        let (rec_sym, rec_len) = pool.intern(&rec.name);
+        let rec_nlen = u32::try_from(rec_len)
+            .map_err(|_| LlvmEmitErrorV2::new(None, "record name_len overflow"))?;
+        let mut f_rows = Vec::with_capacity(rec.fields.len());
+        for f in &rec.fields {
+            let fid = u32::try_from(f.id.0)
+                .map_err(|_| LlvmEmitErrorV2::new(None, "field_id overflow"))?;
+            let rid = u32::try_from(f.range.0)
+                .map_err(|_| LlvmEmitErrorV2::new(None, "field range_id overflow"))?;
+            let (fsym, flen) = pool.intern(&f.name);
+            let fnlen = u32::try_from(flen)
+                .map_err(|_| LlvmEmitErrorV2::new(None, "field name_len overflow"))?;
+            f_rows.push(format!(
+                "%BowfinFieldMetaV2 {{ i32 {fid}, i32 {}, i32 {rid}, i32 {fnlen}, ptr {fsym} }}",
+                f.decl_index
+            ));
+        }
+        let f_count = u32::try_from(rec.fields.len())
+            .map_err(|_| LlvmEmitErrorV2::new(None, "field_count overflow"))?;
+        let ftab_sym = format!("@bowfin_v2_rec_fields_{}", rec.id.0);
+        let _ = writeln!(
+            field_tables,
+            "{ftab_sym} = private unnamed_addr constant [{} x %BowfinFieldMetaV2] [{}], align 8",
+            rec.fields.len(),
+            f_rows.join(", ")
+        );
+        record_rows.push(format!(
+            "%BowfinRecordMetaV2 {{ i32 {rec_id}, i32 {f_count}, i32 {rec_nlen}, i32 0, ptr {rec_sym}, ptr {ftab_sym} }}"
+        ));
+    }
+
+    let mut fn_rows = Vec::with_capacity(plan.functions.len());
+    for func in &plan.functions {
+        let fid = u32::try_from(func.id.0)
+            .map_err(|_| LlvmEmitErrorV2::new(Some(func.id), "function_id overflow"))?;
+        let (sym, len) = pool.intern(&func.name);
+        let nlen = u32::try_from(len)
+            .map_err(|_| LlvmEmitErrorV2::new(Some(func.id), "function name_len overflow"))?;
+        fn_rows.push(format!(
+            "%BowfinFunctionMetaV2 {{ i32 {fid}, i32 {nlen}, ptr {sym} }}"
+        ));
+    }
+
+    out.push_str(&pool.defs);
+    out.push_str(&field_tables);
+
+    let ranges_ptr = if range_rows.is_empty() {
+        "null".to_owned()
+    } else {
+        let _ = writeln!(
+            out,
+            "@bowfin_v2_ranges = private unnamed_addr constant [{} x %BowfinRangeMetaV2] [{}], align 8",
+            range_rows.len(),
+            range_rows.join(", ")
+        );
+        "@bowfin_v2_ranges".to_owned()
+    };
+
+    let records_ptr = if record_rows.is_empty() {
+        "null".to_owned()
+    } else {
+        let _ = writeln!(
+            out,
+            "@bowfin_v2_records = private unnamed_addr constant [{} x %BowfinRecordMetaV2] [{}], align 8",
+            record_rows.len(),
+            record_rows.join(", ")
+        );
+        "@bowfin_v2_records".to_owned()
+    };
+
+    let stop_sites_ptr = if plan.stop_sites.is_empty() {
+        "null".to_owned()
+    } else {
+        let rows: Vec<String> = plan
+            .stop_sites
+            .iter()
+            .map(|s| {
+                format!(
+                    "%BowfinStopSiteV2 {{ i32 {}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {} }}",
+                    s.op_line, s.op_col, s.expr_line, s.expr_col, s.has_expr, s.range_id
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "@bowfin_v2_stop_sites = private unnamed_addr constant [{} x %BowfinStopSiteV2] [{}], align 4",
+            rows.len(),
+            rows.join(", ")
+        );
+        "@bowfin_v2_stop_sites".to_owned()
+    };
+
+    let call_sites_ptr = if plan.call_sites.is_empty() {
+        "null".to_owned()
+    } else {
+        let rows: Vec<String> = plan
+            .call_sites
+            .iter()
+            .map(|c| {
+                format!(
+                    "%BowfinCallSiteV2 {{ i32 {}, i32 {}, i32 {} }}",
+                    c.callee_function_id, c.call_line, c.call_col
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "@bowfin_v2_call_sites = private unnamed_addr constant [{} x %BowfinCallSiteV2] [{}], align 4",
+            rows.len(),
+            rows.join(", ")
+        );
+        "@bowfin_v2_call_sites".to_owned()
+    };
+
+    let functions_ptr = if fn_rows.is_empty() {
+        "null".to_owned()
+    } else {
+        let _ = writeln!(
+            out,
+            "@bowfin_v2_functions = private unnamed_addr constant [{} x %BowfinFunctionMetaV2] [{}], align 8",
+            fn_rows.len(),
+            fn_rows.join(", ")
+        );
+        "@bowfin_v2_functions".to_owned()
+    };
+
+    let (ret_kind, ret_type_id, ret_bytes) = root_return_metadata(plan, root_fn)?;
+    let root_id = u32::try_from(plan.root.entry.0)
+        .map_err(|_| LlvmEmitErrorV2::new(None, "root FunctionId overflow"))?;
+    let range_count = u32::try_from(plan.ranges.len())
+        .map_err(|_| LlvmEmitErrorV2::new(None, "range_count overflow"))?;
+    let record_count = u32::try_from(plan.records.len())
+        .map_err(|_| LlvmEmitErrorV2::new(None, "record_count overflow"))?;
+    let stop_site_count = u32::try_from(plan.stop_sites.len())
+        .map_err(|_| LlvmEmitErrorV2::new(None, "stop_site_count overflow"))?;
+    let call_site_count = u32::try_from(plan.call_sites.len())
+        .map_err(|_| LlvmEmitErrorV2::new(None, "call_site_count overflow"))?;
+    let function_count = u32::try_from(plan.functions.len())
+        .map_err(|_| LlvmEmitErrorV2::new(None, "function_count overflow"))?;
+
+    let _ = writeln!(
+        out,
+        "@bowfin_v2_module_meta = constant %BowfinModuleMetaV2 {{ \
+         i32 {}, i32 {root_id}, i32 {}, i32 {}, i32 {}, \
+         i32 {ret_kind}, i32 {ret_type_id}, i32 {ret_bytes}, \
+         i32 {range_count}, i32 {record_count}, i32 {stop_site_count}, i32 {call_site_count}, \
+         i32 {function_count}, i32 0, \
+         ptr @bowfin_v2_root_thunk, ptr {ranges_ptr}, ptr {records_ptr}, \
+         ptr {stop_sites_ptr}, ptr {call_sites_ptr}, ptr {functions_ptr} }}, align 8\n",
+        plan.abi_version, plan.root.fuel_site.0, plan.root.call_depth_site.0, plan.root.call_site.0
+    );
+
+    Ok(())
+}
+
+pub(in crate::execution) fn root_return_metadata(
+    plan: &NativePlanV2,
+    root_fn: &PlanFunctionV2,
+) -> Result<(u32, u32, u32), LlvmEmitErrorV2> {
+    match root_fn.return_type {
+        None => Ok((BOWFIN_RET_KIND_VOID, NO_RANGE_ID, 0)),
+        Some(PlanTypeV2::Bool) => Ok((BOWFIN_RET_KIND_BOOL, NO_RANGE_ID, 1)),
+        Some(PlanTypeV2::Range(rid)) => {
+            let id = u32::try_from(rid.0)
+                .map_err(|_| LlvmEmitErrorV2::new(Some(root_fn.id), "range_id overflow"))?;
+            Ok((BOWFIN_RET_KIND_RANGE, id, 8))
+        }
+        Some(PlanTypeV2::Record(rec_id)) => {
+            let rec = find_record(plan, rec_id, Some(root_fn.id))?;
+            let id = u32::try_from(rec_id.0)
+                .map_err(|_| LlvmEmitErrorV2::new(Some(root_fn.id), "record_id overflow"))?;
+            let bytes = u32::try_from(rec.fields.len().saturating_mul(8))
+                .map_err(|_| LlvmEmitErrorV2::new(Some(root_fn.id), "record byte size overflow"))?;
+            Ok((BOWFIN_RET_KIND_RECORD, id, bytes))
+        }
+        Some(PlanTypeV2::IntLiteral | PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_)) => Err(
+            LlvmEmitErrorV2::new(Some(root_fn.id), "ineligible root return type"),
+        ),
+    }
+}
+
+fn emit_function_ir(
+    out: &mut String,
+    plan: &NativePlanV2,
+    func: &PlanFunctionV2,
+) -> Result<(), LlvmEmitErrorV2> {
+    let mut ssa = SsaCounter::new();
+    let _ = writeln!(
+        out,
+        "; Bowfin fn `{}` (FunctionId({}))",
+        func.name, func.id.0
+    );
+    let _ = writeln!(
+        out,
+        "define i32 @{}(ptr %ctx, ptr %args, ptr %out_ret) nounwind {{",
+        func.symbol
+    );
+    let _ = writeln!(out, "entry:");
+
+    if (func.entry_block.0 as usize) >= func.blocks.len() {
+        return Err(LlvmEmitErrorV2::new(
+            Some(func.id),
+            "entry_block out of bounds",
+        ));
+    }
+    let reachable = compute_reachable_blocks(func);
+
+    // Pre-scan reachable call instructions so every scratch BowfinArgs / BowfinRet
+    // slot is allocated once in `entry:` (zero dynamic stack growth inside loops).
+    let mut call_slots = Vec::new();
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        if !reachable[b_idx] {
+            continue;
+        }
+        for op in &block.ops {
+            match op {
+                PlanOpV2::CallValue { callee, args, .. } => {
+                    let callee_fn = find_function(plan, *callee, Some(func.id))?;
+                    if callee_fn.return_type.is_none() {
+                        return Err(LlvmEmitErrorV2::new(
+                            Some(func.id),
+                            "CallValue targets no-value callee",
+                        ));
+                    }
+                    call_slots.push(CallScratchSlot {
+                        ord: call_slots.len(),
+                        callee: *callee,
+                        has_args: !args.is_empty(),
+                        has_ret: true,
+                    });
+                }
+                PlanOpV2::CallVoid { callee, args, .. } => {
+                    let callee_fn = find_function(plan, *callee, Some(func.id))?;
+                    if callee_fn.return_type.is_some() {
+                        return Err(LlvmEmitErrorV2::new(
+                            Some(func.id),
+                            "CallVoid targets value-returning callee",
+                        ));
+                    }
+                    call_slots.push(CallScratchSlot {
+                        ord: call_slots.len(),
+                        callee: *callee,
+                        has_args: !args.is_empty(),
+                        has_ret: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (idx, p) in func.parameters.iter().enumerate() {
+        let ir_ty = llvm_storage_type(p.ty).map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
+        let align = llvm_type_align(p.ty);
+        let _ = writeln!(out, "  %param_{idx} = alloca {ir_ty}, align {align}");
+    }
+    for (idx, l) in func.locals.iter().enumerate() {
+        let ir_ty = llvm_storage_type(l.ty).map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
+        let align = llvm_type_align(l.ty);
+        let _ = writeln!(out, "  %local_{idx} = alloca {ir_ty}, align {align}");
+    }
+    for (idx, t) in func.temps.iter().enumerate() {
+        let ir_ty = llvm_storage_type(t.ty).map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
+        let align = llvm_type_align(t.ty);
+        let _ = writeln!(out, "  %tmp_{idx} = alloca {ir_ty}, align {align}");
+    }
+    for idx in 0..func.short_circuit_slots.len() {
+        let _ = writeln!(out, "  %sc_{idx} = alloca i8, align 1");
+    }
+    for slot in &call_slots {
+        let callee_fn = find_function(plan, slot.callee, Some(func.id))?;
+        if slot.has_args {
+            let _ = writeln!(
+                out,
+                "  %call_args_{} = alloca %{}, align 8",
+                slot.ord, callee_fn.args_symbol
+            );
+        }
+        if slot.has_ret {
+            let _ = writeln!(
+                out,
+                "  %call_ret_{} = alloca %{}, align 8",
+                slot.ord, callee_fn.ret_symbol
+            );
+        }
+    }
+
+    // Enforce BowfinAbiV2 three-pointer NULL / non-NULL contract at entry.
+    let _ = writeln!(out, "  %ctx_bad = icmp eq ptr %ctx, null");
+    if func.parameters.is_empty() {
+        let _ = writeln!(out, "  %args_bad = icmp ne ptr %args, null");
+    } else {
+        let _ = writeln!(out, "  %args_bad = icmp eq ptr %args, null");
+    }
+    if func.return_type.is_none() {
+        let _ = writeln!(out, "  %ret_bad = icmp ne ptr %out_ret, null");
+    } else {
+        let _ = writeln!(out, "  %ret_bad = icmp eq ptr %out_ret, null");
+    }
+    let _ = writeln!(out, "  %abi_bad_0 = or i1 %ctx_bad, %args_bad");
+    let _ = writeln!(out, "  %abi_bad = or i1 %abi_bad_0, %ret_bad");
+    let _ = writeln!(out, "  br i1 %abi_bad, label %abi_fail, label %abi_ok");
+    let _ = writeln!(out, "abi_fail:");
+    let _ = writeln!(out, "  ret i32 8");
+    let _ = writeln!(out, "abi_ok:");
+
+    // Deterministically zero-initialize locals, temps, and short-circuit slots.
+    for (idx, l) in func.locals.iter().enumerate() {
+        emit_zero_init_slot(out, plan, func.id, &format!("%local_{idx}"), l.ty, &mut ssa)?;
+    }
+    for (idx, t) in func.temps.iter().enumerate() {
+        emit_zero_init_slot(out, plan, func.id, &format!("%tmp_{idx}"), t.ty, &mut ssa)?;
+    }
+    for idx in 0..func.short_circuit_slots.len() {
+        let _ = writeln!(out, "  store i8 0, ptr %sc_{idx}, align 1");
+    }
+
+    // Unpack incoming parameters from `const BowfinArgs_<id> *args`.
+    for (idx, p) in func.parameters.iter().enumerate() {
+        let arg_gep = ssa.reg("arg_ptr");
+        let _ = writeln!(
+            out,
+            "  {arg_gep} = getelementptr %{}, ptr %args, i32 0, i32 {idx}",
+            func.args_symbol
+        );
+        emit_copy_value_between_ptrs(
+            out,
+            plan,
+            func.id,
+            &arg_gep,
+            &format!("%param_{idx}"),
+            p.ty,
+            &mut ssa,
+        )?;
+    }
+    let _ = writeln!(out, "  br label %plan_bb_{}", func.entry_block.0);
+
+    let mut next_call_ord = 0usize;
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        if !reachable[b_idx] {
+            continue;
+        }
+        let _ = writeln!(out, "plan_bb_{}:", block.id.0);
+        for op in &block.ops {
+            emit_op_ir(
+                out,
+                plan,
+                func,
+                op,
+                &call_slots,
+                &mut next_call_ord,
+                &mut ssa,
+            )?;
+        }
+        emit_terminator_ir(out, plan, func, &block.terminator, &mut ssa)?;
+    }
+
+    let _ = writeln!(out, "}}\n");
+    Ok(())
+}
+
+fn emit_status_guard(out: &mut String, status_reg: &str, ssa: &mut SsaCounter) {
+    let ok_reg = ssa.reg("ok");
+    let cont_lbl = ssa.label("cont");
+    let fail_lbl = ssa.label("fail");
+    let _ = writeln!(out, "  {ok_reg} = icmp eq i32 {status_reg}, 0");
+    let _ = writeln!(
+        out,
+        "  br i1 {ok_reg}, label %{cont_lbl}, label %{fail_lbl}"
+    );
+    let _ = writeln!(out, "{fail_lbl}:");
+    let _ = writeln!(out, "  ret i32 {status_reg}");
+    let _ = writeln!(out, "{cont_lbl}:");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_checked_i128_range_store(
+    out: &mut String,
+    plan: &NativePlanV2,
+    fn_id: FunctionId,
+    val128_reg: &str,
+    range: RangeTypeId,
+    site_id: u32,
+    dst: TempId,
+    ssa: &mut SsaCounter,
+) -> Result<(), LlvmEmitErrorV2> {
+    let r = find_range(plan, range, Some(fn_id))?;
+    let lt = ssa.reg("lt_min");
+    let gt = ssa.reg("gt_max");
+    let oob = ssa.reg("oob");
+    let trap_lbl = ssa.label("range_trap");
+    let ok_lbl = ssa.label("range_ok");
+    let _ = writeln!(out, "  {lt} = icmp slt i128 {val128_reg}, {}", r.min);
+    let _ = writeln!(out, "  {gt} = icmp sgt i128 {val128_reg}, {}", r.max);
+    let _ = writeln!(out, "  {oob} = or i1 {lt}, {gt}");
+    let _ = writeln!(out, "  br i1 {oob}, label %{trap_lbl}, label %{ok_lbl}");
+
+    let _ = writeln!(out, "{trap_lbl}:");
+    let lo = ssa.reg("trap_lo");
+    let hi_sh = ssa.reg("trap_hi_sh");
+    let hi = ssa.reg("trap_hi");
+    let st = ssa.reg("trap_st");
+    let _ = writeln!(out, "  {lo} = trunc i128 {val128_reg} to i64");
+    let _ = writeln!(out, "  {hi_sh} = lshr i128 {val128_reg}, 64");
+    let _ = writeln!(out, "  {hi} = trunc i128 {hi_sh} to i64");
+    let _ = writeln!(
+        out,
+        "  {st} = call i32 @bowfin_rt_v2_trap_range(ptr %ctx, i32 {site_id}, i64 {lo}, i64 {hi})"
+    );
+    let _ = writeln!(out, "  ret i32 {st}");
+
+    let _ = writeln!(out, "{ok_lbl}:");
+    let narrowed = ssa.reg("rng64");
+    let _ = writeln!(out, "  {narrowed} = trunc i128 {val128_reg} to i64");
+    let _ = writeln!(out, "  store i64 {narrowed}, ptr %tmp_{}, align 8", dst.0);
+    Ok(())
+}
+
+fn emit_op_ir(
+    out: &mut String,
+    plan: &NativePlanV2,
+    func: &PlanFunctionV2,
+    op: &PlanOpV2,
+    call_slots: &[CallScratchSlot],
+    next_call_ord: &mut usize,
+    ssa: &mut SsaCounter,
+) -> Result<(), LlvmEmitErrorV2> {
+    match op {
+        PlanOpV2::ChargeFuel { units, site } => {
+            let st = ssa.reg("st");
+            let _ = writeln!(
+                out,
+                "  {st} = call i32 @bowfin_rt_v2_charge_fuel(ptr %ctx, i32 {units}, i32 {})",
+                site.0
+            );
+            emit_status_guard(out, &st, ssa);
+        }
+        PlanOpV2::CheckExprDepth { depth, site } => {
+            let st = ssa.reg("st");
+            let _ = writeln!(
+                out,
+                "  {st} = call i32 @bowfin_rt_v2_check_expr_depth(ptr %ctx, i32 {depth}, i32 {})",
+                site.0
+            );
+            emit_status_guard(out, &st, ssa);
+        }
+        PlanOpV2::CheckCallDepth { site } => {
+            let st = ssa.reg("st");
+            let _ = writeln!(
+                out,
+                "  {st} = call i32 @bowfin_rt_v2_check_call_depth(ptr %ctx, i32 {})",
+                site.0
+            );
+            emit_status_guard(out, &st, ssa);
+        }
+        PlanOpV2::ConstBool { dst, value } => {
+            let byte = u8::from(*value);
+            let _ = writeln!(out, "  store i8 {byte}, ptr %tmp_{}, align 1", dst.0);
+        }
+        PlanOpV2::ConstInt { dst, value } => {
+            let _ = writeln!(out, "  store i64 {value}, ptr %tmp_{}, align 8", dst.0);
+        }
+        PlanOpV2::CheckedRangeConst {
+            dst,
+            range,
+            value,
+            site,
+        } => {
+            let v128 = ssa.reg("lit128");
+            let _ = writeln!(out, "  {v128} = sext i64 {value} to i128");
+            emit_checked_i128_range_store(out, plan, func.id, &v128, *range, site.0, *dst, ssa)?;
+        }
+        PlanOpV2::ReadPlace { dst, place } => {
+            let (slot_ptr, ty) = resolve_place_ptr(func, *place)?;
+            emit_copy_value_between_ptrs(
+                out,
+                plan,
+                func.id,
+                &slot_ptr,
+                &format!("%tmp_{}", dst.0),
+                ty,
+                ssa,
+            )?;
+        }
+        PlanOpV2::BorrowPlace { dst, place, .. } => {
+            let (slot_ptr, _) = resolve_place_ptr(func, *place)?;
+            let _ = writeln!(out, "  store ptr {slot_ptr}, ptr %tmp_{}, align 8", dst.0);
+        }
+        PlanOpV2::DerefRead {
+            dst,
+            reference,
+            referent,
+        } => {
+            let (ref_slot, _) = resolve_place_ptr(func, *reference)?;
+            let target_ptr = ssa.reg("dptr");
+            let _ = writeln!(out, "  {target_ptr} = load ptr, ptr {ref_slot}, align 8");
+            match referent {
+                ReferentType::Bool => {
+                    let v = ssa.reg("db");
+                    let _ = writeln!(out, "  {v} = load i8, ptr {target_ptr}, align 1");
+                    let _ = writeln!(out, "  store i8 {v}, ptr %tmp_{}, align 1", dst.0);
+                }
+                ReferentType::Range(_) => {
+                    let v = ssa.reg("di");
+                    let _ = writeln!(out, "  {v} = load i64, ptr {target_ptr}, align 8");
+                    let _ = writeln!(out, "  store i64 {v}, ptr %tmp_{}, align 8", dst.0);
+                }
+                ReferentType::Record(_) | ReferentType::Resource(_) => {
+                    return Err(LlvmEmitErrorV2::new(
+                        Some(func.id),
+                        "non-scalar DerefRead in Stage N2A plan",
+                    ));
+                }
+            }
+        }
+        PlanOpV2::ReadField {
+            dst,
+            owner,
+            record,
+            field,
+        } => {
+            let (owner_ptr, _) = resolve_place_ptr(func, *owner)?;
+            let decl_idx = find_field_decl_index(plan, *record, *field, Some(func.id))?;
+            let fptr = ssa.reg("fptr");
+            let fv = ssa.reg("fval");
+            let _ = writeln!(
+                out,
+                "  {fptr} = getelementptr %BowfinRec_{}, ptr {owner_ptr}, i32 0, i32 {decl_idx}",
+                record.0
+            );
+            let _ = writeln!(out, "  {fv} = load i64, ptr {fptr}, align 8");
+            let _ = writeln!(out, "  store i64 {fv}, ptr %tmp_{}, align 8", dst.0);
+        }
+        PlanOpV2::ReadRefField {
+            dst,
+            reference,
+            record,
+            field,
+        } => {
+            let (ref_slot, _) = resolve_place_ptr(func, *reference)?;
+            let rec_ptr = ssa.reg("rptr");
+            let decl_idx = find_field_decl_index(plan, *record, *field, Some(func.id))?;
+            let fptr = ssa.reg("rfptr");
+            let fv = ssa.reg("rfval");
+            let _ = writeln!(out, "  {rec_ptr} = load ptr, ptr {ref_slot}, align 8");
+            let _ = writeln!(
+                out,
+                "  {fptr} = getelementptr %BowfinRec_{}, ptr {rec_ptr}, i32 0, i32 {decl_idx}",
+                record.0
+            );
+            let _ = writeln!(out, "  {fv} = load i64, ptr {fptr}, align 8");
+            let _ = writeln!(out, "  store i64 {fv}, ptr %tmp_{}, align 8", dst.0);
+        }
+        PlanOpV2::UnaryNot { dst, operand } => {
+            let v = ssa.reg("ub");
+            let inv = ssa.reg("unot");
+            let _ = writeln!(out, "  {v} = load i8, ptr %tmp_{}, align 1", operand.0);
+            let _ = writeln!(out, "  {inv} = xor i8 {v}, 1");
+            let _ = writeln!(out, "  store i8 {inv}, ptr %tmp_{}, align 1", dst.0);
+        }
+        PlanOpV2::CheckedSub {
+            dst,
+            left,
+            right,
+            range,
+            site,
+        } => {
+            let lv = ssa.reg("lhs64");
+            let rv = ssa.reg("rhs64");
+            let l128 = ssa.reg("lhs128");
+            let r128 = ssa.reg("rhs128");
+            let diff = ssa.reg("diff128");
+            let _ = writeln!(out, "  {lv} = load i64, ptr %tmp_{}, align 8", left.0);
+            let _ = writeln!(out, "  {rv} = load i64, ptr %tmp_{}, align 8", right.0);
+            let _ = writeln!(out, "  {l128} = sext i64 {lv} to i128");
+            let _ = writeln!(out, "  {r128} = sext i64 {rv} to i128");
+            let _ = writeln!(out, "  {diff} = sub i128 {l128}, {r128}");
+            emit_checked_i128_range_store(out, plan, func.id, &diff, *range, site.0, *dst, ssa)?;
+        }
+        PlanOpV2::CompareNumeric {
+            dst,
+            op,
+            left,
+            right,
+        } => {
+            let lv = ssa.reg("cl");
+            let rv = ssa.reg("cr");
+            let bit = ssa.reg("cmp1");
+            let byte = ssa.reg("cmp8");
+            let pred = match op {
+                NumericCmpOp::LessEqual => "sle",
+                NumericCmpOp::Equal => "eq",
+            };
+            let _ = writeln!(out, "  {lv} = load i64, ptr %tmp_{}, align 8", left.0);
+            let _ = writeln!(out, "  {rv} = load i64, ptr %tmp_{}, align 8", right.0);
+            let _ = writeln!(out, "  {bit} = icmp {pred} i64 {lv}, {rv}");
+            let _ = writeln!(out, "  {byte} = zext i1 {bit} to i8");
+            let _ = writeln!(out, "  store i8 {byte}, ptr %tmp_{}, align 1", dst.0);
+        }
+        PlanOpV2::CompareBoolEq { dst, left, right } => {
+            let lv = ssa.reg("bl");
+            let rv = ssa.reg("br");
+            let bit = ssa.reg("bcmp1");
+            let byte = ssa.reg("bcmp8");
+            let _ = writeln!(out, "  {lv} = load i8, ptr %tmp_{}, align 1", left.0);
+            let _ = writeln!(out, "  {rv} = load i8, ptr %tmp_{}, align 1", right.0);
+            let _ = writeln!(out, "  {bit} = icmp eq i8 {lv}, {rv}");
+            let _ = writeln!(out, "  {byte} = zext i1 {bit} to i8");
+            let _ = writeln!(out, "  store i8 {byte}, ptr %tmp_{}, align 1", dst.0);
+        }
+        PlanOpV2::ConstructRecord {
+            dst,
+            record,
+            fields_in_decl_order,
+        } => {
+            for (decl_idx, &(_, src_tid)) in fields_in_decl_order.iter().enumerate() {
+                let fv = ssa.reg("cfv");
+                let fp = ssa.reg("cfp");
+                let _ = writeln!(out, "  {fv} = load i64, ptr %tmp_{}, align 8", src_tid.0);
+                let _ = writeln!(
+                    out,
+                    "  {fp} = getelementptr %BowfinRec_{}, ptr %tmp_{}, i32 0, i32 {decl_idx}",
+                    record.0, dst.0
+                );
+                let _ = writeln!(out, "  store i64 {fv}, ptr {fp}, align 8");
+            }
+        }
+        PlanOpV2::CallValue {
+            dst,
+            callee,
+            args,
+            call_site,
+        } => {
+            let slot = call_slots[*next_call_ord];
+            *next_call_ord += 1;
+            emit_call_ir(
+                out,
+                plan,
+                func,
+                slot,
+                *callee,
+                args,
+                call_site.0,
+                Some(*dst),
+                ssa,
+            )?;
+        }
+        PlanOpV2::CallVoid {
+            callee,
+            args,
+            call_site,
+        } => {
+            let slot = call_slots[*next_call_ord];
+            *next_call_ord += 1;
+            emit_call_ir(out, plan, func, slot, *callee, args, call_site.0, None, ssa)?;
+        }
+        PlanOpV2::WriteLocal { local, src, .. } => {
+            let (idx, ty) = find_local_slot(func, *local)?;
+            emit_copy_value_between_ptrs(
+                out,
+                plan,
+                func.id,
+                &format!("%tmp_{}", src.0),
+                &format!("%local_{idx}"),
+                ty,
+                ssa,
+            )?;
+        }
+        PlanOpV2::WriteField {
+            owner,
+            record,
+            field,
+            src,
+        } => {
+            let (owner_idx, _) = find_local_slot(func, *owner)?;
+            let decl_idx = find_field_decl_index(plan, *record, *field, Some(func.id))?;
+            let fv = ssa.reg("wfv");
+            let fp = ssa.reg("wfp");
+            let _ = writeln!(out, "  {fv} = load i64, ptr %tmp_{}, align 8", src.0);
+            let _ = writeln!(
+                out,
+                "  {fp} = getelementptr %BowfinRec_{}, ptr %local_{owner_idx}, i32 0, i32 {decl_idx}",
+                record.0
+            );
+            let _ = writeln!(out, "  store i64 {fv}, ptr {fp}, align 8");
+        }
+        PlanOpV2::WriteRefField {
+            reference,
+            record,
+            field,
+            src,
+        } => {
+            let (ref_slot, _) = resolve_place_ptr(func, *reference)?;
+            let rec_ptr = ssa.reg("wrptr");
+            let decl_idx = find_field_decl_index(plan, *record, *field, Some(func.id))?;
+            let fv = ssa.reg("wrfv");
+            let fp = ssa.reg("wrfp");
+            let _ = writeln!(out, "  {rec_ptr} = load ptr, ptr {ref_slot}, align 8");
+            let _ = writeln!(out, "  {fv} = load i64, ptr %tmp_{}, align 8", src.0);
+            let _ = writeln!(
+                out,
+                "  {fp} = getelementptr %BowfinRec_{}, ptr {rec_ptr}, i32 0, i32 {decl_idx}",
+                record.0
+            );
+            let _ = writeln!(out, "  store i64 {fv}, ptr {fp}, align 8");
+        }
+        PlanOpV2::DerefWrite {
+            reference,
+            referent,
+            src,
+        } => {
+            let (ref_slot, _) = resolve_place_ptr(func, *reference)?;
+            let target_ptr = ssa.reg("dwptr");
+            let _ = writeln!(out, "  {target_ptr} = load ptr, ptr {ref_slot}, align 8");
+            match referent {
+                ReferentType::Bool => {
+                    let v = ssa.reg("dwb");
+                    let _ = writeln!(out, "  {v} = load i8, ptr %tmp_{}, align 1", src.0);
+                    let _ = writeln!(out, "  store i8 {v}, ptr {target_ptr}, align 1");
+                }
+                ReferentType::Range(_) => {
+                    let v = ssa.reg("dwi");
+                    let _ = writeln!(out, "  {v} = load i64, ptr %tmp_{}, align 8", src.0);
+                    let _ = writeln!(out, "  store i64 {v}, ptr {target_ptr}, align 8");
+                }
+                ReferentType::Record(_) | ReferentType::Resource(_) => {
+                    return Err(LlvmEmitErrorV2::new(
+                        Some(func.id),
+                        "non-scalar DerefWrite in Stage N2A plan",
+                    ));
+                }
+            }
+        }
+        PlanOpV2::WriteShortCircuitSlot { slot, src } => {
+            let v = ssa.reg("scw");
+            let _ = writeln!(out, "  {v} = load i8, ptr %tmp_{}, align 1", src.0);
+            let _ = writeln!(out, "  store i8 {v}, ptr %sc_{}, align 1", slot.0);
+        }
+        PlanOpV2::ReadShortCircuitSlot { dst, slot } => {
+            let v = ssa.reg("scr");
+            let _ = writeln!(out, "  {v} = load i8, ptr %sc_{}, align 1", slot.0);
+            let _ = writeln!(out, "  store i8 {v}, ptr %tmp_{}, align 1", dst.0);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_call_ir(
+    out: &mut String,
+    plan: &NativePlanV2,
+    func: &PlanFunctionV2,
+    slot: CallScratchSlot,
+    callee: FunctionId,
+    args: &[TempId],
+    call_site_id: u32,
+    dst: Option<TempId>,
+    ssa: &mut SsaCounter,
+) -> Result<(), LlvmEmitErrorV2> {
+    let callee_fn = find_function(plan, callee, Some(func.id))?;
+    let args_ptr = if args.is_empty() {
+        "null".to_owned()
+    } else {
+        let scratch = format!("%call_args_{}", slot.ord);
+        for (a_idx, &arg_tid) in args.iter().enumerate() {
+            let arg_ty = resolve_temp_type(func, arg_tid)?;
+            let gep = ssa.reg("carg");
+            let _ = writeln!(
+                out,
+                "  {gep} = getelementptr %{}, ptr {scratch}, i32 0, i32 {a_idx}",
+                callee_fn.args_symbol
+            );
+            emit_copy_value_between_ptrs(
+                out,
+                plan,
+                func.id,
+                &format!("%tmp_{}", arg_tid.0),
+                &gep,
+                arg_ty,
+                ssa,
+            )?;
+        }
+        scratch
+    };
+
+    let ret_ptr = if dst.is_some() {
+        if callee_fn.return_type.is_none() {
+            return Err(LlvmEmitErrorV2::new(
+                Some(func.id),
+                "CallValue targets no-value callee",
+            ));
+        }
+        format!("%call_ret_{}", slot.ord)
+    } else {
+        if callee_fn.return_type.is_some() {
+            return Err(LlvmEmitErrorV2::new(
+                Some(func.id),
+                "CallVoid targets value-returning callee",
+            ));
+        }
+        "null".to_owned()
+    };
+
+    let st_enter = ssa.reg("st_enter");
+    let _ = writeln!(
+        out,
+        "  {st_enter} = call i32 @bowfin_rt_v2_enter_frame(ptr %ctx)"
+    );
+    emit_status_guard(out, &st_enter, ssa);
+
+    let st_call = ssa.reg("st_call");
+    let ok_reg = ssa.reg("call_ok");
+    let ok_lbl = ssa.label("call_ok");
+    let err_lbl = ssa.label("call_err");
+    let _ = writeln!(
+        out,
+        "  {st_call} = call i32 @{}(ptr %ctx, ptr {args_ptr}, ptr {ret_ptr})",
+        callee_fn.symbol
+    );
+    let _ = writeln!(out, "  {ok_reg} = icmp eq i32 {st_call}, 0");
+    let _ = writeln!(out, "  br i1 {ok_reg}, label %{ok_lbl}, label %{err_lbl}");
+    let _ = writeln!(out, "{err_lbl}:");
+    let _ = writeln!(
+        out,
+        "  call void @bowfin_rt_v2_leave_frame_err(ptr %ctx, i32 {call_site_id})"
+    );
+    let _ = writeln!(out, "  ret i32 {st_call}");
+    let _ = writeln!(out, "{ok_lbl}:");
+    let _ = writeln!(out, "  call void @bowfin_rt_v2_leave_frame_ok(ptr %ctx)");
+
+    if let Some(dst_tid) = dst {
+        let dst_ty = resolve_temp_type(func, dst_tid)?;
+        let ret_gep = ssa.reg("cret");
+        let _ = writeln!(
+            out,
+            "  {ret_gep} = getelementptr %{}, ptr {ret_ptr}, i32 0, i32 0",
+            callee_fn.ret_symbol
+        );
+        emit_copy_value_between_ptrs(
+            out,
+            plan,
+            func.id,
+            &ret_gep,
+            &format!("%tmp_{}", dst_tid.0),
+            dst_ty,
+            ssa,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn emit_terminator_ir(
+    out: &mut String,
+    plan: &NativePlanV2,
+    func: &PlanFunctionV2,
+    term: &PlanTerminatorV2,
+    ssa: &mut SsaCounter,
+) -> Result<(), LlvmEmitErrorV2> {
+    match term {
+        PlanTerminatorV2::Goto { target } => {
+            let _ = writeln!(out, "  br label %plan_bb_{}", target.0);
+        }
+        PlanTerminatorV2::Branch {
+            cond,
+            then_target,
+            else_target,
+        } => {
+            let cv = ssa.reg("cond8");
+            let cb = ssa.reg("cond1");
+            let _ = writeln!(out, "  {cv} = load i8, ptr %tmp_{}, align 1", cond.0);
+            let _ = writeln!(out, "  {cb} = icmp ne i8 {cv}, 0");
+            let _ = writeln!(
+                out,
+                "  br i1 {cb}, label %plan_bb_{}, label %plan_bb_{}",
+                then_target.0, else_target.0
+            );
+        }
+        PlanTerminatorV2::ReturnValue { value } => {
+            let val_ty = resolve_temp_type(func, *value)?;
+            let out_gep = ssa.reg("out_val");
+            let _ = writeln!(
+                out,
+                "  {out_gep} = getelementptr %{}, ptr %out_ret, i32 0, i32 0",
+                func.ret_symbol
+            );
+            emit_copy_value_between_ptrs(
+                out,
+                plan,
+                func.id,
+                &format!("%tmp_{}", value.0),
+                &out_gep,
+                val_ty,
+                ssa,
+            )?;
+            let _ = writeln!(out, "  ret i32 0");
+        }
+        PlanTerminatorV2::ReturnVoid => {
+            let _ = writeln!(out, "  ret i32 0");
+        }
+    }
+    Ok(())
+}

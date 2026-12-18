@@ -6,7 +6,7 @@ record Battery {
     voltage: Millivolts,
     reserve: Percent,
 }
-fn forward(charge: Percent, voltage: Millivolts) -> Battery {
+function forward(charge: Percent, voltage: Millivolts) -> Battery {
     let battery = Battery {
         voltage: voltage,
         reserve: charge,

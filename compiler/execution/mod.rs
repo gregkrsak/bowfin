@@ -8,6 +8,7 @@ pub mod contract;
 mod domain;
 mod machine;
 mod native;
+mod native_v2;
 #[cfg(test)]
 #[allow(unused_imports)] // Each separate integration target uses exactly one.
 pub(crate) use native::test_gate::{emit as n1_emit_test, matrix as n1_matrix_test};
@@ -23,6 +24,10 @@ use crate::{
 };
 pub use machine::conformance;
 pub use machine::trusted::{Event as TrustedEvent, ExecutionSession};
+pub use native_v2::driver::{
+    admit_native_build, NativeBackend, NativeBuildError, NativeBuildRequest, NativeBuildSession,
+    NativeOutputMode, NativeRejectionDiagnostic, NativeRejectionSiteSummary,
+};
 pub use render::write_output;
 use std::{convert::Infallible, io::Read, rc::Rc};
 pub fn render_admission_error(

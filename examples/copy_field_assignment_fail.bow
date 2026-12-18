@@ -1,9 +1,9 @@
 type Percent = range 0..100;
 record Battery { charge: Percent, health: Percent }
-fn finish(view: &Battery) {}
+function finish(view: &Battery) {}
 
-fn blocked(battery: Battery) -> Battery {
-    let mut working = battery;
+function blocked(battery: Battery) -> Battery {
+    let mutable working = battery;
     let view = &working;
     working.charge = 80;
     finish(view);

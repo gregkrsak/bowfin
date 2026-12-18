@@ -1,7 +1,7 @@
-fn observe(view: &bool) {}
+function observe(view: &bool) {}
 
-fn bad(running: bool) {
-    let mut owned = true;
+function bad(running: bool) {
+    let mutable owned = true;
     let view = &owned;
     while running {
         // Statement-call arguments participate in recurrent loan discovery.

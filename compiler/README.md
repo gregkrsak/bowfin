@@ -118,14 +118,14 @@ Unsupported or malformed syntax is rejected. Bodies, postconditions, and unknown
 names are never silently skipped. Type and function declarations are resolved
 across the input; record bindings must be constructed before their use. Duplicate
 names in a declaration namespace or the binding scope are rejected; shadowing
-is outside this prototype. Passing an immutable binding to `&mut` is an error.
+is outside this prototype. Passing an immutable binding to `&mutable` is an error.
 
 ## Ordinary value functions (BED-004 through BED-011)
 
 ```bowfin
 type Percent = range 0..100;
 
-fn remaining(current: Percent, used: Percent) -> Percent {
+function remaining(current: Percent, used: Percent) -> Percent {
     let result = current - used;
     return result;
 }
@@ -134,7 +134,7 @@ function wrapped(current: Percent, used: Percent) -> Percent {
     return remaining(current, used);
 }
 
-fn can_use(current: Percent, used: Percent) -> bool {
+function can_use(current: Percent, used: Percent) -> bool {
     let enough = used <= current;
     return enough;
 }
@@ -187,7 +187,7 @@ Ordinary functions are **frontend semantic work only**: parsed, resolved,
 type-checked, ownership/loan-checked, and lowered to ordinary MIR, with no execution, code generation, range
 proof, or runtime checks. For example, `return current - used;` can type as Percent without establishing
 that every result meets Percent's bounds. The verifier ignores ordinary functions
-as proof targets. Plain `fn` does not yet implement the full `safe` assurance model,
+as proof targets. Plain `function` does not yet implement the full `safe` assurance model,
 with only core moves and whole-value, straight-line/acyclic, non-escaping borrowing
 implemented under BD-004, BD-020, BD-021, BD-022, BD-023, BD-024, BD-025, BD-026, BD-027, BD-028, BD-029, BD-030, BD-031, BD-032, BD-033, and BD-034. Ordinary calls may target only ordinary functions; verified
 contracts/body expressions cannot call functions, and top-level harness calls may
@@ -199,11 +199,11 @@ target only verified functions. These rejections leave OQ-019 unresolved.
 type Percent = range 0..100;
 record Ticket { value: Percent }
 
-fn identity(ticket: Ticket) -> Ticket {
+function identity(ticket: Ticket) -> Ticket {
     return ticket;
 }
 
-fn forward(ticket: Ticket) -> Ticket {
+function forward(ticket: Ticket) -> Ticket {
     let next = identity(ticket);
     return next;
 }
@@ -222,7 +222,7 @@ Forward and recursive calls remain structurally valid; no termination is establi
 Copy parameters and locals remain reusable through all these operations.
 
 ```bowfin
-fn bad(ticket: Ticket) -> Ticket {
+function bad(ticket: Ticket) -> Ticket {
     let next = ticket;
     return ticket; // error: use of moved value `ticket`
 }
@@ -252,28 +252,28 @@ partial moves, and destruction. Advanced borrowing remains open under OQ-024.
 ## Core borrowing and reference semantics (BED-006)
 
 ```bowfin
-fn inspect(ticket: &Ticket) -> bool { return true; }
-fn exclusive(ticket: &mut Ticket) -> bool { return true; }
+function inspect(ticket: &Ticket) -> bool { return true; }
+function exclusive(ticket: &mutable Ticket) -> bool { return true; }
 
-fn example(ticket: Ticket) -> Ticket {
+function example(ticket: Ticket) -> Ticket {
     let view = &ticket;
     let copy = view; // Shared reference values are Copy.
     let first = inspect(view);
     let second = inspect(copy); // Last use of all derived shared handles.
-    let mut owned = ticket; // Explicit owner transition; exclusive borrowing eligible.
-    let direct = exclusive(&mut owned); // Call-held loan ends with this call.
-    let access = &mut owned;
+    let mutable owned = ticket; // Explicit owner transition; exclusive borrowing eligible.
+    let direct = exclusive(&mutable owned); // Call-held loan ends with this call.
+    let access = &mutable owned;
     let next = access; // Mutable reference value moves; access cannot be reused.
     let result = exclusive(next); // Loan ends after the receiving call.
     return owned;
 }
 ```
 
-`&T` is a shared, non-owning, Copy reference value. `&mut T` is an exclusive,
+`&T` is a shared, non-owning, Copy reference value. `&mutable T` (compact alias `&mut T`) is an exclusive,
 non-owning, Move reference value. Referents are only Bool, a canonical named range,
 or a canonical record; the HIR `ReferentType` is nonrecursive. Exact capability and
 nominal referent identities are required at calls: no implicit owned/reference
-conversion, dereference, reborrowing, or `&mut T` → `&T` coercion occurs.
+conversion, dereference, reborrowing, or `&mutable T` → `&T` coercion occurs.
 Reference return declarations and nested reference types fail before ownership.
 No call result can therefore carry an escaping reference.
 
@@ -283,8 +283,8 @@ parenthesized targets, literals, fields, and existing reference values cannot be
 borrowed. `let mut name = expression;` and `let mutable name = expression;` mark
 an owned local as eligible for exclusive borrowing. BED-006 itself introduced no
 reassignment; BED-011 now permits the narrow Copy-safe form described below.
-Reference-valued locals remain immutable bindings even for `&mut T`; marking
-such a binding `let mut` is a type error. Ordinary owned parameters remain
+Reference-valued locals remain immutable bindings even for `&mutable T`; marking
+such a binding `let mutable` is a type error. Ordinary owned parameters remain
 immutable places; mutable owned parameter syntax is not implemented.
 
 Availability and active loans are separate private state in `compiler/ownership`.
@@ -305,7 +305,7 @@ Reference arguments, including stored handles at their final use, are held throu
 the complete receiving call. Later arguments cannot move or exclusively borrow
 an owner already call-held. Nested calls release only their own holds; an outer
 call's earlier reference arguments remain held. A completed inner call can release
-its loan before the next outer argument. Sequential direct `&mut` calls are valid;
+its loan before the next outer argument. Sequential direct `&mutable` calls are valid;
 reusing a stored mutable reference after passing it by value is use-after-move.
 Reference parameters have external provenance; the callee checks their Copy/Move
 behavior without reconstructing caller owners or executing/inlining callees.
@@ -327,11 +327,11 @@ BED-007 adds only the explicit Copy-safe access described below.
 ## Explicit dereference and Copy-safe mutation (BED-007)
 
 ```bowfin
-fn read(value: &Percent) -> Percent {
+function read(value: &Percent) -> Percent {
     return *value;
 }
 
-fn update(value: &mut Percent, replacement: Percent) -> Percent {
+function update(value: &mutable Percent, replacement: Percent) -> Percent {
     let before = *value;
     *value = replacement;
     *value = *value;
@@ -391,10 +391,10 @@ and replacement, OQ-023 destruction, and OQ-024 advanced reference behavior.
 ## Statement conditionals and ordinary MIR (BED-008)
 
 ```bowfin
-fn update(flag: bool, value: Percent, replacement: Percent) -> Percent {
-    let mut owned = value;
+function update(flag: bool, value: Percent, replacement: Percent) -> Percent {
+    let mutable owned = value;
     if flag {
-        let access = &mut owned;
+        let access = &mutable owned;
         *access = replacement;
     } else {
         let observed = owned;
@@ -456,9 +456,9 @@ and intentional Ownership failure `examples/if_move_fail.bow`.
 ## Copy-safe direct local reassignment (BED-011)
 
 ```bowfin
-fn next(value: Percent) -> Percent { return value; }
-fn update(start: Percent) -> Percent {
-    let mut current = start;
+function next(value: Percent) -> Percent { return value; }
+function update(start: Percent) -> Percent {
+    let mutable current = start;
     current = next(current);
     return current;
 }
@@ -510,7 +510,7 @@ OQ-022/OQ-024/OQ-025/OQ-026 retain broader mutation and control-flow design.
 ## Conditional value initialization (BED-010)
 
 ```bowfin
-fn choose(flag: bool, first: Percent, second: Percent) -> Percent {
+function choose(flag: bool, first: Percent, second: Percent) -> Percent {
     let chosen = if flag { first } else { second };
     return chosen;
 }
@@ -555,13 +555,13 @@ OQ-022/OQ-024/OQ-026 retain broader conditional value and lifetime design.
 ## Path-sensitive acyclic loan liveness (BED-009)
 
 ```bowfin
-fn update(flag: bool, value: Percent, replacement: Percent) -> Percent {
-    let mut owned = value;
+function update(flag: bool, value: Percent, replacement: Percent) -> Percent {
+    let mutable owned = value;
     let view = &owned;
     if flag {
         let observed = *view;
     } else {
-        let access = &mut owned;
+        let access = &mutable owned;
         *access = replacement;
     }
     return owned;
@@ -804,9 +804,9 @@ from the proven callee postcondition. A failed executable statement stops later
 call analysis, avoiding conclusions based on stale state.
 
 ```bowfin
-let mut battery = Battery { charge: 80 };
-consume(&mut battery, 50); // leaves 30
-consume(&mut battery, 50); // rejected: 50 <= 30 is false
+let mutable battery = Battery { charge: 80 };
+consume(&mutable battery, 50); // leaves 30
+consume(&mutable battery, 50); // rejected: 50 <= 30 is false
 ```
 
 ## Limits and next work
@@ -901,9 +901,9 @@ The failing examples are intentional:
 ## Statement while and cyclic MIR (BED-012)
 
 ```bowfin
-fn update(flag: bool, value: Percent, replacement: Percent) -> Percent {
-    let mut current = value;
-    let mut running = flag;
+function update(flag: bool, value: Percent, replacement: Percent) -> Percent {
+    let mutable current = value;
+    let mutable running = flag;
     while running {
         current = replacement;
         current = current;
@@ -1012,13 +1012,13 @@ control flow, destruction/replacement, and cyclic ownership/lifetime questions.
 ## Iteration-local borrowing (BED-014)
 
 ```bowfin
-fn update(flag: bool, value: Percent, replacement: Percent) -> Percent {
-    let mut owned = value;
-    let mut running = flag;
+function update(flag: bool, value: Percent, replacement: Percent) -> Percent {
+    let mutable owned = value;
+    let mutable running = flag;
     while running {
         let view = &owned;
         let observed = *view;
-        let access = &mut owned;
+        let access = &mutable owned;
         *access = replacement;
         running = false;
     }
@@ -1058,10 +1058,10 @@ and independent 1,800-case mathematical cross-check are unchanged.
 ## Stable loop-carried references (BED-015)
 
 ```bowfin
-fn update(flag: bool, replacement: bool) -> bool {
-    let mut running = flag;
-    let mut owned = false;
-    let access = &mut owned;
+function update(flag: bool, replacement: bool) -> bool {
+    let mutable running = flag;
+    let mutable owned = false;
+    let access = &mutable owned;
     while running {
         *access = replacement;
         running = false;
@@ -1115,8 +1115,8 @@ also terminates that block; any following statement is rejected structurally.
 A loop itself still has its real condition-false exit and may have a suffix.
 
 ```bowfin
-fn update(flag: bool, skip: bool) -> bool {
-    let mut value = false;
+function update(flag: bool, skip: bool) -> bool {
+    let mutable value = false;
     while flag {
         let view = &value;
         if skip {
@@ -1171,8 +1171,8 @@ that block is rejected. The while itself always retains its real condition-false
 exit, including constant conditions and all-breaking bodies.
 
 ```bowfin
-fn update(flag: bool, stop: bool) -> bool {
-    let mut value = false;
+function update(flag: bool, stop: bool) -> bool {
+    let mutable value = false;
     while flag {
         let view = &value;
         if stop {
@@ -1236,7 +1236,7 @@ Type phase before ownership. Public manually constructed ASTs receive the same
 structural checks and diagnostics as parsed source.
 
 ```bowfin
-fn choose(flag: bool, value: Percent) -> Percent {
+function choose(flag: bool, value: Percent) -> Percent {
     if flag {
         return value;
     } else {
@@ -1284,18 +1284,18 @@ and the intentional failure `examples/early_return_recurrent_fail.bow`.
 ## No-value ordinary functions and call statements (BED-019 / BD-034)
 
 ```bowfin
-fn reset(flag: &mut bool) {
+function reset(flag: &mutable bool) {
     *flag = false;
 }
 
-fn reset_if_needed(flag: &mut bool, skip: bool) {
+function reset_if_needed(flag: &mutable bool, skip: bool) {
     if skip {
         return;
     }
     reset(flag);
 }
 
-fn prepare(flag: &mut bool) -> bool {
+function prepare(flag: &mutable bool) -> bool {
     reset_if_needed(flag, false);
     return true;
 }
@@ -1356,11 +1356,11 @@ function and top-level battery harness paths are unchanged.
 type Percent = range 0..100;
 record Battery { charge: Percent }
 
-fn make_battery(charge: Percent) -> Battery {
+function make_battery(charge: Percent) -> Battery {
     return Battery { charge: charge };
 }
 
-fn inspect_and_forward(battery: Battery) -> Battery {
+function inspect_and_forward(battery: Battery) -> Battery {
     let observed = battery.charge;
     return battery;
 }
@@ -1411,7 +1411,7 @@ Private evidence distinguishes malformed HIR metadata from ownership-state proof
 that field reads create no partial availability. Public declaration-boundary
 rejections do not demonstrate partial-move checking.
 
-Reference roots (`&T`/`&mut T`), temporary/nested projection, field borrowing,
+Reference roots (`&T`/`&mutable T`), temporary/nested projection, field borrowing,
 field mutation beyond BD-038, broader field types, partial moves, structural compatibility,
 implicit nominal/literal conversion, invariant enforcement and replacement remain
 unsupported. Ordinary functions remain checked/lowered, not executed or proven.
@@ -1427,7 +1427,7 @@ initializer order for multi-field construction.
 type Percent = range 0..100;
 type Millivolts = range 0..5000;
 record Battery { charge: Percent, voltage: Millivolts, reserve: Percent }
-fn forward(charge: Percent, voltage: Millivolts) -> Battery {
+function forward(charge: Percent, voltage: Millivolts) -> Battery {
     let battery = Battery { voltage: voltage, reserve: charge, charge: charge };
     let observed_voltage = battery.voltage;
     let observed_charge = battery.charge;
@@ -1496,10 +1496,10 @@ Malformed/unrepresentable numbers retain earlier lexer/parser errors.
 ```bowfin
 type Percent = range 0..100;
 record Battery { charge: Percent, health: Percent }
-fn identity(p: Percent) -> Percent { return p; }
-fn full() -> Battery { return Battery { health: 100, charge: 80 }; }
-fn revise(access: &mut Percent) -> Percent {
-    let mut current = identity(0);
+function identity(p: Percent) -> Percent { return p; }
+function full() -> Battery { return Battery { health: 100, charge: 80 }; }
+function revise(access: &mutable Percent) -> Percent {
+    let mutable current = identity(0);
     current = 80;
     *access = 75;
     return 100;
@@ -1534,8 +1534,8 @@ representation, eligibility gates, diagnostics, proofs and call-state behavior.
 ```bowfin
 type Percent = range 0..100;
 record Battery { charge: Percent, health: Percent }
-fn refresh(battery: Battery) -> Battery {
-    let mut working = battery;
+function refresh(battery: Battery) -> Battery {
+    let mutable working = battery;
     working.health = 100;
     working.charge = working.health;
     return working;
@@ -1594,10 +1594,10 @@ remain open under OQ-004/OQ-020/OQ-023/OQ-024/OQ-025/OQ-026.
 ```bowfin
 type Percent = range 0..100;
 record Battery { charge: Percent, health: Percent }
-fn inspect(view: &Battery) -> Percent {
+function inspect(view: &Battery) -> Percent {
     return view.charge;
 }
-fn inspect_exclusive(access: &mut Battery) -> Percent {
+function inspect_exclusive(access: &mutable Battery) -> Percent {
     let observed = access.health;
     return observed;
 }
@@ -1605,7 +1605,7 @@ fn inspect_exclusive(access: &mut Battery) -> Percent {
 
 See `examples/reference_field_reads.bow` and the intentional live-loan conflict
 in `examples/reference_field_reads_fail.bow`. A directly named ordinary parameter
-or inferred local of exact `&Record` / `&mut Record` type can copy any declared
+or inferred local of exact `&Record` / `&mutable Record` type can copy any declared
 named-range field. Field selection uses that referent's canonical record identity;
 result typing is exactly nominal. This extends the historical owned-only BD-035/
 BD-036 read boundary without changing owned reads or BD-038 owned-local writes.
@@ -1613,7 +1613,7 @@ BD-036 read boundary without changing owned reads or BD-038 owned-local writes.
 The read uses an available handle and its existing validated whole-record loan.
 It preserves the loan's shared/exclusive permission, moves neither handle nor
 record, and creates no reborrow, conversion, field place, provenance or hold.
-In particular, `&mut Record` remains Move even though a field read does not move
+In particular, `&mutable Record` remains Move even though a field read does not move
 it. Shared aliases and exclusive transfers retain their original loan identity;
 external reference parameters need no local owner. Private canonical origin and
 initializer-lineage checks reject internally forged compatible-loan remapping.
@@ -1645,14 +1645,14 @@ with unchanged battery proofs, diagnostics and independent affine coverage.
 ## Copy-field assignment through exclusive named record references (BED-025 / BD-040)
 
 ```bowfin
-fn set_charge(access: &mut Battery, charge: Percent) {
+function set_charge(access: &mutable Battery, charge: Percent) {
     access.charge = charge;
 }
 ```
 
 See `examples/reference_field_assignment.bow` and the intentional moved-target
 failure in `examples/reference_field_assignment_fail.bow`. A directly named
-ordinary exact `&mut Record` parameter or local can write any declared Copy
+ordinary exact `&mutable Record` parameter or local can write any declared Copy
 named-range field. Its binding need not be mutable. Field selection uses the
 actual referent's canonical record; RHS typing is exact and nominal, with direct
 contextual literals at the selected field boundary.
@@ -1723,7 +1723,7 @@ Accepted BED-028 Draft 1 permits exact-typed whole-value replacement of an avail
 mutable owned record local:
 
 ```bowfin
-let mut current = Reading { value: 80 };
+let mutable current = Reading { value: 80 };
 let incoming = Reading { value: 60 };
 current = incoming;
 current = rebuild(&current);
@@ -1782,11 +1782,11 @@ commit `5ce5dc5895efab7ba29a7cbc8e980ce58a7b24ab`, tree
 This branch implements frozen Draft 2 from [Issue #70](https://github.com/gregkrsak/klyxr/issues/70),
 with independent exact-head review and Greg's acceptance pending. It does not change
 BD-008's broader Direction Accepted status. Ordinary Value and NoValue functions
-support the same contextual clause for both keyword spellings:
+support the same contextual clause (for both canonical `function` and compact `fn` alias spellings):
 
 ```bowfin
 function observe() -> bool effects clock, io { return true; }
-fn sample() effects io, clock { let value = observe(); }
+function sample() effects io, clock { let value = observe(); }
 ```
 
 The canonical independent identities, in presentation order, are `io`, `heap`,

@@ -1,8 +1,8 @@
 // Inner continue preserves carried provenance; outer continue scopes it away.
-fn nested(flag: bool, skip: bool) -> bool {
-    let mut value = false;
+function nested(flag: bool, skip: bool) -> bool {
+    let mutable value = false;
     while flag {
-        let access = &mut value;
+        let access = &mutable value;
         while skip {
             *access = true;
             continue;

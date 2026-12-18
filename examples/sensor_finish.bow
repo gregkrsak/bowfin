@@ -3,7 +3,7 @@ record Sample {
     finished: FinishReceipt
 }
 
-fn sample()
+function sample()
     -> Result<success: Sample, failure: SensorError>
     effects io
 {

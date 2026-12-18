@@ -1,13 +1,13 @@
 type Percent = range 0..100;
 
-fn bad(flag: bool, value: Percent, replacement: Percent) -> Percent {
-    let mut owned = value;
+function bad(flag: bool, value: Percent, replacement: Percent) -> Percent {
+    let mutable owned = value;
     let view = &owned;
     if flag {
         let observed = *view;
     } else {
         // Intentional Ownership error: the later joined use needs this loan.
-        let access = &mut owned;
+        let access = &mutable owned;
         *access = replacement;
     }
     return *view;

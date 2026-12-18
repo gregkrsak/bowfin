@@ -94,9 +94,14 @@ metadata may never grant authority, change semantics, or create proof evidence
 by assertion. Exact documentation-comment syntax remains open; the current
 prototype accepts ordinary `//` line comments only.
 
-Bowfin-owned public examples prefer implemented explicit aliases such as
-`function`, `mutable`, and `Error`. Compact spellings remain equal language
-aliases under BD-014. See [the documentation policy](../DOCUMENTATION_POLICY.md).
+Under amended BD-014, explicit spellings (`function`, `mutable`, `&mutable T`,
+`public`, `module`, `implementation`, `constant`, `Error(...)`) are canonical
+and define the default ecosystem style, while compact Rust-style spellings
+(`fn`, `mut`, `&mut T`, `pub`, `mod`, `impl`, `const`, `Err(...)`) remain
+equal-semantics aliases for Rust users. Zero files in `examples/*.bow` use
+compact keywords—all public examples use canonical explicit spelling, and
+compact alias coverage lives strictly inside compiler unit and integration
+tests. See [the documentation policy](../DOCUMENTATION_POLICY.md).
 
 ## Compiler-host portability direction
 
@@ -228,7 +233,7 @@ is added by BED-013. BD-035 later adds ordinary record construction; BD-041 late
 
 Ordinary functions are parsed, resolved, type-checked, and ownership-checked,
 including loan and borrowed-access legality, and lowered to ordinary MIR. `check`/`verify` do not execute or prove ordinary functions; BD-041 `run` executes them through bounded preparation. A range result type does not establish that the
-produced value meets its bounds. Plain `fn` does not yet implement the complete
+produced value meets its bounds. Plain `function` (or compact alias `fn`) does not yet implement the complete
 future `safe` assurance model. Forward and recursive calls remain structurally
 valid without a termination claim. Diagnostic traversal order does not settle
 runtime evaluation order.

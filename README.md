@@ -446,13 +446,20 @@ their performance results are treated as comparable.
 > production readiness.
 
 > [!CAUTION]
-> **Native code generation is currently an internal foundation — not a user-facing compiler yet.**
+> **Native code generation is experimental and scoped to resource-free programs — not production-ready.**
 >
-> The repository includes an initial native codegen foundation (Direct LLVM and Restricted C backends, a triple-checked `x86_64` Linux private ABI, linear trap custody, and hardened test verification). However:
+> An experimental Stage N2A native build path is available behind `--experimental-native` for `x86_64-unknown-linux-gnu` (`-O0`), pairing a Direct LLVM backend (pinned `llc-18`, no Clang frontend) and a human-readable Restricted C17 backend (authentic GNU `gcc`) verified by 3-way differential testing against the reference interpreter:
 >
-> - **There is no `bowfin build` CLI command yet.** The `bowfin` binary currently supports `check`, `verify`, `run` (interpreter), and `audit`.
-> - **Arbitrary user-written `.bow` files cannot yet be compiled to native binaries.** The current native emitters are test-gated and scoped strictly to an internal verification fixture.
-> - **General-purpose native compilation** (compiling and running arbitrary `.bow` programs natively, followed by additional platforms in the [Native Target Roadmap](docs/TARGET_ROADMAP.md)) is the next major engineering phase.
+> ```sh
+> cargo run --locked --bin bowfin -- build examples/ordinary_run.bow \
+>   --function demo --experimental-native --backend llvm -o /tmp/ordinary_demo
+> ```
+>
+> Tool-free `--emit-llvm` and `--emit-c` inspection modes also run offline without native toolchain binaries installed. Important boundaries remain:
+>
+> - **Resource-free (`EffectSet::EMPTY`) subset only.** Stage N2A compiles ordinary functions over `bool`, named `range` types, nominal `record` values, whole-value references, structured control flow, and 128-bit checked subtraction traps.
+> - **Stage N2B features fail closed.** Programs using `Result`, linear `Resource` values, non-empty `effects`, owned Move replacement, or trusted execution profiles (such as Sentinel 0) are rejected at compile time with guidance to run them via `bowfin run`.
+> - **Single unoptimized host target.** Executable linking currently targets `x86_64-unknown-linux-gnu` at `-O0` only; Stage N2B resource custody, optimization, and additional platforms in the [Native Target Roadmap](docs/TARGET_ROADMAP.md) remain future engineering work.
 
 Try the current prototype from the repository root with Rust/rustup installed:
 

@@ -1,7 +1,7 @@
 // A checked non-breaking body path uses this carried reference.
 // Recurrence still protects its owner before break is reached.
-fn update(flag: bool, stop: bool) -> bool {
-    let mut value = false;
+function update(flag: bool, stop: bool) -> bool {
+    let mutable value = false;
     let view = &value;
     while flag {
         if stop {
