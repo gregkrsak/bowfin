@@ -1,7 +1,7 @@
 // Frontend/MIR only. Shared carried provenance survives each checked backedge.
 type Percent = range 0..100;
-fn observe(flag: bool, value: Percent) -> Percent {
-    let mut running = flag;
+function observe(flag: bool, value: Percent) -> Percent {
+    let mutable running = flag;
     let view = &value;
     while running {
         let alias = view;

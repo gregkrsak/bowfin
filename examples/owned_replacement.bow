@@ -4,12 +4,12 @@ record Reading {
     value: Percent
 }
 
-fn rebuild(view: &Reading) -> Reading {
+function rebuild(view: &Reading) -> Reading {
     return Reading { value: view.value - 1 };
 }
 
-fn demo() -> Reading {
-    let mut current = Reading { value: 80 };
+function demo() -> Reading {
+    let mutable current = Reading { value: 80 };
     let incoming = Reading { value: 60 };
     current = incoming;
     current = rebuild(&current);

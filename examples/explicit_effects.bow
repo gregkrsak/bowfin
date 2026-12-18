@@ -3,7 +3,7 @@ function observe() -> bool effects clock, io {
     return true;
 }
 
-fn sample() effects io, clock {
+function sample() effects io, clock {
     let observed = observe();
 }
 

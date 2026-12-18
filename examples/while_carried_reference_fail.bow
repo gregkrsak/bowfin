@@ -1,8 +1,8 @@
 // Intentional failure: mutable carried handle transfer changes backedge state.
 type Percent = range 0..100;
-fn bad(flag: bool, value: Percent) -> Percent {
-    let mut owned = value;
-    let access = &mut owned;
+function bad(flag: bool, value: Percent) -> Percent {
+    let mutable owned = value;
+    let access = &mutable owned;
     while flag {
         let moved = access;
     }

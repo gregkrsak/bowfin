@@ -2,9 +2,9 @@
 // Recursive factory is a frontend typing fixture, not executable construction.
 type Percent = range 0..100;
 record Ticket { value: Percent }
-fn make_ticket() -> Ticket { return make_ticket(); }
-fn consume(ticket: Ticket) -> bool { return true; }
-fn bad(flag: bool) -> bool {
+function make_ticket() -> Ticket { return make_ticket(); }
+function consume(ticket: Ticket) -> bool { return true; }
+function bad(flag: bool) -> bool {
     while flag {
         let outer = make_ticket();
         while flag {

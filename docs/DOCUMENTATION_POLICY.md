@@ -71,27 +71,33 @@ proof obligation.
 
 ## Public example spelling
 
-Bowfin-owned public examples prefer the explicit spelling of an approved alias
-whenever that spelling is implemented by the demonstrated grammar.
+Under amended BD-014, explicit spelling is the canonical Bowfin spelling and the
+default ecosystem style, while compact Rust-style keywords remain equal-semantics
+aliases for Rust users:
 
-For the current prototype this includes, where applicable:
-
-| Prefer publicly | Compact equivalent |
+| Canonical explicit | Compact alias |
 |---|---|
 | `function` | `fn` |
 | `mutable` | `mut` |
 | `&mutable T` | `&mut T` |
+| `public` | `pub` |
+| `module` | `mod` |
+| `implementation` | `impl` |
+| `constant` | `const` |
 | `Error(...)` | `Err(...)` |
 
-Do not use an explicit spelling merely because BD-014 lists it if the grammar
-being demonstrated does not yet implement it. Examples must not trade correctness
-for appearance.
+All Bowfin-owned public examples (`examples/*.bow`) must use canonical explicit
+spelling whenever the demonstrated grammar implements the construct. Zero files
+in `examples/*.bow` may use compact keywords (`fn`, `mut`, `&mut`, `pub`, `mod`,
+`impl`, `const`, `Err(...)`) in code. Do not introduce unimplemented grammar
+merely because BD-014 lists its future keyword pair; examples must not trade
+correctness for appearance.
 
-Compact aliases remain equal official language spellings. Tests may deliberately
-exercise either form, and compact spelling remains useful where alias coverage is
-the subject. This repository policy does not change BD-014's semantic equivalence,
-the wider ecosystem default, or an external project's right to choose its own
-formatter/linter policy.
+Compact aliases remain equal official language spellings with identical
+semantics. Compact alias coverage lives strictly inside compiler unit and
+integration tests (`compiler/`), never in `examples/*.bow`. External projects
+retain the right to configure their own formatter or linter policy without
+changing language semantics.
 
 ## Review policy
 

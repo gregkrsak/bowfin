@@ -546,8 +546,8 @@ mod tests {
 
     #[test]
     fn normalizes_compact_and_explicit_keyword_aliases() {
-        let compact = lex("fn f(x: &mut T) {}").unwrap();
-        let explicit = lex("function f(x: &mutable T) {}").unwrap();
+        let compact = lex("fn f(x: &mut T) { let mut y = Err(x); }").unwrap();
+        let explicit = lex("function f(x: &mutable T) { let mutable y = Error(x); }").unwrap();
 
         let compact_kinds: Vec<_> = compact.into_iter().map(|token| token.kind).collect();
         let explicit_kinds: Vec<_> = explicit.into_iter().map(|token| token.kind).collect();

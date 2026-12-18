@@ -1,11 +1,11 @@
 // Frontend/MIR fixture only. Recursive factory is not executed or proven.
 type Percent = range 0..100;
 record Ticket { value: Percent }
-fn fresh_ticket() -> Ticket { return fresh_ticket(); }
-fn inspect(ticket: &Ticket) -> bool { return true; }
-fn consume(ticket: Ticket) -> bool { return true; }
-fn run(flag: bool) -> bool {
-    let mut running = flag;
+function fresh_ticket() -> Ticket { return fresh_ticket(); }
+function inspect(ticket: &Ticket) -> bool { return true; }
+function consume(ticket: Ticket) -> bool { return true; }
+function run(flag: bool) -> bool {
+    let mutable running = flag;
     while running {
         let ticket = fresh_ticket();
         let view = &ticket;

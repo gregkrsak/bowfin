@@ -232,6 +232,38 @@ fn source(name: &str) -> String {
     fs::read_to_string(examples().join(format!("{name}.bow"))).unwrap()
 }
 
+fn assert_canonical_explicit_example_spelling(file_name: &str, text: &str) {
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let code = match raw_line.find("//") {
+            Some(pos) => &raw_line[..pos],
+            None => raw_line,
+        };
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &code[start..i];
+                assert!(
+                    !matches!(
+                        ident,
+                        "fn" | "mut" | "pub" | "mod" | "impl" | "const" | "Err"
+                    ),
+                    "examples/{file_name}:{}:{} contains compact keyword alias `{ident}` (amended BD-014 requires canonical explicit spelling across all public examples)",
+                    line_idx + 1,
+                    start + 1
+                );
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
 fn phase(error: &FrontendError) -> &'static str {
     match error {
         FrontendError::Lex(_) => "lex",
@@ -336,6 +368,10 @@ fn m3_corpus_frontend_expectations_are_explicit() {
         actual, expected,
         "missing, added, or unmigrated corpus source"
     );
+    for file_name in &expected {
+        let content = fs::read_to_string(examples().join(file_name)).unwrap();
+        assert_canonical_explicit_example_spelling(file_name, &content);
+    }
 
     for name in UNSELECTED_ACCEPTED {
         let program = compile_source(&source(name)).unwrap_or_else(|e| panic!("{name}: {e}"));

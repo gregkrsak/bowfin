@@ -11,7 +11,7 @@ standard library, general FFI, capability language or new proof claim.
 The complete executable example is [trusted_sensor.bow](../../examples/trusted_sensor.bow):
 
 ```bowfin
-fn sample() -> Result<success: Reading, failure: SensorError> effects io {
+function sample() -> Result<success: Reading, failure: SensorError> effects io {
     let sensor = sensor_open() or return;
     let reading = sensor_read(&sensor) or return;
     return Ok(reading);

@@ -2,7 +2,7 @@
 type Percent = range 0..100;
 record Ticket { value: Percent }
 
-fn replace(ticket: &mut Ticket, replacement: Ticket) -> bool {
+function replace(ticket: &mutable Ticket, replacement: Ticket) -> bool {
     *ticket = replacement;
     return true;
 }

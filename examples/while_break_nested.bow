@@ -1,6 +1,6 @@
 // Inner break targets the inner exit; outer continue targets the outer header.
-fn update(flag: bool, stop: bool) -> bool {
-    let mut value = false;
+function update(flag: bool, stop: bool) -> bool {
+    let mutable value = false;
     while flag {
         while stop {
             value = true;

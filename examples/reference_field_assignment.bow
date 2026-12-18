@@ -1,20 +1,20 @@
 type Percent = range 0..100;
 record Battery { charge: Percent, health: Percent }
 
-fn set_charge(access: &mut Battery, charge: Percent) {
+function set_charge(access: &mutable Battery, charge: Percent) {
     access.charge = charge;
 }
 
-fn repair(battery: Battery) -> Battery {
-    let mut working = battery;
-    let first = &mut working;
+function repair(battery: Battery) -> Battery {
+    let mutable working = battery;
+    let first = &mutable working;
     let access = first;
     access.charge = access.health;
     access.health = 100;
     return working;
 }
 
-fn maintain(running: bool, access: &mut Battery, target: Percent) {
+function maintain(running: bool, access: &mutable Battery, target: Percent) {
     while running {
         access.charge = target;
         continue;

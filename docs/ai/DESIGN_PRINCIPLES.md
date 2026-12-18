@@ -40,7 +40,7 @@ Never claim that verification proves unspecified global correctness, that Bowfin
 
 ## DP-010 — Explicitness without mandatory verbosity
 
-Bowfin may provide standardized compact and explicit spellings for selected high-frequency keywords. The spellings are semantically identical.
+Explicit keyword spellings (`function`, `mutable`, `&mutable T`, `public`, `module`, `implementation`, `constant`, `Error(...)`) are canonical and define the default ecosystem style; standardized compact Rust-style aliases (`fn`, `mut`, `&mut T`, `pub`, `mod`, `impl`, `const`, `Err(...)`) are retained with identical semantics for Rust users.
 
 ## DP-011 — High assurance should feel like normal development
 
@@ -96,7 +96,9 @@ never grant authority, change semantics, create proof evidence by assertion, or
 override canonical artifacts. Exact documentation-comment syntax and tooling
 require a focused future decision.
 
-Bowfin-owned public examples prefer implemented explicit aliases under BD-014.
+All Bowfin-owned public examples (`examples/*.bow`) use canonical explicit
+keyword spelling under amended BD-014 (zero files in `examples/*.bow` use
+compact keywords; compact alias coverage lives strictly in compiler tests).
 See [the documentation policy](../DOCUMENTATION_POLICY.md).
 
 BD-041 applies the existing trust-boundary principles to bounded ordinary
