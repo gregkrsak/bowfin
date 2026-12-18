@@ -67,7 +67,7 @@ Bowfin uses Rust's official installer (`rustup`), which automatically downloads 
   winget install --id Rustlang.Rustup -e --source winget
   ```
   When it finishes, **close PowerShell and open a new PowerShell window**.
-  *(If Windows asks for C++ build tools, install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and check **"Desktop development with C++"**.)*
+  *(If Windows asks for C++ build tools or shows `linker 'link.exe' not found`, install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and check **"Desktop development with C++"**.)*
 
 **Check that Step 2 worked:**
 ```sh
@@ -141,12 +141,13 @@ bowfin run examples/ordinary_run.bow --function demo
 ```
 This runs the `demo` function using Bowfin's built-in cross-platform runner (works identically on macOS, Windows, and Linux).
 
-### 4. Try the Sentinel 0 reference app (optional)
+### 4. Try the trusted sensor demo (optional)
 
 ```sh
 bowfin run examples/trusted_sensor.bow --function sample --profile sensor-demo
 bowfin audit examples/trusted_sensor.bow --function sample --profile sensor-demo
 ```
+*(Want the full **Sentinel 0** sensor-monitoring reference application? See [docs/SENTINEL.md](../docs/SENTINEL.md) for its `examples/sentinel.bow` walkthrough and commands.)*
 
 ---
 
@@ -156,12 +157,10 @@ Everything in Steps 1–4 works on macOS, Windows, and Linux. You can also inspe
 
 ```sh
 # Generate readable Restricted C17 code
-bowfin build examples/ordinary_run.bow \
-  --function demo --experimental-native --emit-c -o /tmp/ordinary_demo.c
+bowfin build examples/ordinary_run.bow --function demo --experimental-native --emit-c -o ordinary_demo.c
 
 # Generate LLVM IR
-bowfin build examples/ordinary_run.bow \
-  --function demo --experimental-native --emit-llvm -o /tmp/ordinary_demo.ll
+bowfin build examples/ordinary_run.bow --function demo --experimental-native --emit-llvm -o ordinary_demo.ll
 ```
 
 If you are on **64-bit Linux (`x86_64`)** and want to compile a **resource-free** Bowfin function all the way into a standalone executable program:

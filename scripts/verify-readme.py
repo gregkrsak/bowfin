@@ -162,7 +162,7 @@ if policy_errors:
         print(" -", error)
     print(
         "Move decision history to docs/ai/LANGUAGE_DECISIONS.md, exact "
-        "implementation scope to compiler/README.md, and milestone evidence "
+        "implementation scope to compiler/REFERENCE.md, and milestone evidence "
         "to docs/engineering/."
     )
 
