@@ -1,96 +1,223 @@
-# Bowfin compiler prototype
+# Installing & Running Bowfin (First-Time Guide)
 
-This Rust implementation is an executable **prototype**, not a general-purpose
-Bowfin compiler. It implements a restricted source → lexer → parser → AST →
-name resolution → expression and value-flow type checking → typed HIR → core
-ownership, loan, and borrowed-access checking → ordinary MIR CFG lowering or
-specialized verified integer contract proof → diagnostics.
+Welcome! This guide walks you through installing the `bowfin` command on your computer and running your first Bowfin program—even if you have never written a program or used a terminal before.
 
-BED-026 Draft 3 additionally provides bounded ordinary MIR interpretation through
-`run`. The BED-004 through BED-025 sections below describe the frontend boundaries
-introduced by those decisions; their historical execution exclusions are refined
-by BD-041. BED-027 adds private synthetic deterministic cleanup under BD-042;
-it exposes no production resource API. BD-043 adds narrow owned Move local
-replacement, and BD-044 gives admitted resource-bearing expression temporaries
-explicit bounded ownership; their sections refine historical exclusions below.
-No ordinary contract proof or native code
-generation is implied.
-See [bounded execution](../docs/BOUNDED_EXECUTION.md).
+- **Time needed:** About 5 minutes (mostly waiting for a one-time download).
+- **No prior experience needed:** Bowfin's prototype is currently built from source using a tool called Rust, but **you do not need to know Rust** (or any other language) to install or use Bowfin.
 
-## M2 toolchain identity on migration staging
+---
 
-The Cargo package is now `bowfin-compiler` and the Rust library crate is
-`bowfin_compiler`, at the unchanged version `0.0.1` with `publish = false`.
-Direct Cargo package selectors and Rust imports using the old names must change;
-the command compatibility promise does not provide an old package or crate facade.
-The canonical command is `bowfin`. Cargo's explicit `default-run = "bowfin"`
-preserves unqualified `cargo run -- <arguments>` selection with two binaries.
+## Before you start: Open your terminal
 
-`klyxr` remains supported until a future accepted BED removes it. Both binaries
-compile the same `main.rs` implementation; the compatibility entry file includes
-that source without a child process, argument rewriting or a second dispatcher.
-Existing normal stdout, stderr, exit status, `.klx` paths, `sensor-demo` selection,
-limits and M1 approval/authority rules are unchanged across commands.
-Only version and usage identify the invoked build target. Canonical version output
-is `bowfin 0.0.1 (vertical-slice prototype)`; the old command says
-`klyxr 0.0.1 (Bowfin compatibility command; vertical-slice prototype)`.
-Usage names the command, and only compatibility usage adds
-`klyxr is the compatibility command for bowfin`. No normal-operation banner is
-emitted. `--help` remains an unknown command with usage, as before; this phase adds
-no subcommand or source extension. Other branding and decision-document changes
-remain assigned to later migration phases.
+You will copy and paste a few short commands into your computer's **terminal** (a text window where you type commands and press **Enter**):
 
-The private budget-test evidence variable is now `B34_EVIDENCE_DIR`; its only
-producer is the tests workflow and its only reader is
-`completion_bound_tests.rs::metric`. JSON metric filenames, fields and budgets
-are unchanged. This is not an application environment or configuration API.
+- **macOS:** Press `Cmd + Space`, type **Terminal**, and press **Enter**.
+- **Windows:** Press the **Windows** key, type **PowerShell** (or **Terminal**), and press **Enter**.
+- **Linux:** Press `Ctrl + Alt + T`, or open **Terminal** from your apps menu.
 
-## M3 source paths on migration staging
+---
 
-Canonical examples use `.bow`; explicitly supplied `.klx` files remain supported
-through both `bowfin` and `klyxr` until a future accepted BED removes that input.
-The compiler opens the exact supplied path, including existing other filename
-forms. A same-stem sibling is neither discovered nor substituted. The extension
-creates no language, profile, grant, configuration or execution authority.
+## Step 1: Install Git (downloads Bowfin onto your computer)
 
-`.bow` is also VirtualBow's model extension. Greg accepted that format/desktop
-association conflict as BOW-M3-G01; it remains real. A desktop open can select
-VirtualBow according to installed associations/preferences. Use an explicit
-`bowfin ... <path>` command or a deliberately selected editor. No association or
-editor setting is installed or changed here. See the
-[bounded gate and evidence limits](../docs/migration/M3-SOURCE-EXTENSION-GATE.md).
-The `bowfin` Markdown fence is a label, not a syntax-highlighting or language-server
-installation. This phase creates no new editor, MIME or source-discovery facility.
+Choose your operating system, paste the command into your terminal, and press **Enter**:
 
-## Run it
+- **macOS:**
+  ```sh
+  xcode-select --install
+  ```
+  *(A popup will appear asking to install Command Line Developer Tools—click **Install** and wait for it to finish. If it says they are already installed, you're all set!)*
 
-Install Rust through rustup. `rust-toolchain.toml` pins Rust 1.80.0, rustfmt, and Clippy,
-matching the workspace's minimum supported Rust version.
-The pin has active host-compiler safety constraints. Contributors and agents must
-follow [the canonical toolchain constraints](../docs/ai/TOOLCHAIN_CONSTRAINTS.md);
-ordinary Cargo success does not waive those gates.
+- **Windows (PowerShell):**
+  ```powershell
+  winget install --id Git.Git -e --source winget
+  ```
+  *(When it finishes, close PowerShell and open a fresh PowerShell window.)*
 
-From the repository root:
+- **Linux (Ubuntu / Debian):**
+  ```sh
+  sudo apt update && sudo apt install -y git curl build-essential
+  ```
+  *(Type your computer login password if asked—nothing will show on screen while you type, which is normal—then press **Enter**.)*
 
-```bash
+- **Linux (Fedora):**
+  ```sh
+  sudo dnf install -y git curl gcc
+  ```
+
+**Check that Step 1 worked:**
+```sh
+git --version
+```
+You should see a version number like `git version 2.x.x`.
+
+---
+
+## Step 2: Install Rust (the one-time tool that builds `bowfin`)
+
+Bowfin uses Rust's official installer (`rustup`), which automatically downloads the exact version Bowfin needs (`1.80.0`):
+
+- **macOS and Linux:**
+  ```sh
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+  ```
+  When it asks how to proceed, press **Enter** to pick the default option (`1`). When it finishes, **close your terminal and open a new one** (or run `source "$HOME/.cargo/env"`).
+
+- **Windows (PowerShell):**
+  ```powershell
+  winget install --id Rustlang.Rustup -e --source winget
+  ```
+  When it finishes, **close PowerShell and open a new PowerShell window**.
+  *(If Windows asks for C++ build tools, install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and check **"Desktop development with C++"**.)*
+
+**Check that Step 2 worked:**
+```sh
+cargo --version
+```
+You should see a version number like `cargo 1.x.x`.
+
+---
+
+## Step 3: Download and install Bowfin
+
+Now download Bowfin and build the `bowfin` command (this works on macOS, Windows, and Linux):
+
+```sh
+git clone https://github.com/gregkrsak/bowfin.git
+cd bowfin
+cargo install --locked --path compiler --bin bowfin
+```
+
+> **What's happening here?** The first time you run `cargo install`, Rust automatically downloads the pinned `1.80.0` toolchain and builds the `bowfin` program for your computer. Expect this to take **1–3 minutes**. You only need to do it once.
+
+**Check that Step 3 worked:**
+```sh
+bowfin --version
+```
+You should see:
+```text
+bowfin 0.0.1 (vertical-slice prototype)
+```
+
+> **Seeing `command not found`?** Close your terminal and open a brand-new window so it loads the new folder (`~/.cargo/bin` on macOS/Linux, or `%USERPROFILE%\.cargo\bin` on Windows). On macOS/Linux, you can also run `export PATH="$HOME/.cargo/bin:$PATH"` in the current window.
+
+<details>
+<summary>Optional: Build or run Bowfin without installing it globally</summary>
+
+```sh
+# Build a local copy at ./target/release/bowfin
+cargo build --locked --release --bin bowfin
+./target/release/bowfin --version
+
+# Or run directly through Cargo from inside the bowfin folder
 cargo run --locked --bin bowfin -- verify examples/battery_ok.bow
-cargo run --locked --bin bowfin -- check examples/battery_ok.bow
-cargo run --locked --bin bowfin -- run examples/ordinary_run.bow --function demo
+```
+
+</details>
+
+---
+
+## Step 4: Run your first Bowfin programs
+
+Make sure you are still inside the `bowfin` folder (`cd bowfin`), then try these three commands:
+
+### 1. Prove a program's safety rules before running it
+
+```sh
+bowfin verify examples/battery_ok.bow
+```
+Bowfin reads `examples/battery_ok.bow` and mathematically proves its battery charge can never drop below `0%`—before a single line of code ever executes.
+
+### 2. Watch Bowfin catch a bug before it happens
+
+```sh
+bowfin verify examples/battery_fail.bow
+```
+This file intentionally tries to drain a battery past empty. Bowfin refuses it and points you to the exact line and reason.
+
+### 3. Run a Bowfin program
+
+```sh
+bowfin run examples/ordinary_run.bow --function demo
+```
+This runs the `demo` function using Bowfin's built-in cross-platform runner (works identically on macOS, Windows, and Linux).
+
+### 4. Try the Sentinel 0 reference app (optional)
+
+```sh
+bowfin run examples/trusted_sensor.bow --function sample --profile sensor-demo
+bowfin audit examples/trusted_sensor.bow --function sample --profile sensor-demo
+```
+
+---
+
+## Step 5 (Optional): Compile standalone native binaries (Linux x86-64)
+
+Everything in Steps 1–4 works on macOS, Windows, and Linux. You can also inspect the C17 or LLVM code Bowfin generates on **any** operating system with no extra tools installed:
+
+```sh
+# Generate readable Restricted C17 code
+bowfin build examples/ordinary_run.bow \
+  --function demo --experimental-native --emit-c -o /tmp/ordinary_demo.c
+
+# Generate LLVM IR
+bowfin build examples/ordinary_run.bow \
+  --function demo --experimental-native --emit-llvm -o /tmp/ordinary_demo.ll
+```
+
+If you are on **64-bit Linux (`x86_64`)** and want to compile a **resource-free** Bowfin function all the way into a standalone executable program:
+
+1. **Install the optional native tools (Ubuntu / Debian):**
+   ```sh
+   sudo apt update && sudo apt install -y gcc llvm-18
+   ```
+   *(Bowfin requires authentic GNU `gcc`—generic `cc` aliases or Clang wrappers are rejected—and `llc-18` for the Direct LLVM backend. Override paths with `--gcc <path>` / `BOWFIN_GCC` and `--llc <path>` / `BOWFIN_LLC`.)*
+
+2. **Compile and run:**
+   ```sh
+   # Direct LLVM backend (uses llc-18 + GNU gcc)
+   bowfin build examples/ordinary_run.bow \
+     --function demo --experimental-native --backend llvm -o /tmp/ordinary_demo
+   /tmp/ordinary_demo
+
+   # Restricted C17 backend (uses GNU gcc)
+   bowfin build examples/ordinary_run.bow \
+     --function demo --experimental-native --backend c -o /tmp/ordinary_demo_c
+   /tmp/ordinary_demo_c
+   ```
+
+---
+
+## Quick Command Reference
+
+| Command | Plain-English summary |
+|---|---|
+| `bowfin verify <file.bow>` | Checks your code and proves supported math contracts (`requires`/`ensures`) |
+| `bowfin check <file.bow>` | Checks syntax, types, ownership, borrowing, and effects (same current pass as `verify`) |
+| `bowfin run <file.bow> --function <name>` | Runs a function in the safe, cross-platform interpreter ([details](../docs/BOUNDED_EXECUTION.md)) |
+| `bowfin audit <file.bow> --function <name> --profile sensor-demo` | Audits resource handling and limits under the `sensor-demo` profile |
+| `bowfin build <file.bow> --function <name> --experimental-native (--backend <llvm\|c> \| --emit-llvm \| --emit-c) [-o <path>]` | Compiles a resource-free function to a Linux x86-64 binary or writes out LLVM IR / Restricted C17 |
+| `bowfin --version` / `-V` | Prints the installed Bowfin version |
+
+- **Exit codes:** `0` = success, `1` = code/proof/runtime/lint failure, `2` = command usage, missing toolchain, or file error.
+- **Comment reminder:** By default, Bowfin prints a gentle warning if a nonempty `.bow` file has no `//` comments. Override with `--allow commentless-source`, `--warn commentless-source`, or `--deny commentless-source`.
+- **Opening `.bow` files:** Another app called VirtualBow also uses `.bow`. Run `bowfin` from your terminal or open `.bow` files directly from your text editor rather than double-clicking them. (Legacy `.klx` files and the `klyxr` command also remain temporarily supported.)
+
+---
+
+## For Contributors: Running the Test Suite
+
+Contributors and automated agents must follow the active Rust `1.80.0` host-compiler safety rules in [docs/ai/TOOLCHAIN_CONSTRAINTS.md](../docs/ai/TOOLCHAIN_CONSTRAINTS.md). From the repository root:
+
+```sh
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-`check` and `verify` currently run the same restricted semantic and proof passes.
-These commands are not implementations of the `safe` and `checked` assurance
-levels. Success reports the proof scope and counts. Declaration-only inputs
-explicitly report that there are no function contracts to verify. Ordinary-only
-inputs report their type-checked function count and core Copy/move, whole-value loan, and Copy-safe borrowed-access check results,
-and explicitly state that they
-are not executed or verified; constrained results are not proven. In mixed inputs,
-only verified mutation functions contribute to the proof counts.
+---
 
-Exit codes: `0` for frontend acceptance and any supported verified obligations established, `1` for source/semantic/
-proof failure, `2` for command usage or file-reading errors.
+# Detailed Prototype Specification & Engineering Reference
+
+The sections below are for compiler engineers and contributors. They document the exact implemented grammar, semantic boundaries, verification scope, and historical design-decision progression of the compiler prototype.
 
 ## Supported grammar
 

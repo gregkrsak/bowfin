@@ -203,7 +203,7 @@ Each systems and verification language draws the boundary between compiler guara
   </picture>
 </p>
 
-- **C:** The portable embedded baseline (and Bowfin emits Restricted C17); C23 adds bit-precise `_BitInt(N)` integers, while memory safety, contracts, and formal proof remain outside the core language (`assert()`, conventions, Frama-C/CBMC).
+- **C:** The portable embedded baseline (and Bowfin can emit Restricted C17); C23 adds bit-precise `_BitInt(N)` integers, while memory safety, contracts, and formal proof remain outside the core language (`assert()`, conventions, Frama-C/CBMC).
 - **C++:** Adds RAII, templates, and language-level runtime-checked C++26 contracts for high-performance systems, without compiler-enforced aliasing safety or an integrated verifier.
 - **Zig:** Optimizes for explicit C replacement with slice bounds checking, safety modes, and arbitrary bit-width integers, relying on `std.debug.assert` and allocator-passing idioms rather than static proof.
 - **Rust:** Proved that ownership and borrowing scale to general systems work; domain ranges, pre/postconditions, and formal verification live in library wrappers and external tools (Kani, Verus).
