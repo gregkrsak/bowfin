@@ -68,7 +68,6 @@ bowfin/
 │   │   ├── DECISION_TEMPLATE.md
 │   │   ├── DESIGN_PRINCIPLES.md
 │   │   ├── HANDOFF_PROMPT.md
-│   │   ├── BOWFIN_AI_CONTEXT_BUNDLE.md
 │   │   ├── BOWFIN_CONTEXT.md
 │   │   ├── LANGUAGE_DECISIONS.md
 │   │   ├── OPEN_QUESTIONS.md
