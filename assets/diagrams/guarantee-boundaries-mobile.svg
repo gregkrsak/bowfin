@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg width="640" height="1412" viewBox="0 0 640 1412" role="img" aria-labelledby="title desc" version="1.1" xmlns="http://www.w3.org/2000/svg">
+  <title id="title">Where the guarantees live (mobile): Bowfin compared to six peers</title>
+  <desc id="desc">Mobile stacked guarantee-boundary strip comparing C, C++, Zig, Rust, Dafny, Ada/SPARK, and Bowfin across five architectural boundaries.</desc>
+  <rect width="640" height="1412" rx="28" fill="#10131A"/>
+  <text x="36" y="64" fill="#F2F5FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="26" font-weight="700" letter-spacing="0.3">WHERE THE GUARANTEES LIVE</text>
+  <text x="36" y="96" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15">How seven languages divide responsibility across</text>
+  <text x="36" y="117" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15">five architectural boundaries.</text>
+  <line x1="36" y1="140" x2="604" y2="140" stroke="#303B4C" stroke-width="1"/>
+  <g font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">
+    <rect x="36" y="160" width="16" height="13" rx="3" fill="#42DEEE"/>
+    <text x="60" y="171" fill="#F2F5FB">Core language (static)</text>
+    <rect x="318" y="160" width="16" height="13" rx="3" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+    <text x="342" y="171" fill="#E2F7FB">Core (runtime / partial)</text>
+    <rect x="36" y="192" width="16" height="13" rx="3" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="60" y="203" fill="#AEC0D6">Library, tool, or idiom</text>
+    <rect x="318" y="192" width="16" height="13" rx="3" fill="#121620" stroke="#2A3547" stroke-width="1.1"/>
+    <text x="342" y="203" fill="#8698B0">Programmer / not built in</text>
+  </g>
+  <line x1="36" y1="226" x2="604" y2="226" stroke="#303B4C" stroke-width="1"/>
+  <text x="36" y="256" fill="#F2F5FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="600">C</text>
+  <text x="126" y="273" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">NO-GC MEMORY</text>
+  <rect x="36" y="280" width="180" height="34" rx="7" fill="#121620" stroke="#2A3547" stroke-width="1.1"/>
+  <text x="126" y="302" fill="#8698B0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">Manual pointers</text>
+  <text x="320" y="273" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">DOMAIN RANGES</text>
+  <rect x="230" y="280" width="180" height="34" rx="7" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+  <text x="320" y="302" fill="#E2F7FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" text-anchor="middle">C23 _BitInt(N)</text>
+  <text x="514" y="273" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">CONTRACTS</text>
+  <rect x="424" y="280" width="180" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="514" y="302" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">assert() / linters</text>
+  <text x="174" y="331" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">EXPLICIT EFFECTS</text>
+  <rect x="36" y="338" width="277" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="174" y="360" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">Convention</text>
+  <text x="465" y="331" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">STATIC PROOF</text>
+  <rect x="327" y="338" width="277" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="465" y="360" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">Frama-C / CBMC</text>
+  <text x="36" y="406" fill="#F2F5FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="600">C++</text>
+  <text x="126" y="423" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">NO-GC MEMORY</text>
+  <rect x="36" y="430" width="180" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="126" y="452" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">RAII / smart ptrs</text>
+  <text x="320" y="423" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">DOMAIN RANGES</text>
+  <rect x="230" y="430" width="180" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="320" y="452" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">Wrapper classes</text>
+  <text x="514" y="423" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">CONTRACTS</text>
+  <rect x="424" y="430" width="180" height="34" rx="7" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+  <text x="514" y="452" fill="#E2F7FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" text-anchor="middle">C++26 contracts</text>
+  <text x="174" y="481" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">EXPLICIT EFFECTS</text>
+  <rect x="36" y="488" width="277" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="174" y="510" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">const / noexcept</text>
+  <text x="465" y="481" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">STATIC PROOF</text>
+  <rect x="327" y="488" width="277" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="465" y="510" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">Sanitizers / tools</text>
+  <text x="36" y="556" fill="#F2F5FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="600">Zig</text>
+  <text x="126" y="573" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">NO-GC MEMORY</text>
+  <rect x="36" y="580" width="180" height="34" rx="7" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+  <text x="126" y="602" fill="#E2F7FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" text-anchor="middle">Bounds + modes</text>
+  <text x="320" y="573" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">DOMAIN RANGES</text>
+  <rect x="230" y="580" width="180" height="34" rx="7" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+  <text x="320" y="602" fill="#E2F7FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" text-anchor="middle">Bit-width ints</text>
+  <text x="514" y="573" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">CONTRACTS</text>
+  <rect x="424" y="580" width="180" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="514" y="602" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">std.debug.assert</text>
+  <text x="174" y="631" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">EXPLICIT EFFECTS</text>
+  <rect x="36" y="638" width="277" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="174" y="660" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">Allocator idiom</text>
+  <text x="465" y="631" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">STATIC PROOF</text>
+  <rect x="327" y="638" width="277" height="34" rx="7" fill="#121620" stroke="#2A3547" stroke-width="1.1"/>
+  <text x="465" y="660" fill="#8698B0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">Testing / modes</text>
+  <text x="36" y="706" fill="#F2F5FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="600">Rust</text>
+  <text x="126" y="723" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">NO-GC MEMORY</text>
+  <rect x="36" y="730" width="180" height="34" rx="7" fill="#42DEEE"/>
+  <text x="126" y="752" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">Ownership</text>
+  <text x="320" y="723" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">DOMAIN RANGES</text>
+  <rect x="230" y="730" width="180" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="320" y="752" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">Wrapper types</text>
+  <text x="514" y="723" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">CONTRACTS</text>
+  <rect x="424" y="730" width="180" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="514" y="752" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">External crates</text>
+  <text x="174" y="781" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">EXPLICIT EFFECTS</text>
+  <rect x="36" y="788" width="277" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="174" y="810" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">const / no_std</text>
+  <text x="465" y="781" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">STATIC PROOF</text>
+  <rect x="327" y="788" width="277" height="34" rx="7" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="465" y="810" fill="#AEC0D6" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="middle">Kani / Verus</text>
+  <text x="36" y="856" fill="#F2F5FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="600">Dafny</text>
+  <text x="126" y="873" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">NO-GC MEMORY</text>
+  <rect x="36" y="880" width="180" height="34" rx="7" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+  <text x="126" y="902" fill="#E2F7FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" text-anchor="middle">GC-managed (safe)</text>
+  <text x="320" y="873" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">DOMAIN RANGES</text>
+  <rect x="230" y="880" width="180" height="34" rx="7" fill="#42DEEE"/>
+  <text x="320" y="902" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">Subset types</text>
+  <text x="514" y="873" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">CONTRACTS</text>
+  <rect x="424" y="880" width="180" height="34" rx="7" fill="#42DEEE"/>
+  <text x="514" y="902" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">requires / ensures</text>
+  <text x="174" y="931" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">EXPLICIT EFFECTS</text>
+  <rect x="36" y="938" width="277" height="34" rx="7" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+  <text x="174" y="960" fill="#E2F7FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" text-anchor="middle">Heap framing</text>
+  <text x="465" y="931" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">STATIC PROOF</text>
+  <rect x="327" y="938" width="277" height="34" rx="7" fill="#42DEEE"/>
+  <text x="465" y="960" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">Z3 SMT built in</text>
+  <text x="36" y="1006" fill="#F2F5FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="600">Ada/SPARK</text>
+  <text x="126" y="1023" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">NO-GC MEMORY</text>
+  <rect x="36" y="1030" width="180" height="34" rx="7" fill="#42DEEE"/>
+  <text x="126" y="1052" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">SPARK ownership</text>
+  <text x="320" y="1023" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">DOMAIN RANGES</text>
+  <rect x="230" y="1030" width="180" height="34" rx="7" fill="#42DEEE"/>
+  <text x="320" y="1052" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">Range types</text>
+  <text x="514" y="1023" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">CONTRACTS</text>
+  <rect x="424" y="1030" width="180" height="34" rx="7" fill="#42DEEE"/>
+  <text x="514" y="1052" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">SPARK contracts</text>
+  <text x="174" y="1081" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">EXPLICIT EFFECTS</text>
+  <rect x="36" y="1088" width="277" height="34" rx="7" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+  <text x="174" y="1110" fill="#E2F7FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" text-anchor="middle">Global / flow</text>
+  <text x="465" y="1081" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">STATIC PROOF</text>
+  <rect x="327" y="1088" width="277" height="34" rx="7" fill="#42DEEE"/>
+  <text x="465" y="1110" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">GNATprove</text>
+  <line x1="36" y1="1146" x2="604" y2="1146" stroke="#303B4C" stroke-width="1"/>
+  <rect x="36" y="1152" width="4" height="24" rx="2" fill="#C0A2FF"/>
+  <text x="50" y="1170" fill="#C0A2FF" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700">Bowfin</text>
+  <text x="126" y="1187" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">NO-GC MEMORY</text>
+  <rect x="36" y="1194" width="180" height="34" rx="7" fill="#42DEEE"/>
+  <text x="126" y="1216" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">Ownership + linear</text>
+  <text x="320" y="1187" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">DOMAIN RANGES</text>
+  <rect x="230" y="1194" width="180" height="34" rx="7" fill="#42DEEE"/>
+  <text x="320" y="1216" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">range types</text>
+  <text x="514" y="1187" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">CONTRACTS</text>
+  <rect x="424" y="1194" width="180" height="34" rx="7" fill="#42DEEE"/>
+  <text x="514" y="1216" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">requires / ensures</text>
+  <text x="174" y="1245" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">EXPLICIT EFFECTS</text>
+  <rect x="36" y="1252" width="277" height="34" rx="7" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+  <text x="174" y="1274" fill="#E2F7FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" text-anchor="middle">Upper bounds (WIP)</text>
+  <text x="465" y="1245" fill="#AEBBCD" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="middle">STATIC PROOF</text>
+  <rect x="327" y="1252" width="277" height="34" rx="7" fill="#42DEEE"/>
+  <text x="465" y="1274" fill="#081016" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">safe → verified</text>
+  <text x="36" y="1358" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">Comparison reflects language architecture. Bowfin is an early-stage</text>
+  <text x="36" y="1377" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">prototype; broader effects and expanded SMT proof remain in active</text>
+  <text x="36" y="1396" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">development (see Status below).</text>
+</svg>

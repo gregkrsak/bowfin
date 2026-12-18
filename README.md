@@ -20,7 +20,7 @@
   <a href="#a-quick-taste">Quick Taste</a> ·
   <a href="#try-bowfin-today">Try It Today</a> ·
   <a href="#one-language-with-escalating-assurance">Core Model</a> ·
-  <a href="#how-bowfin-compares-to-rust-ada-zig-bend-and-mojo">Comparisons</a> ·
+  <a href="#how-bowfin-compares-to-rust-ada-zig-dafny-c-and-c">Comparisons</a> ·
   <a href="#what-works-today-vs-whats-next">Status</a> ·
   <a href="#contributing">Contributing</a> ·
   <a href="#license">License</a>
@@ -189,21 +189,26 @@ control_loop
 
 ---
 
-## How Bowfin compares to Rust, Ada, Zig, Bend, and Mojo
+## How Bowfin compares to Rust, Ada, Zig, Dafny, C, and C++
 
 > **Rust taught Bowfin how ownership can shape a language.**  
 > **Ada/SPARK taught Bowfin that specifications and proof belong in real engineering.**
 
-Each modern systems language optimizes for a distinct center of gravity—memory safety (Rust), industrial proof (Ada/SPARK), explicit C-level control (Zig), effortless massive parallelism (Bend), or high-performance AI/accelerator compute (Mojo). Bowfin explores designing ownership, contracts, explicit effects, and visible trust boundaries together from the beginning.
+Each systems and verification language draws the boundary between compiler guarantees, runtime checks, external tools, and programmer discipline in a different place. Bowfin explores designing ownership, domain ranges, contracts, explicit effects, and incremental proof together from the beginning:
 
-| Capability | Rust | Ada/SPARK | Zig | Bend | Mojo | Bowfin |
-|---|---|---|---|---|---|---|
-| **Memory model** | Ownership & borrowing | SPARK ownership / Ravenscar | Manual, explicit allocators | GC-free interaction nets (HVM) | Ownership & value semantics | Ownership, borrowing, & linear resources |
-| **Domain / range types** | Wrapper types | First-class ranges | Arbitrary bit-width ints | Algebraic types | Parametric types | First-class `range` types |
-| **Pre / postconditions** | External crates / tools | First-class SPARK contracts | Runtime assertions | Not built in | Runtime / comptime checks | First-class (`requires` / `ensures`) |
-| **Explicit effects** | Encoded indirectly | Data / flow annotations | Explicit allocators only | Pure by default (IO runtime) | Not language-level | Explicit ordinary upper bounds; broader system in design |
-| **Verification model** | External tools (Kani, Verus) | Integrated SPARK proof | Testing & safety modes | Parallelism-first, no verifier | Compute-first, no verifier | Incremental `safe → checked → verified` |
-| **Center of gravity** | General safe systems | Safety-critical proof | Explicit C replacement | Massive CPU/GPU parallelism | AI & accelerator compute | Auditable, provable systems |
+<p align="center">
+  <picture>
+    <source media="(max-width: 767px)" srcset="./assets/diagrams/guarantee-boundaries-mobile.svg">
+    <img src="./assets/diagrams/guarantee-boundaries.svg" alt="Guarantee-boundary strip comparing C, C++, Zig, Rust, Dafny, Ada/SPARK, and Bowfin across No-GC memory safety, domain ranges, contracts, explicit effects, and static proof" width="100%">
+  </picture>
+</p>
+
+- **C:** The portable embedded baseline (and Bowfin emits Restricted C17); C23 adds bit-precise `_BitInt(N)` integers, while memory safety, contracts, and formal proof remain outside the core language (`assert()`, conventions, Frama-C/CBMC).
+- **C++:** Adds RAII, templates, and language-level runtime-checked C++26 contracts for high-performance systems, without compiler-enforced aliasing safety or an integrated verifier.
+- **Zig:** Optimizes for explicit C replacement with slice bounds checking, safety modes, and arbitrary bit-width integers, relying on `std.debug.assert` and allocator-passing idioms rather than static proof.
+- **Rust:** Proved that ownership and borrowing scale to general systems work; domain ranges, pre/postconditions, and formal verification live in library wrappers and external tools (Kani, Verus).
+- **Dafny:** Makes predicate subset types, `requires`/`ensures` contracts, heap framing, and Z3 SMT proof first-class, while targeting GC-managed host runtimes rather than ownership-controlled bare-metal systems.
+- **Ada/SPARK:** Set the industrial bar for first-class range types, SPARK contracts, dataflow aspects, and integrated proof (`GNATprove`); Bowfin brings that specification rigor to an ownership-native, modern systems syntax.
 
 ---
 
