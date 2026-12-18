@@ -225,7 +225,7 @@ Bowfin is an early-stage language project. CI workflows report regression and do
 
 ### Go deeper in `docs/`
 
-[Documentation map](docs/README.md) · [Compiler prototype scope](compiler/README.md) · [Documentation policy](docs/DOCUMENTATION_POLICY.md) · [Bounded execution](docs/BOUNDED_EXECUTION.md) · [Sentinel 0 reference app](docs/SENTINEL.md) · [Native target roadmap](docs/TARGET_ROADMAP.md) · [Design principles](docs/ai/DESIGN_PRINCIPLES.md) · [Language decisions](docs/ai/LANGUAGE_DECISIONS.md) · [Toolchain constraints](docs/ai/TOOLCHAIN_CONSTRAINTS.md)
+[Documentation map](docs/README.md) · [Install & quickstart](compiler/README.md) · [Compiler engineering reference](compiler/REFERENCE.md) · [Documentation policy](docs/DOCUMENTATION_POLICY.md) · [Bounded execution](docs/BOUNDED_EXECUTION.md) · [Sentinel 0 reference app](docs/SENTINEL.md) · [Native target roadmap](docs/TARGET_ROADMAP.md) · [Design principles](docs/ai/DESIGN_PRINCIPLES.md) · [Language decisions](docs/ai/LANGUAGE_DECISIONS.md) · [Toolchain constraints](docs/ai/TOOLCHAIN_CONSTRAINTS.md)
 
 ---
 
