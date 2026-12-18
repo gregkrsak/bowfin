@@ -22,12 +22,12 @@ STAGE_N1_IGNORED_COUNT = 55
 STAGE_N1_IGNORED_SHA256 = "18446a714d14fe0dbb02bc612f164c391e1a5c29291d7d90ff0d5ac032add11e"
 STAGE_N1_COMPLETE_COUNT = 2816
 STAGE_N1_COMPLETE_SHA256 = "4b68b09be80278d9d1773d8274560861146a7af733d701c923b565ea7961c5eb"
-STAGE_N2A_ADDITIONS_COUNT = 17
-STAGE_N2A_ADDITIONS_SHA256 = "0d5da8f35e20ceea28ab30a01e672352d7fed3eeb5532bbd22082992a96e8984"
-STAGE_N2A_IGNORED_COUNT = 5
-STAGE_N2A_IGNORED_SHA256 = "c18218df0e8abd877a67f6c5b82542e22eb8db13db5f720befb217270f92c139"
-STAGE_N2A_COMPLETE_COUNT = 2833
-STAGE_N2A_COMPLETE_SHA256 = "9d28d41a884eead4c66221dd169053d87533cb76f082d718146936c1de3879e3"
+STAGE_N2A_ADDITIONS_COUNT = 29
+STAGE_N2A_ADDITIONS_SHA256 = "b1f8283f22022803b9c1e289153d7617795cee9eef50f42f47ca887c35d39d6f"
+STAGE_N2A_IGNORED_COUNT = 7
+STAGE_N2A_IGNORED_SHA256 = "9990b0f31af11e281daa3849c8c845dd11df9a3d26a7980737e8612e74bd10a4"
+STAGE_N2A_COMPLETE_COUNT = 2845
+STAGE_N2A_COMPLETE_SHA256 = "bfaf4e2b8d972992c3966a5a052da7a9e83ea589565f86ae532d19058a001e75"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -42,7 +42,10 @@ RETAINED_PRE_N1_CONFORMANCE = frozenset({
 
 
 def is_stage_n2a_addition(identity):
-    return identity.startswith("lib.rs::execution::native_v2::")
+    return identity.startswith((
+        "lib.rs::execution::native_v2::",
+        "tests/execution_cli.rs::stage_n2a_",
+    ))
 
 
 def is_stage_n1_addition(identity):
@@ -108,7 +111,7 @@ actual = {}
 stage_n1_ignored = set()
 stage_n2a_ignored = set()
 for target, group, ignored_group in zip(targets, groups, ignored_groups):
-    if target != "lib.rs":
+    if target not in {"lib.rs", "tests/execution_cli.rs"}:
         assert not ignored_group, f"unexpected ignored tests in {target}"
     for name, outcome in ignored_group:
         identity = target + "::" + name
@@ -120,7 +123,10 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
         assert outcome == "ignored", identity + ": " + outcome
         if identity.startswith("lib.rs::execution::native::"):
             stage_n1_ignored.add(identity)
-        elif identity.startswith("lib.rs::execution::native_v2::"):
+        elif identity.startswith((
+            "lib.rs::execution::native_v2::",
+            "tests/execution_cli.rs::stage_n2a_",
+        )):
             stage_n2a_ignored.add(identity)
         else:
             raise AssertionError("unexpected ignored identity: " + identity)

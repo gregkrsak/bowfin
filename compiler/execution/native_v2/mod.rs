@@ -20,6 +20,7 @@
 
 pub(in crate::execution) mod abi;
 pub(in crate::execution) mod admit;
+pub(in crate::execution) mod driver;
 pub(in crate::execution) mod emit_c;
 pub(in crate::execution) mod emit_llvm;
 pub(in crate::execution) mod plan;
@@ -30,23 +31,20 @@ use std::fmt;
 use crate::execution::{CheckedExecutable, ExecutionError};
 use crate::hir::FunctionId;
 
-use self::admit::{admit_entry, admit_named_entry, AdmittedProgramV2, NativeAdmitError};
+use self::admit::{admit_entry, AdmittedProgramV2, NativeAdmitError};
 use self::emit_c::{emit_c17, CEmitErrorV2};
 use self::emit_llvm::{emit_llvm_ir, LlvmEmitErrorV2};
 use self::plan::{lower_plan, NativePlanV2};
 use self::validate::{validate_plan, PlanValidationError, ValidatedNativePlanV2};
 
-/// Embedded `bowfin_rt_v2.h` freestanding ABI header staged by the `#153`
+/// Embedded `bowfin_rt_v2.h` freestanding ABI header staged by the Stage N2A
 /// native toolchain driver and 3-way differential verification harness.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const BOWFIN_RT_V2_H: &str = include_str!("bowfin_rt_v2.h");
 
 /// Embedded `bowfin_rt_v2.c` replaceable host runtime adapter staged by the
-/// `#153` native toolchain driver and 3-way differential verification harness.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Stage N2A native toolchain driver and 3-way differential verification harness.
 pub(in crate::execution) const BOWFIN_RT_V2_C: &str = include_str!("bowfin_rt_v2.c");
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(in crate::execution) enum NativePrepareErrorV2 {
     Admit(NativeAdmitError),
@@ -64,7 +62,6 @@ impl fmt::Display for NativePrepareErrorV2 {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(in crate::execution) enum NativeEmitErrorV2 {
     Validate(PlanValidationError),
@@ -83,14 +80,12 @@ impl fmt::Display for NativeEmitErrorV2 {
 }
 
 /// Owned bundle pairing an `AdmittedProgramV2` and its lowered `NativePlanV2`
-/// after passing 1-to-1 MIR validation. Consumed by `#153` CLI `bowfin build`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// after passing 1-to-1 MIR validation. Consumed by `driver` and CLI `bowfin build`.
 pub(in crate::execution) struct PreparedNativeModuleV2<'a> {
     admitted: AdmittedProgramV2<'a>,
     plan: NativePlanV2,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<'a> PreparedNativeModuleV2<'a> {
     pub(in crate::execution) fn admitted(&self) -> &AdmittedProgramV2<'a> {
         &self.admitted
@@ -117,7 +112,6 @@ impl<'a> PreparedNativeModuleV2<'a> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) fn prepare_native_module_v2(
     executable: &CheckedExecutable,
     entry: FunctionId,
@@ -128,16 +122,14 @@ pub(in crate::execution) fn prepare_native_module_v2(
     Ok(PreparedNativeModuleV2 { admitted, plan })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) fn prepare_named_native_module_v2<'a>(
     executable: &'a CheckedExecutable,
     entry_name: &str,
 ) -> Result<PreparedNativeModuleV2<'a>, NativePrepareErrorV2> {
-    let admitted =
-        admit_named_entry(executable, entry_name).map_err(NativePrepareErrorV2::Admit)?;
-    let plan = lower_plan(&admitted).map_err(NativePrepareErrorV2::Lower)?;
-    let _ = validate_plan(&admitted, &plan).map_err(NativePrepareErrorV2::Validate)?;
-    Ok(PreparedNativeModuleV2 { admitted, plan })
+    let entry = executable
+        .entry(entry_name)
+        .map_err(|e| NativePrepareErrorV2::Admit(NativeAdmitError::Entry(e)))?;
+    prepare_native_module_v2(executable, entry)
 }
 
 #[cfg(test)]
@@ -933,7 +925,7 @@ fn root() -> bool {
             });
         assert!(validate_plan(&admitted, &injected_op).is_err());
 
-        // 9. Injected unreachable extra ANF block.
+        // 9. Injected unreachable extra ANF block (rejected directly in Pass 1).
         let mut injected_block = clean_plan.clone();
         let next_bid = u32::try_from(injected_block.functions[0].blocks.len()).unwrap();
         injected_block.functions[0].blocks.push(PlanBlockV2 {
@@ -943,7 +935,10 @@ fn root() -> bool {
             ops: Vec::new(),
             terminator: PlanTerminatorV2::ReturnValue { value: TempId(0) },
         });
-        assert!(validate_plan(&admitted, &injected_block).is_err());
+        let dead_err = validate_plan(&admitted, &injected_block)
+            .err()
+            .expect("Pass 1 must reject unreachable PlanBlockV2");
+        assert_eq!(dead_err.message, "unreachable PlanBlockV2 in function CFG");
 
         // 10. Unreferenced extra row in `stop_sites` and corrupted coordinate in `stop_sites`.
         let mut extra_site = clean_plan.clone();
@@ -965,5 +960,280 @@ fn root() -> bool {
             }
         }
         assert!(validate_plan(&admitted, &wrong_range_site).is_err());
+    }
+
+    #[test]
+    fn validator_rejects_non_scalar_reassignment_call_sites_short_circuit_and_loop_temp_mutations()
+    {
+        let source = r#"
+type Count = range 0..20;
+record Pair { a: Count, b: Count }
+fn ping() {}
+fn bump(v: Count) -> Count {
+    return v - 1;
+}
+fn root() -> bool {
+    ping();
+    let mut rec = Pair { a: 8, b: 3 };
+    let mut c = rec.a;
+    while (c <= 10) && !(c == 2) {
+        if (c == 5) || (rec.b == 3) {
+            rec.a = bump(c);
+        } else {
+            rec.b = 2;
+        }
+        c = bump(c);
+    }
+    return rec.a <= 10;
+}
+"#;
+        let executable = prepare_execution(source, AdmissionLimits::default()).expect("fixture");
+        let admitted = admit_named_entry(&executable, "root").expect("admit root");
+        let clean_plan = lower_plan(&admitted).expect("lower root");
+        assert!(validate_plan(&admitted, &clean_plan).is_ok());
+
+        // 1. N2A1-M02 Pass 1: mutating a mutable Record local's initializer WriteLocal to
+        // `is_init: false` must be rejected in Pass 1 because Stage N2A allows non-init
+        // WriteLocal reassignment strictly on `Bool | Range(_)`.
+        let mut bad_record_reassign = clean_plan.clone();
+        let rec_local_id = bad_record_reassign.functions[0]
+            .locals
+            .iter()
+            .find(|l| matches!(l.ty, super::plan::PlanTypeV2::Record(_)))
+            .expect("mutable Record local")
+            .id;
+        let mut flipped = false;
+        for block in &mut bad_record_reassign.functions[0].blocks {
+            for op in &mut block.ops {
+                if let PlanOpV2::WriteLocal { local, is_init, .. } = op {
+                    if *local == rec_local_id {
+                        *is_init = false;
+                        flipped = true;
+                    }
+                }
+            }
+        }
+        assert!(flipped);
+        let rec_err = validate_plan(&admitted, &bad_record_reassign)
+            .err()
+            .expect("non-scalar WriteLocal reassignment must fail");
+        assert_eq!(
+            rec_err.message,
+            "WriteLocal reassignment requires Bool or Range local in Stage N2A"
+        );
+
+        // 2. N2A1-M03 `call_sites` bounds and table integrity mutations.
+        let oob_cs = super::plan::CallSiteId(u32::try_from(clean_plan.call_sites.len()).unwrap());
+        let mut bad_call_value_cs = clean_plan.clone();
+        let mut mutated_cv = false;
+        for block in &mut bad_call_value_cs.functions[0].blocks {
+            for op in &mut block.ops {
+                if let PlanOpV2::CallValue { call_site, .. } = op {
+                    *call_site = oob_cs;
+                    mutated_cv = true;
+                    break;
+                }
+            }
+            if mutated_cv {
+                break;
+            }
+        }
+        assert!(mutated_cv);
+        assert_eq!(
+            validate_plan(&admitted, &bad_call_value_cs)
+                .err()
+                .unwrap()
+                .message,
+            "CallValue call_site OOB"
+        );
+
+        let mut bad_call_void_cs = clean_plan.clone();
+        let mut mutated_cvoid = false;
+        for block in &mut bad_call_void_cs.functions[0].blocks {
+            for op in &mut block.ops {
+                if let PlanOpV2::CallVoid { call_site, .. } = op {
+                    *call_site = oob_cs;
+                    mutated_cvoid = true;
+                    break;
+                }
+            }
+            if mutated_cvoid {
+                break;
+            }
+        }
+        assert!(mutated_cvoid);
+        assert_eq!(
+            validate_plan(&admitted, &bad_call_void_cs)
+                .err()
+                .unwrap()
+                .message,
+            "CallVoid call_site OOB"
+        );
+
+        let mut extra_call_site = clean_plan.clone();
+        extra_call_site.call_sites.push(BowfinCallSiteV2 {
+            callee_function_id: clean_plan.root.entry.0 as u32,
+            call_line: 999,
+            call_col: 1,
+        });
+        assert_eq!(
+            validate_plan(&admitted, &extra_call_site)
+                .err()
+                .unwrap()
+                .message,
+            "unreferenced row in plan.call_sites"
+        );
+
+        let mut tampered_call_coord = clean_plan.clone();
+        tampered_call_coord.call_sites[1].call_line += 100;
+        assert_eq!(
+            validate_plan(&admitted, &tampered_call_coord)
+                .err()
+                .unwrap()
+                .message,
+            "BowfinCallSiteV2 coordinates disagree with MIR call"
+        );
+
+        // 3. N2A1-M03 short-circuit diamond fuel and slot tampering.
+        let sc_arm_idx = clean_plan.functions[0]
+            .blocks
+            .iter()
+            .position(|b| {
+                !b.is_mir_entry
+                    && b.ops.len() == 2
+                    && matches!(b.ops[0], PlanOpV2::ConstBool { .. })
+                    && matches!(b.ops[1], PlanOpV2::WriteShortCircuitSlot { .. })
+            })
+            .expect("short-circuit bypass arm block");
+
+        // 3a. Injecting fuel charge into short-circuit bypass arm must fail Pass 2.
+        let mut sc_injected_fuel = clean_plan.clone();
+        sc_injected_fuel.functions[0].blocks[sc_arm_idx].ops.insert(
+            0,
+            PlanOpV2::ChargeFuel {
+                units: 1,
+                site: StopSiteId(0),
+            },
+        );
+        assert_eq!(
+            validate_plan(&admitted, &sc_injected_fuel)
+                .err()
+                .unwrap()
+                .message,
+            "short-circuit arm ConstBool mismatch"
+        );
+
+        // 3b. Out-of-bounds ShortCircuitSlotId in WriteShortCircuitSlot must fail Pass 1.
+        let mut sc_oob_slot = clean_plan.clone();
+        if let PlanOpV2::WriteShortCircuitSlot { slot, .. } =
+            &mut sc_oob_slot.functions[0].blocks[sc_arm_idx].ops[1]
+        {
+            *slot = super::plan::ShortCircuitSlotId(99);
+        }
+        assert_eq!(
+            validate_plan(&admitted, &sc_oob_slot)
+                .err()
+                .unwrap()
+                .message,
+            "WriteShortCircuitSlot OOB"
+        );
+
+        // 3c. Omitting WriteShortCircuitSlot on one arm of the diamond breaks must-def at join.
+        let mut sc_missing_arm_write = clean_plan.clone();
+        sc_missing_arm_write.functions[0].blocks[sc_arm_idx]
+            .ops
+            .pop();
+        assert_eq!(
+            validate_plan(&admitted, &sc_missing_arm_write)
+                .err()
+                .unwrap()
+                .message,
+            "ReadShortCircuitSlot OOB or not written on all incoming paths"
+        );
+
+        // 3d. Writing the wrong ShortCircuitSlotId on the RHS arm while keeping the bypass arm's
+        // slot id breaks both join dominance and Pass 2 diamond correspondence.
+        assert!(clean_plan.functions[0].short_circuit_slots.len() >= 2);
+        let mut sc_mismatched_slot = clean_plan.clone();
+        if let PlanOpV2::WriteShortCircuitSlot { slot, .. } =
+            &mut sc_mismatched_slot.functions[0].blocks[sc_arm_idx].ops[1]
+        {
+            *slot = super::plan::ShortCircuitSlotId(if slot.0 == 0 { 1 } else { 0 });
+        }
+        assert!(validate_plan(&admitted, &sc_mismatched_slot).is_err());
+
+        // 4. N2A1-M03 intra-loop TempId use-before-def and back-edge non-dominance.
+        // Locate the `c = bump(c)` block inside the while-loop latch (`CallValue` to `bump`
+        // followed by `WriteLocal` to `c` and `Goto` back to the while header).
+        let bump_id = clean_plan
+            .functions
+            .iter()
+            .find(|f| f.name == "bump")
+            .expect("bump fn")
+            .id;
+        let (latch_b_idx, header_b_idx, arg_temp, call_dst_temp) = clean_plan.functions[0]
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b_idx, b)| {
+                let PlanTerminatorV2::Goto { target } = b.terminator else {
+                    return None;
+                };
+                if (target.0 as usize) >= b_idx {
+                    return None;
+                }
+                for op in &b.ops {
+                    if let PlanOpV2::CallValue {
+                        dst, callee, args, ..
+                    } = op
+                    {
+                        if *callee == bump_id {
+                            return Some((b_idx, target.0 as usize, args[0], *dst));
+                        }
+                    }
+                }
+                None
+            })
+            .expect("while-loop latch block with back-edge Goto");
+        assert_ne!(arg_temp, call_dst_temp);
+
+        // 4a. Same-block lexical use-before-def inside the loop latch: pass `call_dst_temp`
+        // as an argument to `CallValue` before `CallValue` defines `call_dst_temp`.
+        let mut loop_same_block_ubd = clean_plan.clone();
+        for op in &mut loop_same_block_ubd.functions[0].blocks[latch_b_idx].ops {
+            if let PlanOpV2::CallValue { callee, args, .. } = op {
+                if *callee == bump_id {
+                    args[0] = call_dst_temp;
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            validate_plan(&admitted, &loop_same_block_ubd)
+                .err()
+                .unwrap()
+                .message,
+            "use of undefined or non-dominating TempId"
+        );
+
+        // 4b. Loop-carried back-edge use-before-def: make a CompareNumeric in the loop header
+        // read `call_dst_temp` (defined only in the loop latch across the back-edge).
+        let mut loop_backedge_ubd = clean_plan.clone();
+        let mut rewrote_header = false;
+        for op in &mut loop_backedge_ubd.functions[0].blocks[header_b_idx].ops {
+            if let PlanOpV2::CompareNumeric { left, .. } = op {
+                *left = call_dst_temp;
+                rewrote_header = true;
+                break;
+            }
+        }
+        assert!(rewrote_header);
+        assert_eq!(
+            validate_plan(&admitted, &loop_backedge_ubd)
+                .err()
+                .unwrap()
+                .message,
+            "use of undefined or non-dominating TempId"
+        );
     }
 }

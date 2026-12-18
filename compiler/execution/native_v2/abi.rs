@@ -269,12 +269,18 @@ impl BowfinExecCtx {
     /// Initialize an execution context from validated `ExecutionLimits`,
     /// keeping all Stage N2B custody fields explicitly zeroed/null.
     pub(in crate::execution) fn for_limits(limits: ExecutionLimits) -> Result<Self, &'static str> {
+        limits
+            .validate()
+            .map_err(|_| "unvalidated ExecutionLimits")?;
+        if limits.trace_depth > TRACE_CALL_SITES_CAPACITY {
+            return Err("trace_depth exceeds TRACE_CALL_SITES_CAPACITY");
+        }
         let call_depth_limit =
             u32::try_from(limits.call_depth).map_err(|_| "call_depth_limit u32 overflow")?;
         let expr_depth_limit =
             u32::try_from(limits.expression_depth).map_err(|_| "expr_depth_limit u32 overflow")?;
-        let trace_limit = u32::try_from(limits.trace_depth.min(TRACE_CALL_SITES_CAPACITY))
-            .map_err(|_| "trace_limit u32 overflow")?;
+        let trace_limit =
+            u32::try_from(limits.trace_depth).map_err(|_| "trace_limit u32 overflow")?;
         Ok(Self {
             fuel_remaining: limits.steps,
             call_depth_limit,
@@ -330,3 +336,65 @@ const _: () = {
     assert!(offset_of!(BowfinExecCtx, reserved_flags) == 348);
     assert!(size_of::<BowfinExecCtx>() == 352);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_limits_validates_execution_limits_and_rejects_oversized_trace_depth() {
+        let ok_default =
+            BowfinExecCtx::for_limits(ExecutionLimits::default()).expect("default limits valid");
+        assert_eq!(
+            ok_default.trace_limit,
+            ExecutionLimits::default().trace_depth as u32
+        );
+        assert!(ok_default.n2b_slots_are_zeroed());
+
+        let ok_max = BowfinExecCtx::for_limits(ExecutionLimits::MAX).expect("MAX limits valid");
+        assert_eq!(ok_max.trace_limit, TRACE_CALL_SITES_CAPACITY as u32);
+        assert!(ok_max.n2b_slots_are_zeroed());
+
+        let zero_steps = ExecutionLimits {
+            steps: 0,
+            ..ExecutionLimits::default()
+        };
+        assert_eq!(
+            BowfinExecCtx::for_limits(zero_steps).unwrap_err(),
+            "unvalidated ExecutionLimits"
+        );
+
+        let excessive_steps = ExecutionLimits {
+            steps: ExecutionLimits::MAX.steps + 1,
+            ..ExecutionLimits::default()
+        };
+        assert_eq!(
+            BowfinExecCtx::for_limits(excessive_steps).unwrap_err(),
+            "unvalidated ExecutionLimits"
+        );
+
+        let zero_call_depth = ExecutionLimits {
+            call_depth: 0,
+            ..ExecutionLimits::default()
+        };
+        assert_eq!(
+            BowfinExecCtx::for_limits(zero_call_depth).unwrap_err(),
+            "unvalidated ExecutionLimits"
+        );
+
+        let zero_trace_depth = ExecutionLimits {
+            trace_depth: 0,
+            ..ExecutionLimits::default()
+        };
+        assert_eq!(
+            BowfinExecCtx::for_limits(zero_trace_depth).unwrap_err(),
+            "unvalidated ExecutionLimits"
+        );
+
+        let oversized_trace_depth = ExecutionLimits {
+            trace_depth: TRACE_CALL_SITES_CAPACITY + 1,
+            ..ExecutionLimits::default()
+        };
+        assert!(BowfinExecCtx::for_limits(oversized_trace_depth).is_err());
+    }
+}

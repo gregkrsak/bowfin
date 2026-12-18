@@ -23,6 +23,7 @@ use super::abi::{
     BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU, NO_RANGE_ID,
     TARGET_TRIPLE_X86_64_LINUX_GNU,
 };
+use super::emit_c::compute_reachable_blocks;
 use super::plan::{
     NativePlanV2, NumericCmpOp, PlanFunctionV2, PlanOpV2, PlanRangeDeclV2, PlanRecordDeclV2,
     PlanTerminatorV2, PlanTypeV2, TempId,
@@ -356,6 +357,18 @@ pub(in crate::execution) fn emit_llvm_ir(
         return Err(LlvmEmitErrorV2::new(None, "unsupported LLVM datalayout"));
     }
 
+    if validated
+        .executable()
+        .program
+        .functions()
+        .get(plan.root.entry.0)
+        .is_none()
+    {
+        return Err(LlvmEmitErrorV2::new(
+            None,
+            "root entry missing from HIR program",
+        ));
+    }
     let root_fn = find_function(plan, plan.root.entry, None)?;
     if !root_fn.parameters.is_empty() {
         return Err(LlvmEmitErrorV2::new(
@@ -727,22 +740,46 @@ fn emit_function_ir(
     );
     let _ = writeln!(out, "entry:");
 
-    // Pre-scan call instructions so every scratch BowfinArgs / BowfinRet slot
-    // is allocated once in `entry:` (zero dynamic stack growth inside loops).
+    if (func.entry_block.0 as usize) >= func.blocks.len() {
+        return Err(LlvmEmitErrorV2::new(
+            Some(func.id),
+            "entry_block out of bounds",
+        ));
+    }
+    let reachable = compute_reachable_blocks(func);
+
+    // Pre-scan reachable call instructions so every scratch BowfinArgs / BowfinRet
+    // slot is allocated once in `entry:` (zero dynamic stack growth inside loops).
     let mut call_slots = Vec::new();
-    for block in &func.blocks {
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        if !reachable[b_idx] {
+            continue;
+        }
         for op in &block.ops {
             match op {
                 PlanOpV2::CallValue { callee, args, .. } => {
                     let callee_fn = find_function(plan, *callee, Some(func.id))?;
+                    if callee_fn.return_type.is_none() {
+                        return Err(LlvmEmitErrorV2::new(
+                            Some(func.id),
+                            "CallValue targets no-value callee",
+                        ));
+                    }
                     call_slots.push(CallScratchSlot {
                         ord: call_slots.len(),
                         callee: *callee,
                         has_args: !args.is_empty(),
-                        has_ret: callee_fn.return_type.is_some(),
+                        has_ret: true,
                     });
                 }
                 PlanOpV2::CallVoid { callee, args, .. } => {
+                    let callee_fn = find_function(plan, *callee, Some(func.id))?;
+                    if callee_fn.return_type.is_some() {
+                        return Err(LlvmEmitErrorV2::new(
+                            Some(func.id),
+                            "CallVoid targets value-returning callee",
+                        ));
+                    }
                     call_slots.push(CallScratchSlot {
                         ord: call_slots.len(),
                         callee: *callee,
@@ -842,7 +879,10 @@ fn emit_function_ir(
     let _ = writeln!(out, "  br label %plan_bb_{}", func.entry_block.0);
 
     let mut next_call_ord = 0usize;
-    for block in &func.blocks {
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        if !reachable[b_idx] {
+            continue;
+        }
         let _ = writeln!(out, "plan_bb_{}:", block.id.0);
         for op in &block.ops {
             emit_op_ir(
@@ -1287,8 +1327,20 @@ fn emit_call_ir(
     };
 
     let ret_ptr = if dst.is_some() {
+        if callee_fn.return_type.is_none() {
+            return Err(LlvmEmitErrorV2::new(
+                Some(func.id),
+                "CallValue targets no-value callee",
+            ));
+        }
         format!("%call_ret_{}", slot.ord)
     } else {
+        if callee_fn.return_type.is_some() {
+            return Err(LlvmEmitErrorV2::new(
+                Some(func.id),
+                "CallVoid targets value-returning callee",
+            ));
+        }
         "null".to_owned()
     };
 
