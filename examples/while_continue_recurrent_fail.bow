@@ -1,6 +1,6 @@
 // Recurrent carried provenance protects every explicit backedge, even a skipped read.
-fn invalid(flag: bool, skip: bool) -> bool {
-    let mut value = false;
+function invalid(flag: bool, skip: bool) -> bool {
+    let mutable value = false;
     let view = &value;
     while flag {
         if skip {

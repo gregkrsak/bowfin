@@ -1,5 +1,5 @@
 // Explicit sensor-demo profile supplies Sensor, Reading and SensorError.
-fn sample()
+function sample()
     -> Result<success: Reading, failure: SensorError>
     effects io
 {

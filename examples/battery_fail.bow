@@ -4,8 +4,8 @@ record Battery {
     charge: Percent
 }
 
-verified fn consume(
-    battery: &mut Battery,
+verified function consume(
+    battery: &mutable Battery,
     amount: Percent
 )
     requires amount <= battery.charge
@@ -14,5 +14,5 @@ verified fn consume(
     battery.charge -= amount;
 }
 
-let mut battery = Battery { charge: 80 };
-consume(&mut battery, 90);
+let mutable battery = Battery { charge: 80 };
+consume(&mutable battery, 90);

@@ -1,7 +1,7 @@
 type Percent = range 0..100;
 record Ticket { value: Percent }
 
-fn bad(flag: bool, ticket: Ticket) -> Ticket {
+function bad(flag: bool, ticket: Ticket) -> Ticket {
     if flag {
         let moved = ticket;
     }

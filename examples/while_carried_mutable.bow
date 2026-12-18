@@ -1,8 +1,8 @@
 // Frontend/MIR only. False exit ends the loan before owner recovery.
-fn update(flag: bool, replacement: bool) -> bool {
-    let mut running = flag;
-    let mut owned = false;
-    let access = &mut owned;
+function update(flag: bool, replacement: bool) -> bool {
+    let mutable running = flag;
+    let mutable owned = false;
+    let access = &mutable owned;
     while running {
         *access = replacement;
         running = false;

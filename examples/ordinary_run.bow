@@ -1,18 +1,18 @@
 // Written mutation order; rendering follows declaration order.
 type Percent = range 0..100;
 record Pair { first: Percent, second: Percent }
-fn seed(value: Percent) -> Percent { return value; }
-fn tick(value: &mut Percent) -> Percent {
+function seed(value: Percent) -> Percent { return value; }
+function tick(value: &mutable Percent) -> Percent {
     let previous = *value;
     *value = previous - 1;
     return previous;
 }
-fn demo() -> Pair {
-    let mut value = seed(90);
-    return Pair { second: tick(&mut value), first: tick(&mut value) };
+function demo() -> Pair {
+    let mutable value = seed(90);
+    return Pair { second: tick(&mutable value), first: tick(&mutable value) };
 }
-fn loop_demo() -> Percent {
-    let mut value = seed(4);
+function loop_demo() -> Percent {
+    let mutable value = seed(4);
     while 0 <= value {
         let current = value;
         value = current - 1;
@@ -21,7 +21,7 @@ fn loop_demo() -> Percent {
     }
     return value;
 }
-fn trap_demo() -> Percent {
+function trap_demo() -> Percent {
     let value = seed(0);
     return (value - 101) - -101;
 }

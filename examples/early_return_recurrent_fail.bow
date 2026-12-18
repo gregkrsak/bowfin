@@ -1,6 +1,6 @@
 // Return bypasses finite suffixes, but cannot discharge recurrence early.
-fn conflict(flag: bool, stop: bool) -> bool {
-    let mut owned = false;
+function conflict(flag: bool, stop: bool) -> bool {
+    let mutable owned = false;
     let view = &owned;
     while flag {
         if stop {

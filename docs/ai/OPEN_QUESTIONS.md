@@ -66,7 +66,7 @@ Need staged core/no-runtime, alloc-capable, hosted, networking/filesystem, and r
 
 ## OQ-014 — Keyword alias expansion
 
-BD-014 accepts six initial pairs. Do not add aliases casually. Whether more pairs are justified remains open.
+Amended BD-014 establishes canonical explicit spellings and their compact Rust-style aliases (`function`/`fn`, `mutable`/`mut` including `&mutable T`/`&mut T`, `public`/`pub`, `module`/`mod`, `implementation`/`impl`, `constant`/`const`, and `Error(...)`/`Err(...)`). Do not add aliases casually. Whether more pairs are justified remains open.
 
 ## OQ-015 — Units syntax
 
@@ -141,8 +141,8 @@ conditional-expression positions remain unresolved.
 
 Still open:
 
-- whether unqualified `fn` is the final surface spelling of the base `safe` assurance level;
-- explicit `safe fn` syntax, if any;
+- whether unqualified `function` (or compact alias `fn`) is the final surface spelling of the base `safe` assurance level;
+- explicit `safe function` (`safe fn`) syntax, if any;
 - first-class unit/void values and types (BD-034 settles NoValue function results);
 - conditional values in returns, call arguments, and general expression positions;
 - statement-containing value blocks and broader owned branch-result semantics;
