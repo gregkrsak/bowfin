@@ -232,7 +232,9 @@ fn source(name: &str) -> String {
     fs::read_to_string(examples().join(format!("{name}.bow"))).unwrap()
 }
 
-fn assert_canonical_explicit_example_spelling(file_name: &str, text: &str) {
+fn find_compact_keyword_violation(file_name: &str, text: &str) -> Option<String> {
+    // Bowfin's lexer has no string literals; strip `//` line comments only so
+    // unclosed quotes in negative lex-fail fixtures cannot mask compact aliases.
     for (line_idx, raw_line) in text.lines().enumerate() {
         let code = match raw_line.find("//") {
             Some(pos) => &raw_line[..pos],
@@ -248,20 +250,117 @@ fn assert_canonical_explicit_example_spelling(file_name: &str, text: &str) {
                     i += 1;
                 }
                 let ident = &code[start..i];
-                assert!(
-                    !matches!(
-                        ident,
-                        "fn" | "mut" | "pub" | "mod" | "impl" | "const" | "Err"
-                    ),
-                    "examples/{file_name}:{}:{} contains compact keyword alias `{ident}` (amended BD-014 requires canonical explicit spelling across all public examples)",
-                    line_idx + 1,
-                    start + 1
-                );
+                if matches!(
+                    ident,
+                    "fn" | "mut" | "pub" | "mod" | "impl" | "const" | "Err"
+                ) {
+                    return Some(format!(
+                        "examples/{file_name}:{}:{} contains compact keyword alias `{ident}` (amended BD-014 requires canonical explicit spelling across all public examples)",
+                        line_idx + 1,
+                        start + 1
+                    ));
+                }
             } else {
                 i += 1;
             }
         }
     }
+    None
+}
+
+fn collect_nested_sources(subdir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(subdir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_nested_sources(&path, out);
+        } else if ft.is_file() {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if matches!(ext, "bow" | "klx") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+}
+
+fn collect_verified_examples_dir(dir: &Path) -> Result<BTreeSet<String>, String> {
+    let mut actual = BTreeSet::new();
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("unable to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("directory entry error in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("unable to stat {}: {e}", path.display()))?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "unexpected symlink in public examples directory: {}",
+                path.display()
+            ));
+        }
+        if file_type.is_dir() {
+            let mut nested = Vec::new();
+            collect_nested_sources(&path, &mut nested);
+            nested.sort();
+            let detail = if nested.is_empty() {
+                String::new()
+            } else {
+                let joined: Vec<_> = nested.iter().map(|p| p.display().to_string()).collect();
+                format!(" (nested source files: {})", joined.join(", "))
+            };
+            return Err(format!(
+                "unexpected subdirectory in public examples directory: {}{}",
+                path.display(),
+                detail
+            ));
+        }
+        if !file_type.is_file() {
+            return Err(format!(
+                "unexpected non-regular entry in public examples directory: {}",
+                path.display()
+            ));
+        }
+        let name = entry.file_name().into_string().map_err(|_| {
+            format!(
+                "non-UTF-8 filename in {}: {}",
+                dir.display(),
+                path.display()
+            )
+        })?;
+        if name.ends_with(".klx") {
+            return Err(format!(
+                "unexpected legacy .klx file in public examples directory: {}",
+                path.display()
+            ));
+        }
+        if !name.ends_with(".bow") {
+            return Err(format!(
+                "unexpected non-.bow file in public examples directory: {}",
+                path.display()
+            ));
+        }
+        actual.insert(name);
+    }
+
+    for file_name in &actual {
+        let content = fs::read_to_string(dir.join(file_name))
+            .map_err(|e| format!("unable to read {}: {e}", dir.join(file_name).display()))?;
+        if let Some(violation) = find_compact_keyword_violation(file_name, &content) {
+            return Err(violation);
+        }
+    }
+    Ok(actual)
 }
 
 fn phase(error: &FrontendError) -> &'static str {
@@ -359,18 +458,41 @@ fn m3_corpus_frontend_expectations_are_explicit() {
     let expected: BTreeSet<_> = declared.iter().cloned().collect();
     assert_eq!(declared.len(), 75);
     assert_eq!(expected.len(), 75, "duplicate corpus expectation");
-    let actual: BTreeSet<_> = fs::read_dir(examples())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.ends_with(".bow") || name.ends_with(".klx"))
-        .collect();
+    let actual = collect_verified_examples_dir(&examples()).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(
         actual, expected,
         "missing, added, or unmigrated corpus source"
     );
-    for file_name in &expected {
-        let content = fs::read_to_string(examples().join(file_name)).unwrap();
-        assert_canonical_explicit_example_spelling(file_name, &content);
+
+    // Self-test fail-closed scanner invariants (//-only comment stripping + flat examples/ layout).
+    assert!(find_compact_keyword_violation(
+        "quote_smuggle_fail.bow",
+        "let bad = \"unclosed; fn smuggled(x: &mut T) { let mut z = Err(x); }\n",
+    )
+    .is_some());
+    {
+        let scratch = Scratch::new("examples-guard-subdir");
+        scratch.write("ok.bow", b"function ok() -> bool { return true; }\n");
+        let sub = scratch.0.join("nested");
+        fs::create_dir(&sub).unwrap();
+        assert!(collect_verified_examples_dir(&scratch.0)
+            .unwrap_err()
+            .contains("unexpected subdirectory"));
+        fs::write(
+            sub.join("hidden.bow"),
+            b"function hidden() -> bool { return true; }\n",
+        )
+        .unwrap();
+        let err = collect_verified_examples_dir(&scratch.0).unwrap_err();
+        assert!(err.contains("hidden.bow"), "{err}");
+    }
+    {
+        let scratch = Scratch::new("examples-guard-klx");
+        scratch.write("ok.bow", b"function ok() -> bool { return true; }\n");
+        scratch.write("legacy.klx", b"function ok() -> bool { return true; }\n");
+        assert!(collect_verified_examples_dir(&scratch.0)
+            .unwrap_err()
+            .contains("unexpected legacy .klx"));
     }
 
     for name in UNSELECTED_ACCEPTED {

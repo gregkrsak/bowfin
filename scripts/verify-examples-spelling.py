@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Verify that zero compact Bowfin keyword aliases appear in examples/*.bow code."""
+from __future__ import annotations
+
 import argparse
+import os
 from pathlib import Path
 import re
 import sys
@@ -10,33 +13,8 @@ EXPECTED_EXAMPLE_COUNT = 75
 
 
 def strip_line_comment(raw_line: str) -> str:
-    """Return code prefix before `//`, ignoring `//` inside double-quoted strings."""
-    i = 0
-    n = len(raw_line)
-    chars = []
-    in_string = False
-    while i < n:
-        ch = raw_line[i]
-        if in_string:
-            if ch == "\\" and i + 1 < n:
-                chars.append("  ")
-                i += 2
-                continue
-            if ch == '"':
-                in_string = False
-            chars.append(" ")
-            i += 1
-        else:
-            if ch == "/" and i + 1 < n and raw_line[i + 1] == "/":
-                break
-            if ch == '"':
-                in_string = True
-                chars.append(" ")
-                i += 1
-                continue
-            chars.append(ch)
-            i += 1
-    return "".join(chars)
+    """Return code prefix before `//` (Bowfin's lexer has no string literals)."""
+    return raw_line.split("//", 1)[0]
 
 
 def scan_compact_keywords(text: str):
@@ -49,7 +27,76 @@ def scan_compact_keywords(text: str):
                 yield (line_no, match.start() + 1, token)
 
 
-def main() -> int:
+def _find_nested_sources(subdir: Path) -> list[Path]:
+    """Collect any nested `.bow` or `.klx` paths inside `subdir` without following symlinks."""
+    nested: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(subdir, followlinks=False):
+        dirnames.sort()
+        current = Path(dirpath)
+        for name in sorted(filenames):
+            if name.endswith((".bow", ".klx")):
+                nested.append(current / name)
+    return nested
+
+
+def collect_example_files(examples_dir: Path) -> tuple[list[Path] | None, str | None]:
+    """Validate flat `examples/` directory layout and return sorted `.bow` files or error."""
+    if not examples_dir.exists() or examples_dir.is_symlink() or not examples_dir.is_dir():
+        return None, f"error: examples directory does not exist or is not a regular directory: {examples_dir}"
+
+    entries = sorted(examples_dir.iterdir(), key=lambda p: p.name)
+    symlinks = [entry for entry in entries if entry.is_symlink()]
+    if symlinks:
+        return (
+            None,
+            "error: unexpected symlink entries in public examples directory: "
+            + ", ".join(str(p) for p in symlinks),
+        )
+
+    subdirs = [entry for entry in entries if entry.is_dir()]
+    if subdirs:
+        nested_sources: list[Path] = []
+        for subdir in subdirs:
+            nested_sources.extend(_find_nested_sources(subdir))
+        detail = ", ".join(str(p) for p in subdirs)
+        if nested_sources:
+            detail += " (nested source files: " + ", ".join(str(p) for p in nested_sources) + ")"
+        return (
+            None,
+            f"error: unexpected subdirectories or nested source files in public examples directory: {detail}",
+        )
+
+    non_regular = [entry for entry in entries if not entry.is_file()]
+    if non_regular:
+        return (
+            None,
+            "error: unexpected non-regular entries in public examples directory: "
+            + ", ".join(str(p) for p in non_regular),
+        )
+
+    klx_files = [entry for entry in entries if entry.suffix == ".klx"]
+    if klx_files:
+        return (
+            None,
+            "error: unexpected legacy .klx files in public examples directory: "
+            + ", ".join(str(p) for p in klx_files),
+        )
+
+    other_files = [entry for entry in entries if entry.suffix != ".bow"]
+    if other_files:
+        return (
+            None,
+            "error: unexpected non-.bow files in public examples directory: "
+            + ", ".join(str(p) for p in other_files),
+        )
+
+    if not entries:
+        return None, f"error: no .bow files found in {examples_dir}"
+
+    return entries, None
+
+
+def main(argv: list[str] | None = None) -> int:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(
         description="Verify canonical explicit keyword spelling across examples/*.bow."
@@ -65,25 +112,11 @@ def main() -> int:
         action="store_true",
         help="Skip exact 75-file repository corpus count check (for isolated unit tests).",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    examples_dir = args.examples_dir
-    if not examples_dir.is_dir():
-        print(f"error: examples directory does not exist: {examples_dir}", file=sys.stderr)
-        return 1
-
-    bow_files = sorted(examples_dir.glob("*.bow"))
-    klx_files = sorted(examples_dir.glob("*.klx"))
-    if klx_files:
-        print(
-            "error: unexpected legacy .klx files in public examples directory: "
-            + ", ".join(str(p) for p in klx_files),
-            file=sys.stderr,
-        )
-        return 1
-
-    if not bow_files:
-        print(f"error: no .bow files found in {examples_dir}", file=sys.stderr)
+    bow_files, dir_error = collect_example_files(args.examples_dir)
+    if dir_error is not None or bow_files is None:
+        print(dir_error, file=sys.stderr)
         return 1
 
     if not args.allow_custom_count and len(bow_files) != EXPECTED_EXAMPLE_COUNT:
@@ -95,7 +128,11 @@ def main() -> int:
 
     violations = []
     for path in bow_files:
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"error: unable to read UTF-8 source {path}: {exc}", file=sys.stderr)
+            return 1
         for line_no, col_no, token in scan_compact_keywords(text):
             violations.append((path, line_no, col_no, token))
 
