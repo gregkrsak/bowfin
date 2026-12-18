@@ -4,15 +4,18 @@ This directory is the **canonical AI-facing project context** for Bowfin.
 
 Its purpose is to let a fresh model, workspace, or human contributor become productive without relying on hidden conversational history.
 
-## Read order
+## Modular reading index
 
-1. `BOWFIN_CONTEXT.md`
-2. `DESIGN_PRINCIPLES.md`
-3. `LANGUAGE_DECISIONS.md`
-4. `ARCHITECTURE.md`
-5. `OPEN_QUESTIONS.md`
+Read the canonical files directly (the legacy tracked single-file monolith `BOWFIN_AI_CONTEXT_BUNDLE.md` is retired):
 
-For a single-file handoff, use `BOWFIN_AI_CONTEXT_BUNDLE.md`.
+1. `BOWFIN_CONTEXT.md` — project identity, assurance model, current status, and collaboration rules.
+2. `DESIGN_PRINCIPLES.md` — numbered design principles (`DP-001`+).
+3. `LANGUAGE_DECISIONS.md` — authoritative settled decisions (`BD-001`+).
+4. `ARCHITECTURE.md` — compiler pipeline, IRs, verification, and runtime direction.
+5. `TOOLCHAIN_CONSTRAINTS.md` — active host-toolchain restrictions and mandatory gates (`TC-*`).
+6. `OPEN_QUESTIONS.md` — unresolved design questions (`OQ-001`+).
+
+If you ever need a temporary local single-file export for an offline tool, you can still build one locally with `python3 scripts/build-ai-context.py` (gitignored).
 
 ## Working rule
 
