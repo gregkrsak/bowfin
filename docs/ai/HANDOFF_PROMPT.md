@@ -12,7 +12,8 @@ Before proposing changes, read these files in order:
 2. `docs/ai/DESIGN_PRINCIPLES.md`
 3. `docs/ai/LANGUAGE_DECISIONS.md`
 4. `docs/ai/ARCHITECTURE.md`
-5. `docs/ai/OPEN_QUESTIONS.md`
+5. `docs/ai/TOOLCHAIN_CONSTRAINTS.md`
+6. `docs/ai/OPEN_QUESTIONS.md`
 
 Treat `LANGUAGE_DECISIONS.md` as authoritative for settled decisions.
 
@@ -45,4 +46,4 @@ The repository, not conversational memory, is the canonical project context.
 
 ## Short form
 
-> Read `docs/ai/BOWFIN_AI_CONTEXT_BUNDLE.md` first. You are joining an existing language-design project. Preserve Accepted decisions unless I explicitly reopen them. Distinguish settled semantics, implementation direction, proposals, and open questions. Do not overclaim verification.
+> Read `docs/ai/README.md` and the canonical files in `docs/ai/` first. You are joining an existing language-design project. Preserve Accepted decisions unless I explicitly reopen them. Distinguish settled semantics, implementation direction, proposals, and open questions. Do not overclaim verification.

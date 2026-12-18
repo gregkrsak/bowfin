@@ -30,11 +30,6 @@ claims.
 - When proposing a change, identify the affected BD/DP/OQ entries.
 - Prefer coherent semantics, explicit trust boundaries, precise diagnostics, and auditable behavior.
 - After an accepted design change, update the canonical files in `docs/ai/`.
-- Rebuild the single-file context bundle with:
-
-```bash
-python scripts/build-ai-context.py
-```
 
 The repository—not conversational memory—is Bowfin's canonical project context.
 

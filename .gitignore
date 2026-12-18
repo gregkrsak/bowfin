@@ -28,3 +28,6 @@ venv/
 .env
 .env.*
 !.env.example
+
+# Generated AI context bundle (retired from git; optional local build)
+docs/ai/BOWFIN_AI_CONTEXT_BUNDLE.md
