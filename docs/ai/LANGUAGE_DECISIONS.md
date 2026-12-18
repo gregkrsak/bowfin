@@ -243,42 +243,46 @@ Verified loops use appropriate invariants and, where needed, termination variant
 
 ---
 
-## BD-014 — Long-form keyword aliases
+## BD-014 — Canonical explicit keyword spelling and compact Rust-style aliases
 
-**Status:** Accepted
+**Status:** Accepted (Amended)
 
-Selected high-frequency keywords may have approved compact and explicit spellings.
+Explicit spellings are the canonical Bowfin spelling and the default ecosystem style. Selected high-frequency forms also admit compact Rust-style aliases for Rust users.
 
-The spellings are lexical synonyms and normalize to the same semantic token.
+Both spellings are lexical or syntax-level synonyms that normalize immediately to the same canonical semantic token or variant.
 
-| Compact | Explicit |
+| Canonical explicit | Compact alias |
 |---|---|
-| `mut` | `mutable` |
-| `fn` | `function` |
-| `pub` | `public` |
-| `mod` | `module` |
-| `impl` | `implementation` |
-| `const` | `constant` |
+| `function` | `fn` |
+| `mutable` | `mut` |
+| `&mutable T` | `&mut T` |
+| `public` | `pub` |
+| `module` | `mod` |
+| `implementation` | `impl` |
+| `constant` | `const` |
+| `Error(...)` | `Err(...)` |
 
 Examples:
-
-```bowfin
-pub verified fn transfer(source: &mut Account)
-```
 
 ```bowfin
 public verified function transfer(source: &mutable Account)
 ```
 
-They must produce identical semantics.
+```bowfin
+pub verified fn transfer(source: &mut Account)
+```
 
-**Default ecosystem style:** compact.
+They must produce identical semantics. (`&mutable T` / `&mut T` applies the `mutable` / `mut` keyword pair to exclusive reference syntax; `Error(...)` / `Err(...)` applies the same canonical-explicit / compact-alias rule to `Result` failure constructors and patterns under BED-031.)
 
-An organization may select explicit style through formatter/linter policy, e.g.:
+**Default ecosystem style:** explicit.
+
+All Bowfin-owned public examples (`examples/*.bow`) and public documentation use canonical explicit spelling without exception—zero files in `examples/*.bow` use compact keywords, while compact alias equivalence is exercised strictly inside compiler unit and integration tests.
+
+An external organization may select compact style through formatter/linter policy, e.g.:
 
 ```toml
 [style]
-keyword_spelling = "explicit"
+keyword_spelling = "compact"
 ```
 
 The compiler understands both forms. Style enforcement belongs in formatting/linting unless a project promotes the lint to an error.
@@ -562,7 +566,7 @@ reassigned when it holds an owned non-reference Copy value. Initially the
 permitted target types are Bool and named constrained ranges:
 
 ```bowfin
-let mut current = start;
+let mutable current = start;
 current = next(current);
 ```
 
@@ -1480,7 +1484,7 @@ The following shape is illustrative; OQ-018 remains authoritative for exact
 grammar and OQ-028 retains the unsettled details:
 
 ```bowfin
-fn specialized_copy(...) effects non_temporal_memory {
+function specialized_copy(...) effects non_temporal_memory {
     dangerous(non_temporal_memory) {
         ...
     }
