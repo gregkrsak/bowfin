@@ -20,7 +20,7 @@
   <a href="#a-quick-taste">Quick Taste</a> ·
   <a href="#try-bowfin-today">Try It Today</a> ·
   <a href="#one-language-with-escalating-assurance">Core Model</a> ·
-  <a href="#how-bowfin-compares-to-rust-ada-zig-bend-and-mojo">Comparisons</a> ·
+  <a href="#how-bowfin-compares-to-rust-ada-zig-bend-mojo-and-blood">Comparisons</a> ·
   <a href="#what-works-today-vs-whats-next">Status</a> ·
   <a href="#contributing">Contributing</a> ·
   <a href="#license">License</a>
@@ -189,21 +189,21 @@ control_loop
 
 ---
 
-## How Bowfin compares to Rust, Ada, Zig, Bend, and Mojo
+## How Bowfin compares to Rust, Ada, Zig, Bend, Mojo, and Blood
 
 > **Rust taught Bowfin how ownership can shape a language.**  
 > **Ada/SPARK taught Bowfin that specifications and proof belong in real engineering.**
 
-Each modern systems language optimizes for a distinct center of gravity—memory safety (Rust), industrial proof (Ada/SPARK), explicit C-level control (Zig), effortless massive parallelism (Bend), or high-performance AI/accelerator compute (Mojo). Bowfin explores designing ownership, contracts, explicit effects, and visible trust boundaries together from the beginning.
+Each modern systems language optimizes for a distinct center of gravity—memory safety (Rust), industrial proof (Ada/SPARK), explicit C-level control (Zig), effortless massive parallelism (Bend), high-performance AI/accelerator compute (Mojo), or algebraic effects and generational references (Blood). Bowfin explores designing ownership, contracts, explicit effects, and visible trust boundaries together from the beginning.
 
-| Capability | Rust | Ada/SPARK | Zig | Bend | Mojo | Bowfin |
-|---|---|---|---|---|---|---|
-| **Memory model** | Ownership & borrowing | SPARK ownership / Ravenscar | Manual, explicit allocators | GC-free interaction nets (HVM) | Ownership & value semantics | Ownership, borrowing, & linear resources |
-| **Domain / range types** | Wrapper types | First-class ranges | Arbitrary bit-width ints | Algebraic types | Parametric types | First-class `range` types |
-| **Pre / postconditions** | External crates / tools | First-class SPARK contracts | Runtime assertions | Not built in | Runtime / comptime checks | First-class (`requires` / `ensures`) |
-| **Explicit effects** | Encoded indirectly | Data / flow annotations | Explicit allocators only | Pure by default (IO runtime) | Not language-level | Explicit ordinary upper bounds; broader system in design |
-| **Verification model** | External tools (Kani, Verus) | Integrated SPARK proof | Testing & safety modes | Parallelism-first, no verifier | Compute-first, no verifier | Incremental `safe → checked → verified` |
-| **Center of gravity** | General safe systems | Safety-critical proof | Explicit C replacement | Massive CPU/GPU parallelism | AI & accelerator compute | Auditable, provable systems |
+| Capability | Rust | Ada/SPARK | Zig | Bend | Mojo | Blood | Bowfin |
+|---|---|---|---|---|---|---|---|
+| **Memory model** | Ownership & borrowing | SPARK ownership / Ravenscar | Manual, explicit allocators | GC-free interaction nets (HVM) | Ownership & value semantics | Generational references (runtime checks) & linear/affine types | Ownership, borrowing, & linear resources |
+| **Domain / range types** | Wrapper types | First-class ranges | Arbitrary bit-width ints | Algebraic types | Parametric types | Algebraic types | First-class `range` types |
+| **Pre / postconditions** | External crates / tools | First-class SPARK contracts | Runtime assertions | Not built in | Runtime / comptime checks | Not built in | First-class (`requires` / `ensures`) |
+| **Explicit effects** | Encoded indirectly | Data / flow annotations | Explicit allocators only | Pure by default (IO runtime) | Not language-level | Algebraic effects & handlers (`perform` / `resume`) | Explicit ordinary upper bounds; broader system in design |
+| **Verification model** | External tools (Kani, Verus) | Integrated SPARK proof | Testing & safety modes | Parallelism-first, no verifier | Compute-first, no verifier | External Coq proofs of core calculus (no user-code verifier) | Incremental `safe → checked → verified` |
+| **Center of gravity** | General safe systems | Safety-critical proof | Explicit C replacement | Massive CPU/GPU parallelism | AI & accelerator compute | Algebraic effects, generational safety, & multiple dispatch | Auditable, provable systems |
 
 ---
 
