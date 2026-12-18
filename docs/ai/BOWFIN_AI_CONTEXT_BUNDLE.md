@@ -107,9 +107,14 @@ metadata may never grant authority, change semantics, or create proof evidence
 by assertion. Exact documentation-comment syntax remains open; the current
 prototype accepts ordinary `//` line comments only.
 
-Bowfin-owned public examples prefer implemented explicit aliases such as
-`function`, `mutable`, and `Error`. Compact spellings remain equal language
-aliases under BD-014. See [the documentation policy](../DOCUMENTATION_POLICY.md).
+Under amended BD-014, explicit spellings (`function`, `mutable`, `&mutable T`,
+`public`, `module`, `implementation`, `constant`, `Error(...)`) are canonical
+and define the default ecosystem style, while compact Rust-style spellings
+(`fn`, `mut`, `&mut T`, `pub`, `mod`, `impl`, `const`, `Err(...)`) remain
+equal-semantics aliases for Rust users. Zero files in `examples/*.bow` use
+compact keywords—all public examples use canonical explicit spelling, and
+compact alias coverage lives strictly inside compiler unit and integration
+tests. See [the documentation policy](../DOCUMENTATION_POLICY.md).
 
 ## Compiler-host portability direction
 
@@ -241,7 +246,7 @@ is added by BED-013. BD-035 later adds ordinary record construction; BD-041 late
 
 Ordinary functions are parsed, resolved, type-checked, and ownership-checked,
 including loan and borrowed-access legality, and lowered to ordinary MIR. `check`/`verify` do not execute or prove ordinary functions; BD-041 `run` executes them through bounded preparation. A range result type does not establish that the
-produced value meets its bounds. Plain `fn` does not yet implement the complete
+produced value meets its bounds. Plain `function` (or compact alias `fn`) does not yet implement the complete
 future `safe` assurance model. Forward and recursive calls remain structurally
 valid without a termination claim. Diagnostic traversal order does not settle
 runtime evaluation order.
@@ -1080,7 +1085,7 @@ Never claim that verification proves unspecified global correctness, that Bowfin
 
 ## DP-010 — Explicitness without mandatory verbosity
 
-Bowfin may provide standardized compact and explicit spellings for selected high-frequency keywords. The spellings are semantically identical.
+Explicit keyword spellings (`function`, `mutable`, `&mutable T`, `public`, `module`, `implementation`, `constant`, `Error(...)`) are canonical and define the default ecosystem style; standardized compact Rust-style aliases (`fn`, `mut`, `&mut T`, `pub`, `mod`, `impl`, `const`, `Err(...)`) are retained with identical semantics for Rust users.
 
 ## DP-011 — High assurance should feel like normal development
 
@@ -1136,7 +1141,9 @@ never grant authority, change semantics, create proof evidence by assertion, or
 override canonical artifacts. Exact documentation-comment syntax and tooling
 require a focused future decision.
 
-Bowfin-owned public examples prefer implemented explicit aliases under BD-014.
+All Bowfin-owned public examples (`examples/*.bow`) use canonical explicit
+keyword spelling under amended BD-014 (zero files in `examples/*.bow` use
+compact keywords; compact alias coverage lives strictly in compiler tests).
 See [the documentation policy](../DOCUMENTATION_POLICY.md).
 
 BD-041 applies the existing trust-boundary principles to bounded ordinary
@@ -1560,42 +1567,46 @@ Verified loops use appropriate invariants and, where needed, termination variant
 
 ---
 
-## BD-014 — Long-form keyword aliases
+## BD-014 — Canonical explicit keyword spelling and compact Rust-style aliases
 
-**Status:** Accepted
+**Status:** Accepted (Amended)
 
-Selected high-frequency keywords may have approved compact and explicit spellings.
+Explicit spellings are the canonical Bowfin spelling and the default ecosystem style. Selected high-frequency forms also admit compact Rust-style aliases for Rust users.
 
-The spellings are lexical synonyms and normalize to the same semantic token.
+Both spellings are lexical or syntax-level synonyms that normalize immediately to the same canonical semantic token or variant.
 
-| Compact | Explicit |
+| Canonical explicit | Compact alias |
 |---|---|
-| `mut` | `mutable` |
-| `fn` | `function` |
-| `pub` | `public` |
-| `mod` | `module` |
-| `impl` | `implementation` |
-| `const` | `constant` |
+| `function` | `fn` |
+| `mutable` | `mut` |
+| `&mutable T` | `&mut T` |
+| `public` | `pub` |
+| `module` | `mod` |
+| `implementation` | `impl` |
+| `constant` | `const` |
+| `Error(...)` | `Err(...)` |
 
 Examples:
-
-```bowfin
-pub verified fn transfer(source: &mut Account)
-```
 
 ```bowfin
 public verified function transfer(source: &mutable Account)
 ```
 
-They must produce identical semantics.
+```bowfin
+pub verified fn transfer(source: &mut Account)
+```
 
-**Default ecosystem style:** compact.
+They must produce identical semantics. (`&mutable T` / `&mut T` applies the `mutable` / `mut` keyword pair to exclusive reference syntax; `Error(...)` / `Err(...)` applies the same canonical-explicit / compact-alias rule to `Result` failure constructors and patterns under BED-031.)
 
-An organization may select explicit style through formatter/linter policy, e.g.:
+**Default ecosystem style:** explicit.
+
+All Bowfin-owned public examples (`examples/*.bow`) and public documentation use canonical explicit spelling without exception—zero files in `examples/*.bow` use compact keywords, while compact alias equivalence is exercised strictly inside compiler unit and integration tests.
+
+An external organization may select compact style through formatter/linter policy, e.g.:
 
 ```toml
 [style]
-keyword_spelling = "explicit"
+keyword_spelling = "compact"
 ```
 
 The compiler understands both forms. Style enforcement belongs in formatting/linting unless a project promotes the lint to an error.
@@ -1879,7 +1890,7 @@ reassigned when it holds an owned non-reference Copy value. Initially the
 permitted target types are Bool and named constrained ranges:
 
 ```bowfin
-let mut current = start;
+let mutable current = start;
 current = next(current);
 ```
 
@@ -2797,7 +2808,7 @@ The following shape is illustrative; OQ-018 remains authoritative for exact
 grammar and OQ-028 retains the unsettled details:
 
 ```bowfin
-fn specialized_copy(...) effects non_temporal_memory {
+function specialized_copy(...) effects non_temporal_memory {
     dangerous(non_temporal_memory) {
         ...
     }
@@ -4644,7 +4655,7 @@ Need staged core/no-runtime, alloc-capable, hosted, networking/filesystem, and r
 
 ## OQ-014 — Keyword alias expansion
 
-BD-014 accepts six initial pairs. Do not add aliases casually. Whether more pairs are justified remains open.
+Amended BD-014 establishes canonical explicit spellings and their compact Rust-style aliases (`function`/`fn`, `mutable`/`mut` including `&mutable T`/`&mut T`, `public`/`pub`, `module`/`mod`, `implementation`/`impl`, `constant`/`const`, and `Error(...)`/`Err(...)`). Do not add aliases casually. Whether more pairs are justified remains open.
 
 ## OQ-015 — Units syntax
 
@@ -4719,8 +4730,8 @@ conditional-expression positions remain unresolved.
 
 Still open:
 
-- whether unqualified `fn` is the final surface spelling of the base `safe` assurance level;
-- explicit `safe fn` syntax, if any;
+- whether unqualified `function` (or compact alias `fn`) is the final surface spelling of the base `safe` assurance level;
+- explicit `safe function` (`safe fn`) syntax, if any;
 - first-class unit/void values and types (BD-034 settles NoValue function results);
 - conditional values in returns, call arguments, and general expression positions;
 - statement-containing value blocks and broader owned branch-result semantics;
