@@ -248,7 +248,7 @@ OQ-021 through OQ-026 retain the broader assurance, arithmetic, function,
 Copy/destruction, advanced borrowing, and general mutation questions.
 General cyclic ownership/lifetimes beyond iteration-local moves/borrowing and stable carried access, advanced effects beyond frozen BED-030, runtime
 contracts, VIR, MIR backend/verification lowering, SMT integration,
-and machine-code generation remain unimplemented. Read `compiler/README.md`
+and machine-code generation remain unimplemented. Read `compiler/REFERENCE.md`
 before making claims about what the executable establishes.
 
 ## Intellectual lineage
@@ -692,7 +692,7 @@ checks all children. Explicit gates keep verified state/harness support single-f
 Ordinary construction and reads are transparent data primitives, not generated
 factory/accessor code. Visibility, constructibility, invariants, broader field
 categories, layout, destruction, execution and generalized cyclic analysis remain
-unresolved. See BD-036 and compiler/README.md for the implemented boundary.
+unresolved. See BD-036 and compiler/REFERENCE.md for the implemented boundary.
 
 
 ### BED-022 / BD-037 — Bounded contextual literal formation
