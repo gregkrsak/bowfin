@@ -34,9 +34,10 @@ jobs:
           python scripts/verify-bed035-tests.py "$RUNNER_TEMP/bed034-release.log"
           python scripts/verify-bed034-budgets.py "$RUNNER_TEMP/bed034-release-evidence"
 
-      - name: Verify compact and explicit examples remain present
+      - name: Verify canonical explicit spelling in examples/*.bow
         run: |
-          grep -q "verified fn consume" examples/battery_fail.bow
+          python3 scripts/verify-examples-spelling.py
+          grep -q "verified function consume" examples/battery_fail.bow
           grep -q "verified function consume" examples/battery_ok.bow
 
   stage-n2a-native:
