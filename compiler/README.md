@@ -98,7 +98,14 @@ You should see:
 bowfin 0.0.1 (vertical-slice prototype)
 ```
 
-> **Seeing `command not found`?** Close your terminal and open a brand-new window so it loads the new folder (`~/.cargo/bin` on macOS/Linux, or `%USERPROFILE%\.cargo\bin` on Windows). On macOS/Linux, you can also run `export PATH="$HOME/.cargo/bin:$PATH"` in the current window.
+> **Seeing `command not found` after restarting your terminal?**
+> - **Linux (including Ubuntu):** Run this once, then try `bowfin --version` again:
+>   ```sh
+>   echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
+>   ```
+> - **macOS:** Run `echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc` once, then try again.
+> - **Windows:** Close PowerShell and open a brand-new window so it loads `%USERPROFILE%\.cargo\bin`.
+> - *(Built locally instead of installing globally? Run `./target/release/bowfin --version` from the `bowfin` folder.)*
 
 <details>
 <summary>Optional: Build or run Bowfin without installing it globally</summary>
@@ -111,6 +118,13 @@ cargo build --locked --release --bin bowfin
 # Or run directly through Cargo from inside the bowfin folder
 cargo run --locked --bin bowfin -- verify examples/battery_ok.bow
 ```
+
+</details>
+
+<details>
+<summary>Troubleshooting: Build failed with a Rust version error on Ubuntu/Debian</summary>
+
+Your computer may already have an older system copy of Rust installed. Run `sudo apt remove cargo rustc`, then re-run Step 2 and Step 3.
 
 </details>
 
