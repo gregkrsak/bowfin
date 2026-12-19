@@ -1,14 +1,28 @@
-// Signed integer literals form Copy named-range values at boundaries whose
-// expected nominal range is already established (arguments, assignments,
-// dereference writes, record fields, and returns).
+// This example shows how signed integer literals form bounded domain values
+// wherever the surrounding context already establishes an expected range type.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// A battery tracks both its current charge and overall cell health as percentages.
 record Battery { charge: Percent, health: Percent }
+
+// Return a percentage value unchanged, providing a typed call-argument boundary.
 function identity(p: Percent) -> Percent { return p; }
+
+// Accept a percentage value with no return payload.
 function accept(p: Percent) {}
+
+// Construct a battery record directly from in-range field literals.
 function full() -> Battery { return Battery { health: 100, charge: 80 }; }
+
+// Exercise contextual range literals across calls, local assignment, and dereference writes.
 function revise(access: &mutable Percent) -> Percent {
+    // Call argument `0` is checked against `identity`'s `Percent` parameter type.
     let mutable current = identity(0);
+    // Reassignment checks `80` against `current`'s established `Percent` type.
     current = 80;
+    // Dereference assignment checks `75` against the referenced `Percent` target.
     *access = 75;
     accept(100);
     return current;

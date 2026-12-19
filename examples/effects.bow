@@ -1,10 +1,14 @@
-// Illustrative future effect-denial attribute sketch; rejected by the current
-// prototype lexer at `#` (see `examples/explicit_effects.bow` for implemented
-// BED-030 explicit `effects` clauses).
+// Illustrative future sketch of attribute-based effect restrictions on a
+// real-time control loop. This file is intentionally rejected by the current
+// lexer; see `examples/explicit_effects.bow` for supported `effects` clauses.
+
+// Sketch a control-loop step that permits `clock` access while forbidding
+// heap allocation and blocking operations; lexing stops at `#` below.
 #[deny_effects(heap, blocking)]
 function control_loop(sensor: &Sensor, actuator: &mutable Actuator)
     effects clock
 {
+    // Unimplemented `?` propagation and method-call syntax remain unparsed here.
     let state = estimate_state(sensor)?;
     actuator.apply(state);
 }

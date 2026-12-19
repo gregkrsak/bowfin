@@ -1,10 +1,18 @@
-// Intentional type error: `or return` requires identical nominal failure types
-// (`FirstError` does not implicitly convert to `OtherError` even with equal
-// numeric bounds).
+// Intentional type error: `or return` requires the callee and caller `Result`
+// types to share the exact same nominal `failure` type, with no implicit conversion.
+
+// First nominal error code domain spanning 1 through 2.
 type FirstError = range 1..2;
+
+// Distinct nominal error code domain with identical 1..2 bounds.
 type OtherError = range 1..2;
+
+// Produce a `Result` whose failure branch carries `FirstError`.
 function probe() -> Result<success: bool, failure: FirstError> { return Ok(true); }
+
+// Attempt to propagate `FirstError` from a function declared to fail with `OtherError`.
 function demo() -> Result<success: bool, failure: OtherError> {
+    // Rejected: `FirstError` does not convert implicitly to `OtherError` at `or return`.
     let value = probe() or return;
     return Ok(value);
 }

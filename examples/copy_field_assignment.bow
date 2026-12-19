@@ -1,13 +1,21 @@
-// Direct Copy-field writes mutate individual named-range fields on an
-// available mutable owned record local while preserving whole-record ownership.
+// This example updates individual copyable fields on a mutable owned record
+// local in place while preserving ownership of the surrounding record.
+
+// Charge and health measurements use an inclusive 0..100 percentage domain.
 type Percent = range 0..100;
+
+// Terminal potential is tracked in millivolts from 0 through 5000.
 type Millivolts = range 0..5000;
+
+// A battery bundles charge, terminal voltage, and health in their respective domains.
 record Battery { charge: Percent, voltage: Millivolts, health: Percent }
 
+// Refresh a battery's measurements in place and return the updated owned record.
 function refresh(battery: Battery) -> Battery {
     let mutable working = battery;
     working.health = 100;
     working.voltage = 4200;
+    // Field reads on copyable ranges do not move `working`, allowing same-record updates.
     working.charge = working.health;
     return working;
 }

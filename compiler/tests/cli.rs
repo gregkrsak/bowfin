@@ -525,7 +525,7 @@ fn copy_field_assignment_cli_checks_and_lowers_without_execution_or_proof() {
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text.contains("cannot assign `working.charge` while it is borrowed"));
-        assert!(text.contains("the conflicting borrow began at line 9"));
+        assert!(text.contains("the conflicting borrow began at line 17"));
     }
 }
 

@@ -1,20 +1,29 @@
-// Ordinary single-field record construction, non-consuming Copy-field reads,
-// recurring loop-condition field reads, and conditional record initialization.
-// Checked and lowered to ordinary MIR without claiming contract verification.
+// This example demonstrates ordinary single-field record construction,
+// non-consuming reads of copyable fields, recurring loop-condition field reads,
+// and conditional record initialization without contract-proof claims.
+
+// Charge values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A battery owns a single bounded charge measurement.
 record Battery { charge: Percent }
 
+// Construct and return a new owned `Battery` record from a validated percentage.
 function make_battery(charge: Percent) -> Battery {
     return Battery { charge: charge };
 }
 
+// Read a copyable field without moving the owning record, then forward ownership.
 function inspect_and_forward(battery: Battery) -> Battery {
+    // Reading `battery.charge` copies the `Percent` value and leaves `battery` intact.
     let observed = battery.charge;
     return battery;
 }
 
+// Observe a copied percentage measurement with no return value.
 function inspect_percent(value: Percent) {}
 
+// Repeatedly read `battery.charge` in both a loop condition and loop body.
 function observe_until(battery: Battery, threshold: Percent) -> Percent {
     while battery.charge <= threshold {
         inspect_percent(battery.charge);
@@ -22,8 +31,10 @@ function observe_until(battery: Battery, threshold: Percent) -> Percent {
     return battery.charge;
 }
 
+// Take ownership of a `Battery` value at the end of its lifecycle.
 function consume(battery: Battery) {}
 
+// Initialize a record across an `if` / `else` join, inspect its field, then move it.
 function prepare(flag: bool, charge: Percent) {
     let battery = if flag {
         Battery { charge: charge }
@@ -31,5 +42,6 @@ function prepare(flag: bool, charge: Percent) {
         Battery { charge: charge - 5 }
     };
     inspect_percent(battery.charge);
+    // Moving `battery` transfers whole-record ownership into `consume`.
     consume(battery);
 }

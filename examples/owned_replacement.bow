@@ -1,20 +1,27 @@
-// Whole-value replacement of an available mutable owned Move record local
-// (BD-043), including rebuilding from a temporary shared borrow of the
-// previous value before displacing it.
+// This example demonstrates whole-value replacement of a mutable owned record
+// binding, including rebuilding a new record from a temporary shared borrow of
+// the existing value before replacing it.
+
+// Sensor percentages span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
 
+// A reading wraps a single percentage measurement in a move-tracked record.
 record Reading {
     value: Percent
 }
 
+// Build a fresh `Reading` one point lower than an existing borrowed `Reading`.
 function rebuild(view: &Reading) -> Reading {
     return Reading { value: view.value - 1 };
 }
 
+// Replace an owned `Reading` local first with a separate binding and then from a temporary borrow.
 function demo() -> Reading {
     let mutable current = Reading { value: 80 };
     let incoming = Reading { value: 60 };
+    // Displace the initial `Reading` in `current` by moving `incoming` into place.
     current = incoming;
+    // The shared borrow `&current` finishes when `rebuild` returns, allowing replacement.
     current = rebuild(&current);
     return current;
 }

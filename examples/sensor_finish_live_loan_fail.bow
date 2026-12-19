@@ -1,9 +1,13 @@
-// Intentional ownership error under `--profile sensor-demo`: `sensor_finish`
-// consumes the owned `Sensor`, which conflicts with the shared loan kept live
-// by the later `sensor_read(alias)` call.
+// Intentional ownership failure under the `sensor-demo` host profile:
+// `sensor_finish` consumes the owned `Sensor`, so it cannot run while a shared
+// borrow of that handle is still needed by a later read.
+
+// Attempt to finish `sensor` before the shared `alias` borrow has expired.
 function sample() -> Result<success: FinishReceipt, failure: SensorError> effects io {
     let sensor = sensor_open() or return;
+    // `alias` stays live across `sensor_finish` because `sensor_read(alias)` uses it below.
     let alias = &sensor;
+    // Rejected: cannot move `sensor` into `sensor_finish` while it is shared-borrowed.
     let finished = sensor_finish(sensor) or return;
     let reading = sensor_read(alias) or return;
     return Ok(finished);
