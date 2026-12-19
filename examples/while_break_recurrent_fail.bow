@@ -1,10 +1,14 @@
-// A checked non-breaking body path uses this carried reference.
-// Recurrence still protects its owner before break is reached.
+// Intentional ownership failure: a pre-loop shared borrow `view` that is read
+// on the continuing loop path stays active across iterations, so mutating
+// `value` before `break` conflicts with that carried shared loan.
+
+// Attempt to mutate `value` on a `break` branch while `view` is carried across iterations.
 function update(flag: bool, stop: bool) -> bool {
     let mutable value = false;
     let view = &value;
     while flag {
         if stop {
+            // Rejected: `view` remains borrowed across iterations that reach `*view` below.
             value = true;
             break;
         }

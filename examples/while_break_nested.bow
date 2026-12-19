@@ -1,4 +1,8 @@
-// Inner break targets the inner exit; outer continue targets the outer header.
+// This example exercises structured `break` and `continue` scoping across
+// nested `while` loops: an inner `break` exits only the inner loop, while an
+// outer `break` or `continue` controls the outer loop.
+
+// Update a boolean local across nested `while` loops using scoped `break` and `continue`.
 function update(flag: bool, stop: bool) -> bool {
     let mutable value = false;
     while flag {

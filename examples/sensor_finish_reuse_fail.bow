@@ -1,5 +1,12 @@
+// Intentional ownership failure under the `sensor-demo` host profile:
+// `sensor_finish` takes ownership of the `Sensor` handle, preventing a second
+// completion call on the same handle.
+
+// Attempt to finish the same `Sensor` handle twice in sequence.
 function sample() -> Result<success: FinishReceipt, failure: SensorError> effects io {
     let sensor = sensor_open() or return;
+    // First completion moves `sensor` and ends local ownership of the handle.
     let finished = sensor_finish(sensor) or return;
+    // Rejected: `sensor` was already moved on the previous line.
     return sensor_finish(sensor);
 }

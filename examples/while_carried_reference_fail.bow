@@ -1,9 +1,16 @@
-// Intentional failure: mutable carried handle transfer changes backedge state.
+// Intentional ownership failure: an exclusive `&mutable` reference created
+// before a `while` loop cannot be moved into a new binding inside the loop body
+// because moving it would invalidate the handle on the next iteration.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// Attempt to move the loop-carried mutable reference `access` inside a `while` body.
 function bad(flag: bool, value: Percent) -> Percent {
     let mutable owned = value;
     let access = &mutable owned;
     while flag {
+        // Rejected: loop-carried mutable reference `access` cannot move inside the loop.
         let moved = access;
     }
     return value;

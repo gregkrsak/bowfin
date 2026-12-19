@@ -1,10 +1,16 @@
+// This example demonstrates direct local reassignment of mutable copyable
+// bindings across calls, last-use shared borrows, and conditional branches,
+// checked by the frontend without claiming execution or range proofs.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
 
-// Frontend/ownership/MIR only: this does not execute or prove range bounds.
+// Return a percentage argument unchanged for reassignment chaining.
 function next(value: Percent) -> Percent {
     return value;
 }
 
+// Reassign `current` and `enabled` across calls, dereference reads, and branches.
 function update(flag: bool, start: Percent, replacement: Percent) -> Percent {
     let mutable current = if flag { start } else { replacement };
     current = next(current);

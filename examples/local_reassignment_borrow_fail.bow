@@ -1,9 +1,15 @@
+// Intentional ownership failure: reassigning a mutable local binding is
+// rejected while a shared reference to that binding remains live for a later read.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
 
-// The future shared-reference use keeps the loan active across reassignment.
+// Attempt to overwrite `current` before the shared borrow `view` is dereferenced.
 function invalid(start: Percent, replacement: Percent) -> Percent {
     let mutable current = start;
+    // This shared borrow stays live until `return *view;` reads through it below.
     let view = &current;
+    // Rejected: `current` cannot be assigned while borrowed by `view`.
     current = replacement;
     return *view;
 }

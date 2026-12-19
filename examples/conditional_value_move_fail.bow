@@ -1,8 +1,15 @@
+// Intentional ownership failure: a move-tracked value consumed on either branch
+// of a conditional initializer is unavailable after the `if` / `else` join.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
 
-// The destination is available; a source moved on any path cannot be reused.
+// Attempt to return `first` after one branch of the initializer moved it into `chosen`.
 function invalid(flag: bool, first: Ticket, second: Ticket) -> Ticket {
     let chosen = if flag { first } else { second };
+    // Rejected: `first` was moved when `flag` took the `then` branch.
     return first;
 }

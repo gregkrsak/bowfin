@@ -1,5 +1,11 @@
-// Nested cyclic MIR with owned Copy state; not executed or verified.
+// This example lowers nested `while` loops and conditional assignments over
+// mutable copyable `Percent` and `bool` bindings to cyclic ordinary MIR without
+// claiming execution or termination proofs.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// Update `current` across outer and inner `while` loops with conditional value selection.
 function update(flag: bool, value: Percent, replacement: Percent) -> Percent {
     let mutable current = value;
     let mutable running = flag;

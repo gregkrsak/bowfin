@@ -1,3 +1,9 @@
-// Intentional Ownership error: scope cleanup cannot acknowledge an outcome.
+// Intentional ownership failure: `Result` values carry a linear must-handle
+// obligation, so letting a bound `Result` go out of scope without `match`,
+// `or return`, or returning it is rejected statically.
+
+// Return a fallible `Result` outcome that the caller must explicitly resolve.
 function produce() -> Result<success: bool, failure: bool> { return Error(false); }
+
+// Bind `pending` without matching, propagating, or returning it; rejected at scope exit.
 function demo() { let pending = produce(); }

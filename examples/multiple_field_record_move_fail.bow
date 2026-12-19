@@ -1,7 +1,20 @@
+// Intentional ownership failure: record field initializers evaluate in their
+// written source order, so moving `ticket` in an earlier initializer prevents a
+// later initializer from using `ticket` again.
+
+// Measurements use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
+
+// Aggregate three percentage readings into one record.
 record Measurements { first: Percent, middle: Percent, last: Percent }
+
+// Consume an owned `Ticket` and extract its percentage reading.
 function measure(ticket: Ticket) -> Percent { return ticket.value; }
+
+// Move `ticket` in the first written field initializer, then reuse it in the third.
 function bad(ticket: Ticket, value: Percent) -> Measurements {
     return Measurements {
         last: measure(ticket),

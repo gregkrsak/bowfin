@@ -108,9 +108,11 @@ fn owned_replacement_example_runs_without_claiming_contract_proof() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"Reading { value: Percent(59) }\n");
+    assert!(output.stderr.is_empty());
     for mode in ["check", "verify"] {
         let output = run(&[mode, &path]);
         assert!(output.status.success());
+        assert!(output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("no verified function contracts"));
         assert!(text.contains("not executed or verified; constrained results are not proven"));

@@ -1,19 +1,30 @@
+// This example updates copyable record fields through exclusive `&mutable`
+// references across direct parameters, moved mutable handles, and loop bodies.
+
+// Charge and health values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A battery tracks its current charge and cell health as bounded percentages.
 record Battery { charge: Percent, health: Percent }
 
+// Update a battery's `charge` field directly through an exclusive reference parameter.
 function set_charge(access: &mutable Battery, charge: Percent) {
     access.charge = charge;
 }
 
+// Transfer an exclusive borrow between local bindings, update fields, and return the owner.
 function repair(battery: Battery) -> Battery {
     let mutable working = battery;
     let first = &mutable working;
+    // Moving `first` into `access` transfers exclusive write capability without aliasing.
     let access = first;
     access.charge = access.health;
     access.health = 100;
+    // Because `access` is not used again, its loan expires before `working` is returned.
     return working;
 }
 
+// Repeatedly write through a loop-carried `&mutable Battery` handle across `continue`.
 function maintain(running: bool, access: &mutable Battery, target: Percent) {
     while running {
         access.charge = target;

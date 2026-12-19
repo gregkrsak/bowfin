@@ -1,10 +1,21 @@
+// Intentional ownership failure: writing to a field of an owned record is
+// rejected while a shared borrow of the whole record remains active.
+
+// Charge and health values use a percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A battery pairs remaining charge with cell health.
 record Battery { charge: Percent, health: Percent }
+
+// Observe a battery through a non-consuming shared reference.
 function finish(view: &Battery) {}
 
+// Attempt to mutate `working.charge` before the shared `view` loan ends.
 function blocked(battery: Battery) -> Battery {
     let mutable working = battery;
+    // This shared borrow stays live until `finish(view)` uses it below.
     let view = &working;
+    // Rejected: `working.charge` cannot be assigned while `working` is borrowed.
     working.charge = 80;
     finish(view);
     return working;

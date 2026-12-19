@@ -1,14 +1,19 @@
+// Intentional contract verification failure: `consume` promises to subtract
+// `amount` from `battery.charge`, but its empty body fails to establish that
+// postcondition. An invalid verified body is rejected even without call sites.
+
+// Charge values use a percentage domain from 0 through 100.
 type Percent = range 0..100;
 
+// A battery records its remaining charge in that bounded domain.
 record Battery {
     charge: Percent
 }
 
+// Claim a postcondition that this empty body fails to establish.
 verified function consume(battery: &mutable Battery, amount: Percent)
     requires amount <= battery.charge
     ensures battery.charge == old(battery.charge) - amount
 {
-    // No subtraction: this body does not establish its postcondition.
+    // Rejected: omitting the subtraction leaves `battery.charge` unchanged.
 }
-
-// An invalid verified body is rejected even without any call sites.

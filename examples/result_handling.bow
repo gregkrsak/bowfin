@@ -1,15 +1,25 @@
-// Exhaustive Result matching handles both Ok and canonical Error outcomes.
+// This example demonstrates explicit `Result<success, failure>` construction
+// and exhaustive `match` handling across both `Ok(...)` and `Error(...)` branches.
+
+// Sensor readings use an inclusive integer domain from 0 through 100.
 type Reading = range 0..100;
+
+// Recoverable sensor error codes span 0 through 2.
 type ErrorCode = range 0..2;
 
+// Produce a nominal sensor reading of 42.
 function sample() -> Reading { return 42; }
+
+// Produce a recoverable error code of 1.
 function read_error_code() -> ErrorCode { return 1; }
 
+// Return either `Ok(sample())` or `Error(read_error_code())` based on `succeeds`.
 function read_sensor(succeeds: bool) -> Result<success: Reading, failure: ErrorCode> {
     if succeeds { return Ok(sample()); }
     else { return Error(read_error_code()); }
 }
 
+// Match a `Result` exhaustively and re-wrap either branch explicitly.
 function forward(succeeds: bool) -> Result<success: Reading, failure: ErrorCode> {
     match read_sensor(succeeds) {
         Error(problem) => { return Error(problem); }
@@ -17,10 +27,12 @@ function forward(succeeds: bool) -> Result<success: Reading, failure: ErrorCode>
     }
 }
 
+// Exercise the recoverable `Error` path of `forward`.
 function demo() -> Result<success: Reading, failure: ErrorCode> {
     return forward(false);
 }
 
+// Unwrap a successful `Result` to a plain `Reading` with an explicit fallback arm.
 function success_demo() -> Reading {
     match forward(true) {
         Ok(value) => { return value; }

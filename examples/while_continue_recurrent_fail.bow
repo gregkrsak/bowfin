@@ -1,9 +1,14 @@
-// Recurrent carried provenance protects every explicit backedge, even a skipped read.
+// Intentional ownership failure: a pre-loop shared borrow `view` dereferenced
+// on the non-skipping path must remain valid across every loop backedge, so
+// mutating `value` before `continue` is rejected.
+
+// Attempt to mutate `value` before `continue` while `view` is carried across iterations.
 function invalid(flag: bool, skip: bool) -> bool {
     let mutable value = false;
     let view = &value;
     while flag {
         if skip {
+            // Rejected: `view` stays active across loop backedges to protect `*view` below.
             value = true;
             continue;
         }

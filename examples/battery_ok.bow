@@ -1,9 +1,16 @@
+// This example verifies both the `consume` contract and a valid call site.
+// Drawing 50 percentage points from an 80-percent charge satisfies the
+// precondition `amount <= battery.charge` and leaves 30 percent remaining.
+
+// Charge values use a percentage domain from 0 through 100.
 type Percent = range 0..100;
 
+// A battery records its remaining charge in that bounded domain.
 record Battery {
     charge: Percent
 }
 
+// Reduce the recorded charge by an amount already available.
 verified function consume(
     battery: &mutable Battery,
     amount: Percent
@@ -14,5 +21,6 @@ verified function consume(
     battery.charge -= amount;
 }
 
+// Construct a mutable battery at 80% and draw an admissible 50% request.
 let mutable battery = Battery { charge: 80 };
 consume(&mutable battery, 50);

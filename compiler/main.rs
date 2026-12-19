@@ -118,7 +118,7 @@ fn run() -> Result<(), i32> {
                 Diagnostic::semantic(
                     span,
                     message,
-                    "use the supported grammar documented in compiler/README.md"
+                    "use the supported grammar documented in compiler/REFERENCE.md"
                 )
                 .render(&path, &source)
             );

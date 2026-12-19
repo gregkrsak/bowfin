@@ -1,9 +1,23 @@
-// Frontend/MIR fixture only. Recursive factory is not executed or proven.
+// This example combines iteration-local borrowing and moving in one `while`
+// body: each pass produces a fresh `Ticket`, inspects it by shared borrow, and
+// then consumes the owned `Ticket` once that shared borrow's last use finishes.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
+
+// Recursive typing factory used to introduce a fresh owned `Ticket` per iteration.
 function fresh_ticket() -> Ticket { return fresh_ticket(); }
+
+// Inspect a `Ticket` through a non-consuming shared reference.
 function inspect(ticket: &Ticket) -> bool { return true; }
+
+// Consume ownership of a `Ticket` at the end of the iteration.
 function consume(ticket: Ticket) -> bool { return true; }
+
+// Borrow an iteration-local `Ticket` shared, finish the read, and then move it.
 function run(flag: bool) -> bool {
     let mutable running = flag;
     while running {

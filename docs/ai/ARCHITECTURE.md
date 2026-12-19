@@ -575,7 +575,7 @@ the implementation in its trusted base, not an SMT proof or proof certificate.
 Empty admissible domains are explicitly rejected by this prototype.
 
 The exact grammar, mathematical argument, CLI behavior, and limitations live in
-`compiler/README.md`. The broader language's representation, assurance-boundary,
+`compiler/REFERENCE.md`. The broader language's representation, assurance-boundary,
 invariant, and snapshot rules remain open. Relevant entries: BD-005, BD-006, BD-012,
 BD-013, BD-014, BD-015, BD-017, BD-018, BD-019, BD-020, BD-021, BD-022, BD-023, BD-024, BD-025, BD-026, BD-027, BD-028, DP-008, DP-009, and OQ-018 through OQ-026.
 

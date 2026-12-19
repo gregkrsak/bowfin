@@ -232,6 +232,156 @@ fn source(name: &str) -> String {
     fs::read_to_string(examples().join(format!("{name}.bow"))).unwrap()
 }
 
+fn strip_line_comment(raw_line: &str) -> &str {
+    match raw_line.find("//") {
+        Some(pos) => &raw_line[..pos],
+        None => raw_line,
+    }
+}
+
+fn comment_slice_has_alnum_prose(comment_slice: &str) -> bool {
+    let body = comment_slice.trim_start_matches(|ch: char| ch == '/' || ch.is_whitespace());
+    body.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn has_line_comment(text: &str) -> bool {
+    for raw_line in text.lines() {
+        let Some(pos) = raw_line.find("//") else {
+            continue;
+        };
+        let prefix = &raw_line[..pos];
+        if prefix.contains('"') || prefix.contains("/*") {
+            continue;
+        }
+        if comment_slice_has_alnum_prose(&raw_line[pos..]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_standalone_prose_comment_line(raw_line: &str) -> bool {
+    let Some(pos) = raw_line.find("//") else {
+        return false;
+    };
+    let prefix = &raw_line[..pos];
+    if !prefix.trim().is_empty() || prefix.contains('"') || prefix.contains("/*") {
+        return false;
+    }
+    comment_slice_has_alnum_prose(&raw_line[pos..])
+}
+
+fn is_attribute_line(raw_line: &str) -> bool {
+    let code = strip_line_comment(raw_line).trim();
+    code.starts_with("#[") && code.ends_with(']')
+}
+
+fn find_comment_structure_violation(file_name: &str, text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() || !is_standalone_prose_comment_line(lines[0]) {
+        return Some(format!(
+            "examples/{file_name}:1: line 1 must start a genuine `//` prose header comment"
+        ));
+    }
+
+    let mut header_end = 1;
+    while header_end < lines.len() && is_standalone_prose_comment_line(lines[header_end]) {
+        header_end += 1;
+    }
+    if header_end >= lines.len() || !lines[header_end].trim().is_empty() {
+        let err_line = (header_end + 1).min(lines.len());
+        return Some(format!(
+            "examples/{file_name}:{err_line}: top-of-file `//` header comment must be followed by a blank line"
+        ));
+    }
+    if !lines[header_end + 1..]
+        .iter()
+        .any(|line| !strip_line_comment(line).trim().is_empty())
+    {
+        return Some(format!(
+            "examples/{file_name}:{}: missing declaration or code after top-of-file `//` header",
+            header_end + 1
+        ));
+    }
+
+    let mut brace_depth: usize = 0;
+    let mut in_decl_header = false;
+
+    for (offset, raw_line) in lines[header_end + 1..].iter().enumerate() {
+        let line_idx = header_end + 1 + offset;
+        let line_no = line_idx + 1;
+        let code = strip_line_comment(raw_line);
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => {
+                    brace_depth += 1;
+                    in_decl_header = false;
+                    i += 1;
+                }
+                b'}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    i += 1;
+                }
+                b';' => {
+                    if brace_depth == 0 {
+                        in_decl_header = false;
+                    }
+                    i += 1;
+                }
+                b if b.is_ascii_alphabetic() || b == b'_' => {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    let ident = &code[start..i];
+                    if brace_depth == 0
+                        && !in_decl_header
+                        && matches!(
+                            ident,
+                            "type"
+                                | "record"
+                                | "function"
+                                | "fn"
+                                | "verified"
+                                | "public"
+                                | "pub"
+                                | "module"
+                                | "mod"
+                                | "implementation"
+                                | "impl"
+                                | "constant"
+                                | "const"
+                        )
+                    {
+                        in_decl_header = true;
+                        let has_preceding_code_on_line = !code[..start].trim().is_empty();
+                        let mut j = line_idx - 1;
+                        while j > header_end && is_attribute_line(lines[j]) {
+                            j -= 1;
+                        }
+                        if has_preceding_code_on_line
+                            || j <= header_end
+                            || !is_standalone_prose_comment_line(lines[j])
+                        {
+                            return Some(format!(
+                                "examples/{file_name}:{line_no}: top-level `{ident}` declaration missing immediately preceding `//` prose comment"
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
 fn find_compact_keyword_violation(file_name: &str, text: &str) -> Option<String> {
     // Bowfin's lexer has no string literals; strip `//` line comments only so
     // unclosed quotes in negative lex-fail fixtures cannot mask compact aliases.
@@ -359,6 +509,9 @@ fn collect_verified_examples_dir(dir: &Path) -> Result<BTreeSet<String>, String>
         if let Some(violation) = find_compact_keyword_violation(file_name, &content) {
             return Err(violation);
         }
+        if let Some(violation) = find_comment_structure_violation(file_name, &content) {
+            return Err(violation);
+        }
     }
     Ok(actual)
 }
@@ -464,32 +617,141 @@ fn m3_corpus_frontend_expectations_are_explicit() {
         "missing, added, or unmigrated corpus source"
     );
 
-    // Self-test fail-closed scanner invariants (//-only comment stripping + flat examples/ layout).
+    // Self-test fail-closed scanner invariants (//-only comment stripping, comment presence, flat examples/ layout).
     assert!(find_compact_keyword_violation(
         "quote_smuggle_fail.bow",
         "let bad = \"unclosed; fn smuggled(x: &mut T) { let mut z = Err(x); }\n",
     )
     .is_some());
+    for (label, rejected) in [
+        ("commentless", "function ok() -> bool { return true; }\n"),
+        (
+            "bare-slashes",
+            "//\nfunction ok() -> bool { return true; }\n",
+        ),
+        (
+            "whitespace-only",
+            "//   \t  \nfunction ok() -> bool { return true; }\n",
+        ),
+        (
+            "slashes-only",
+            "////\nfunction ok() -> bool { return true; }\n",
+        ),
+        (
+            "punctuation-only",
+            "// ---\nfunction ok() -> bool { return true; }\n",
+        ),
+        (
+            "quote-before-slashes",
+            "function ok() -> bool {\n    let u = \"https://bowfin.dev\";\n    return true;\n}\n",
+        ),
+        (
+            "block-comment-before-slashes",
+            "function ok() -> bool {\n    /* block // prose */\n    return true;\n}\n",
+        ),
+    ] {
+        assert!(!has_line_comment(rejected), "{label}");
+        let scratch = Scratch::new(&format!("examples-guard-{label}"));
+        scratch.write("vacuous.bow", rejected.as_bytes());
+        assert!(
+            collect_verified_examples_dir(&scratch.0).is_err(),
+            "{label}"
+        );
+    }
+    assert!(has_line_comment(
+        "// Leading prose.\nfunction ok() -> bool { return true; }\n"
+    ));
+    assert!(has_line_comment(
+        "function ok() -> bool {\n    return true; // inline prose\n}\n"
+    ));
+    for (label, rejected, expected_msg) in [
+        (
+            "missing-top-header",
+            "\n// Blank line 1.\n\n// Item comment.\nfunction ok() -> bool { return true; }\n",
+            "line 1 must start a genuine `//` prose header comment",
+        ),
+        (
+            "missing-blank-after-header",
+            "// Header prose without blank line.\nfunction ok() -> bool { return true; }\n",
+            "top-of-file `//` header comment must be followed by a blank line",
+        ),
+        (
+            "header-only-no-decl-comment",
+            "// Header prose.\n\nfunction ok() -> bool { return true; }\n",
+            "top-level `function` declaration missing immediately preceding `//` prose comment",
+        ),
+        (
+            "uncommented-second-type",
+            "// Header prose.\n\n// First type.\ntype A = range 0..1;\ntype B = range 0..1;\n",
+            "top-level `type` declaration missing immediately preceding `//` prose comment",
+        ),
+        (
+            "uncommented-record",
+            "// Header prose.\n\n// First type.\ntype A = range 0..1;\n\nrecord R { x: A }\n",
+            "top-level `record` declaration missing immediately preceding `//` prose comment",
+        ),
+        (
+            "uncommented-verified-fn",
+            "// Header prose.\n\n// First type.\ntype A = range 0..1;\n\nverified function f(x: A) requires x <= 1 {}\n",
+            "top-level `verified` declaration missing immediately preceding `//` prose comment",
+        ),
+        (
+            "uncommented-attributed-fn",
+            "// Header prose.\n\n#[deny_effects(heap)]\nfunction f() {}\n",
+            "top-level `function` declaration missing immediately preceding `//` prose comment",
+        ),
+        (
+            "vacuous-decl-comment",
+            "// Header prose.\n\n//   \t  \nfunction ok() -> bool { return true; }\n",
+            "top-level `function` declaration missing immediately preceding `//` prose comment",
+        ),
+        (
+            "two-decls-same-line",
+            "// Header prose.\n\n// First type.\ntype A = range 0..1; type B = range 0..1;\n",
+            "top-level `type` declaration missing immediately preceding `//` prose comment",
+        ),
+    ] {
+        let scratch = Scratch::new(&format!("examples-guard-struct-{label}"));
+        scratch.write("incomplete.bow", rejected.as_bytes());
+        let err = collect_verified_examples_dir(&scratch.0).unwrap_err();
+        assert!(err.contains(expected_msg), "{label}: {err}");
+    }
+    for (label, accepted) in [
+        (
+            "full-item-comments",
+            "// Header prose.\n\n// Percentage range.\ntype Percent = range 0..100;\n\n// Battery record.\nrecord Battery { charge: Percent }\n\n// Return true.\nfunction ok() -> bool { return true; // inline prose\n}\n",
+        ),
+        (
+            "attributed-item-comments",
+            "// Header prose.\n\n// Attributed function.\n#[deny_effects(heap)]\nfunction ok() {}\n",
+        ),
+    ] {
+        let scratch = Scratch::new(&format!("examples-guard-{label}"));
+        scratch.write("commented.bow", accepted.as_bytes());
+        assert_eq!(
+            collect_verified_examples_dir(&scratch.0).unwrap().len(),
+            1,
+            "{label}"
+        );
+    }
+    const VALID_OK_BOW: &[u8] =
+        b"// Valid canonical fixture.\n\n// Return true.\nfunction ok() -> bool { return true; }\n";
     {
         let scratch = Scratch::new("examples-guard-subdir");
-        scratch.write("ok.bow", b"function ok() -> bool { return true; }\n");
+        scratch.write("ok.bow", VALID_OK_BOW);
         let sub = scratch.0.join("nested");
         fs::create_dir(&sub).unwrap();
         assert!(collect_verified_examples_dir(&scratch.0)
             .unwrap_err()
             .contains("unexpected subdirectory"));
-        fs::write(
-            sub.join("hidden.bow"),
-            b"function hidden() -> bool { return true; }\n",
-        )
-        .unwrap();
+        fs::write(sub.join("hidden.bow"), VALID_OK_BOW).unwrap();
         let err = collect_verified_examples_dir(&scratch.0).unwrap_err();
         assert!(err.contains("hidden.bow"), "{err}");
     }
     {
         let scratch = Scratch::new("examples-guard-klx");
-        scratch.write("ok.bow", b"function ok() -> bool { return true; }\n");
-        scratch.write("legacy.klx", b"function ok() -> bool { return true; }\n");
+        scratch.write("ok.bow", VALID_OK_BOW);
+        scratch.write("legacy.klx", VALID_OK_BOW);
         assert!(collect_verified_examples_dir(&scratch.0)
             .unwrap_err()
             .contains("unexpected legacy .klx"));
@@ -614,15 +876,7 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
                 &examples().join(format!("{name}.bow")),
                 &["--function", root],
             );
-            if matches!(name, "contextual_range_literals" | "owned_replacement") {
-                assert_result_with_warning(
-                    &output,
-                    expected,
-                    &examples().join(format!("{name}.bow")),
-                );
-            } else {
-                assert_result(&output, expected);
-            }
+            assert_result(&output, expected);
         }
     }
     for (name, root, extra, cause) in [
@@ -670,15 +924,7 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
             ("sentinel", "monitor", "critical", "Ok(Report { observations: Count(2), warnings: Count(1), critical: Count(1), peak: Reading(90), disposition: Disposition(2), completed: Count(2) })\n"),
         ] {
             let output = invoke(binary, "run", &examples().join(format!("{name}.bow")), &selected_options(root, scenario));
-            if name == "sensor_finish" {
-                assert_result_with_warning(
-                    &output,
-                    expected,
-                    &examples().join("sensor_finish.bow"),
-                );
-            } else {
-                assert_result(&output, expected);
-            }
+            assert_result(&output, expected);
         }
         for (name, root, finish) in [
             ("trusted_sensor", "sample", false),
@@ -692,11 +938,7 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
                 &selected_options(root, "sample"),
             );
             assert_eq!(output.status.code(), Some(0));
-            if name == "sensor_finish" {
-                assert_commentless_warning(&output, &examples().join("sensor_finish.bow"));
-            } else {
-                assert!(output.stderr.is_empty());
-            }
+            assert!(output.stderr.is_empty());
             let text = String::from_utf8(output.stdout).unwrap();
             assert!(text.starts_with("authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/0.0.1\n"));
             assert!(text.contains(&format!("name={root}")));
@@ -748,7 +990,7 @@ fn m3_legacy_and_canonical_paths_preserve_both_commands() {
             for command in ["check", "verify"] {
                 let output = invoke(binary, command, &path, &[]);
                 assert_eq!(output.status.code(), Some(0));
-                assert_commentless_warning(&output, &path);
+                assert!(output.stderr.is_empty());
                 let text = String::from_utf8(output.stdout).unwrap();
                 assert!(text.contains(path.to_str().unwrap()));
                 assert!(text.contains("function bodies proven: 1"));

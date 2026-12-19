@@ -1,41 +1,55 @@
-// Frontend ownership examples: no execution, borrowing, destruction, or proof.
+// This example contrasts single-owner move semantics on `Ticket` records with
+// repeatable value copies on `Percent` ranges and `bool` flags, checked by the
+// frontend without claiming runtime execution or contract proof.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
 
+// Return an owned `Ticket` directly to the caller.
 function identity(ticket: Ticket) -> Ticket {
     return ticket;
 }
 
+// Move a `Ticket` into a local binding before returning that new owner.
 function forward(ticket: Ticket) -> Ticket {
     let next = ticket;
     return next;
 }
 
+// Move a `Ticket` through a helper call and bind the returned owner locally.
 function through_call(ticket: Ticket) -> Ticket {
     let next = identity(ticket);
     return next;
 }
 
+// Forward ownership of a `Ticket` directly through a tail call expression.
 function direct(ticket: Ticket) -> Ticket {
     return identity(ticket);
 }
 
+// Chain ownership transfer across two nested `identity` calls.
 function nested(ticket: Ticket) -> Ticket {
     return identity(identity(ticket));
 }
 
+// Copy a `Percent` value multiple times without consuming the parameter binding.
 function repeat(value: Percent) -> Percent {
     let first = value;
     let second = value;
     return value;
 }
 
+// Copy a `bool` value multiple times without consuming the parameter binding.
 function both(value: bool) -> bool {
     let first = value;
     let second = value;
     return value;
 }
 
+// Accept ownership of a `Ticket` without forwarding it further.
 function ignore(ticket: Ticket) -> bool {
     return true;
 }

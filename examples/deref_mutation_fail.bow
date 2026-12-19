@@ -1,8 +1,15 @@
-// Intentional ownership error: no destruction/displacement semantics for Ticket.
+// Intentional ownership failure: dereference assignment `*target = value` is
+// restricted to copyable types and cannot overwrite a non-Copy record target.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a non-Copy record.
 record Ticket { value: Percent }
 
+// Attempt to overwrite a borrowed `Ticket` record through `*ticket`.
 function replace(ticket: &mutable Ticket, replacement: Ticket) -> bool {
+    // Rejected: non-Copy `Ticket` values cannot be replaced through dereference writes.
     *ticket = replacement;
     return true;
 }

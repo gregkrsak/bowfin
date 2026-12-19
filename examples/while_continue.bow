@@ -1,4 +1,8 @@
-// A continuing path skips the iteration-local reference's only future use.
+// This example shows path-sensitive loan expiry across `continue`: when an
+// iteration-local shared borrow `view` is only read after an `if skip` branch,
+// mutating `value` immediately before `continue` is accepted.
+
+// Mutate `value` before `continue` where `view`'s only dereference is bypassed.
 function update(flag: bool, skip: bool) -> bool {
     let mutable value = false;
     while flag {

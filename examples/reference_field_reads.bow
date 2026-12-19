@@ -1,18 +1,30 @@
-// Copy values through existing shared/exclusive whole-record reference handles.
+// This example reads copyable record fields through shared `&Record` and
+// exclusive `&mutable Record` references, and updates the owned record directly
+// once the final use of a temporary shared borrow has completed.
+
+// Charge and health values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A battery pairs remaining charge with cell health.
 record Battery { charge: Percent, health: Percent }
+
+// Read copyable fields sequentially through a non-consuming shared reference.
 function inspect(view: &Battery) -> Percent {
     let first = view.charge;
     return view.health;
 }
+
+// Read a copyable field through an exclusive mutable reference without consuming it.
 function inspect_exclusive(access: &mutable Battery) -> Percent {
     return access.charge;
 }
+
+// Read `view.charge`, allow `view`'s loan to expire, and write `working.health`.
 function refresh(battery: Battery) -> Battery {
     let mutable working = battery;
     let view = &working;
     let observed = view.charge;
-    // Final view use has completed: ordinary expiry permits the owned write.
+    // Final `view` use has completed, so ordinary loan expiry permits the owned write.
     working.health = observed;
     return working;
 }

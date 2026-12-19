@@ -1,4 +1,8 @@
-// Frontend/MIR only. The outer-local reference is carried by the inner loop.
+// This example creates a shared borrow `view` inside an outer `while` iteration
+// and carries that immutable reference across every iteration of an inner
+// `while` loop before the outer iteration finishes.
+
+// Read an outer-iteration shared reference repeatedly inside an inner `while` loop.
 function observe(flag: bool, value: bool) -> bool {
     let mutable outer = flag;
     while outer {

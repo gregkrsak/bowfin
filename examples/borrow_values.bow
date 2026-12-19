@@ -1,15 +1,24 @@
-// Ordinary borrowing is checked, not executed or contract-proven.
+// This example demonstrates non-consuming shared borrows, copyable shared
+// reference aliases, and exclusive `&mutable` borrows whose loans expire at
+// their final use without claiming runtime execution or contract proof.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
 
+// Inspect a ticket through a shared reference without taking ownership.
 function inspect(ticket: &Ticket) -> bool {
     return true;
 }
 
+// Access a ticket through an exclusive mutable reference.
 function exclusive(ticket: &mutable Ticket) -> bool {
     return true;
 }
 
+// Exercise shared-borrow aliasing, last-use expiry, and moved mutable handles.
 function borrow_values(ticket: Ticket) -> Ticket {
     let view = &ticket;
     let copy = view;
