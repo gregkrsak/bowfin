@@ -723,7 +723,7 @@ fn m3_corpus_frontend_expectations_are_explicit() {
         ),
         (
             "attributed-item-comments",
-            "// Header prose.\n\n// Attributed function.\n#[deny_effects(heap)]\\nfunction ok() {}\n".replace("\\n", "\n").as_str(),
+            "// Header prose.\n\n// Attributed function.\n#[deny_effects(heap)]\nfunction ok() {}\n",
         ),
     ] {
         let scratch = Scratch::new(&format!("examples-guard-{label}"));
