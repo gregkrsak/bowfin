@@ -1,8 +1,17 @@
-// Intentional Ownership failure: cyclic non-Copy activity is future work.
+// Intentional ownership failure: moving a pre-existing `Ticket` parameter
+// inside a `while` loop is rejected because the binding would not remain
+// available across potential repeat iterations or after loop exit.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
+
+// Attempt to move the pre-existing `ticket` parameter inside a `while` loop.
 function bad(flag: bool, ticket: Ticket) -> Ticket {
     while flag {
+        // Rejected: pre-existing non-Copy `ticket` cannot move inside a `while` loop.
         let moved = ticket;
     }
     return ticket;

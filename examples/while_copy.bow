@@ -1,5 +1,11 @@
-// Frontend/MIR example only: no execution or termination proof.
+// This example updates mutable copyable bindings (`Percent` and `bool`) across
+// a `while` loop, checked and lowered to cyclic MIR without claiming runtime
+// execution or loop termination proof.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// Reassign copyable `current` and `running` locals across a `while` loop body.
 function update(flag: bool, value: Percent, replacement: Percent) -> Percent {
     let mutable current = value;
     let mutable running = flag;

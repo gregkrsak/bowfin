@@ -1,7 +1,17 @@
-// Terminal owned Move is permitted only inside the actual return operand.
+// This example shows that a pre-existing move-tracked value may be consumed
+// inside an explicit `return` expression of a `while` loop because returning
+// exits the function immediately rather than re-entering the loop body.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
+
+// Accept ownership of a `Ticket` and return it directly.
 function take(ticket: Ticket) -> Ticket { return ticket; }
+
+// Move `ticket` either on an immediate loop `return` exit or after the loop skips.
 function forward(flag: bool, ticket: Ticket) -> Ticket {
     while flag {
         return take(ticket);

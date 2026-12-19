@@ -1,9 +1,15 @@
+// Intentional contract failure: drawing 90 percentage points from an
+// 80-percent charge is memory-safe, yet violates `amount <= battery.charge`.
+
+// Charge values use a percentage domain from 0 through 100.
 type Percent = range 0..100;
 
+// A battery records its remaining charge in that bounded domain.
 record Battery {
     charge: Percent
 }
 
+// Reduce the recorded charge by an amount already available.
 verified function consume(
     battery: &mutable Battery,
     amount: Percent
@@ -14,5 +20,6 @@ verified function consume(
     battery.charge -= amount;
 }
 
+// The verifier rejects this call statically because `90 <= 80` is false.
 let mutable battery = Battery { charge: 80 };
 consume(&mutable battery, 90);

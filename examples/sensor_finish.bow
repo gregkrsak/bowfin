@@ -1,14 +1,24 @@
+// This example runs under the `sensor-demo` host profile, which supplies
+// `Sensor`, `Reading`, `FinishReceipt`, `SensorError`, and the sensor operations.
+// It opens a sensor, reads a measurement by shared borrow, and explicitly
+// completes the owned handle with `sensor_finish`.
+
+// Pair an accepted sensor reading with the status value returned by completion.
 record Sample {
     reading: Reading,
     finished: FinishReceipt
 }
 
+// Open, read, and explicitly finish a sensor handle, propagating any host I/O error.
 function sample()
     -> Result<success: Sample, failure: SensorError>
     effects io
 {
+    // Acquire an owned `Sensor` handle or propagate the open failure immediately.
     let sensor = sensor_open() or return;
+    // Borrow `sensor` shared so reading does not consume the handle.
     let reading = sensor_read(&sensor) or return;
+    // Consume the owned `Sensor` to perform fallible completion and receive status data.
     let finished = sensor_finish(sensor) or return;
     return Ok(Sample {
         reading: reading,

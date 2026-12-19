@@ -1,15 +1,33 @@
-// Local-initializer propagation preserves exact failure identity.
+// This example demonstrates `or return` propagation in local initializers,
+// unwrapping `Ok(...)` values while returning `Error(...)` payloads unchanged
+// when caller and callee share the exact same nominal failure type.
+
+// Sensor readings use an inclusive integer domain from 0 through 100.
 type Reading = range 0..100;
+
+// Recoverable read error codes span 1 through 2.
 type ReadError = range 1..2;
+
+// Return a nominal sensor reading of 42.
 function reading() -> Reading { return 42; }
+
+// Return a nominal `ReadError` code of 1.
 function problem() -> ReadError { return 1; }
+
+// Report sensor availability as `Ok(true)` or fail with `Error(problem())`.
 function probe(available: bool) -> Result<success: bool, failure: ReadError> {
     if available { return Ok(true); }
     else { return Error(problem()); }
 }
+
+// Propagate any `ReadError` from `probe` early, or continue and return `Ok(reading())`.
 function forward(available: bool) -> Result<success: Reading, failure: ReadError> {
     let mutable ready = probe(available) or return;
     return Ok(reading());
 }
+
+// Exercise the `Ok(Reading(42))` path when the sensor is available.
 function demo() -> Result<success: Reading, failure: ReadError> { return forward(true); }
+
+// Exercise early `Error(ReadError(1))` propagation when the sensor is unavailable.
 function failure_demo() -> Result<success: Reading, failure: ReadError> { return forward(false); }

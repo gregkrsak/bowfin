@@ -1,10 +1,16 @@
-// Copy-safe reference access is checked, not executed or contract-proven.
+// This example demonstrates copy-safe reads and writes through shared and
+// exclusive references to bounded integers, checked by the frontend without
+// claiming runtime execution or contract proof.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
 
+// Read a copyable percentage value through a shared reference.
 function shared_read(value: &Percent) -> Percent {
     return *value;
 }
 
+// Overwrite and re-read a percentage target through an exclusive reference.
 function update(value: &mutable Percent, replacement: Percent) -> Percent {
     let before = *value;
     *value = replacement;
@@ -13,6 +19,7 @@ function update(value: &mutable Percent, replacement: Percent) -> Percent {
     return after;
 }
 
+// Transition cleanly from shared reads to an exclusive write and back to the owner.
 function recover(value: Percent, replacement: Percent) -> Percent {
     let mutable owned = value;
     let view = &owned;

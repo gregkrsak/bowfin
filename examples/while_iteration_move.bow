@@ -1,9 +1,20 @@
-// Frontend/MIR example, not executed or verified. The recursive factory is
-// a typing fixture; ordinary record construction and termination proof are absent.
+// This example demonstrates iteration-local move semantics inside nested
+// `while` loops: records freshly produced within an iteration can move freely
+// before that same iteration ends. `make_ticket` is a recursive typing fixture.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
+
+// Recursive typing factory that produces an owned `Ticket` signature for frontend checks.
 function make_ticket() -> Ticket { return make_ticket(); }
+
+// Consume ownership of a `Ticket` and return `true`.
 function consume(ticket: Ticket) -> bool { return true; }
+
+// Move iteration-local `Ticket` bindings within their respective outer and inner loop scopes.
 function run(flag: bool) -> bool {
     let mutable running = flag;
     while running {

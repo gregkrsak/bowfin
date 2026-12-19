@@ -1,9 +1,14 @@
-// Return bypasses finite suffixes, but cannot discharge recurrence early.
+// Intentional ownership failure: an early `return` on one branch of a `while`
+// loop does not discharge a loop-carried shared borrow used on the continuing
+// path, so mutating the borrowed owner before `return` is still rejected.
+
+// Attempt to mutate `owned` before an early `return` while `view` is carried by the loop.
 function conflict(flag: bool, stop: bool) -> bool {
     let mutable owned = false;
     let view = &owned;
     while flag {
         if stop {
+            // Rejected: `view` remains active across earlier iterations that took the non-returning path.
             owned = true;
             return false;
         }

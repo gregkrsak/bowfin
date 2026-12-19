@@ -1,5 +1,11 @@
-// Frontend/MIR only: final shared use, exclusive write, owner recovery.
+// This example sequences a temporary shared borrow, a conditional exclusive
+// `&mutable` write, and direct owner recovery within each single iteration of a
+// `while` loop over copyable state.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// Read `owned` through `&owned`, update it through `&mutable owned`, and recover direct access.
 function update(flag: bool, value: Percent, replacement: Percent) -> Percent {
     let mutable owned = value;
     let mutable running = flag;

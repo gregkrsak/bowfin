@@ -15,16 +15,6 @@ fn run(args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-fn assert_commentless_warning(stderr: &[u8], path: &str) {
-    assert_eq!(
-        stderr,
-        format!(
-            "warning[commentless-source]: this source file contains no comments\n  --> {path}:1:1\nhelp: explain the file's purpose, domain meaning, or important assumptions\n"
-        )
-        .as_bytes()
-    );
-}
-
 #[test]
 fn explicit_effect_contracts_check_transitively_without_changing_proof_scope() {
     for command in ["check", "verify"] {
@@ -72,7 +62,7 @@ fn success_reports_only_supported_proofs() {
     for (command, status) in [("verify", "verified"), ("check", "checked")] {
         let output = run(&[command, &example("battery_ok.bow")]);
         assert!(output.status.success());
-        assert_commentless_warning(&output.stderr, &example("battery_ok.bow"));
+        assert!(output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.starts_with(&format!("{status} supported integer contracts:")));
         assert!(text.contains("function bodies proven: 1"));
@@ -164,8 +154,8 @@ fn ownership_failure_exits_one_and_reports_both_move_sites() {
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text.contains("use of moved value `ticket`"));
-        assert!(text.contains("move_fail.bow:7:12"));
-        assert!(text.contains("into local `next` at line 6, column 16"));
+        assert!(text.contains("move_fail.bow:14:12"));
+        assert!(text.contains("into local `next` at line 12, column 16"));
         assert!(text.contains("ownership checking stopped"));
     }
 }
@@ -193,8 +183,8 @@ fn borrowing_failure_reports_the_conflict_and_earlier_loan_location() {
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text.contains("cannot move `ticket` while it is shared-borrowed"));
-        assert!(text.contains("borrow_fail.bow:11:17"));
-        assert!(text.contains("borrow began at line 10, column 16"));
+        assert!(text.contains("borrow_fail.bow:20:17"));
+        assert!(text.contains("borrow began at line 18, column 16"));
         assert!(text.contains("ownership checking stopped"));
         assert!(!text.contains("LoanId"));
     }
@@ -223,7 +213,7 @@ fn non_copy_mutation_failure_explains_the_replacement_boundary() {
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text.contains("cannot replace non-Copy value `Ticket`"));
         assert!(text.contains("before destruction semantics are defined"));
-        assert!(text.contains("deref_mutation_fail.bow:6:5"));
+        assert!(text.contains("deref_mutation_fail.bow:13:5"));
         assert!(text.contains("ownership checking stopped"));
     }
 }
@@ -248,7 +238,7 @@ fn conditional_move_failure_reports_prior_path_and_move_location() {
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text.contains("`ticket` may have been moved on a previous control-flow path"));
-        assert!(text.contains("a move occurred at line 6"));
+        assert!(text.contains("a move occurred at line 13"));
         assert!(text.contains("-->"));
     }
 }
@@ -274,7 +264,7 @@ fn post_join_future_reference_reports_original_borrow_conflict() {
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text
             .contains("cannot create exclusive borrow of `owned` while shared borrow is active"));
-        assert!(text.contains("the conflicting borrow began at line 5"));
+        assert!(text.contains("the conflicting borrow began at line 12"));
         assert!(text.contains("-->"));
     }
 }
@@ -311,8 +301,8 @@ fn local_reassignment_cli_reports_frontend_only_and_borrow_conflict() {
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text.contains("cannot assign `current` while it is borrowed"));
-        assert!(text.contains("conflicting borrow began at line 6"));
-        assert!(text.contains("local_reassignment_borrow_fail.bow:7:5"));
+        assert!(text.contains("conflicting borrow began at line 11"));
+        assert!(text.contains("local_reassignment_borrow_fail.bow:13:5"));
         assert!(text.contains("ownership checking stopped"));
     }
 }
@@ -474,7 +464,7 @@ fn ordinary_record_cli_checks_preserve_the_proof_boundary() {
     for command in ["check", "verify"] {
         let output = run(&[command, &example("ordinary_records.bow")]);
         assert!(output.status.success());
-        assert_commentless_warning(&output.stderr, &example("ordinary_records.bow"));
+        assert!(output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("ordinary MIR control-flow lowering passed: 6 functions"));
         assert!(text.contains("function bodies proven: 0"));
@@ -505,6 +495,7 @@ fn multi_field_record_cli_preserves_whole_record_and_proof_boundaries() {
     for command in ["check", "verify"] {
         let output = run(&[command, &example("multiple_field_records.bow")]);
         assert!(output.status.success());
+        assert!(output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("ordinary MIR control-flow lowering passed: 1 functions"));
         assert!(text.contains("function bodies proven: 0"));
@@ -523,6 +514,7 @@ fn copy_field_assignment_cli_checks_and_lowers_without_execution_or_proof() {
     for command in ["check", "verify"] {
         let output = run(&[command, &example("copy_field_assignment.bow")]);
         assert!(output.status.success());
+        assert!(output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("ordinary MIR control-flow lowering passed: 1 functions"));
         assert!(text.contains("function bodies proven: 0"));
@@ -533,7 +525,7 @@ fn copy_field_assignment_cli_checks_and_lowers_without_execution_or_proof() {
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text.contains("cannot assign `working.charge` while it is borrowed"));
-        assert!(text.contains("the conflicting borrow began at line 7"));
+        assert!(text.contains("the conflicting borrow began at line 17"));
     }
 }
 
@@ -557,7 +549,7 @@ fn reference_field_reads_cli_preserves_last_use_and_whole_record_proof_boundarie
             "Battery.health",
             "Percent",
             "active shared whole-record loan",
-            "the conflicting borrow began at line 6",
+            "the conflicting borrow began at line 15",
         ] {
             assert!(text.contains(context), "{text}");
         }
@@ -569,7 +561,7 @@ fn exclusive_reference_field_write_cli_preserves_proof_scope_and_final_gate_diag
     for command in ["check", "verify"] {
         let output = run(&[command, &example("reference_field_assignment.bow")]);
         assert!(output.status.success());
-        assert_commentless_warning(&output.stderr, &example("reference_field_assignment.bow"));
+        assert!(output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("ordinary MIR control-flow lowering passed: 3 functions"));
         assert!(text.contains("function bodies proven: 0"));

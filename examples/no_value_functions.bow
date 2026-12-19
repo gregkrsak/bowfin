@@ -1,8 +1,13 @@
-// No-value calls are statements; nested braces do not complete the function.
+// This example demonstrates functions without a return payload, statement-level
+// calls, bare `return;` early exits, and normal fallthrough completion at the
+// outer function boundary.
+
+// Clear a boolean flag in place through an exclusive reference.
 function reset(flag: &mutable bool) {
     *flag = false;
 }
 
+// Exit early with bare `return;` when `skip` is set, or delegate to `reset`.
 function reset_if_needed(flag: &mutable bool, skip: bool) {
     if skip {
         return;
@@ -10,11 +15,13 @@ function reset_if_needed(flag: &mutable bool, skip: bool) {
     reset(flag);
 }
 
+// Invoke a no-value helper statement before returning a `bool` status.
 function prepare(flag: &mutable bool) -> bool {
     reset_if_needed(flag, false);
     return true;
 }
 
+// Combine iteration-local mutable borrows, bare `return;`, and function-end completion.
 function process(running: bool, skip: bool) {
     while running {
         let mutable flag = true;
@@ -23,5 +30,5 @@ function process(running: bool, skip: bool) {
         }
         reset(&mutable flag);
     }
-    // Only this function-level boundary permits normal NoValue completion.
+    // Reaching the closing brace of a no-value function completes normally.
 }

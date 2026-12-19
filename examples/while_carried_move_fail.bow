@@ -1,10 +1,21 @@
-// Intentional Ownership failure: a pre-loop owner cannot move across a backedge.
+// Intentional ownership failure: a move-tracked record created before a `while`
+// loop cannot be moved inside the loop body because a subsequent iteration
+// could otherwise observe a consumed binding.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
+
+// Consume ownership of a `Ticket` and return `true`.
 function consume(ticket: Ticket) -> bool { return true; }
+
+// Attempt to consume the pre-existing `ticket` parameter inside a `while` loop.
 function bad(ticket: Ticket, flag: bool) -> bool {
     let mutable running = flag;
     while running {
+        // Rejected: pre-existing non-Copy `ticket` cannot move inside a `while` loop.
         let done = consume(ticket);
         running = false;
     }

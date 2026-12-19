@@ -1,10 +1,20 @@
-// A later reference-field read keeps the shared whole-record loan active.
+// Intentional ownership failure: reading a copyable field through a shared
+// record reference later in the function keeps the whole-record shared loan
+// active and blocks writing to any field of the owned record in between.
+
+// Charge and health values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A battery pairs remaining charge with cell health.
 record Battery { charge: Percent, health: Percent }
+
+// Attempt to write `working.health` before the final `view.health` read completes.
 function blocked(battery: Battery) -> Percent {
     let mutable working = battery;
+    // This shared borrow stays live until `return view.health;` reads through it below.
     let view = &working;
     let observed = view.charge;
+    // Rejected: `working.health` cannot be assigned while `working` is borrowed by `view`.
     working.health = observed;
     return view.health;
 }

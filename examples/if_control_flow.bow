@@ -1,6 +1,11 @@
+// This example exercises nested `if` / `else` control flow and temporary
+// exclusive borrows over a mutable percentage binding, checked and lowered to
+// ordinary MIR without claiming execution or numerical proof.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
 
-// Ordinary frontend/MIR example: no execution or numerical proof is claimed.
+// Conditionally update `owned` through a scoped mutable borrow and read it after the join.
 function update(flag: bool, value: Percent, replacement: Percent) -> Percent {
     let mutable owned = value;
     if flag {

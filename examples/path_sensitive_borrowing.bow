@@ -1,7 +1,11 @@
+// This example shows path-sensitive loan expiry across `if` / `else` branches:
+// using a shared borrow only in the `then` branch leaves the `else` branch free
+// to take an exclusive `&mutable` borrow of the same owner.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
 
-// Accepted frontend/MIR example; no execution or numerical proof is claimed.
-// Sibling-only reference uses do not keep a loan active on the opposite path.
+// Read `*view` on one branch or mutate `owned` through `&mutable owned` on the other.
 function update(flag: bool, value: Percent, replacement: Percent) -> Percent {
     let mutable owned = value;
     let view = &owned;

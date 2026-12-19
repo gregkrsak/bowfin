@@ -1,5 +1,11 @@
-// Frontend/MIR only. Shared carried provenance survives each checked backedge.
+// This example carries a pre-loop shared borrow `view` across `while`
+// iterations; copying a shared reference into an iteration-local alias
+// preserves the underlying shared loan without consuming `view`.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// Alias and dereference a loop-carried shared `&Percent` handle inside a `while` loop.
 function observe(flag: bool, value: Percent) -> Percent {
     let mutable running = flag;
     let view = &value;

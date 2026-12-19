@@ -1,4 +1,8 @@
-// Inner continue preserves carried provenance; outer continue scopes it away.
+// This example creates an exclusive `&mutable bool` handle per outer iteration,
+// writes through it across inner `continue` backedges, and drops the outer-local
+// handle cleanly at each outer `continue`.
+
+// Carry an outer-iteration `&mutable bool` handle across an inner `continue` loop.
 function nested(flag: bool, skip: bool) -> bool {
     let mutable value = false;
     while flag {

@@ -1,11 +1,21 @@
-// Ordinary transparent data: complete construction in written order, Copy reads.
+// This example constructs a multi-field record with field initializers written
+// in a different order than the declaration, then reads each copyable field
+// without consuming ownership of the record.
+
+// Charge and reserve measurements use an inclusive 0..100 percentage domain.
 type Percent = range 0..100;
+
+// Terminal potential is tracked in millivolts from 0 through 5000.
 type Millivolts = range 0..5000;
+
+// A battery bundles charge, terminal voltage, and reserve capacity.
 record Battery {
     charge: Percent,
     voltage: Millivolts,
     reserve: Percent,
 }
+
+// Construct a `Battery`, inspect all three copyable fields, and return the owner.
 function forward(charge: Percent, voltage: Millivolts) -> Battery {
     let battery = Battery {
         voltage: voltage,

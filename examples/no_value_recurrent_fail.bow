@@ -1,10 +1,16 @@
+// Intentional ownership failure: arguments to no-value statement calls inside a
+// `while` loop still extend the lifetime of a pre-loop shared borrow across
+// iterations, blocking writes to the borrowed owner.
+
+// Observe a boolean flag through a shared reference with no return value.
 function observe(view: &bool) {}
 
+// Mutate `owned` before passing the pre-loop shared borrow `view` to `observe`.
 function bad(running: bool) {
     let mutable owned = true;
     let view = &owned;
     while running {
-        // Statement-call arguments participate in recurrent loan discovery.
+        // Rejected: `observe(view)` below keeps `view`'s shared borrow active here.
         owned = false;
         observe(view);
         return;

@@ -1,9 +1,19 @@
+// Intentional ownership failure: reading a copyable field still requires the
+// owning record binding to be live, so accessing `battery.charge` after moving
+// `battery` into a call is rejected.
+
+// Charge values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A battery owns a single bounded charge measurement.
 record Battery { charge: Percent }
+
+// Take ownership of a `Battery` record with no return value.
 function consume(battery: Battery) {}
 
+// Move `battery` into `consume`, then attempt to read `battery.charge`.
 function bad(battery: Battery) -> Percent {
     consume(battery);
-    // Copy-field reads cannot resurrect a moved owner.
+    // Rejected: `battery` was moved above, so its fields can no longer be read.
     return battery.charge;
 }

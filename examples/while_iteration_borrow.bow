@@ -1,5 +1,11 @@
-// Frontend/MIR only: a fresh shared handle borrows a pre-existing owner.
+// This example takes a fresh iteration-local shared borrow `&value` of a
+// pre-existing binding on each pass of a `while` loop, copies the shared
+// reference, and finishes reading it before the iteration ends.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// Borrow `value` shared inside each loop iteration and return `value` after exit.
 function observe(flag: bool, value: Percent) -> Percent {
     let mutable running = flag;
     while running {

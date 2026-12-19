@@ -1,10 +1,16 @@
+// Intentional effect-checking failure: every caller must admit the complete
+// declared `effects` set of its callees, even when a callee body performs no work.
+
+// Declare both `clock` and `io` in this leaf function's effect contract.
 function leaf() effects clock, io {}
 
+// Forward `leaf`'s complete `io, clock` effect set cleanly.
 function middle() effects io, clock {
     leaf();
 }
 
-// Missing io: callers must admit the complete declaration, including unused io.
+// Omit `io` so calling `middle` fails static effect admission.
 function demo() effects clock {
+    // Rejected: `demo` does not admit `middle`'s declared `io` effect.
     middle();
 }
