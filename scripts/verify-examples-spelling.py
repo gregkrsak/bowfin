@@ -18,8 +18,21 @@ def strip_line_comment(raw_line: str) -> str:
 
 
 def has_line_comment(text: str) -> bool:
-    """Return True iff `text` contains at least one `//` line comment."""
-    return "//" in text
+    """Return True iff `text` has a genuine `//` comment line with ASCII alphanumeric prose."""
+    for raw_line in text.splitlines():
+        pos = raw_line.find("//")
+        if pos == -1:
+            continue
+        prefix = raw_line[:pos]
+        if '"' in prefix or "/*" in prefix:
+            continue
+        body = raw_line[pos:]
+        idx = 0
+        while idx < len(body) and (body[idx] == "/" or body[idx].isspace()):
+            idx += 1
+        if any(ch.isascii() and ch.isalnum() for ch in body[idx:]):
+            return True
+    return False
 
 
 def scan_compact_keywords(text: str):

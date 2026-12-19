@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/verify-examples-spelling.py (BD014-M01 & Issue #165)."""
+"""Unit tests for scripts/verify-examples-spelling.py (BD014-M01, Issue #165 & PR166-M01)."""
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
@@ -80,6 +80,48 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
                     self.assertIn("Canonical example comment check failed", err)
                     self.assertIn("commentless.bow: missing `//` comment", err)
 
+    def test_enforces_genuine_alphanumeric_line_comments(self):
+        rejected_cases = [
+            ("bare_slashes", "//\nfunction demo() -> bool {\n    return true;\n}\n"),
+            ("whitespace_only", "//   \t  \nfunction demo() -> bool {\n    return true;\n}\n"),
+            ("slashes_only", "////\nfunction demo() -> bool {\n    return true;\n}\n"),
+            ("punctuation_only", "// ---\nfunction demo() -> bool {\n    return true;\n}\n"),
+            (
+                "quote_before_slashes",
+                'function demo() -> bool {\n    let u = "https://bowfin.dev";\n    return true;\n}\n',
+            ),
+            (
+                "block_comment_before_slashes",
+                "function demo() -> bool {\n    /* block // prose */\n    return true;\n}\n",
+            ),
+        ]
+        for label, source in rejected_cases:
+            with self.subTest(rejected=label):
+                self.assertFalse(GUARD.has_line_comment(source))
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    (tmp_path / "vacuous.bow").write_text(source, encoding="utf-8")
+                    code, out, err = self.run_cli(tmp_path)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertIn("Canonical example comment check failed", err)
+                    self.assertIn("vacuous.bow: missing `//` comment", err)
+
+        accepted_cases = [
+            ("leading_prose", "// Leading prose comment.\nfunction demo() -> bool {\n    return true;\n}\n"),
+            ("inline_prose", "function demo() -> bool {\n    return true; // inline prose\n}\n"),
+        ]
+        for label, source in accepted_cases:
+            with self.subTest(accepted=label):
+                self.assertTrue(GUARD.has_line_comment(source))
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    (tmp_path / "commented.bow").write_text(source, encoding="utf-8")
+                    code, out, err = self.run_cli(tmp_path)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(err, "")
+                    self.assertIn("1/1 contain // comments", out)
+
     def test_rejects_each_compact_keyword_alias(self):
         cases = [
             ("fn", "// header\nfn demo() -> bool {\n    return true;\n}\n"),
@@ -153,7 +195,7 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
             ("README.txt", "unexpected non-.bow files"),
         ]:
             with self.subTest(extra_name=extra_name):
-                with tempfile.TemporaryDirectory() as tmp:
+                with self.TemporaryDirectory() if hasattr(self, "TemporaryDirectory") else tempfile.TemporaryDirectory() as tmp:
                     tmp_path = Path(tmp)
                     (tmp_path / "ok.bow").write_text(valid, encoding="utf-8")
                     (tmp_path / extra_name).write_text(valid, encoding="utf-8")

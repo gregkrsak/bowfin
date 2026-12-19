@@ -233,7 +233,20 @@ fn source(name: &str) -> String {
 }
 
 fn has_line_comment(text: &str) -> bool {
-    text.contains("//")
+    for raw_line in text.lines() {
+        let Some(pos) = raw_line.find("//") else {
+            continue;
+        };
+        let prefix = &raw_line[..pos];
+        if prefix.contains('"') || prefix.contains("/*") {
+            continue;
+        }
+        let body = raw_line[pos..].trim_start_matches(|ch: char| ch == '/' || ch.is_whitespace());
+        if body.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_compact_keyword_violation(file_name: &str, text: &str) -> Option<String> {
@@ -479,12 +492,61 @@ fn m3_corpus_frontend_expectations_are_explicit() {
         "let bad = \"unclosed; fn smuggled(x: &mut T) { let mut z = Err(x); }\n",
     )
     .is_some());
-    {
-        let scratch = Scratch::new("examples-guard-commentless");
-        scratch.write("nocomment.bow", b"function ok() -> bool { return true; }\n");
-        assert!(collect_verified_examples_dir(&scratch.0)
-            .unwrap_err()
-            .contains("contains no `//` comments"));
+    for (label, rejected) in [
+        ("commentless", "function ok() -> bool { return true; }\n"),
+        (
+            "bare-slashes",
+            "//\nfunction ok() -> bool { return true; }\n",
+        ),
+        (
+            "whitespace-only",
+            "//   \t  \nfunction ok() -> bool { return true; }\n",
+        ),
+        (
+            "slashes-only",
+            "////\nfunction ok() -> bool { return true; }\n",
+        ),
+        (
+            "punctuation-only",
+            "// ---\nfunction ok() -> bool { return true; }\n",
+        ),
+        (
+            "quote-before-slashes",
+            "function ok() -> bool {\n    let u = \"https://bowfin.dev\";\n    return true;\n}\n",
+        ),
+        (
+            "block-comment-before-slashes",
+            "function ok() -> bool {\n    /* block // prose */\n    return true;\n}\n",
+        ),
+    ] {
+        assert!(!has_line_comment(rejected), "{label}");
+        let scratch = Scratch::new(&format!("examples-guard-{label}"));
+        scratch.write("vacuous.bow", rejected.as_bytes());
+        assert!(
+            collect_verified_examples_dir(&scratch.0)
+                .unwrap_err()
+                .contains("contains no `//` comments"),
+            "{label}"
+        );
+    }
+    for (label, accepted) in [
+        (
+            "leading-prose",
+            "// Leading prose.\nfunction ok() -> bool { return true; }\n",
+        ),
+        (
+            "inline-prose",
+            "function ok() -> bool {\n    return true; // inline prose\n}\n",
+        ),
+    ] {
+        assert!(has_line_comment(accepted), "{label}");
+        let scratch = Scratch::new(&format!("examples-guard-{label}"));
+        scratch.write("commented.bow", accepted.as_bytes());
+        assert_eq!(
+            collect_verified_examples_dir(&scratch.0).unwrap().len(),
+            1,
+            "{label}"
+        );
     }
     {
         let scratch = Scratch::new("examples-guard-subdir");
