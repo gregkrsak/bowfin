@@ -1,4 +1,8 @@
-// The only future reference use is skipped on the break path.
+// This example shows path-sensitive borrowing inside a `while` loop: an
+// iteration-local shared borrow `view` is only read when `stop` is false, so
+// mutating `value` immediately before `break` is accepted.
+
+// Mutate `value` on the `break` exit path where `view` has no remaining reads.
 function update(flag: bool, stop: bool) -> bool {
     let mutable value = false;
     while flag {

@@ -1,10 +1,17 @@
+// Intentional ownership failure: moving an owned record inside one branch of an
+// `if` statement leaves the binding potentially uninitialized after the join.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
 
+// Move `ticket` conditionally, then attempt to return it unconditionally after the join.
 function bad(flag: bool, ticket: Ticket) -> Ticket {
     if flag {
         let moved = ticket;
     }
-    // Intentional Ownership error: one incoming path moved ticket.
+    // Rejected: `ticket` may have been moved on the `then` path above.
     return ticket;
 }

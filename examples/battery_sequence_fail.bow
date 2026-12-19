@@ -1,9 +1,16 @@
+// Intentional contract verification failure across sequential calls: drawing
+// 50 percentage points from an 80-percent battery leaves 30 percent, so a
+// second 50-percent request violates `amount <= battery.charge`.
+
+// Charge values use a percentage domain from 0 through 100.
 type Percent = range 0..100;
 
+// A battery records its remaining charge in that bounded domain.
 record Battery {
     charge: Percent
 }
 
+// Reduce the recorded charge by an amount already available.
 verified function consume(battery: &mutable Battery, amount: Percent)
     requires amount <= battery.charge
     ensures battery.charge == old(battery.charge) - amount
@@ -11,7 +18,8 @@ verified function consume(battery: &mutable Battery, amount: Percent)
     battery.charge -= amount;
 }
 
+// The first 50-percent draw succeeds and leaves 30 percent remaining.
 let mutable battery = Battery { charge: 80 };
 consume(&mutable battery, 50);
-// The first call leaves 30. The second call must fail.
+// Rejected: `50 <= 30` is false at this second call site.
 consume(&mutable battery, 50);

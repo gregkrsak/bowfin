@@ -1,12 +1,18 @@
-// Conservative audit contracts; this example invokes no clock or I/O API.
+// This example demonstrates conservative explicit `effects` upper-bound clauses
+// across ordinary function calls; declaring `clock`, `io`, or `unsafe` records
+// an auditable upper bound even when the body invokes no host operations.
+
+// Declare `clock` and `io` upper bounds on a pure boolean helper.
 function observe() -> bool effects clock, io {
     return true;
 }
 
+// Call `observe` from a no-value function whose effect set admits both `io` and `clock`.
 function sample() effects io, clock {
     let observed = observe();
 }
 
+// Call both callees from an entry function that admits a superset of their declared effects.
 function demo() -> bool effects clock, io, unsafe {
     sample();
     return observe();

@@ -1,8 +1,18 @@
+// Intentional ownership failure: constructing a move-tracked record directly
+// inside a `while` condition header is unsupported even when a helper call
+// immediately reduces that record to a `bool`.
+
+// Charge values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A battery owns a single bounded charge measurement.
 record Battery { charge: Percent }
+
+// Consume an owned `Battery` and report readiness as a `bool`.
 function ready(battery: Battery) -> bool { return true; }
 
+// Attempt to construct a fresh `Battery` inside a recurring `while` condition.
 function bad(charge: Percent) {
-    // Bool result alone does not legalize recurring non-Copy construction.
+    // Rejected: non-Copy record construction is disallowed in `while` condition headers.
     while ready(Battery { charge: charge }) {}
 }

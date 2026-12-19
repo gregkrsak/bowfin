@@ -1,8 +1,15 @@
-// Intentional failure: ticket was moved into next before the return.
+// Intentional ownership failure: once a move-tracked record is moved into a new
+// binding, reading or returning the original binding is rejected as use-after-move.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
 
+// Move `ticket` into `next`, then attempt to return the consumed `ticket` binding.
 function bad(ticket: Ticket) -> Ticket {
     let next = ticket;
+    // Rejected: ownership of `ticket` already moved into `next`.
     return ticket;
 }

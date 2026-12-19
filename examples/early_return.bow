@@ -1,5 +1,10 @@
-// Both explicit paths complete; no implicit or synthetic final return.
+// This example shows explicit `return` completion on both branches of an `if` /
+// `else` statement without requiring a trailing synthetic return after the join.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// Return `value` explicitly along both conditional control-flow paths.
 function choose(flag: bool, value: Percent) -> Percent {
     if flag {
         return value;

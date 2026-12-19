@@ -1,4 +1,8 @@
-// Intentional failure: a skipped use still requires shared backedge protection.
+// Intentional ownership failure: reading a pre-loop shared borrow `*view` on
+// one branch of a `while` body requires `owned` to stay borrowed across loop
+// backedges, blocking `owned = true` on the sibling branch.
+
+// Attempt to mutate `owned` in one loop branch while `*view` is read in the other.
 function bad(flag: bool, choice: bool) -> bool {
     let mutable owned = false;
     let view = &owned;
@@ -6,6 +10,7 @@ function bad(flag: bool, choice: bool) -> bool {
         if choice {
             let seen = *view;
         } else {
+            // Rejected: `view` remains active across iterations that may take `if choice`.
             owned = true;
         }
     }

@@ -1,4 +1,8 @@
-// Frontend/MIR only. False exit ends the loan before owner recovery.
+// This example carries an exclusive `&mutable bool` borrow cleanly across
+// `while` loop iterations; once the loop exits without further use of `access`,
+// direct read access to `owned` is restored.
+
+// Write through a loop-carried `&mutable bool` handle and return the updated owner.
 function update(flag: bool, replacement: bool) -> bool {
     let mutable running = flag;
     let mutable owned = false;

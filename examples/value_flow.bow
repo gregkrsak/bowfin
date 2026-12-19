@@ -1,29 +1,39 @@
-// Ordinary functions are type-checked frontend examples, not executed or proven.
+// This example demonstrates ordinary value-returning functions over bounded
+// percentages and booleans, including arithmetic, comparisons, and forward
+// function calls checked by the frontend without claiming contract proof.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
 
+// Compute the difference between `current` and `used` as an ordinary expression.
 function remaining(current: Percent, used: Percent) -> Percent {
     let returned = current - used;
     return returned;
 }
 
+// Delegate percentage subtraction to `remaining` and return its result.
 function wrapped(current: Percent, used: Percent) -> Percent {
     let returned = remaining(current, used);
     return returned;
 }
 
+// Test whether `used` fits within `current`.
 function can_use(current: Percent, used: Percent) -> bool {
     let enough = used <= current;
     return enough;
 }
 
+// Call `second` before its textual declaration order in the file.
 function first(value: Percent) -> Percent {
     return second(value);
 }
 
+// Return a `Percent` argument unchanged.
 function second(value: Percent) -> Percent {
     return value;
 }
 
+// Return a constant `true` flag for zero-argument execution smoke tests.
 function enabled() -> bool {
     return true;
 }

@@ -1,13 +1,25 @@
-// Intentional Ownership failure: outer-iteration local is carried by inner loop.
-// Recursive factory is a frontend typing fixture, not executable construction.
+// Intentional ownership failure: an owned `Ticket` created in an outer `while`
+// iteration is pre-existing relative to an inner `while` loop, so moving it
+// inside the inner loop body is rejected.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
+
+// Recursive typing factory that produces an owned `Ticket` signature for frontend checks.
 function make_ticket() -> Ticket { return make_ticket(); }
+
+// Consume ownership of a `Ticket` and return `true`.
 function consume(ticket: Ticket) -> bool { return true; }
+
+// Create `outer` per outer iteration, then attempt to move it inside an inner `while` loop.
 function bad(flag: bool) -> bool {
     while flag {
         let outer = make_ticket();
         while flag {
+            // Rejected: `outer` belongs to the outer iteration and cannot move in the inner loop.
             let done = consume(outer);
         }
     }

@@ -1,13 +1,22 @@
-// Intentional ownership error: a later reference use keeps the shared loan live.
+// Intentional ownership failure: moving an owned record is rejected while a
+// shared reference to that record is still needed by a later call.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
 
+// Observe a ticket through a non-consuming shared reference.
 function inspect(ticket: &Ticket) -> bool {
     return true;
 }
 
+// Attempt to move `ticket` while `view` remains live for `inspect(view)`.
 function borrow_fail(ticket: Ticket) -> Ticket {
+    // This shared borrow stays active until `inspect(view)` finishes below.
     let view = &ticket;
+    // Rejected: `ticket` cannot move while shared-borrowed by `view`.
     let moved = ticket;
     let later = inspect(view);
     return moved;

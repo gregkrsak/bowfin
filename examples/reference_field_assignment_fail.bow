@@ -1,12 +1,20 @@
+// Intentional ownership failure: evaluating the right-hand side of a reference
+// field write before committing the assignment means moving the target
+// `&mutable` handle inside the right-hand side invalidates the destination.
+
+// Charge and health values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A battery tracks its current charge and cell health as bounded percentages.
 record Battery { charge: Percent, health: Percent }
 
+// Consume an exclusive `&mutable Battery` handle and return its `health` field.
 function consume_and_read(access: &mutable Battery) -> Percent {
     return access.health;
 }
 
-// The RHS is well typed and can complete, but transfers the target handle.
-// A held loan cannot authorize a write through a moved handle.
+// Move `access` into `consume_and_read` while attempting to assign `access.charge`.
 function bad(access: &mutable Battery) {
+    // Rejected: `access` is moved by the call before `access.charge` can be written.
     access.charge = consume_and_read(access);
 }

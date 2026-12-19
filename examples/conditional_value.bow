@@ -1,12 +1,20 @@
+// This example initializes local bindings from `if` / `else` value expressions
+// for both move-tracked records and copyable bounded integers, checked and
+// lowered to ordinary MIR without claiming contract proof.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
 
-// Frontend and MIR only: no execution or numerical proof is claimed.
+// Select one of two owned `Ticket` parameters across an `if` / `else` join.
 function choose(flag: bool, first: Ticket, second: Ticket) -> Ticket {
     let chosen = if flag { first } else { second };
     return chosen;
 }
 
+// Initialize a mutable `Percent` local from nested conditional branches, then update it.
 function choose_copy(first_flag: bool, second_flag: bool, first: Percent, second: Percent) -> Percent {
     let mutable chosen = if first_flag {
         if second_flag { first } else { second }

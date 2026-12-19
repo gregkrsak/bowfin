@@ -1,3 +1,8 @@
-// Type error before ownership: 101 is outside Percent, not rollback evidence.
+// Intentional type error: contextual integer literals are checked statically
+// against the target range bounds, rejecting out-of-range values before ownership.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// Attempt to form a `Percent` return value from `101`, which exceeds `0..100`.
 function invalid() -> Percent { return 101; }

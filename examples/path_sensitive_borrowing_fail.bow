@@ -1,12 +1,19 @@
+// Intentional ownership failure: when a shared borrow is dereferenced after an
+// `if` / `else` join, that loan stays live across both branches and blocks an
+// exclusive `&mutable` borrow inside the `else` branch.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
 
+// Attempt to take `&mutable owned` in `else` while `return *view;` still needs `view`.
 function bad(flag: bool, value: Percent, replacement: Percent) -> Percent {
     let mutable owned = value;
+    // This shared borrow stays live on every path that reaches `return *view;`.
     let view = &owned;
     if flag {
         let observed = *view;
     } else {
-        // Intentional Ownership error: the later joined use needs this loan.
+        // Rejected: cannot borrow `owned` mutably while `view` remains active.
         let access = &mutable owned;
         *access = replacement;
     }

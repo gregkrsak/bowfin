@@ -1,16 +1,30 @@
-// Written mutation order; rendering follows declaration order.
+// This example exercises executable ordinary functions: field initializers run
+// in written order while record values render in declaration order, loops
+// support `continue` and `break`, and out-of-range arithmetic traps cleanly.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// A pair stores `first` before `second` in declaration order.
 record Pair { first: Percent, second: Percent }
+
+// Return an initial `Percent` seed value unchanged.
 function seed(value: Percent) -> Percent { return value; }
+
+// Decrement `*value` by one and return its previous reading.
 function tick(value: &mutable Percent) -> Percent {
     let previous = *value;
     *value = previous - 1;
     return previous;
 }
+
+// Evaluate `second` before `first` in written order, yielding `Pair { first: 89, second: 90 }`.
 function demo() -> Pair {
     let mutable value = seed(90);
     return Pair { second: tick(&mutable value), first: tick(&mutable value) };
 }
+
+// Count down from 4 to 0 while exercising both `continue` and `break`.
 function loop_demo() -> Percent {
     let mutable value = seed(4);
     while 0 <= value {
@@ -21,6 +35,8 @@ function loop_demo() -> Percent {
     }
     return value;
 }
+
+// Trigger a runtime named-range trap when `value - 101` computes `-101` outside `0..100`.
 function trap_demo() -> Percent {
     let value = seed(0);
     return (value - 101) - -101;

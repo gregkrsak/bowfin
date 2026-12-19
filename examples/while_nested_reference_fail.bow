@@ -1,10 +1,17 @@
-// Intentional failure: outer-created mutable access cannot move inside inner loop.
+// Intentional ownership failure: an exclusive `&mutable` reference created in
+// an outer `while` iteration is loop-carried relative to an inner `while` loop,
+// so moving that handle inside the inner loop is rejected.
+
+// Percentage values span the inclusive integer domain from 0 through 100.
 type Percent = range 0..100;
+
+// Create `access` in an outer loop and attempt to move it inside an inner `while` loop.
 function bad(flag: bool, value: Percent) -> Percent {
     let mutable owned = value;
     while flag {
         let access = &mutable owned;
         while flag {
+            // Rejected: `access` is carried across inner iterations and cannot move here.
             let moved = access;
         }
     }

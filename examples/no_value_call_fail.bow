@@ -1,9 +1,17 @@
+// Intentional ownership failure: call arguments evaluate left-to-right, so
+// passing the same move-tracked record twice in one call is rejected as use-after-move.
+
+// Ticket values use an inclusive percentage domain from 0 through 100.
 type Percent = range 0..100;
+
+// A ticket wraps a percentage value in a move-tracked record.
 record Ticket { value: Percent }
 
+// Accept two distinct owned `Ticket` arguments with no return value.
 function receive(first: Ticket, second: Ticket) {}
 
+// Attempt to move `ticket` into both parameters of a single `receive` call.
 function bad(ticket: Ticket) {
-    // The whole call is transactional: a late duplicate move rejects the call.
+    // Rejected: the second argument reuses `ticket` after the first argument moved it.
     receive(ticket, ticket);
 }

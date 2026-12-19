@@ -1,4 +1,8 @@
-// Explicit sensor-demo profile supplies Sensor, Reading and SensorError.
+// This example runs under the `sensor-demo` host profile, which supplies
+// `Sensor`, `Reading`, `SensorError`, `sensor_open`, and `sensor_read`. It opens
+// a sensor handle and reads one sample by shared reference without explicit finish.
+
+// Acquire a `Sensor`, read one `Reading` by shared reference, and propagate I/O errors.
 function sample()
     -> Result<success: Reading, failure: SensorError>
     effects io
