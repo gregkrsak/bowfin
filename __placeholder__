@@ -1,0 +1,169 @@
+# Bowfin Compiler and Verification Architecture
+
+## 1. High-level pipeline
+
+```text
+source (.bow; explicit .klx input retained)
+   │
+   ▼
+lexer
+   │
+   ▼
+parser
+   │
+   ▼
+AST
+   │
+   ▼
+name resolution
+   │
+   ▼
+expression type checking
+   │
+   ▼
+typed HIR
+   │
+   ├── type checking
+   ├── ownership checking
+   ├── region constraints
+   └── effect checking
+   │
+   ▼
+MIR
+   │
+   ├──────── verification path ────────▶ VIR ─────▶ SMT / prover
+   │
+   └──────── code generation path ─────▶ backend ─▶ machine code
+```
+
+The backend must not define Bowfin's source-level semantics.
+
+## 2. AST
+
+The AST preserves source structure for diagnostics, formatting, documentation, and syntax-aware tooling.
+
+## 3. HIR
+
+Typed HIR resolves source conveniences into clearer semantics.
+
+Responsibilities may include:
+
+- resolved names;
+- canonical types;
+- desugaring;
+- normalized keyword aliases;
+- generic/trait metadata;
+- effect declarations;
+- contracts.
+
+Example:
+
+```text
+mut
+mutable
+   ↓
+KW_MUTABLE
+```
+
+Original spelling remains available for source-aware tooling.
+
+## 4. Ownership and regions
+
+Availability (Available/Moved) and active shared/exclusive loans are orthogonal.
+The current prototype checks moves, acyclic loans, and narrow Copy loop stability and iteration-local Move ownership together in `compiler/ownership`.
+Stored loans follow derived reference handles through last use; direct reference
+arguments remain call-held through the receiving call. Broader regions/lifetimes
+are future architecture; explicit syntax remains open under OQ-009/OQ-024.
+
+## 5. Effect analysis
+
+Conceptual judgment:
+
+```text
+Γ ⊢ expression : Type ! Effects
+```
+
+Effects propagate transitively.
+
+A caller denying `heap` must not reach allocation through a hidden call chain.
+
+## 6. MIR
+
+The accepted long-term MIR direction is control-flow oriented and suitable for:
+
+- ownership analysis;
+- drop elaboration;
+- borrow checking;
+- effect propagation;
+- contract instrumentation;
+- verification lowering;
+- backend lowering.
+
+## 7. VIR
+
+VIR is the restricted verification representation.
+
+Expected concepts include:
+
+- `assume`
+- `assert`
+- `forall`
+- `exists`
+- `old`
+- `invariant`
+- `variant`
+- `havoc`
+
+An initial verifier may target Z3 or another SMT solver. Solver choice is not language semantics.
+
+## 8. Contract semantics
+
+Conceptually:
+
+- caller establishes `requires`;
+- callee establishes `ensures`;
+- invariants hold at defined semantic boundaries.
+
+Checked mode may lower contracts to runtime checks.  
+Verified mode generates proof obligations.
+
+## 9. Loop verification
+
+Verified loops may require invariants and termination variants where termination must be proven.
+
+## 10. Trust tracking
+
+`trusted` statements/declarations should retain:
+
+- source location;
+- rationale;
+- direct dependents;
+- transitive dependents where feasible.
+
+A future command may support:
+
+```bash
+bowfin audit --trust
+```
+
+## 11. Unsafe boundaries
+
+Unsafe operations should be lexically visible.
+
+Possible future direction:
+
+```bowfin
+unsafe
+    assumes ptr != null
+    assumes ptr aligned_for T
+{
+    ...
+}
+```
+
+Exact syntax remains open.
+
+### Named dangerous-capability boundary
+
+BD-045 is narrower than general `unsafe`. Ordinary Bowfin-produced native code
+receveys_check_placeholder_never_use
