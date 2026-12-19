@@ -195,7 +195,7 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
             ("README.txt", "unexpected non-.bow files"),
         ]:
             with self.subTest(extra_name=extra_name):
-                with self.TemporaryDirectory() if hasattr(self, "TemporaryDirectory") else tempfile.TemporaryDirectory() as tmp:
+                with tempfile.TemporaryDirectory() as tmp:
                     tmp_path = Path(tmp)
                     (tmp_path / "ok.bow").write_text(valid, encoding="utf-8")
                     (tmp_path / extra_name).write_text(valid, encoding="utf-8")
