@@ -2,17 +2,18 @@
 
 Before making language-design, compiler-architecture, verification, or major tooling changes, read these files in order:
 
-1. `docs/ai/BOWFIN_CONTEXT.md`
+1. `docs/ai/BOWFIN_CONTEXT.md` (chronological `BED-026`+ milestone appendices live in `docs/ai/boundaries/CONTEXT-BED-026-037.md`)
 2. `docs/ai/DESIGN_PRINCIPLES.md`
-3. `docs/ai/LANGUAGE_DECISIONS.md`
-4. `docs/ai/ARCHITECTURE.md`
+3. `docs/ai/LANGUAGE_DECISIONS.md` and `docs/ai/decisions/INDEX.md` (full verbatim `BD-*` and `BED-*` decision records live in range files under `docs/ai/decisions/`)
+4. `docs/ai/ARCHITECTURE.md` (chronological `BED-018`+ boundary appendices live under `docs/ai/boundaries/`, indexed by `docs/ai/boundaries/INDEX.md`)
 5. `docs/ai/TOOLCHAIN_CONSTRAINTS.md`
 6. `docs/ai/OPEN_QUESTIONS.md`
 
 `docs/ai/TOOLCHAIN_CONSTRAINTS.md` is authoritative for active host-toolchain
 engineering restrictions and their mandatory gates.
 
-`docs/ai/LANGUAGE_DECISIONS.md` is authoritative for settled decisions.
+`docs/ai/LANGUAGE_DECISIONS.md` and the verbatim range files under
+`docs/ai/decisions/` are authoritative for settled decisions.
 
 ## Planning context
 
@@ -29,7 +30,7 @@ claims.
 - Do not overclaim formal verification. Bowfin proves stated properties under stated assumptions.
 - When proposing a change, identify the affected BD/DP/OQ entries.
 - Prefer coherent semantics, explicit trust boundaries, precise diagnostics, and auditable behavior.
-- After an accepted design change, update the canonical files in `docs/ai/`.
+- After an accepted design change, update the canonical files in `docs/ai/` (recording new or amended decisions under `docs/ai/decisions/` and `docs/ai/decisions/INDEX.md`, placing chronological `BED-*` boundary appendices under `docs/ai/boundaries/`, and keeping every tracked `docs/ai/` Markdown file within the 60 KiB CI guardrail).
 
 The repository—not conversational memory—is Bowfin's canonical project context.
 

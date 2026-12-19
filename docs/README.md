@@ -29,7 +29,12 @@ Use the established documentation layers consistently:
   users;
 - `compiler/REFERENCE.md`: exact implemented syntax, semantic boundaries,
   diagnostics, examples, and known exclusions;
-- `docs/ai/LANGUAGE_DECISIONS.md`: accepted and directional language decisions;
+- `docs/ai/LANGUAGE_DECISIONS.md` and `docs/ai/decisions/`: compact entrypoint,
+  `decisions/INDEX.md` summary table, and verbatim accepted/directional language
+  and engineering decision range files;
+- `docs/ai/BOWFIN_CONTEXT.md`, `docs/ai/ARCHITECTURE.md`, and
+  `docs/ai/boundaries/`: evergreen AI project context and compiler architecture
+  overviews plus chronological `BED-*` implementation boundary appendices;
 - `docs/ai/TOOLCHAIN_CONSTRAINTS.md`: active host compiler and build-tool
   restrictions, mechanical gates, and retirement conditions;
 - `docs/engineering/`: implementation ledgers, milestone identities, test
@@ -39,5 +44,6 @@ Use the established documentation layers consistently:
 
 Do not place BED/BD identifiers, draft or freeze history, branch-specific status,
 pending-review language, or implementation-ledger prose in the root README.
-`scripts/verify-readme.py` enforces this public-documentation boundary and keeps
-the branded footer as the final section.
+`scripts/verify-readme.py` enforces this public-documentation boundary, keeps
+the branded footer as the final section, and enforces a 60 KiB (`61,440` bytes)
+per-file size limit across tracked Markdown files under `docs/ai/`.
