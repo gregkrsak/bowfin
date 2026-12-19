@@ -25,7 +25,9 @@ Use the established documentation layers consistently:
 
 - `README.md`: public purpose, design direction, concise current capability,
   basic commands, contribution posture, and project principles;
-- `compiler/README.md`: exact implemented syntax, semantic boundaries,
+- `compiler/README.md`: first-time installation and quickstart guide for new
+  users;
+- `compiler/REFERENCE.md`: exact implemented syntax, semantic boundaries,
   diagnostics, examples, and known exclusions;
 - `docs/ai/LANGUAGE_DECISIONS.md`: accepted and directional language decisions;
 - `docs/ai/TOOLCHAIN_CONSTRAINTS.md`: active host compiler and build-tool
