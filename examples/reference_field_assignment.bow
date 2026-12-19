@@ -1,3 +1,6 @@
+// Copy-field writes through exclusive `&mutable Record` handles (BD-040),
+// covering direct parameters, transferred mutable handles, and loop-carried
+// exclusive references across `continue`.
 type Percent = range 0..100;
 record Battery { charge: Percent, health: Percent }
 

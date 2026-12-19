@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ORDINARY: &str = "fn demo()->bool{return true;}";
 const SELECTED: &str = "fn demo()->Result<success:Reading,failure:SensorError>effects io{let sensor=sensor_open()or return;let reading=sensor_read(&sensor)or return;return Ok(reading);}";
+const VERIFIED_HARNESS_OK: &str = "type Percent = range 0..100;\nrecord Battery { charge: Percent }\nverified function consume(battery: &mutable Battery, amount: Percent)\n    requires amount <= battery.charge\n    ensures battery.charge == old(battery.charge) - amount\n{\n    battery.charge -= amount;\n}\nlet mutable battery = Battery { charge: 80 };\nconsume(&mutable battery, 50);\n";
+const VERIFIED_HARNESS_FAIL: &str = "type Percent = range 0..100;\nrecord Battery { charge: Percent }\nverified function consume(battery: &mutable Battery, amount: Percent)\n    requires amount <= battery.charge\n    ensures battery.charge == old(battery.charge) - amount\n{\n    battery.charge -= amount;\n}\nlet mutable battery = Battery { charge: 80 };\nconsume(&mutable battery, 90);\n";
 const BINARIES: [&str; 2] = [env!("CARGO_BIN_EXE_bowfin"), env!("CARGO_BIN_EXE_klyxr")];
 
 struct Input(PathBuf);
@@ -129,7 +131,7 @@ fn parsed_unit_forms_are_eligible_without_requiring_execution() {
         "type Percent=range 0..100;",
         "type Percent=range 0..100;record Battery{charge:Percent}",
         ORDINARY,
-        include_str!("../../examples/battery_ok.bow"),
+        VERIFIED_HARNESS_OK,
     ] {
         let input = Input::new(source, "forms.bow");
         for command in ["check", "verify"] {
@@ -153,6 +155,7 @@ fn empty_whitespace_comment_only_and_every_recognized_comment_have_no_finding() 
         "fn demo()->bool{// inline\nreturn true;}",
         "fn demo()->bool{return true;}// eof",
         "fn demo()->bool{return true;}//   ",
+        include_str!("../../examples/battery_ok.bow"),
     ] {
         let input = Input::new(source, "comments.bow");
         for binary in BINARIES {
@@ -335,7 +338,7 @@ fn primary_frontend_and_proof_errors_override_deny_and_insufficient_lint_capacit
         "/* unsupported */",
         "fn demo()->bool{return missing;}",
         "fn demo()->bool{return 2;}",
-        include_str!("../../examples/battery_fail.bow"),
+        VERIFIED_HARNESS_FAIL,
     ] {
         let input = Input::new(source, "primary.bow");
         for command in ["check", "verify"] {
@@ -453,27 +456,26 @@ fn independent_lint_account_preserves_ten_byte_result_boundary() {
 
 #[test]
 fn check_verify_and_run_retain_distinct_existing_contracts() {
-    let input = Input::new(include_str!("../../examples/battery_ok.bow"), "claims.bow");
+    let input = Input::new(VERIFIED_HARNESS_OK, "claims.bow");
     for (command, prefix) in [
         ("check", "checked supported integer contracts:"),
         ("verify", "verified supported integer contracts:"),
     ] {
         let output = invoke(BINARIES[0], command, &input, &[]);
         assert!(output.status.success());
+        assert_eq!(output.stderr, warning(input.path(), 1, 1));
         assert!(String::from_utf8(output.stdout)
             .unwrap()
             .starts_with(prefix));
     }
     let input = Input::new(
-        &format!(
-            "{}\nfn demo()->bool{{return true;}}",
-            include_str!("../../examples/battery_fail.bow")
-        ),
+        &format!("{VERIFIED_HARNESS_FAIL}\nfn demo()->bool{{return true;}}"),
         "harness.bow",
     );
     let run = invoke(BINARIES[0], "run", &input, &["--function", "demo"]);
     assert!(run.status.success(), "{}", stderr(&run));
     assert_eq!(run.stdout, b"Bool(true)\n");
+    assert_eq!(run.stderr, warning(input.path(), 1, 1));
     let verify = invoke(BINARIES[0], "verify", &input, &[]);
     assert_eq!(verify.status.code(), Some(1));
     assert!(!stderr(&verify).contains("commentless-source"));

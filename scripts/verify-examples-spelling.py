@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that zero compact Bowfin keyword aliases appear in examples/*.bow code."""
+"""Verify canonical explicit keyword spelling and `//` comment presence in examples/*.bow."""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +15,11 @@ EXPECTED_EXAMPLE_COUNT = 75
 def strip_line_comment(raw_line: str) -> str:
     """Return code prefix before `//` (Bowfin's lexer has no string literals)."""
     return raw_line.split("//", 1)[0]
+
+
+def has_line_comment(text: str) -> bool:
+    """Return True iff `text` contains at least one `//` line comment."""
+    return "//" in text
 
 
 def scan_compact_keywords(text: str):
@@ -99,7 +104,7 @@ def collect_example_files(examples_dir: Path) -> tuple[list[Path] | None, str | 
 def main(argv: list[str] | None = None) -> int:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(
-        description="Verify canonical explicit keyword spelling across examples/*.bow."
+        description="Verify canonical explicit keyword spelling and // comments across examples/*.bow."
     )
     parser.add_argument(
         "--examples-dir",
@@ -127,27 +132,38 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     violations = []
+    commentless_files = []
     for path in bow_files:
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             print(f"error: unable to read UTF-8 source {path}: {exc}", file=sys.stderr)
             return 1
+        if not has_line_comment(text):
+            commentless_files.append(path)
         for line_no, col_no, token in scan_compact_keywords(text):
             violations.append((path, line_no, col_no, token))
 
-    if violations:
-        print(
-            "Canonical example spelling check failed (compact keyword aliases are forbidden in examples/*.bow):",
-            file=sys.stderr,
-        )
-        for path, line_no, col_no, token in violations:
-            print(f" - {path}:{line_no}:{col_no}: compact keyword `{token}`", file=sys.stderr)
+    if violations or commentless_files:
+        if violations:
+            print(
+                "Canonical example spelling check failed (compact keyword aliases are forbidden in examples/*.bow):",
+                file=sys.stderr,
+            )
+            for path, line_no, col_no, token in violations:
+                print(f" - {path}:{line_no}:{col_no}: compact keyword `{token}`", file=sys.stderr)
+        if commentless_files:
+            print(
+                "Canonical example comment check failed (every examples/*.bow file must contain at least one `//` comment):",
+                file=sys.stderr,
+            )
+            for path in commentless_files:
+                print(f" - {path}: missing `//` comment", file=sys.stderr)
         return 1
 
     print(
         f"Canonical example spelling OK: {len(bow_files)} examples/*.bow files checked; "
-        "0 compact keyword aliases in code"
+        f"0 compact keyword aliases in code; {len(bow_files)}/{len(bow_files)} contain // comments"
     )
     return 0
 

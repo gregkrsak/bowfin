@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/verify-examples-spelling.py (BD014-M01)."""
+"""Unit tests for scripts/verify-examples-spelling.py (BD014-M01 & Issue #165)."""
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
@@ -48,6 +48,7 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
             "    return Error(immutable_flag);\n"
             "}\n"
         )
+        self.assertTrue(GUARD.has_line_comment(source))
         self.assertEqual(list(GUARD.scan_compact_keywords(source)), [])
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -56,19 +57,41 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertEqual(err, "")
             self.assertIn("1 examples/*.bow files checked; 0 compact keyword aliases in code", out)
+            self.assertIn("1/1 contain // comments", out)
+
+    def test_rejects_commentless_bow_files(self):
+        cases = [
+            "empty",
+            "   \t\n\n",
+            "function demo() -> bool {\n    return true;\n}\n",
+            "type Percent = range 0..100;\nrecord Battery { charge: Percent }\n",
+        ]
+        for idx, source in enumerate(cases):
+            with self.subTest(case=idx):
+                text = "" if source == "empty" else source
+                self.assertFalse(GUARD.has_line_comment(text))
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    target = tmp_path / "commentless.bow"
+                    target.write_text(text, encoding="utf-8")
+                    code, out, err = self.run_cli(tmp_path)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertIn("Canonical example comment check failed", err)
+                    self.assertIn("commentless.bow: missing `//` comment", err)
 
     def test_rejects_each_compact_keyword_alias(self):
         cases = [
-            ("fn", "fn demo() -> bool {\n    return true;\n}\n"),
-            ("mut", "function demo() -> bool {\n    let mut flag = true;\n    return flag;\n}\n"),
-            ("mut", "function demo(flag: &mut bool) -> bool {\n    return *flag;\n}\n"),
-            ("pub", "pub function demo() -> bool {\n    return true;\n}\n"),
-            ("mod", "mod internal {}\n"),
-            ("impl", "impl Battery {}\n"),
-            ("const", "const MAX_CHARGE: Percent = 100;\n"),
+            ("fn", "// header\nfn demo() -> bool {\n    return true;\n}\n"),
+            ("mut", "// header\nfunction demo() -> bool {\n    let mut flag = true;\n    return flag;\n}\n"),
+            ("mut", "// header\nfunction demo(flag: &mut bool) -> bool {\n    return *flag;\n}\n"),
+            ("pub", "// header\npub function demo() -> bool {\n    return true;\n}\n"),
+            ("mod", "// header\nmod internal {}\n"),
+            ("impl", "// header\nimpl Battery {}\n"),
+            ("const", "// header\nconst MAX_CHARGE: Percent = 100;\n"),
             (
                 "Err",
-                "function demo() -> Result<success: bool, failure: bool> {\n"
+                "// header\nfunction demo() -> Result<success: bool, failure: bool> {\n"
                 "    return Err(false);\n"
                 "}\n",
             ),
@@ -84,9 +107,10 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
                     self.assertEqual(code, 1)
                     self.assertEqual(out, "")
                     self.assertIn(f"compact keyword `{expected_token}`", err)
+                    self.assertNotIn("missing `//` comment", err)
 
     def test_rejects_unclosed_quote_negative_lex_fail_fixture(self):
-        fixture = 'let bad = "unclosed; fn smuggled(x: &mut T) { let mut z = Err(x); }\n'
+        fixture = '// negative lex-fail fixture\nlet bad = "unclosed; fn smuggled(x: &mut T) { let mut z = Err(x); }\n'
         hits = list(GUARD.scan_compact_keywords(fixture))
         self.assertEqual([tok for _, _, tok in hits], ["fn", "mut", "mut", "Err"])
         with tempfile.TemporaryDirectory() as tmp:
@@ -99,7 +123,7 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
                 self.assertIn(f"compact keyword `{tok}`", err)
 
     def test_rejects_unexpected_subdirectory_and_nested_sources(self):
-        valid = "function ok() -> bool {\n    return true;\n}\n"
+        valid = "// Valid canonical fixture.\nfunction ok() -> bool {\n    return true;\n}\n"
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             (tmp_path / "ok.bow").write_text(valid, encoding="utf-8")
@@ -123,7 +147,7 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
             self.assertIn("legacy.klx", err)
 
     def test_rejects_top_level_klx_and_non_bow_files(self):
-        valid = "function ok() -> bool {\n    return true;\n}\n"
+        valid = "// Valid canonical fixture.\nfunction ok() -> bool {\n    return true;\n}\n"
         for extra_name, expected_msg in [
             ("legacy.klx", "unexpected legacy .klx files"),
             ("README.txt", "unexpected non-.bow files"),
@@ -142,7 +166,7 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             (tmp_path / "only_one.bow").write_text(
-                "function ok() -> bool {\n    return true;\n}\n",
+                "// Valid canonical fixture.\nfunction ok() -> bool {\n    return true;\n}\n",
                 encoding="utf-8",
             )
             code, out, err = self.run_cli(tmp_path, allow_custom_count=False)
@@ -158,7 +182,10 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("75 examples/*.bow files checked; 0 compact keyword aliases in code", completed.stdout)
+        self.assertIn(
+            "75 examples/*.bow files checked; 0 compact keyword aliases in code; 75/75 contain // comments",
+            completed.stdout,
+        )
 
 
 if __name__ == "__main__":

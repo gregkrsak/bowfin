@@ -1,3 +1,5 @@
+// Direct Copy-field writes mutate individual named-range fields on an
+// available mutable owned record local while preserving whole-record ownership.
 type Percent = range 0..100;
 type Millivolts = range 0..5000;
 record Battery { charge: Percent, voltage: Millivolts, health: Percent }

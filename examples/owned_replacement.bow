@@ -1,3 +1,6 @@
+// Whole-value replacement of an available mutable owned Move record local
+// (BD-043), including rebuilding from a temporary shared borrow of the
+// previous value before displacing it.
 type Percent = range 0..100;
 
 record Reading {

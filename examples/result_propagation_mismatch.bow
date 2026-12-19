@@ -1,3 +1,6 @@
+// Intentional type error: `or return` requires identical nominal failure types
+// (`FirstError` does not implicitly convert to `OtherError` even with equal
+// numeric bounds).
 type FirstError = range 1..2;
 type OtherError = range 1..2;
 function probe() -> Result<success: bool, failure: FirstError> { return Ok(true); }

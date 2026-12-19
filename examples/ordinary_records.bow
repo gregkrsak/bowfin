@@ -1,3 +1,6 @@
+// Ordinary single-field record construction, non-consuming Copy-field reads,
+// recurring loop-condition field reads, and conditional record initialization.
+// Checked and lowered to ordinary MIR without claiming contract verification.
 type Percent = range 0..100;
 record Battery { charge: Percent }
 

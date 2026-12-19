@@ -232,6 +232,10 @@ fn source(name: &str) -> String {
     fs::read_to_string(examples().join(format!("{name}.bow"))).unwrap()
 }
 
+fn has_line_comment(text: &str) -> bool {
+    text.contains("//")
+}
+
 fn find_compact_keyword_violation(file_name: &str, text: &str) -> Option<String> {
     // Bowfin's lexer has no string literals; strip `//` line comments only so
     // unclosed quotes in negative lex-fail fixtures cannot mask compact aliases.
@@ -359,6 +363,11 @@ fn collect_verified_examples_dir(dir: &Path) -> Result<BTreeSet<String>, String>
         if let Some(violation) = find_compact_keyword_violation(file_name, &content) {
             return Err(violation);
         }
+        if !has_line_comment(&content) {
+            return Err(format!(
+                "examples/{file_name} contains no `//` comments (every public examples/*.bow file must model BED-037 documentation policy)"
+            ));
+        }
     }
     Ok(actual)
 }
@@ -464,15 +473,25 @@ fn m3_corpus_frontend_expectations_are_explicit() {
         "missing, added, or unmigrated corpus source"
     );
 
-    // Self-test fail-closed scanner invariants (//-only comment stripping + flat examples/ layout).
+    // Self-test fail-closed scanner invariants (//-only comment stripping, comment presence, flat examples/ layout).
     assert!(find_compact_keyword_violation(
         "quote_smuggle_fail.bow",
         "let bad = \"unclosed; fn smuggled(x: &mut T) { let mut z = Err(x); }\n",
     )
     .is_some());
     {
+        let scratch = Scratch::new("examples-guard-commentless");
+        scratch.write("nocomment.bow", b"function ok() -> bool { return true; }\n");
+        assert!(collect_verified_examples_dir(&scratch.0)
+            .unwrap_err()
+            .contains("contains no `//` comments"));
+    }
+    {
         let scratch = Scratch::new("examples-guard-subdir");
-        scratch.write("ok.bow", b"function ok() -> bool { return true; }\n");
+        scratch.write(
+            "ok.bow",
+            b"// Valid canonical fixture.\nfunction ok() -> bool { return true; }\n",
+        );
         let sub = scratch.0.join("nested");
         fs::create_dir(&sub).unwrap();
         assert!(collect_verified_examples_dir(&scratch.0)
@@ -480,7 +499,7 @@ fn m3_corpus_frontend_expectations_are_explicit() {
             .contains("unexpected subdirectory"));
         fs::write(
             sub.join("hidden.bow"),
-            b"function hidden() -> bool { return true; }\n",
+            b"// Hidden nested fixture.\nfunction hidden() -> bool { return true; }\n",
         )
         .unwrap();
         let err = collect_verified_examples_dir(&scratch.0).unwrap_err();
@@ -488,8 +507,14 @@ fn m3_corpus_frontend_expectations_are_explicit() {
     }
     {
         let scratch = Scratch::new("examples-guard-klx");
-        scratch.write("ok.bow", b"function ok() -> bool { return true; }\n");
-        scratch.write("legacy.klx", b"function ok() -> bool { return true; }\n");
+        scratch.write(
+            "ok.bow",
+            b"// Valid canonical fixture.\nfunction ok() -> bool { return true; }\n",
+        );
+        scratch.write(
+            "legacy.klx",
+            b"// Legacy extension.\nfunction ok() -> bool { return true; }\n",
+        );
         assert!(collect_verified_examples_dir(&scratch.0)
             .unwrap_err()
             .contains("unexpected legacy .klx"));
@@ -614,15 +639,7 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
                 &examples().join(format!("{name}.bow")),
                 &["--function", root],
             );
-            if matches!(name, "contextual_range_literals" | "owned_replacement") {
-                assert_result_with_warning(
-                    &output,
-                    expected,
-                    &examples().join(format!("{name}.bow")),
-                );
-            } else {
-                assert_result(&output, expected);
-            }
+            assert_result(&output, expected);
         }
     }
     for (name, root, extra, cause) in [
@@ -670,15 +687,7 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
             ("sentinel", "monitor", "critical", "Ok(Report { observations: Count(2), warnings: Count(1), critical: Count(1), peak: Reading(90), disposition: Disposition(2), completed: Count(2) })\n"),
         ] {
             let output = invoke(binary, "run", &examples().join(format!("{name}.bow")), &selected_options(root, scenario));
-            if name == "sensor_finish" {
-                assert_result_with_warning(
-                    &output,
-                    expected,
-                    &examples().join("sensor_finish.bow"),
-                );
-            } else {
-                assert_result(&output, expected);
-            }
+            assert_result(&output, expected);
         }
         for (name, root, finish) in [
             ("trusted_sensor", "sample", false),
@@ -692,11 +701,7 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
                 &selected_options(root, "sample"),
             );
             assert_eq!(output.status.code(), Some(0));
-            if name == "sensor_finish" {
-                assert_commentless_warning(&output, &examples().join("sensor_finish.bow"));
-            } else {
-                assert!(output.stderr.is_empty());
-            }
+            assert!(output.stderr.is_empty());
             let text = String::from_utf8(output.stdout).unwrap();
             assert!(text.starts_with("authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/0.0.1\n"));
             assert!(text.contains(&format!("name={root}")));
@@ -748,7 +753,7 @@ fn m3_legacy_and_canonical_paths_preserve_both_commands() {
             for command in ["check", "verify"] {
                 let output = invoke(binary, command, &path, &[]);
                 assert_eq!(output.status.code(), Some(0));
-                assert_commentless_warning(&output, &path);
+                assert!(output.stderr.is_empty());
                 let text = String::from_utf8(output.stdout).unwrap();
                 assert!(text.contains(path.to_str().unwrap()));
                 assert!(text.contains("function bodies proven: 1"));

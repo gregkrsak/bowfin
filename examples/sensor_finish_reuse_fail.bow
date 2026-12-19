@@ -1,3 +1,6 @@
+// Intentional ownership error under `--profile sensor-demo`: `sensor_finish`
+// moves the linear `Sensor` handle on first completion, so a second
+// `sensor_finish(sensor)` call is rejected as use-after-move.
 function sample() -> Result<success: FinishReceipt, failure: SensorError> effects io {
     let sensor = sensor_open() or return;
     let finished = sensor_finish(sensor) or return;

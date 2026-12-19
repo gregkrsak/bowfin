@@ -1,3 +1,6 @@
+// Illustrative future effect-denial attribute sketch; rejected by the current
+// prototype lexer at `#` (see `examples/explicit_effects.bow` for implemented
+// BED-030 explicit `effects` clauses).
 #[deny_effects(heap, blocking)]
 function control_loop(sensor: &Sensor, actuator: &mutable Actuator)
     effects clock

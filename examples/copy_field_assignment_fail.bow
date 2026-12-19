@@ -1,3 +1,5 @@
+// Intentional ownership failure: a direct Copy-field write on an owned record
+// is blocked while a shared whole-record loan remains live for a later call.
 type Percent = range 0..100;
 record Battery { charge: Percent, health: Percent }
 function finish(view: &Battery) {}
@@ -5,6 +7,7 @@ function finish(view: &Battery) {}
 function blocked(battery: Battery) -> Battery {
     let mutable working = battery;
     let view = &working;
+    // `finish(view)` below keeps `view`'s shared borrow active across this write.
     working.charge = 80;
     finish(view);
     return working;

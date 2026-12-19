@@ -1,3 +1,6 @@
+// Explicit fallible `sensor_finish` completion under `--profile sensor-demo`
+// (BED-034): opens a linear `Sensor`, reads a sample by shared reference,
+// consumes the owned `Sensor` to obtain a `FinishReceipt`, and returns both.
 record Sample {
     reading: Reading,
     finished: FinishReceipt

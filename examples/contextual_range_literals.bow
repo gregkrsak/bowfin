@@ -1,3 +1,6 @@
+// Signed integer literals form Copy named-range values at boundaries whose
+// expected nominal range is already established (arguments, assignments,
+// dereference writes, record fields, and returns).
 type Percent = range 0..100;
 record Battery { charge: Percent, health: Percent }
 function identity(p: Percent) -> Percent { return p; }
