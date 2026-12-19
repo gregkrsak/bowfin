@@ -65,14 +65,26 @@ bowfin/
 │   ├── README.md
 │   ├── ai/
 │   │   ├── ARCHITECTURE.md
+│   │   ├── BOWFIN_CONTEXT.md
 │   │   ├── DECISION_TEMPLATE.md
 │   │   ├── DESIGN_PRINCIPLES.md
 │   │   ├── HANDOFF_PROMPT.md
-│   │   ├── BOWFIN_CONTEXT.md
 │   │   ├── LANGUAGE_DECISIONS.md
 │   │   ├── OPEN_QUESTIONS.md
 │   │   ├── README.md
-│   │   └── TOOLCHAIN_CONSTRAINTS.md
+│   │   ├── TOOLCHAIN_CONSTRAINTS.md
+│   │   ├── boundaries/
+│   │   │   ├── ARCHITECTURE-BED-018-027.md
+│   │   │   ├── ARCHITECTURE-BED-028-035.md
+│   │   │   ├── CONTEXT-BED-026-037.md
+│   │   │   └── INDEX.md
+│   │   └── decisions/
+│   │       ├── BD-001-015.md
+│   │       ├── BD-016-030.md
+│   │       ├── BD-031-040.md
+│   │       ├── BD-041-045.md
+│   │       ├── BED-031-035.md
+│   │       └── INDEX.md
 │   ├── design/
 │   └── language/
 ├── examples/
