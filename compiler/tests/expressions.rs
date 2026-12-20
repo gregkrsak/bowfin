@@ -457,3 +457,272 @@ fn prohibited_operators_and_verified_expression_calls_remain_rejected() {
         .message
         .contains("only between ordinary value functions"));
 }
+
+// Verify that unimplemented comparison, arithmetic, unary plus, and compound
+// addition operators across contracts, verified bodies, and ordinary functions
+// emit explicit prototype-boundary parse diagnostics with exact one-character
+// or two-character operator spans and actionable guidance toward supported forms.
+#[test]
+fn unsupported_operators_emit_explicit_not_yet_supported_diagnostics_with_exact_spans() {
+    let contract_cases: &[(&str, &str, &str, &str, Option<&str>)] = &[
+        (
+            "amount < battery.charge",
+            ENSURES,
+            "battery.charge -= amount;",
+            "<",
+            Some("<="),
+        ),
+        (
+            "battery.charge > amount",
+            ENSURES,
+            "battery.charge -= amount;",
+            ">",
+            Some("<="),
+        ),
+        (
+            "battery.charge >= amount",
+            ENSURES,
+            "battery.charge -= amount;",
+            ">=",
+            Some("<="),
+        ),
+        (
+            "battery.charge != amount",
+            ENSURES,
+            "battery.charge -= amount;",
+            "!=",
+            Some("=="),
+        ),
+        (
+            "amount + 1 <= battery.charge",
+            ENSURES,
+            "battery.charge -= amount;",
+            "+",
+            Some("-"),
+        ),
+        (
+            "amount * 2 <= battery.charge",
+            ENSURES,
+            "battery.charge -= amount;",
+            "*",
+            Some("-"),
+        ),
+        (
+            "+amount <= battery.charge",
+            ENSURES,
+            "battery.charge -= amount;",
+            "+",
+            None,
+        ),
+        (
+            REQUIRES,
+            "battery.charge != old(battery.charge)",
+            "battery.charge -= amount;",
+            "!=",
+            Some("=="),
+        ),
+        (
+            REQUIRES,
+            "old(battery.charge) >= battery.charge",
+            "battery.charge -= amount;",
+            ">=",
+            Some("<="),
+        ),
+        (
+            REQUIRES,
+            "battery.charge + amount == old(battery.charge)",
+            "battery.charge -= amount;",
+            "+",
+            Some("-"),
+        ),
+        (
+            REQUIRES,
+            "battery.charge == old(battery.charge) - amount * 1",
+            "battery.charge -= amount;",
+            "*",
+            Some("-"),
+        ),
+        (
+            REQUIRES,
+            ENSURES,
+            "battery.charge += amount;",
+            "+=",
+            Some("-="),
+        ),
+    ];
+
+    for &(requires, ensures, body, expected_slice, expected_hint) in contract_cases {
+        let text = source(requires, ensures, body);
+        let Err(FrontendError::Parse(error)) = parse_source(&text) else {
+            panic!(
+                "expected ParseError for unsupported operator `{expected_slice}` in:
+{text}"
+            );
+        };
+        assert!(
+            error
+                .message
+                .contains("not yet supported in this prototype"),
+            "missing prototype boundary message for `{expected_slice}`: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("expected Ensures"),
+            "leaked raw parser fallback for `{expected_slice}`: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("unexpected character"),
+            "leaked raw lexer fallback for `{expected_slice}`: {}",
+            error.message
+        );
+        if let Some(hint) = expected_hint {
+            assert!(
+                error.message.contains(hint),
+                "expected guidance mentioning `{hint}` for `{expected_slice}`, got: {}",
+                error.message
+            );
+        }
+        assert_eq!(
+            &text[error.span.start..error.span.end],
+            expected_slice,
+            "span must cover exact operator token `{expected_slice}`"
+        );
+        assert_eq!(error.span.end - error.span.start, expected_slice.len());
+    }
+
+    let ordinary_cases: &[(&str, &str)] = &[
+        (
+            "type P = range 0..100; record R { v: P } fn f(a: P, b: P) -> bool { return a < b; }",
+            "<",
+        ),
+        (
+            "type P = range 0..100; record R { v: P } fn f(a: P, b: P) -> bool { return a > b; }",
+            ">",
+        ),
+        (
+            "type P = range 0..100; record R { v: P } fn f(a: P, b: P) -> bool { return a >= b; }",
+            ">=",
+        ),
+        (
+            "type P = range 0..100; record R { v: P } fn f(a: P, b: P) -> bool { return a != b; }",
+            "!=",
+        ),
+        (
+            "type P = range 0..100; record R { v: P } fn f(a: P, b: P) -> P { return a + b; }",
+            "+",
+        ),
+        (
+            "type P = range 0..100; record R { v: P } fn f(a: P, b: P) -> P { return a * b; }",
+            "*",
+        ),
+        (
+            "type P = range 0..100; record R { v: P } fn f() -> P { return +1; }",
+            "+",
+        ),
+        (
+            "type P = range +0..100;",
+            "+",
+        ),
+        (
+            "type P = range 0..100; fn f(a: P) -> P { let mut x = a; x += a; return x; }",
+            "+=",
+        ),
+        (
+            "type P = range 0..100; fn f(r: &mut P, a: P) { *r += a; }",
+            "+=",
+        ),
+        (
+            "type P = range 0..100; record R { v: P } fn f(a: P) -> R { let mut rec = R { v: a }; rec.v += a; return rec; }",
+            "+=",
+        ),
+    ];
+
+    for &(program_source, expected_slice) in ordinary_cases {
+        let Err(FrontendError::Parse(error)) = compile_source(program_source) else {
+            panic!("expected ParseError for `{expected_slice}` in `{program_source}`");
+        };
+        assert!(
+            error
+                .message
+                .contains("not yet supported in this prototype"),
+            "unexpected message for `{program_source}`: {}",
+            error.message
+        );
+        assert_eq!(
+            &program_source[error.span.start..error.span.end],
+            expected_slice,
+            "span mismatch in `{program_source}`"
+        );
+        assert_eq!(error.span.end - error.span.start, expected_slice.len());
+    }
+}
+
+// Verify that nested Result type annotations ending with adjacent closing angle
+// brackets, unary pointer dereference reads and writes, unary logical negation,
+// negative integer literals, subtraction, compound subtraction in verified
+// bodies, supported comparisons, logical connectives, and arrow delimiters all
+// continue to compile and verify without regression.
+#[test]
+fn valid_angle_brackets_dereference_negation_and_subtraction_remain_intact() {
+    let valid_program = r#"
+// Non-negative domain for sound verified subtraction and signed domain for negative literals.
+type Percent = range 0..100;
+type Signed = range -10..100;
+
+// Record holding a mutable Percent value for verified contract proof.
+record Meter {
+    reading: Percent
+}
+
+// Verified function exercising <=, ==, -, and -= without regression.
+verified function adjust(
+    meter: &mut Meter,
+    delta: Percent
+)
+    requires delta <= meter.reading
+    ensures meter.reading == old(meter.reading) - delta
+{
+    meter.reading -= delta;
+}
+
+// Ordinary function exercising nested Result angle brackets ending in >>,
+// match fat arrows =>, return arrows ->, unary dereference *ref, dereference
+// write *out = ..., logical negation !flag, negative literal -1, <=, ==, &&, ||.
+function inspect(
+    nested: Result<success: Signed, failure: Result<success: Signed, failure: bool>>,
+    shared_ref: &Signed,
+    out: &mut Signed,
+    flag: bool
+) -> Result<success: bool, failure: Signed> {
+    match nested {
+        Ok(val) => {
+            *out = val - *shared_ref;
+            let within = (*out <= -1 || *out == val) && !flag;
+            return Ok(within);
+        }
+        Error(inner) => {
+            match inner {
+                Ok(fallback) => {
+                    *out = fallback;
+                    return Error(fallback);
+                }
+                Error(failed_flag) => {
+                    return Ok(!failed_flag);
+                }
+            }
+        }
+    }
+}
+"#;
+
+    let compiled = compile_source(valid_program)
+        .expect("valid nested Result, dereference, negation, and subtraction syntax must compile");
+    let report = verify_report(&compiled);
+    assert!(
+        report.diagnostics.is_empty(),
+        "unexpected verifier diagnostics: {:?}",
+        report.diagnostics
+    );
+    assert_eq!(report.functions_proven, 1);
+}

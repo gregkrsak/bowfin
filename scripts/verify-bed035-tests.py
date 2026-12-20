@@ -28,6 +28,22 @@ STAGE_N2A_IGNORED_COUNT = 7
 STAGE_N2A_IGNORED_SHA256 = "9990b0f31af11e281daa3849c8c845dd11df9a3d26a7980737e8612e74bd10a4"
 STAGE_N2A_COMPLETE_COUNT = 2845
 STAGE_N2A_COMPLETE_SHA256 = "bfaf4e2b8d972992c3966a5a052da7a9e83ea589565f86ae532d19058a001e75"
+
+# Classified post-Stage-N2A regression controls for Issues #175 and #176.
+# Each identity is peeled prior to Stage N2A projection so all predecessor
+# manifests and Stage N1/N2A digests remain byte-identical while the complete
+# workspace profile is strictly hash-pinned.
+ISSUE_175_176_ADDITIONS = {
+    "lib.rs::lexer::tests::lexes_unsupported_operator_tokens_with_exact_spans_and_preserves_nested_angle_brackets": "unsupported_operator_lexer_spans",
+    "tests/cli.rs::cli_renders_clear_unsupported_operator_diagnostics_in_contracts": "unsupported_operator_cli_diagnostics",
+    "tests/cli.rs::strict_require_proof_mode_enforces_at_least_one_proven_body_and_validates_flags": "strict_verify_require_proof_cli",
+    "tests/expressions.rs::unsupported_operators_emit_explicit_not_yet_supported_diagnostics_with_exact_spans": "unsupported_operator_parser_diagnostics",
+    "tests/expressions.rs::valid_angle_brackets_dereference_negation_and_subtraction_remain_intact": "supported_operator_and_angle_bracket_controls",
+}
+ISSUE_175_176_ADDITIONS_COUNT = 5
+ISSUE_175_176_ADDITIONS_SHA256 = "3fb2a8430140f8245fcd16cde82394927c3b04f61e3bc5abc579f40c8dc75fb8"
+ISSUE_175_176_COMPLETE_COUNT = 2850
+ISSUE_175_176_COMPLETE_SHA256 = "c6a92b035be73b6e3d8d6f41a4deabac58c09b299db1bdf1a9057abc14b66029"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -144,6 +160,21 @@ assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ign
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 assert len(stage_n2a_ignored) == STAGE_N2A_IGNORED_COUNT, "unexpected Stage N2A ignored control count"
 assert inventory_digest(stage_n2a_ignored) == STAGE_N2A_IGNORED_SHA256, "changed Stage N2A ignored control inventory"
+# Capture the full observed test inventory before projecting out the classified
+# Issue #175 and Issue #176 regression controls to recover the exact Stage N2A
+# baseline inventory.
+issue_175_176_complete_actual = actual
+assert len(ISSUE_175_176_ADDITIONS) == ISSUE_175_176_ADDITIONS_COUNT, "unexpected Issue #175/#176 addition definition count"
+assert inventory_digest(ISSUE_175_176_ADDITIONS) == ISSUE_175_176_ADDITIONS_SHA256, "changed Issue #175/#176 addition inventory"
+assert all(issue_175_176_complete_actual.get(identity) == "ok" for identity in ISSUE_175_176_ADDITIONS), "missing or failing Issue #175/#176 regression control"
+assert not (set(ISSUE_175_176_ADDITIONS) & (stage_n1_ignored | stage_n2a_ignored)), "Issue #175/#176 active and ignored inventories overlap"
+actual = {identity: outcome for identity, outcome in issue_175_176_complete_actual.items() if identity not in ISSUE_175_176_ADDITIONS}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_175_176_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+summaries = [len(group) for group in groups]
+
 stage_n2a_complete_actual = actual
 stage_n2a_additions = {identity for identity in stage_n2a_complete_actual if is_stage_n2a_addition(identity)}
 assert len(stage_n2a_additions) == STAGE_N2A_ADDITIONS_COUNT, "unexpected Stage N2A active addition count"
@@ -425,3 +456,18 @@ print(
 print(f"BED-038 Stage N2A additions SHA-256: {inventory_digest(stage_n2a_additions)}")
 print(f"BED-038 Stage N2A ignored controls SHA-256: {inventory_digest(stage_n2a_ignored)}")
 print(f"BED-038 Stage N2A complete inventory SHA-256: {inventory_digest(stage_n2a_complete_actual)}")
+
+# Reconcile the full post-Stage-N2A profile including Issues #175 and #176
+# against the verified Stage N2A baseline without allowing identity collisions.
+assert not (set(stage_n2a_complete_actual) & set(ISSUE_175_176_ADDITIONS)), "Issue #175/#176 addition substitutes a Stage N2A identity"
+assert set(issue_175_176_complete_actual) == set(stage_n2a_complete_actual) | set(ISSUE_175_176_ADDITIONS), "unexpected or missing post-Stage-N2A complete-profile identity"
+assert len(issue_175_176_complete_actual) == STAGE_N2A_COMPLETE_COUNT + ISSUE_175_176_ADDITIONS_COUNT == ISSUE_175_176_COMPLETE_COUNT
+assert inventory_digest(issue_175_176_complete_actual) == ISSUE_175_176_COMPLETE_SHA256
+print(
+    f"Issues #175/#176 complete-profile reconciliation: {STAGE_N2A_COMPLETE_COUNT} exact Stage N2A predecessors + "
+    f"{ISSUE_175_176_ADDITIONS_COUNT} classified regression additions = {ISSUE_175_176_COMPLETE_COUNT} passed across 40 distinct Cargo targets"
+)
+for identity, classification in sorted(ISSUE_175_176_ADDITIONS.items()):
+    print(f"Issues #175/#176 control: {identity}; class={classification}")
+print(f"Issues #175/#176 additions SHA-256: {inventory_digest(ISSUE_175_176_ADDITIONS)}")
+print(f"Issues #175/#176 complete inventory SHA-256: {inventory_digest(issue_175_176_complete_actual)}")

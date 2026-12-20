@@ -31,6 +31,10 @@ pub enum TokenKind {
     ReservedResult(String),
     Less,
     Greater,
+    // Recognized so the parser can emit an explicit unsupported-operator
+    // diagnostic with an exact two-character span for greater-than-or-equal
+    // comparisons instead of splitting the operator into Greater and Equal.
+    GreaterEqual,
     FatArrow,
     Arrow,
     Requires,
@@ -41,6 +45,10 @@ pub enum TokenKind {
     True,
     False,
     Not,
+    // Recognized so the parser can emit an explicit unsupported-operator
+    // diagnostic with an exact two-character span for inequality comparisons
+    // instead of splitting the operator into Not and Equal.
+    NotEqual,
     AndAnd,
     OrOr,
     Equal,
@@ -49,6 +57,14 @@ pub enum TokenKind {
     DotDot,
     MinusEqual,
     Minus,
+    // Recognized so the parser can report compound addition assignment as an
+    // explicit prototype boundary with an exact two-character span rather than
+    // failing in the lexer with an unexpected-character error.
+    PlusEqual,
+    // Recognized so the parser can report addition and unary plus as explicit
+    // prototype boundaries with an exact one-character span rather than failing
+    // in the lexer with an unexpected-character error.
+    Plus,
     LBrace,
     RBrace,
     LParen,
@@ -311,6 +327,14 @@ pub(crate) fn lex_with_comments(
                 i += 2;
                 column += 2;
             }
+            // Match the two-character inequality token before single-character
+            // logical negation so the parser receives one span covering both
+            // characters when reporting that inequality is not yet supported.
+            b'!' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
+                push_two(&mut tokens, TokenKind::NotEqual, line, column, i);
+                i += 2;
+                column += 2;
+            }
             b'!' => push_one(
                 &mut tokens,
                 TokenKind::Not,
@@ -332,6 +356,15 @@ pub(crate) fn lex_with_comments(
                 &mut i,
                 &mut column,
             ),
+            // Match greater-than-or-equal as a single two-character token while
+            // intentionally leaving adjacent closing angle brackets separate so
+            // nested Result type annotations ending with two closing angle
+            // brackets continue to parse one delimiter per nesting level.
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
+                push_two(&mut tokens, TokenKind::GreaterEqual, line, column, i);
+                i += 2;
+                column += 2;
+            }
             b'>' => push_one(
                 &mut tokens,
                 TokenKind::Greater,
@@ -376,6 +409,22 @@ pub(crate) fn lex_with_comments(
             b'-' => push_one(
                 &mut tokens,
                 TokenKind::Minus,
+                line,
+                column,
+                &mut i,
+                &mut column,
+            ),
+            // Tokenize compound addition assignment and single-character plus so
+            // the parser can explain that addition and compound addition are not
+            // yet supported instead of rejecting the character during lexing.
+            b'+' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
+                push_two(&mut tokens, TokenKind::PlusEqual, line, column, i);
+                i += 2;
+                column += 2;
+            }
+            b'+' => push_one(
+                &mut tokens,
+                TokenKind::Plus,
                 line,
                 column,
                 &mut i,
@@ -563,5 +612,47 @@ mod tests {
         assert!(tokens
             .iter()
             .any(|token| token.kind == TokenKind::LessEqual));
+    }
+
+    // Verify that recognized but unimplemented multi-character and
+    // single-character arithmetic and comparison operators carry exact byte and
+    // column spans while leaving adjacent closing angle brackets separate for
+    // nested Result type annotations and preserving lex errors on invalid punctuation.
+    #[test]
+    fn lexes_unsupported_operator_tokens_with_exact_spans_and_preserves_nested_angle_brackets() {
+        let sample = "a != b >= c += d + e >> f";
+        let tokens = lex(sample).unwrap();
+        let kinds_and_slices: Vec<(TokenKind, &str)> = tokens
+            .iter()
+            .filter(|token| token.kind != TokenKind::Eof)
+            .map(|token| {
+                (
+                    token.kind.clone(),
+                    &sample[token.span.start..token.span.end],
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            kinds_and_slices,
+            vec![
+                (TokenKind::Ident("a".into()), "a"),
+                (TokenKind::NotEqual, "!="),
+                (TokenKind::Ident("b".into()), "b"),
+                (TokenKind::GreaterEqual, ">="),
+                (TokenKind::Ident("c".into()), "c"),
+                (TokenKind::PlusEqual, "+="),
+                (TokenKind::Ident("d".into()), "d"),
+                (TokenKind::Plus, "+"),
+                (TokenKind::Ident("e".into()), "e"),
+                (TokenKind::Greater, ">"),
+                (TokenKind::Greater, ">"),
+                (TokenKind::Ident("f".into()), "f"),
+            ]
+        );
+
+        let err = lex("a # b").unwrap_err();
+        assert_eq!(err.message, "unexpected character `#`");
+        assert_eq!((err.span.start, err.span.end), (2, 3));
     }
 }

@@ -178,10 +178,13 @@ fn grammar_remains_statement_only_and_direct_local() {
             "",
         );
     }
+    // Compound addition assignment is now tokenized as a two-character
+    // operator token so the parser can reject it explicitly as an unimplemented
+    // prototype operator instead of reporting an unexpected plus character.
     bad(
         "fn f() -> bool { let mut x = true; x += false; return x; }",
-        "Lex",
-        "unexpected character",
+        "Parse",
+        "not yet supported",
     );
 }
 #[test]
