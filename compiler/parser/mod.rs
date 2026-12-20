@@ -1107,8 +1107,7 @@ impl Parser<'_> {
                 return Err(self
                     .error("expected exact Ok(binding), Error(binding), or Err(binding)".into()))
             }
-        }
-        ;
+        };
         self.advance();
         Ok(tag)
     }
