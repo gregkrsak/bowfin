@@ -574,3 +574,255 @@ fn exclusive_reference_field_write_cli_preserves_proof_scope_and_final_gate_diag
         assert!(text.contains("reference_field_assignment_fail.bow"));
     }
 }
+
+// Verify strict --require-proof enforcement on bowfin verify and klyxr verify:
+// 1. Default verify without --require-proof remains backwards-compatible (exits 0
+//    while printing function bodies proven: 0) on ordinary-only programs,
+//    including an ordinary function that traps with range underflow under run.
+// 2. Passing --require-proof either before or after the .bow path fails closed
+//    with exit code 1, empty stdout, and a clear stderr diagnostic whenever
+//    zero verified function bodies are proven (both ordinary-only and
+//    declarations-only files), while succeeding with exit code 0 when at least
+//    one verified function body is proven (both pure verified and mixed files)
+//    and preserving primary verifier diagnostics when a proof fails.
+// 3. Passing --require-proof to check, repeating --require-proof, or omitting
+//    the input path after --require-proof fails closed with exit code 2.
+#[test]
+fn strict_require_proof_mode_enforces_at_least_one_proven_body_and_validates_flags() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("bowfin-issue-175-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    let underflow_path = dir.join("ordinary_underflow.bow");
+    let underflow_source =
+        "// Constrained ten-point domain used to exercise runtime underflow vs static proof.
+type Small = range 0..10;
+
+// Helper that returns the minimum Small value so subtracting one underflows at runtime.
+function zero_small() -> Small {
+    return 0;
+}
+
+// Ordinary function that unconditionally underflows Small at runtime without a verified contract.
+function trap_underflow() -> Small {
+    let zero = zero_small();
+    return zero - 1;
+}
+";
+    fs::write(&underflow_path, underflow_source).unwrap();
+    let underflow_str = underflow_path.to_str().unwrap();
+
+    let decl_only_path = dir.join("declarations_only.bow");
+    fs::write(
+        &decl_only_path,
+        "// Declarations-only file containing zero functions to verify.
+type Percent = range 0..100;
+",
+    )
+    .unwrap();
+    let decl_only_str = decl_only_path.to_str().unwrap();
+
+    let mixed_path = dir.join("mixed_verified_and_ordinary.bow");
+    let mixed_source = format!(
+        "{}
+// Companion ordinary helper alongside a proven verified contract.
+function helper() -> Percent {{
+    return 50;
+}}
+",
+        fs::read_to_string(example("battery_ok.bow")).unwrap()
+    );
+    fs::write(&mixed_path, mixed_source).unwrap();
+    let mixed_str = mixed_path.to_str().unwrap();
+
+    // Runtime execution of the ordinary underflow function traps with exit code 1.
+    let trapped = run(&["run", underflow_str, "--function", "trap_underflow"]);
+    assert_eq!(trapped.status.code(), Some(1));
+    assert!(trapped.stdout.is_empty());
+
+    // Default bowfin verify preserves backwards compatibility (exit 0, honest 0-proof count).
+    let default_verify = run(&["verify", underflow_str]);
+    assert_eq!(default_verify.status.code(), Some(0));
+    assert!(default_verify.stderr.is_empty());
+    assert!(String::from_utf8(default_verify.stdout)
+        .unwrap()
+        .contains("function bodies proven: 0"));
+
+    // Strict --require-proof fails closed (exit 1, empty stdout) in both flag
+    // positions and alongside lint options on ordinary-only and declarations-only files.
+    for binary in [env!("CARGO_BIN_EXE_bowfin"), env!("CARGO_BIN_EXE_klyxr")] {
+        for args in [
+            vec!["verify", "--require-proof", underflow_str],
+            vec!["verify", underflow_str, "--require-proof"],
+            vec![
+                "verify",
+                "--require-proof",
+                underflow_str,
+                "--deny",
+                "commentless-source",
+            ],
+            vec![
+                "verify",
+                underflow_str,
+                "--allow",
+                "commentless-source",
+                "--require-proof",
+            ],
+            vec!["verify", "--require-proof", decl_only_str],
+            vec!["verify", decl_only_str, "--require-proof"],
+        ] {
+            let out = Command::new(binary).args(&args).output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(
+                out.stdout.is_empty(),
+                "stdout must be empty on --require-proof failure: {args:?}"
+            );
+            let err_text = String::from_utf8(out.stderr).unwrap();
+            assert!(err_text.contains("--require-proof failed"), "{err_text}");
+            assert!(
+                err_text.contains("no `verified` function bodies were proven"),
+                "{err_text}"
+            );
+            assert!(err_text.contains("function bodies proven: 0"), "{err_text}");
+        }
+
+        // Files with >= 1 proven verified function body succeed (exit 0) in both flag positions.
+        let battery_ok = example("battery_ok.bow");
+        let battery_canonical = example("battery.bow");
+        for args in [
+            vec!["verify", "--require-proof", &battery_ok],
+            vec!["verify", &battery_ok, "--require-proof"],
+            vec!["verify", "--require-proof", &battery_canonical],
+            vec!["verify", "--require-proof", mixed_str],
+            vec![
+                "verify",
+                mixed_str,
+                "--deny",
+                "commentless-source",
+                "--require-proof",
+            ],
+        ] {
+            let out = Command::new(binary).args(&args).output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.stderr.is_empty(), "{args:?}");
+            let stdout_text = String::from_utf8(out.stdout).unwrap();
+            assert!(stdout_text.contains("verified supported integer contracts:"));
+            assert!(stdout_text.contains("function bodies proven: 1"));
+        }
+
+        // When a verified function fails proof, primary verifier diagnostics still take precedence.
+        let battery_body_fail = example("battery_body_fail.bow");
+        let failed_proof = Command::new(binary)
+            .args(["verify", "--require-proof", &battery_body_fail])
+            .output()
+            .unwrap();
+        assert_eq!(failed_proof.status.code(), Some(1));
+        assert!(failed_proof.stdout.is_empty());
+        let failed_err = String::from_utf8(failed_proof.stderr).unwrap();
+        assert!(failed_err.contains("postcondition cannot be established"));
+        assert!(!failed_err.contains("--require-proof failed"));
+
+        // Invalid CLI combinations (check with --require-proof, duplicate --require-proof,
+        // and missing input path) fail closed with exit code 2.
+        for bad_args in [
+            vec!["check", "--require-proof", &battery_ok],
+            vec!["check", &battery_ok, "--require-proof"],
+            vec!["check", "--require-proof"],
+            vec!["verify", "--require-proof", "--require-proof", &battery_ok],
+            vec!["verify", "--require-proof", &battery_ok, "--require-proof"],
+            vec!["verify", &battery_ok, "--require-proof", "--require-proof"],
+            vec!["verify", "--require-proof"],
+        ] {
+            let out = Command::new(binary).args(&bad_args).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{bad_args:?}");
+            assert!(out.stdout.is_empty(), "{bad_args:?}");
+            assert!(
+                String::from_utf8(out.stderr).unwrap().starts_with("error:"),
+                "{bad_args:?}"
+            );
+        }
+    }
+
+    let _ = fs::remove_file(&underflow_path);
+    let _ = fs::remove_file(&decl_only_path);
+    let _ = fs::remove_file(&mixed_path);
+    let _ = fs::remove_dir(&dir);
+}
+
+// Verify through the public CLI binary that unsupported operators in verified
+// contracts render clear prototype-boundary diagnostics with accurate line and
+// column locations instead of parser delimiter or unexpected-character errors.
+#[test]
+fn cli_renders_clear_unsupported_operator_diagnostics_in_contracts() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("bowfin-issue-176-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("unsupported_contract_op.bow");
+
+    for (contract_expr, expected_col, expected_hint) in [
+        ("amount < battery.charge", 21, "<="),
+        ("battery.charge >= amount", 29, "<="),
+        ("battery.charge != amount", 29, "=="),
+        ("amount + 1 <= battery.charge", 21, "-"),
+        ("amount * 2 <= battery.charge", 21, "-"),
+    ] {
+        let content = format!(
+            "// Percentage domain for contract diagnostic check.
+type Percent = range 0..100;
+// Single-field battery record.
+record Battery {{
+    charge: Percent
+}}
+// Verified contract intentionally using an unimplemented operator.
+verified function consume(battery: &mut Battery, amount: Percent)
+    requires {contract_expr}
+    ensures battery.charge == old(battery.charge) - amount
+{{
+    battery.charge -= amount;
+}}
+"
+        );
+        fs::write(&file_path, &content).unwrap();
+        let path_str = file_path.to_str().unwrap();
+
+        let out = run(&["verify", path_str]);
+        assert_eq!(out.status.code(), Some(1), "{contract_expr}");
+        assert!(out.stdout.is_empty(), "{contract_expr}");
+        let stderr_text = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr_text.contains("not yet supported in this prototype"),
+            "{stderr_text}"
+        );
+        assert!(stderr_text.contains(expected_hint), "{stderr_text}");
+        assert!(
+            stderr_text.contains(&format!("{path_str}:9:{expected_col}")),
+            "expected column {expected_col} in:
+{stderr_text}"
+        );
+        assert!(!stderr_text.contains("expected Ensures"), "{stderr_text}");
+        assert!(
+            !stderr_text.contains("unexpected character"),
+            "{stderr_text}"
+        );
+    }
+
+    let _ = fs::remove_file(&file_path);
+    let _ = fs::remove_dir(&dir);
+}

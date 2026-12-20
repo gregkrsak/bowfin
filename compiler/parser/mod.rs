@@ -182,6 +182,15 @@ impl Parser<'_> {
         while !self.at(&TokenKind::RBrace) {
             let target = self.parse_field_access()?;
             let statement_span = target.span;
+            // Explain explicitly that compound addition assignment is not yet
+            // implemented in verified bodies while preserving the exact
+            // two-character operator span for the diagnostic caret.
+            if self.at(&TokenKind::PlusEqual) {
+                return Err(self.error(
+                    "compound assignment operator `+=` is not yet supported in this prototype; verified function bodies currently support only `-=`"
+                        .into(),
+                ));
+            }
             self.expect(&TokenKind::MinusEqual)?;
             let operand = self.parse_expression(0)?;
             self.expect(&TokenKind::Semicolon)?;
@@ -511,6 +520,15 @@ impl Parser<'_> {
                 });
             } else if self.at(&TokenKind::Star) {
                 let reference = self.parse_deref_target()?;
+                // Surface a clear prototype-boundary diagnostic on dereferenced
+                // compound addition assignment with the span anchored to the
+                // two-character operator token rather than expecting plain Equal.
+                if self.at(&TokenKind::PlusEqual) {
+                    return Err(self.error(
+                        "compound assignment operator `+=` is not yet supported in this prototype; use `=` with an explicit expression"
+                            .into(),
+                    ));
+                }
                 self.expect(&TokenKind::Equal)?;
                 let value = self.parse_expression(0)?;
                 let end = self.expect(&TokenKind::Semicolon)?.span.end;
@@ -519,6 +537,17 @@ impl Parser<'_> {
                     value,
                     span: Span { end, ..span },
                 });
+            } else if matches!(self.peek_kind(), TokenKind::Ident(_))
+                && self.lookahead_is(1, &TokenKind::PlusEqual)
+            {
+                // Advance past the local target identifier so the reported parse
+                // error points directly at the two-character compound addition
+                // token instead of falling through to bare-expression rejection.
+                self.advance();
+                return Err(self.error(
+                    "compound assignment operator `+=` is not yet supported in this prototype; use `=` with an explicit expression"
+                        .into(),
+                ));
             } else if matches!(self.peek_kind(), TokenKind::Ident(_))
                 && self
                     .tokens
@@ -584,6 +613,17 @@ impl Parser<'_> {
                     return Err(
                         self.error("temporary and nested field projection are unsupported".into())
                     );
+                }
+                // Give an explicit unsupported-operator message for compound
+                // addition on a record field at the exact two-character operator
+                // span while preserving existing compound assignment rejection
+                // for other operators such as subtraction assignment on ordinary
+                // record locals.
+                if self.at(&TokenKind::PlusEqual) {
+                    return Err(self.error(
+                        "compound assignment operator `+=` is not yet supported in this prototype; field assignment requires `=`"
+                            .into(),
+                    ));
                 }
                 if !self.at(&TokenKind::Equal) {
                     return Err(self.error("field assignment requires `=`; compound assignment and general field expression statements are unsupported".into()));
@@ -714,7 +754,47 @@ impl Parser<'_> {
                 comparison_seen = Some(op);
             }
         }
+        // Before returning to an enclosing clause such as requires, ensures, a
+        // control-flow condition, or a statement terminator, check whether the
+        // next token is a recognized infix operator that has not yet been
+        // implemented in this prototype so the user receives an actionable
+        // explanation at the exact operator span rather than a delimiter error.
+        self.check_unsupported_infix_operator()?;
         Ok(left)
+    }
+    // Diagnose recognized but unimplemented infix comparison, arithmetic, and
+    // compound assignment tokens that appear immediately after a valid primary
+    // or binary subexpression. In valid Bowfin syntax an expression is only
+    // followed by an implemented binary operator or a clause/delimiter boundary,
+    // so encountering any of these tokens here unambiguously identifies an
+    // unsupported operator attempt while leaving Result angle-bracket types,
+    // unary dereference, and unary logical negation untouched.
+    fn check_unsupported_infix_operator(&self) -> Result<(), ParseError> {
+        let message = match self.peek_kind() {
+            TokenKind::Less => {
+                "comparison operator `<` is not yet supported in this prototype; use `<=` or `==`"
+            }
+            TokenKind::Greater => {
+                "comparison operator `>` is not yet supported in this prototype; use `<=` or `==`"
+            }
+            TokenKind::GreaterEqual => {
+                "comparison operator `>=` is not yet supported in this prototype; use `<=` or `==`"
+            }
+            TokenKind::NotEqual => {
+                "comparison operator `!=` is not yet supported in this prototype; use `==` (or `!(left == right)`) or `<=`"
+            }
+            TokenKind::Plus => {
+                "arithmetic operator `+` is not yet supported in this prototype; only subtraction (`-`) is currently supported"
+            }
+            TokenKind::Star => {
+                "arithmetic operator `*` is not yet supported in this prototype; only subtraction (`-`) is currently supported"
+            }
+            TokenKind::PlusEqual => {
+                "compound assignment operator `+=` is not yet supported in this prototype"
+            }
+            _ => return Ok(()),
+        };
+        Err(self.error(message.into()))
     }
     fn binary_operator(&self) -> Option<(BinaryOp, u8)> {
         match self.peek_kind() {
@@ -767,6 +847,13 @@ impl Parser<'_> {
             }
             TokenKind::Number(_) | TokenKind::Minus => {
                 ExprKind::IntegerLiteral(self.expect_number()?)
+            }
+            // Report prefix unary plus explicitly at the operator token rather
+            // than falling through to a raw token-kind debug error.
+            TokenKind::Plus => {
+                return Err(
+                    self.error("unary operator `+` is not yet supported in this prototype".into())
+                );
             }
             TokenKind::Star => ExprKind::Deref {
                 reference: self.parse_deref_target()?,
@@ -1020,13 +1107,22 @@ impl Parser<'_> {
                 return Err(self
                     .error("expected exact Ok(binding), Error(binding), or Err(binding)".into()))
             }
-        };
+        }
+        ;
         self.advance();
         Ok(tag)
     }
 
     fn expect_number(&mut self) -> Result<i64, ParseError> {
         let span = self.tokens[self.current].span;
+        // Reject leading unary plus on range bounds and top-level harness
+        // integer literals with the same explicit prototype diagnostic used in
+        // general expressions.
+        if self.at(&TokenKind::Plus) {
+            return Err(
+                self.error("unary operator `+` is not yet supported in this prototype".into())
+            );
+        }
         let negative = self.at(&TokenKind::Minus);
         if negative {
             self.advance();

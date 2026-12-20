@@ -43,21 +43,23 @@ fn m2_version_and_usage_identify_canonical_and_compatibility_commands() {
             assert_eq!(output.stdout, version.as_bytes());
             assert!(output.stderr.is_empty());
         }
+        // Both canonical and compatibility binaries must print the updated
+        // top-level synopsis showing the optional strict proof flag on verify.
         for (args, prefix, usage) in [
             (
                 vec![],
                 "",
-                format!("usage: {name} <check|verify> <file.bow>\n"),
+                format!("usage: {name} <check|verify [--require-proof]> <file.bow>\n"),
             ),
             (
                 vec!["verify"],
                 "error: missing .bow input path\n",
-                format!("usage: {name} <check|verify> <file.bow>\n"),
+                format!("usage: {name} <check|verify [--require-proof]> <file.bow>\n"),
             ),
             (
                 vec!["--help"],
                 "error: unknown command `--help`\n",
-                format!("usage: {name} <check|verify> <file.bow>\n"),
+                format!("usage: {name} <check|verify [--require-proof]> <file.bow>\n"),
             ),
             (
                 vec!["run"],
