@@ -360,13 +360,21 @@ pub struct VerifiedAssign {
 // Retain the historical type alias so any external AST consumers continue compiling.
 pub type Subtract = VerifiedAssign;
 
+// Single named integer-literal field initializer in a top-level harness record binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessFieldInit {
+    pub name: String,
+    pub value: i64,
+    pub span: Span,
+}
+
+// Top-level verification harness record binding initializing one or more named-range fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordBinding {
     pub name: String,
     pub mutable: bool,
     pub record_type: String,
-    pub field_name: String,
-    pub value: i64,
+    pub fields: Vec<HarnessFieldInit>,
     pub span: Span,
 }
 

@@ -303,13 +303,36 @@ fn recurring_conditions_reject_outer_construction_with_varied_initializer_conten
     );
     bad("fn f(p: Percent,v: Voltage) { while true == test_record(Pair { second: v, first: p }) {} }","Ownership","construction is unsupported in recurring");
 }
+// Verify that malformed multi-field harness bindings (omitting fields, duplicating
+// fields, or referencing unknown fields) remain explicitly rejected during name
+// resolution, while well-formed multi-field verified functions and complete
+// harness initializers now compile and prove cleanly.
 #[test]
 fn multi_field_verified_and_harness_candidates_are_explicitly_ineligible() {
-    bad("verified fn consume(b: &mut Triple,p: Percent) requires p <= b.first ensures b.first == old(b.first) - p { b.first -= p; }","Resolve","unsupported multi-field state");
+    let valid = good(
+        "verified fn consume(b: &mut Triple, p: Percent) requires p <= b.first ensures b.first == old(b.first) - p && b.middle == old(b.middle) && b.last == old(b.last) { b.first -= p; } let mut b = Triple { middle: 50, first: 80, last: 20 }; consume(&mut b, 30);",
+    );
+    let report = verify::verify_report(&valid);
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    assert_eq!((report.functions_proven, report.calls_checked), (1, 1));
+    assert_eq!(report.final_values.get("b.first"), Some(&50));
+    assert_eq!(report.final_values.get("b.middle"), Some(&50));
+    assert_eq!(report.final_values.get("b.last"), Some(&20));
+
     bad(
         "let mut b = Triple { first: 80 };",
         "Resolve",
-        "unsupported multi-field state",
+        "missing initializer fields",
+    );
+    bad(
+        "let mut b = Triple { first: 80, first: 10, middle: 20, last: 30 };",
+        "Resolve",
+        "duplicate initializer field",
+    );
+    bad(
+        "let mut b = Triple { first: 80, middle: 20, last: 30, extra: 10 };",
+        "Resolve",
+        "unknown initializer field",
     );
 }
 #[test]

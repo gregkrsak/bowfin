@@ -1,4 +1,4 @@
-//! Resolved, typed representation of the supported expression/value-flow and one-field integer prototype.
+//! Resolved, typed representation of the supported expression/value-flow and verified integer prototype.
 //! IDs are compilation-local indices into the canonical tables owned by Program.
 //! Public inspection is read-only; compiler-internal mutation must preserve identity
 //! and reference invariants. Names and spans are diagnostic metadata.
@@ -535,14 +535,22 @@ pub struct VerifiedFunction {
     pub ensures: TypedExpr,
     pub body: Vec<VerifiedAssign>,
 }
+// Canonical resolved field initializer in a top-level harness record binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingFieldInit {
+    pub field: FieldId,
+    pub value: i64,
+    pub span: Span,
+}
+
+// Canonical top-level harness record binding initializing all declared named-range fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordBinding {
     pub id: BindingId,
     pub name: String,
     pub mutable: bool,
     pub record_type: RecordId,
-    pub field: FieldId,
-    pub value: i64,
+    pub fields: Vec<BindingFieldInit>,
     pub span: Span,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

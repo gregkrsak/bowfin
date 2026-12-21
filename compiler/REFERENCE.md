@@ -14,19 +14,24 @@ This reference is for compiler engineers and contributors. It documents the exac
   non-range parents, cycles, and child bounds outside the direct parent's bounds.
   `of` remains an ordinary unreserved identifier everywhere else.
 - Records with one or more named-range fields and complete named ordinary
-  construction (BD-036). The specialized verified-state/harness path requires
-  exactly one field.
-- Verified functions with exactly one mutable record reference and one named
+  construction (BD-036). Verified functions and top-level verification harness
+  bindings accept any record whose declared fields are all canonical named ranges.
+- Verified functions with one mutable record reference and one named
   range-valued amount parameter.
-- Exactly one `requires expression` and one `ensures expression`; both must type
-  as `Bool`. Contracts use ordinary expression trees, not bespoke operand records.
+- Exactly one `requires expression` and one `ensures expression` (supporting
+  top-level `&&` conjunctions of affine per-field, amount, and coupled
+  multi-field sum clauses); both must type as `Bool`. Contracts use ordinary
+  expression trees, not bespoke operand records.
 - Straight-line bodies containing zero or more `state.field -= expression;` or
-  `state.field += expression;` statements. Every target resolves to the mutable
-  record parameter's field. The RHS must type as that field's nominal range, a
-  declared nominal subrange of that range, or an integer literal.
-- Record construction with a literal field value, followed by calls whose second
-  argument is a literal. These top-level statements are a prototype execution
-  harness, not a settled language entry-point design. Their source order matters.
+  `state.field += expression;` statements. Every target resolves to a declared
+  field of the mutable record parameter, and unmodified fields preserve their
+  entry values automatically. The RHS must type as the target field's nominal
+  range, a declared nominal subrange of that range, or an integer literal.
+- Top-level harness record construction initializing all declared record fields
+  with named integer literals (in any field order, with an optional trailing
+  comma), followed by verified calls whose second argument is an integer literal.
+  These top-level statements are a prototype verification harness, not a settled
+  language entry-point design. Their source order matters.
 - `fn`/`function` and `mut`/`mutable` normalize identically. The other BD-014
   aliases are not yet exercised by this grammar.
 - ASCII identifiers, whitespace, and `//` comments.
@@ -712,29 +717,37 @@ relevant expression span. The adapter does not simplify expressions or prove
 Boolean formulas. It lowers only supported body operands to private numerical
 inputs; there is no second contract representation or broadened proof kernel.
 
+Top-level `&&` conjunctions in `requires` and `ensures` extend these proof
+families across single-field and multi-field records (such as coupled mirror
+pairs `record Array { mirror_a: Spare, mirror_b: Spare }`), including per-field
+constant bounds, explicit frame-preservation equalities
+`state.other == old(state.other)`, constant-delta equalities, and disjoint
+coupled multi-field sum bounds or conservation equalities
+(`F <= state.a + state.b - amount`, `K <= state.a + state.b`,
+`state.a + state.b == old(state.a) + old(state.b) - amount`). Partially
+overlapping sum groups, duplicate fields in a single sum, and `||` or `!`
+contract formulas fail closed with `well-typed expression is not yet supported
+by the prototype verifier`.
+
 For **each verified function in those proof families**, including uncalled functions, the checker proves
-that for every input within the two declared ranges satisfying its precondition:
+that for every integer input tuple within the declared field and amount ranges satisfying `requires`:
 
 1. Every body addition or subtraction fits signed i64.
-2. Every assigned field value remains within its declared range.
-3. The final field value equals its entry value minus or plus the amount, matching the declared `ensures` clause.
+2. Every assigned field value remains within its declared range at each step.
+3. Every unmodified field preserves `state.other == old(state.other)`, and every declared `ensures` conjunct holds on exit.
 
-`old(state.field)` means the field's value at function entry. The currently
-supported function can change only that one field, using straight-line `+=` and
-`-=` steps with amount or integer-literal operands. A failed obligation includes
-an admissible counterexample and source location.
+`old(state.field)` means that field's value at function entry. Straight-line
+bodies may update one or more fields of the mutable record parameter using `+=`
+and `-=` steps with the amount parameter or integer-literal operands. A failed
+obligation reports a concrete, field-qualified integer counterexample and source
+location.
 
-This is a specialized affine proof, not an SMT integration. The admissible input
-domain is a rectangle clipped by `amount <= state` or `state - amount >= F`
-(depletion, optionally preserving a non-negative integer literal floor `F >= 0`;
-negative literal floors `F < 0` fail closed as unsupported) or
-`state + amount <= C` (replenishment). The checker evaluates each
-affine intermediate value and the final equality at every vertex of that polygon.
-Affine extrema occur at vertices, so these checks establish the obligations over
-the entire domain, rather than just observed calls. Vertex coordinates are
-integral. Arithmetic during proof uses i128 to detect i64 overflow without host
-overflow. The implementation and its mathematical argument are part of the
-prototype's trusted base; there are no independently checked proof certificates.
+This is an exact integer piecewise-linear affine proof in wide `i128` arithmetic
+(detecting `i64` overflow without host overflow), not an SMT integration or
+real-valued LP relaxation (eliminating false counterexamples at fractional
+half-integer polytope vertices in three or more dimensions). The
+implementation and its mathematical argument are part of the prototype's trusted
+base; there are no independently checked proof certificates.
 
 An empty admissible domain is explicitly rejected by the numerical proof kernel. It does not
 report a vacuous proof as a useful verification result. An empty body is allowed
@@ -759,18 +772,19 @@ whole-value acyclic loans, reference returns, explicit lifetimes, reborrowing,
 auto-dereference, non-Copy replacement, field/reference mutation beyond BD-038/BD-040 direct
 Copy-field assignment and Copy-safe whole-value writes, partial borrowing, general replacement, destruction,
 advanced effects beyond BED-030, runtime contracts, expressions beyond this subset, general cyclic ownership/loans, quantifiers,
-multi-field verified/harness state, record invariants, SMT/VIR or MIR backend/verification lowering, or machine-code generation. In particular,
+type-level record invariants, SMT/VIR or MIR backend/verification lowering, or general machine-code generation beyond the frozen native slices. In particular,
 `examples/effects.bow` is illustrative and is rejected rather than analyzed.
 A successful prototype result must not be described as establishing those
 unimplemented properties or unspecified program correctness.
 
 BD-036 implements ordinary records with one or more named-range fields and complete
-named construction; specialized verified and harness state still requires exactly one field.
+named construction; Issue #179 extends verified state, contracts, and top-level
+verification harness bindings to multi-field named-range records.
 
 This work implements portions of BD-005, BD-006, BD-012, BD-013, BD-014, BD-015, BD-018, BD-019, BD-020, BD-021, BD-022, BD-023, BD-024, BD-025, BD-026, BD-027, BD-028, BD-029, BD-030, BD-031, BD-032, BD-033, BD-034, BD-035, BD-036, BD-037, BD-038, BD-039, and BD-040,
 subject to BD-017 and DP-008/DP-009. It does not reopen accepted language decisions
 or freeze the broader language's syntax (OQ-018). Mixed assurance boundaries,
-general mutation framing, and snapshot semantics beyond this one-field subset
+general mutation framing, and snapshot semantics beyond this named-range record subset
 remain design work under OQ-019/OQ-020. OQ-022 records remaining ordinary-function
 and local-value questions; BD-020 now settles core moves, while OQ-023 retains
 Copy customization, partial moves, cloning, and destruction. BD-021 settles only
@@ -1410,8 +1424,9 @@ canonical table IDs, nonempty unique fields, unique spellings, valid range types
 reciprocal membership and orphan/multiple coverage, without panic on malformed
 IDs. It then checks complete construction vectors and every initializer's exact
 metadata and position. MIR retains ordered typed trees and recursively validates
-all children in every container; it does not reconstruct HIR tables. The verified
-battery state and specialized literal harness are explicitly gated to one field.
+all children in every container; it does not reconstruct HIR tables. In the BED-021
+slice, the verified battery state and specialized literal harness were gated to one
+field (later extended to multi-field named-range records under Issue #179).
 Unrelated ordinary multi-field declarations coexist with supported verified code
 without broadening proof claims or changing proof counts.
 
@@ -1526,10 +1541,11 @@ facts. This is an intentional public enum representation change.
 
 Ordinary transparent record mutation is checked/lowered, not executed or proven.
 It is not a setter/property, generalized place, whole-record replacement, invariant
-boundary or field loan. The specialized verified-state subtraction and single-field
-harness paths remain unchanged and ineligible. Broader fields/mutation, visibility,
-invariants, partial borrowing/moves, destruction and generalized cyclic analysis
-remain open under OQ-004/OQ-020/OQ-023/OQ-024/OQ-025/OQ-026.
+boundary or field loan. In the BED-023 slice, the specialized verified-state
+subtraction and single-field harness paths remained unchanged and ineligible
+(later extended to multi-field named-range records under Issue #179). Broader
+fields/mutation, visibility, invariants, partial borrowing/moves, destruction and
+generalized cyclic analysis remain open under OQ-004/OQ-020/OQ-023/OQ-024/OQ-025/OQ-026.
 
 
 ## Copy-field reads through named record references (BED-024 / BD-039)
@@ -1582,8 +1598,10 @@ BD-040 now permits `access.field = value` through named exclusive references.
 `(*view).field`, nested projections, reference returns, reborrowing/coercions,
 field loans/partial moves, general places and record replacement remain unsupported.
 This introduces no execution, runtime accessor/property or proof rule. Ordinary
-functions are checked/lowered only; verified state and harness remain single-field,
-with unchanged battery proofs, diagnostics and independent affine coverage.
+functions are checked/lowered only; in the BED-024 slice, verified state and
+harness remained single-field (later extended to multi-field named-range records
+under Issue #179), with unchanged battery proofs, diagnostics and independent
+affine coverage.
 
 ## Copy-field assignment through exclusive named record references (BED-025 / BD-040)
 
