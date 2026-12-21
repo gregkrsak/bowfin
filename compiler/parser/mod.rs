@@ -2,8 +2,8 @@ use std::fmt;
 
 use crate::ast::{
     BinaryOp, Call, Expr, ExprKind, FieldAccess, FunctionDecl, Program, RangeType, RecordBinding,
-    RecordDef, Statement, Subtract, UnaryOp, ValueFunction, ValueParameter, ValueStatement,
-    VerifiedFunction,
+    RecordDef, Statement, UnaryOp, ValueFunction, ValueParameter, ValueStatement, VerifiedAssign,
+    VerifiedAssignOp, VerifiedFunction,
 };
 use crate::lexer::{Span, Token, TokenKind};
 
@@ -182,19 +182,25 @@ impl Parser<'_> {
         while !self.at(&TokenKind::RBrace) {
             let target = self.parse_field_access()?;
             let statement_span = target.span;
-            // Explain explicitly that compound addition assignment is not yet
-            // implemented in verified bodies while preserving the exact
-            // two-character operator span for the diagnostic caret.
-            if self.at(&TokenKind::PlusEqual) {
-                return Err(self.error(
-                    "compound assignment operator `+=` is not yet supported in this prototype; verified function bodies currently support only `-=`"
-                        .into(),
-                ));
-            }
-            self.expect(&TokenKind::MinusEqual)?;
+            // Verified bodies accept first-class compound addition and compound
+            // subtraction assignments on the mutable state field while preserving
+            // the target field span for counterexample and type diagnostics.
+            let op = if self.at(&TokenKind::PlusEqual) {
+                self.advance();
+                VerifiedAssignOp::Add
+            } else if self.at(&TokenKind::MinusEqual) {
+                self.advance();
+                VerifiedAssignOp::Subtract
+            } else {
+                return Err(self.error(format!(
+                    "unsupported or malformed prototype syntax: expected PlusEqual or MinusEqual, found {:?}",
+                    self.peek_kind()
+                )));
+            };
             let operand = self.parse_expression(0)?;
             self.expect(&TokenKind::Semicolon)?;
-            body.push(Subtract {
+            body.push(VerifiedAssign {
+                op,
                 target,
                 operand,
                 span: statement_span,
@@ -520,17 +526,34 @@ impl Parser<'_> {
                 });
             } else if self.at(&TokenKind::Star) {
                 let reference = self.parse_deref_target()?;
-                // Surface a clear prototype-boundary diagnostic on dereferenced
-                // compound addition assignment with the span anchored to the
-                // two-character operator token rather than expecting plain Equal.
-                if self.at(&TokenKind::PlusEqual) {
-                    return Err(self.error(
-                        "compound assignment operator `+=` is not yet supported in this prototype; use `=` with an explicit expression"
-                            .into(),
-                    ));
-                }
-                self.expect(&TokenKind::Equal)?;
-                let value = self.parse_expression(0)?;
+                let target_span = Span {
+                    end: self.tokens[self.current - 1].span.end,
+                    ..span
+                };
+                // Lower dereferenced compound addition assignment directly to an
+                // explicit addition write-through so existing exclusive-reference,
+                // loan-holding, and range-trapping checks apply without duplicating IR.
+                let is_compound_add = if self.at(&TokenKind::PlusEqual) {
+                    self.advance();
+                    true
+                } else {
+                    self.expect(&TokenKind::Equal)?;
+                    false
+                };
+                let rhs = self.parse_expression(0)?;
+                let value = if is_compound_add {
+                    self.synthesize_compound_add(
+                        Expr {
+                            kind: ExprKind::Deref {
+                                reference: reference.clone(),
+                            },
+                            span: target_span,
+                        },
+                        rhs,
+                    )?
+                } else {
+                    rhs
+                };
                 let end = self.expect(&TokenKind::Semicolon)?.span.end;
                 body.push(ValueStatement::DerefAssign {
                     reference,
@@ -538,25 +561,33 @@ impl Parser<'_> {
                     span: Span { end, ..span },
                 });
             } else if matches!(self.peek_kind(), TokenKind::Ident(_))
-                && self.lookahead_is(1, &TokenKind::PlusEqual)
+                && (self.lookahead_is(1, &TokenKind::Equal)
+                    || self.lookahead_is(1, &TokenKind::PlusEqual))
             {
-                // Advance past the local target identifier so the reported parse
-                // error points directly at the two-character compound addition
-                // token instead of falling through to bare-expression rejection.
-                self.advance();
-                return Err(self.error(
-                    "compound assignment operator `+=` is not yet supported in this prototype; use `=` with an explicit expression"
-                        .into(),
-                ));
-            } else if matches!(self.peek_kind(), TokenKind::Ident(_))
-                && self
-                    .tokens
-                    .get(self.current + 1)
-                    .is_some_and(|token| matches!(token.kind, TokenKind::Equal))
-            {
+                let target_span = self.peek().span;
                 let target = self.expect_ident()?;
-                self.expect(&TokenKind::Equal)?;
-                let value = self.parse_expression(0)?;
+                // Lower local compound addition assignment to an explicit addition
+                // reassignment with accurate target and statement spans so mutability,
+                // borrow-conflict, and range-trapping rules remain unified.
+                let is_compound_add = if self.at(&TokenKind::PlusEqual) {
+                    self.advance();
+                    true
+                } else {
+                    self.expect(&TokenKind::Equal)?;
+                    false
+                };
+                let rhs = self.parse_expression(0)?;
+                let value = if is_compound_add {
+                    self.synthesize_compound_add(
+                        Expr {
+                            kind: ExprKind::Name(target.clone()),
+                            span: target_span,
+                        },
+                        rhs,
+                    )?
+                } else {
+                    rhs
+                };
                 let end = self.expect(&TokenKind::Semicolon)?.span.end;
                 body.push(ValueStatement::Assign {
                     target,
@@ -614,28 +645,49 @@ impl Parser<'_> {
                         self.error("temporary and nested field projection are unsupported".into())
                     );
                 }
-                // Give an explicit unsupported-operator message for compound
-                // addition on a record field at the exact two-character operator
-                // span while preserving existing compound assignment rejection
-                // for other operators such as subtraction assignment on ordinary
-                // record locals.
-                if self.at(&TokenKind::PlusEqual) {
+                let target_span = Span {
+                    end: field_span.end,
+                    ..owner_span
+                };
+                // Support compound addition assignment on both mutable owned record
+                // locals and exclusive record references by lowering to an explicit
+                // field read plus addition while keeping other compound assignments
+                // rejected at the operator token.
+                let is_compound_add = if self.at(&TokenKind::PlusEqual) {
+                    self.advance();
+                    true
+                } else if self.at(&TokenKind::Equal) {
+                    self.advance();
+                    false
+                } else {
                     return Err(self.error(
-                        "compound assignment operator `+=` is not yet supported in this prototype; field assignment requires `=`"
+                        "field assignment requires `=` or `+=`; other compound assignment and general field expression statements are unsupported"
                             .into(),
                     ));
-                }
-                if !self.at(&TokenKind::Equal) {
-                    return Err(self.error("field assignment requires `=`; compound assignment and general field expression statements are unsupported".into()));
-                }
-                self.advance();
+                };
                 if self.at(&TokenKind::Semicolon)
                     || self.at(&TokenKind::RBrace)
                     || self.at(&TokenKind::Eof)
                 {
                     return Err(self.error("field assignment requires an RHS expression".into()));
                 }
-                let value = self.parse_expression(0)?;
+                let rhs = self.parse_expression(0)?;
+                let value = if is_compound_add {
+                    self.synthesize_compound_add(
+                        Expr {
+                            kind: ExprKind::FieldAccess(FieldAccess {
+                                binding: owner.clone(),
+                                field: field.clone(),
+                                field_span,
+                                span: target_span,
+                            }),
+                            span: target_span,
+                        },
+                        rhs,
+                    )?
+                } else {
+                    rhs
+                };
                 let end = self.expect(&TokenKind::Semicolon)?.span.end;
                 body.push(ValueStatement::FieldAssign {
                     owner,
@@ -769,6 +821,32 @@ impl Parser<'_> {
     // so encountering any of these tokens here unambiguously identifies an
     // unsupported operator attempt while leaving Result angle-bracket types,
     // unary dereference, and unary logical negation untouched.
+    // Build the desugared binary addition node for ordinary compound addition
+    // statements while enforcing bounded-admission expression depth limits on
+    // both the synthesized target read and the enclosing addition expression.
+    fn synthesize_compound_add(&self, left: Expr, right: Expr) -> Result<Expr, ParseError> {
+        if let Some(c) = self.context {
+            c.expression(&left)
+                .map_err(|_| self.error("configured expression depth exhausted".into()))?;
+        }
+        let span = Span {
+            end: right.span.end,
+            ..left.span
+        };
+        let combined = Expr {
+            kind: ExprKind::Binary {
+                op: BinaryOp::Add,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            span,
+        };
+        if let Some(c) = self.context {
+            c.expression(&combined)
+                .map_err(|_| self.error("configured expression depth exhausted".into()))?;
+        }
+        Ok(combined)
+    }
     fn check_unsupported_infix_operator(&self) -> Result<(), ParseError> {
         let message = match self.peek_kind() {
             TokenKind::Less => {
@@ -783,14 +861,11 @@ impl Parser<'_> {
             TokenKind::NotEqual => {
                 "comparison operator `!=` is not yet supported in this prototype; use `==` (or `!(left == right)`) or `<=`"
             }
-            TokenKind::Plus => {
-                "arithmetic operator `+` is not yet supported in this prototype; only subtraction (`-`) is currently supported"
-            }
             TokenKind::Star => {
-                "arithmetic operator `*` is not yet supported in this prototype; only subtraction (`-`) is currently supported"
+                "arithmetic operator `*` is not yet supported in this prototype; only addition (`+`) and subtraction (`-`) are currently supported"
             }
             TokenKind::PlusEqual => {
-                "compound assignment operator `+=` is not yet supported in this prototype"
+                "compound assignment `+=` is a statement and cannot be used inside an expression"
             }
             _ => return Ok(()),
         };
@@ -802,6 +877,7 @@ impl Parser<'_> {
             TokenKind::AndAnd => Some((BinaryOp::And, 2)),
             TokenKind::EqualEqual => Some((BinaryOp::Equal, 3)),
             TokenKind::LessEqual => Some((BinaryOp::LessEqual, 4)),
+            TokenKind::Plus => Some((BinaryOp::Add, 5)),
             TokenKind::Minus => Some((BinaryOp::Subtract, 5)),
             _ => None,
         }

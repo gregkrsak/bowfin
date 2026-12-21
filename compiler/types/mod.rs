@@ -2,8 +2,8 @@
 use crate::{
     diagnostics::Diagnostic,
     hir::{
-        self, BinaryOp, ExprKind, ExprType, ParameterType, Program, Subtract, TypedExpr, ValueType,
-        VerifiedFunction,
+        self, BinaryOp, ExprKind, ExprType, ParameterType, Program, TypedExpr, ValueType,
+        VerifiedAssign, VerifiedFunction,
     },
     resolve::{
         ResolvedExpr, ResolvedExprKind, ResolvedFunction, ResolvedParameterType, ResolvedProgram,
@@ -92,16 +92,19 @@ fn verified_function(
     for statement in &f.body {
         let operand = expression(program, functions, &statement.operand)?;
         let target = ExprType::Range(statement.target.ty);
+        // Verified compound assignments require the target field's exact nominal
+        // range type or an integer literal, using operator-specific diagnostic text.
         if operand.ty != target && operand.ty != ExprType::IntegerLiteral {
             return Err(incompatible(
                 program,
                 statement.span,
-                "subtract-assignment",
+                statement.op.diagnostic_name(),
                 target,
                 operand.ty,
             ));
         }
-        body.push(Subtract {
+        body.push(VerifiedAssign {
+            op: statement.op,
             target: statement.target.clone(),
             operand,
             span: statement.span,
@@ -777,8 +780,9 @@ fn incompatible(
         "&&" | "||" => "both operands must be Bool",
         "==" => "use two Bool operands, the same named range type, or compatible range/literal operands",
         "<=" => "use the same named range type or range/literal operands",
+        "addition" => "at least one operand must be a named range, and the other must be that same range or an integer literal",
         "subtraction" => "the left operand must be a named range; the right must be that same range or an integer literal",
-        "subtract-assignment" => "the right operand must be the target's named range or an integer literal",
+        "add-assignment" | "subtract-assignment" => "the right operand must be the target's named range or an integer literal",
         _ => "operands must satisfy the documented operator type rule",
     };
     let nominal = matches!((left, right), (ExprType::Range(a), ExprType::Range(b)) if a != b);
@@ -812,15 +816,22 @@ fn binary_type(
         (BinaryOp::Equal | BinaryOp::LessEqual, Range(_), IntegerLiteral)
         | (BinaryOp::Equal | BinaryOp::LessEqual, IntegerLiteral, Range(_))
         | (BinaryOp::Equal | BinaryOp::LessEqual, IntegerLiteral, IntegerLiteral) => Ok(Bool),
+        // Addition requires matching nominal range types or one named range and
+        // one integer literal in either operand order; two bare integer literals,
+        // Booleans, and distinct nominal ranges remain strictly rejected.
+        (BinaryOp::Add, Range(a), Range(b)) if a == b => Ok(Range(a)),
+        (BinaryOp::Add, Range(a), IntegerLiteral) | (BinaryOp::Add, IntegerLiteral, Range(a)) => {
+            Ok(Range(a))
+        }
         (BinaryOp::Subtract, Range(a), Range(b)) if a == b => Ok(Range(a)),
         (BinaryOp::Subtract, Range(a), IntegerLiteral) => Ok(Range(a)),
         _ => Err(incompatible(
             program,
             span,
-            if op == BinaryOp::Subtract {
-                "subtraction"
-            } else {
-                op.spelling()
+            match op {
+                BinaryOp::Add => "addition",
+                BinaryOp::Subtract => "subtraction",
+                _ => op.spelling(),
             },
             left,
             right,
