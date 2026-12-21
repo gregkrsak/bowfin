@@ -1526,33 +1526,6 @@ fn under_min_trap() -> Signed { return mk_signed(-20) - 31; }
 fn exact_max_ok() -> Signed { return mk_signed(20) - -30; }
 fn over_max_trap() -> Signed { return mk_signed(20) - -31; }
 
-fn add_exact_max_ok() -> Signed { return 30 + mk_signed(20); }
-fn add_over_max_trap() -> Signed { return mk_signed(20) + 31; }
-fn add_exact_min_ok() -> Signed { return -30 + mk_signed(-20); }
-fn add_under_min_trap() -> Signed { return -31 + mk_signed(-20); }
-
-fn bump_compound_targets(slot: &mut Signed, pair_ref: &mut Pair, step: Signed) {
-    *slot += step;
-    *slot += 2;
-    pair_ref.first_decl += step;
-    pair_ref.second_decl += -3;
-}
-
-fn compound_add_all_targets_ok() -> Signed {
-    let mut local_s = mk_signed(5);
-    local_s += 4;
-    let mut p = Pair { first_decl: local_s, second_decl: mk_signed(10) };
-    p.first_decl += 3;
-    bump_compound_targets(&mut local_s, &mut p, mk_signed(6));
-    return local_s + p.first_decl + p.second_decl;
-}
-
-fn compound_add_trap_field() -> Signed {
-    let mut p = Pair { first_decl: mk_signed(45), second_decl: mk_signed(0) };
-    p.first_decl += 6;
-    return p.first_decl;
-}
-
 fn full64_extremes_ok() -> bool {
     let lo = mk_full(-9223372036854775807) - 1;
     let hi = mk_full(9223372036854775807) + 0;
@@ -1569,16 +1542,6 @@ fn trap_min_minus_max_neg_128() -> Full64 {
     let lo = mk_full(-9223372036854775807) - 1;
     let hi = mk_full(9223372036854775807);
     return lo - hi;
-}
-
-fn trap_max_plus_max_pos_128() -> Full64 {
-    let hi = mk_full(9223372036854775807);
-    return hi + hi;
-}
-
-fn trap_min_plus_min_neg_128() -> Full64 {
-    let lo = mk_full(-9223372036854775807) - 1;
-    return lo + lo;
 }
 
 fn fail_a() -> Signed { return mk_signed(40) - -20; }
@@ -1607,17 +1570,9 @@ fn trigger_deep_trap() -> Signed {
         "under_min_trap",
         "exact_max_ok",
         "over_max_trap",
-        "add_exact_max_ok",
-        "add_over_max_trap",
-        "add_exact_min_ok",
-        "add_under_min_trap",
-        "compound_add_all_targets_ok",
-        "compound_add_trap_field",
         "full64_extremes_ok",
         "trap_max_minus_min_pos_128",
         "trap_min_minus_max_neg_128",
-        "trap_max_plus_max_pos_128",
-        "trap_min_plus_min_neg_128",
         "written_record_init_trap_order",
         "trigger_deep_trap",
     ] {
@@ -1628,6 +1583,103 @@ fn trigger_deep_trap() -> Signed {
             &format!("trap_suite_{root}"),
         );
     }
+
+    // Separate companion module for binary addition, compound add-assignment, and
+    // 128-bit addition overflow/underflow traps so each module fits comfortably
+    // within AdmissionLimits::default() frontend storage reservations.
+    let add_source = r#"
+type Signed = range -50..50;
+type Full64 = range -9223372036854775808..9223372036854775807;
+record Pair { first_decl: Signed, second_decl: Signed }
+
+fn mk_signed(v: Signed) -> Signed { return v; }
+fn mk_full(v: Full64) -> Full64 { return v; }
+
+fn add_exact_max_ok() -> Signed { return 30 + mk_signed(20); }
+fn add_over_max_trap() -> Signed { return mk_signed(20) + 31; }
+fn add_exact_min_ok() -> Signed { return -30 + mk_signed(-20); }
+fn add_under_min_trap() -> Signed { return -31 + mk_signed(-20); }
+
+fn bump_compound_targets(slot: &mut Signed, pair_ref: &mut Pair, step: Signed) {
+    *slot += step;
+    *slot += 2;
+    pair_ref.first_decl += step;
+    pair_ref.second_decl += -3;
+}
+
+fn compound_add_all_targets_ok() -> Signed {
+    let mut local_s = mk_signed(5);
+    local_s += 4;
+    let mut p = Pair { first_decl: local_s, second_decl: mk_signed(10) };
+    p.first_decl += 3;
+    bump_compound_targets(&mut local_s, &mut p, mk_signed(6));
+    return local_s + p.first_decl + p.second_decl;
+}
+
+fn compound_add_trap_field() -> Signed {
+    let mut p = Pair { first_decl: mk_signed(45), second_decl: mk_signed(0) };
+    p.first_decl += 6;
+    return p.first_decl;
+}
+
+fn trap_max_plus_max_pos_128() -> Full64 {
+    let hi = mk_full(9223372036854775807);
+    return hi + hi;
+}
+
+fn trap_min_plus_min_neg_128() -> Full64 {
+    let lo = mk_full(-9223372036854775807) - 1;
+    return lo + lo;
+}
+"#;
+    let add_executable =
+        prepare_execution(add_source, AdmissionLimits::default()).expect("compile add-128-traps");
+
+    for root in [
+        "add_exact_max_ok",
+        "add_over_max_trap",
+        "add_exact_min_ok",
+        "add_under_min_trap",
+        "compound_add_all_targets_ok",
+        "compound_add_trap_field",
+        "trap_max_plus_max_pos_128",
+        "trap_min_plus_min_neg_128",
+    ] {
+        verify_root_default_exact_and_n_minus_1_fuel(
+            &tc,
+            &add_executable,
+            root,
+            &format!("add_trap_suite_{root}"),
+        );
+    }
+
+    let add_pos_err = execute(
+        &add_executable,
+        add_executable.entry("trap_max_plus_max_pos_128").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        add_pos_err.kind,
+        ErrorKind::RangeTrap {
+            computed,
+            ..
+        } if computed == i128::from(i64::MAX) + i128::from(i64::MAX)
+    ));
+
+    let add_neg_err = execute(
+        &add_executable,
+        add_executable.entry("trap_min_plus_min_neg_128").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        add_neg_err.kind,
+        ErrorKind::RangeTrap {
+            computed,
+            ..
+        } if computed == i128::from(i64::MIN) + i128::from(i64::MIN)
+    ));
 
     // Confirm exact 128-bit positive and negative mathematical witnesses.
     let pos_err = execute(
