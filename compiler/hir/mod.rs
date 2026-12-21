@@ -160,7 +160,7 @@ pub struct FieldAccess {
     pub ty: RangeTypeId,
     pub span: Span,
 }
-pub use crate::ast::{BinaryOp, BorrowKind, ResultTag, UnaryOp};
+pub use crate::ast::{BinaryOp, BorrowKind, ResultTag, UnaryOp, VerifiedAssignOp};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExprType {
     Result(ResultTypeId),
@@ -246,12 +246,17 @@ pub enum ExprKind {
         right: Box<TypedExpr>,
     },
 }
+// Typed compound state-field assignment statement inside a verified function body.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Subtract {
+pub struct VerifiedAssign {
+    pub op: VerifiedAssignOp,
     pub target: FieldAccess,
     pub operand: TypedExpr,
     pub span: Span,
 }
+
+// Retain the historical HIR alias for compatibility with existing public callers.
+pub type Subtract = VerifiedAssign;
 /// Declared/materialized values deliberately exclude IntegerLiteral.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
@@ -459,7 +464,7 @@ pub struct VerifiedFunction {
     pub amount_param: RangeParameter,
     pub requires: TypedExpr,
     pub ensures: TypedExpr,
-    pub body: Vec<Subtract>,
+    pub body: Vec<VerifiedAssign>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordBinding {

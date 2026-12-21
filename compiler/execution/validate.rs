@@ -305,6 +305,16 @@ pub(super) fn expression(
                             || numeric(left.ty, right.ty))
                 }
                 hir::BinaryOp::LessEqual => e.ty == ExprType::Bool && numeric(left.ty, right.ty),
+                // Addition permits matching nominal range operands or one named
+                // range paired with an integer literal in either operand position.
+                hir::BinaryOp::Add => match (left.ty, right.ty) {
+                    (ExprType::Range(a), ExprType::Range(b)) => {
+                        a == b && e.ty == ExprType::Range(a)
+                    }
+                    (ExprType::Range(a), ExprType::IntegerLiteral)
+                    | (ExprType::IntegerLiteral, ExprType::Range(a)) => e.ty == ExprType::Range(a),
+                    _ => false,
+                },
                 hir::BinaryOp::Subtract => {
                     matches!(left.ty, ExprType::Range(_))
                         && e.ty == left.ty

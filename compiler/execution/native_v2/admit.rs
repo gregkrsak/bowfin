@@ -1471,16 +1471,25 @@ fn inspect_expr(
                     ExprType::IntegerLiteral,
                     ExprType::Bool,
                 ) => true,
+                // Stage N2A admits checked range addition for matching nominal
+                // ranges or a named range combined with an integer literal on
+                // either side, mirroring the frontend type checker exactly.
                 (
-                    BinaryOp::Subtract,
+                    BinaryOp::Add | BinaryOp::Subtract,
                     ExprType::Range(a),
                     ExprType::Range(b),
                     ExprType::Range(out),
                 ) if a == b && a == out => true,
                 (
-                    BinaryOp::Subtract,
+                    BinaryOp::Add | BinaryOp::Subtract,
                     ExprType::Range(a),
                     ExprType::IntegerLiteral,
+                    ExprType::Range(out),
+                ) if a == out => true,
+                (
+                    BinaryOp::Add,
+                    ExprType::IntegerLiteral,
+                    ExprType::Range(a),
                     ExprType::Range(out),
                 ) if a == out => true,
                 _ => false,

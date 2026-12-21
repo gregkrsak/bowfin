@@ -613,6 +613,7 @@ fn validate_function_soundness(
                 | PlanOpV2::ReadField { dst, .. }
                 | PlanOpV2::ReadRefField { dst, .. }
                 | PlanOpV2::UnaryNot { dst, .. }
+                | PlanOpV2::CheckedAdd { dst, .. }
                 | PlanOpV2::CheckedSub { dst, .. }
                 | PlanOpV2::CompareNumeric { dst, .. }
                 | PlanOpV2::CompareBoolEq { dst, .. }
@@ -957,6 +958,32 @@ fn validate_function_soundness(
                         &mut temp_def_block,
                         &mut live_in_block,
                     )?;
+                }
+                PlanOpV2::CheckedAdd {
+                    dst,
+                    left,
+                    right,
+                    range,
+                    site,
+                } => {
+                    // Validate SSA dominance, nominal range or integer-literal
+                    // operand pairings, and stop-site range metadata for addition.
+                    let lt = temp_ty(*left, &live_in_block)?;
+                    let rt = temp_ty(*right, &live_in_block)?;
+                    let r_ty = PlanTypeV2::Range(*range);
+                    let valid_operands = (lt == r_ty
+                        && (rt == r_ty || rt == PlanTypeV2::IntLiteral))
+                        || (lt == PlanTypeV2::IntLiteral && rt == r_ty);
+                    if !valid_operands {
+                        return Err(err("CheckedAdd operand types invalid"));
+                    }
+                    let Some(s) = plan.stop_sites.get(site.0 as usize) else {
+                        return Err(err("CheckedAdd stop site OOB"));
+                    };
+                    if s.range_id as usize != range.0 {
+                        return Err(err("CheckedAdd stop site range_id mismatch"));
+                    }
+                    def_temp(*dst, r_ty, &mut temp_def_block, &mut live_in_block)?;
                 }
                 PlanOpV2::CheckedSub {
                     dst,
@@ -1640,6 +1667,37 @@ impl<'p> MirReplayCursor<'p> {
                 match self.next_op()? {
                     PlanOpV2::ReadShortCircuitSlot { dst, slot } if *slot == sc_slot => Ok(*dst),
                     _ => Err(self.err("join block ReadShortCircuitSlot mismatch")),
+                }
+            }
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                left,
+                right,
+            } => {
+                // Verify 1-to-1 correspondence between MIR binary addition and
+                // left-then-right ANF evaluation followed by CheckedAdd.
+                let left_t = self.replay_expr(program, mir_block, left, next_depth, op_span)?;
+                let right_t = self.replay_expr(program, mir_block, right, next_depth, op_span)?;
+                let ExprType::Range(expected_range) = expr.ty else {
+                    return Err(self.err("Add expression lacks Range type"));
+                };
+                match self.next_op()? {
+                    PlanOpV2::CheckedAdd {
+                        dst,
+                        left: al,
+                        right: ar,
+                        range,
+                        site,
+                    } if *al == left_t && *ar == right_t && *range == expected_range => {
+                        self.check_stop_site(
+                            *site,
+                            op_span,
+                            Some(expr.span),
+                            Some(expected_range),
+                        )?;
+                        Ok(*dst)
+                    }
+                    _ => Err(self.err("CheckedAdd mismatch or reordered operands")),
                 }
             }
             ExprKind::Binary {

@@ -227,6 +227,8 @@ impl ValueStatement {
     }
 }
 
+// Straight-line verified function declaration carrying unresolved source contracts
+// and zero or more compound state-field assignment steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedFunction {
     pub name: String,
@@ -237,7 +239,7 @@ pub struct VerifiedFunction {
     pub amount_type: String,
     pub requires: Expr,
     pub ensures: Expr,
-    pub body: Vec<Subtract>,
+    pub body: Vec<VerifiedAssign>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,8 +303,10 @@ pub enum ExprKind {
 pub enum UnaryOp {
     Not,
 }
+// Supported infix binary operators across ordinary expressions and contracts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
+    Add,
     Subtract,
     LessEqual,
     Equal,
@@ -310,8 +314,10 @@ pub enum BinaryOp {
     Or,
 }
 impl BinaryOp {
+    // Return the canonical source token spelling for diagnostics and formatting.
     pub fn spelling(self) -> &'static str {
         match self {
+            Self::Add => "+",
             Self::Subtract => "-",
             Self::LessEqual => "<=",
             Self::Equal => "==",
@@ -321,12 +327,35 @@ impl BinaryOp {
     }
 }
 
+// Compound arithmetic assignment operator permitted on the mutable state field
+// inside a verified function body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedAssignOp {
+    Add,
+    Subtract,
+}
+
+impl VerifiedAssignOp {
+    // Return the operator role phrase used by type-checking and verifier diagnostics.
+    pub fn diagnostic_name(self) -> &'static str {
+        match self {
+            Self::Add => "add-assignment",
+            Self::Subtract => "subtract-assignment",
+        }
+    }
+}
+
+// Single straight-line compound state-field mutation statement in a verified body.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Subtract {
+pub struct VerifiedAssign {
+    pub op: VerifiedAssignOp,
     pub target: FieldAccess,
     pub operand: Expr,
     pub span: Span,
 }
+
+// Retain the historical type alias so any external AST consumers continue compiling.
+pub type Subtract = VerifiedAssign;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordBinding {

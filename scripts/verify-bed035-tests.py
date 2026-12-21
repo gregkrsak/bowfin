@@ -44,6 +44,23 @@ ISSUE_175_176_ADDITIONS_COUNT = 5
 ISSUE_175_176_ADDITIONS_SHA256 = "3fb2a8430140f8245fcd16cde82394927c3b04f61e3bc5abc579f40c8dc75fb8"
 ISSUE_175_176_COMPLETE_COUNT = 2850
 ISSUE_175_176_COMPLETE_SHA256 = "c6a92b035be73b6e3d8d6f41a4deabac58c09b299db1bdf1a9057abc14b66029"
+
+# Classified post-Stage-N2A regression controls for Issue #178 (+ and += across
+# ordinary expressions, ordinary statements, verified contracts, interpreter,
+# and Stage N2A native backends). Peeled prior to Issue #175/#176 and Stage N2A
+# projection so all historical manifests and predecessor SHA-256 digests stay
+# byte-identical while hash-pinning the complete workspace profile.
+ISSUE_178_ADDITIONS = {
+    "lib.rs::execution::native_v2::differential_tests::addition_and_compound_assign_emit_valid_deterministic_llvm_ir_and_c17_and_reject_forged_plans": "stage_n2a_addition_emission_and_plan_validation",
+    "lib.rs::verify::tests::replenishment_proofs_match_exhaustive_execution_on_small_domains": "replenishment_affine_vertex_exhaustive_crosscheck",
+    "tests/cli.rs::cli_verifies_replenishment_contracts_and_runs_ordinary_addition_with_range_traps": "addition_and_replenishment_cli",
+    "tests/expressions.rs::addition_and_compound_addition_type_ownership_and_precedence_rules": "addition_and_compound_assign_frontend_typing",
+    "tests/expressions.rs::verified_replenishment_proves_sound_contracts_and_rejects_counterexamples": "verified_replenishment_proofs_and_counterexamples",
+}
+ISSUE_178_ADDITIONS_COUNT = 5
+ISSUE_178_ADDITIONS_SHA256 = "cf13bdf8bb19c53786bd5a8feb2ba199e762fcb557368df2a975d59525511211"
+ISSUE_178_COMPLETE_COUNT = 2855
+ISSUE_178_COMPLETE_SHA256 = "953419d54b394ac7d35172bf0c5edb87e355b9df8dfcea5b798ee7aba849c1d4"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -161,8 +178,20 @@ assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed S
 assert len(stage_n2a_ignored) == STAGE_N2A_IGNORED_COUNT, "unexpected Stage N2A ignored control count"
 assert inventory_digest(stage_n2a_ignored) == STAGE_N2A_IGNORED_SHA256, "changed Stage N2A ignored control inventory"
 # Capture the full observed test inventory before projecting out the classified
-# Issue #175 and Issue #176 regression controls to recover the exact Stage N2A
-# baseline inventory.
+# Issue #178 regression controls, followed by Issue #175/#176 controls, to
+# recover the exact Stage N2A baseline inventory without altering historical digests.
+issue_178_complete_actual = actual
+assert len(ISSUE_178_ADDITIONS) == ISSUE_178_ADDITIONS_COUNT, "unexpected Issue #178 addition definition count"
+assert inventory_digest(ISSUE_178_ADDITIONS) == ISSUE_178_ADDITIONS_SHA256, "changed Issue #178 addition inventory"
+assert all(issue_178_complete_actual.get(identity) == "ok" for identity in ISSUE_178_ADDITIONS), "missing or failing Issue #178 regression control"
+assert not (set(ISSUE_178_ADDITIONS) & (stage_n1_ignored | stage_n2a_ignored)), "Issue #178 active and ignored inventories overlap"
+actual = {identity: outcome for identity, outcome in issue_178_complete_actual.items() if identity not in ISSUE_178_ADDITIONS}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_178_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+summaries = [len(group) for group in groups]
+
 issue_175_176_complete_actual = actual
 assert len(ISSUE_175_176_ADDITIONS) == ISSUE_175_176_ADDITIONS_COUNT, "unexpected Issue #175/#176 addition definition count"
 assert inventory_digest(ISSUE_175_176_ADDITIONS) == ISSUE_175_176_ADDITIONS_SHA256, "changed Issue #175/#176 addition inventory"
@@ -471,3 +500,18 @@ for identity, classification in sorted(ISSUE_175_176_ADDITIONS.items()):
     print(f"Issues #175/#176 control: {identity}; class={classification}")
 print(f"Issues #175/#176 additions SHA-256: {inventory_digest(ISSUE_175_176_ADDITIONS)}")
 print(f"Issues #175/#176 complete inventory SHA-256: {inventory_digest(issue_175_176_complete_actual)}")
+
+# Reconcile the full post-Issue-#178 workspace profile against the verified
+# Issues #175/#176 baseline without allowing identity collisions.
+assert not (set(issue_175_176_complete_actual) & set(ISSUE_178_ADDITIONS)), "Issue #178 addition substitutes a predecessor identity"
+assert set(issue_178_complete_actual) == set(issue_175_176_complete_actual) | set(ISSUE_178_ADDITIONS), "unexpected or missing Issue #178 complete-profile identity"
+assert len(issue_178_complete_actual) == ISSUE_175_176_COMPLETE_COUNT + ISSUE_178_ADDITIONS_COUNT == ISSUE_178_COMPLETE_COUNT
+assert inventory_digest(issue_178_complete_actual) == ISSUE_178_COMPLETE_SHA256
+print(
+    f"Issue #178 complete-profile reconciliation: {ISSUE_175_176_COMPLETE_COUNT} exact predecessors + "
+    f"{ISSUE_178_ADDITIONS_COUNT} classified regression additions = {ISSUE_178_COMPLETE_COUNT} passed across 40 distinct Cargo targets"
+)
+for identity, classification in sorted(ISSUE_178_ADDITIONS.items()):
+    print(f"Issue #178 control: {identity}; class={classification}")
+print(f"Issue #178 additions SHA-256: {inventory_digest(ISSUE_178_ADDITIONS)}")
+print(f"Issue #178 complete inventory SHA-256: {inventory_digest(issue_178_complete_actual)}")

@@ -178,13 +178,13 @@ fn grammar_remains_statement_only_and_direct_local() {
             "",
         );
     }
-    // Compound addition assignment is now tokenized as a two-character
-    // operator token so the parser can reject it explicitly as an unimplemented
-    // prototype operator instead of reporting an unexpected plus character.
+    // Compound addition assignment parses and lowers to explicit addition, so
+    // applying it to Boolean operands fails in type checking because addition
+    // is strictly restricted to matching nominal ranges and integer literals.
     bad(
         "fn f() -> bool { let mut x = true; x += false; return x; }",
-        "Parse",
-        "not yet supported",
+        "Type",
+        "incompatible operand types",
     );
 }
 #[test]

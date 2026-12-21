@@ -396,6 +396,25 @@ fn well_typed_richer_expressions_reach_only_the_verifier_support_boundary() {
             "well-typed expression is not yet supported by the prototype verifier"
         );
         assert!(error.required.contains(role));
+        // Regression guard for BOW183-m01: ensure the unsupported verifier detail
+        // contains no accidental multi-space indentation runs in raw or rendered output.
+        assert!(
+            !error.required.contains("  "),
+            "unexpected consecutive spaces in unsupported diagnostic detail: {:?}",
+            error.required
+        );
+        let rendered_diag = error.render("unsupported.bow", &text);
+        let required_line = rendered_diag
+            .lines()
+            .skip_while(|line| *line != "required:")
+            .nth(1)
+            .and_then(|line| line.strip_prefix("    "))
+            .expect("rendered diagnostic must include an indented required detail line");
+        assert!(
+            !required_line.contains("  "),
+            "unexpected consecutive spaces in rendered required line: {:?}",
+            required_line
+        );
         let expr_span = if role == "requires expression" {
             program.functions()[0].as_verified().unwrap().requires.span
         } else if role == "ensures expression" {
@@ -431,7 +450,6 @@ fn typed_subtraction_does_not_establish_range_or_overflow_safety() {
 #[test]
 fn prohibited_operators_and_verified_expression_calls_remain_rejected() {
     for expression in [
-        "amount + 1",
         "amount * 1",
         "amount / 1",
         "amount % 1",
@@ -494,18 +512,11 @@ fn unsupported_operators_emit_explicit_not_yet_supported_diagnostics_with_exact_
             Some("=="),
         ),
         (
-            "amount + 1 <= battery.charge",
-            ENSURES,
-            "battery.charge -= amount;",
-            "+",
-            Some("-"),
-        ),
-        (
             "amount * 2 <= battery.charge",
             ENSURES,
             "battery.charge -= amount;",
             "*",
-            Some("-"),
+            Some("addition (`+`) and subtraction (`-`)"),
         ),
         (
             "+amount <= battery.charge",
@@ -530,24 +541,10 @@ fn unsupported_operators_emit_explicit_not_yet_supported_diagnostics_with_exact_
         ),
         (
             REQUIRES,
-            "battery.charge + amount == old(battery.charge)",
-            "battery.charge -= amount;",
-            "+",
-            Some("-"),
-        ),
-        (
-            REQUIRES,
             "battery.charge == old(battery.charge) - amount * 1",
             "battery.charge -= amount;",
             "*",
-            Some("-"),
-        ),
-        (
-            REQUIRES,
-            ENSURES,
-            "battery.charge += amount;",
-            "+=",
-            Some("-="),
+            Some("addition (`+`) and subtraction (`-`)"),
         ),
     ];
 
@@ -609,10 +606,6 @@ fn unsupported_operators_emit_explicit_not_yet_supported_diagnostics_with_exact_
             "!=",
         ),
         (
-            "type P = range 0..100; record R { v: P } fn f(a: P, b: P) -> P { return a + b; }",
-            "+",
-        ),
-        (
             "type P = range 0..100; record R { v: P } fn f(a: P, b: P) -> P { return a * b; }",
             "*",
         ),
@@ -620,22 +613,7 @@ fn unsupported_operators_emit_explicit_not_yet_supported_diagnostics_with_exact_
             "type P = range 0..100; record R { v: P } fn f() -> P { return +1; }",
             "+",
         ),
-        (
-            "type P = range +0..100;",
-            "+",
-        ),
-        (
-            "type P = range 0..100; fn f(a: P) -> P { let mut x = a; x += a; return x; }",
-            "+=",
-        ),
-        (
-            "type P = range 0..100; fn f(r: &mut P, a: P) { *r += a; }",
-            "+=",
-        ),
-        (
-            "type P = range 0..100; record R { v: P } fn f(a: P) -> R { let mut rec = R { v: a }; rec.v += a; return rec; }",
-            "+=",
-        ),
+        ("type P = range +0..100;", "+"),
     ];
 
     for &(program_source, expected_slice) in ordinary_cases {
@@ -725,4 +703,349 @@ function inspect(
         report.diagnostics
     );
     assert_eq!(report.functions_proven, 1);
+}
+
+// Verify binary addition precedence, left-associativity with subtraction,
+// symmetric range-and-literal typing, strict nominal range separation, and
+// ordinary compound addition lowering across mutable locals, owned record
+// fields, exclusive record references, and dereferenced mutable references.
+#[test]
+fn addition_and_compound_addition_type_ownership_and_precedence_rules() {
+    use ast::BinaryOp::*;
+
+    // Verify left-associativity across mixed addition and subtraction at additive precedence.
+    let mixed = source(
+        "amount + 1 - 2 + battery.charge <= 100",
+        ENSURES,
+        "battery.charge -= amount;",
+    );
+    let parsed = parse_source(&mixed).unwrap();
+    let (lhs_sum, hundred) = ast_binary(
+        &parsed.functions[0].as_verified().unwrap().requires,
+        LessEqual,
+    );
+    assert_eq!(hundred.kind, ast::ExprKind::IntegerLiteral(100));
+    let (sub_node, field_node) = ast_binary(lhs_sum, Add);
+    assert!(matches!(&field_node.kind, ast::ExprKind::FieldAccess(a) if a.field == "charge"));
+    let (add_node, two) = ast_binary(sub_node, Subtract);
+    assert_eq!(two.kind, ast::ExprKind::IntegerLiteral(2));
+    let (amt, one) = ast_binary(add_node, Add);
+    assert_eq!(amt.kind, ast::ExprKind::Name("amount".into()));
+    assert_eq!(one.kind, ast::ExprKind::IntegerLiteral(1));
+
+    // Verify symmetric range-and-literal addition typing in both operand orders.
+    let ordinary_ok = r#"
+// Percentage domain and single-field counter record for ordinary addition checks.
+type Percent = range 0..100;
+record Counter {
+    value: Percent
+}
+
+// Helper advancing an exclusive range reference and an exclusive record reference.
+function bump_refs(slot: &mut Percent, counter_ref: &mut Counter, step: Percent) {
+    *slot += step;
+    *slot += 1;
+    counter_ref.value += step;
+    counter_ref.value += 2;
+}
+
+// Exercise binary addition and all four ordinary compound addition targets.
+function run_demo(seed: Percent, delta: Percent) -> Percent {
+    let left_lit = 5 + seed;
+    let right_lit = seed + 5;
+    let combined = left_lit + right_lit - delta;
+    let mut local_val = combined;
+    local_val += delta;
+    local_val += 3;
+    let mut counter = Counter { value: local_val };
+    counter.value += delta;
+    counter.value += 1;
+    bump_refs(&mut local_val, &mut counter, delta);
+    return local_val + counter.value;
+}
+"#;
+    let compiled = compile_source(ordinary_ok).expect("ordinary + and += forms must compile");
+    assert_eq!(compiled.functions().len(), 2);
+
+    // Reject bare literal-plus-literal, Boolean operands, and distinct nominal ranges.
+    for bad_expr in [
+        "(5 + 1) == 6",
+        "(amount + true) == 0",
+        "(true + amount) == 0",
+        "(true + false) == true",
+    ] {
+        type_error(&source(bad_expr, ENSURES, ""), "incompatible operand types");
+    }
+
+    for (requires, ensures, body, expected_msg) in [
+        (
+            "true",
+            "(battery.charge + amount) == 0",
+            "",
+            "incompatible named range types for addition: `Percent` and `Other`",
+        ),
+        (
+            "true",
+            "(amount + battery.charge) == 0",
+            "",
+            "incompatible named range types for addition: `Other` and `Percent`",
+        ),
+        (
+            "true",
+            "true",
+            "battery.charge += amount;",
+            "incompatible named range types for add-assignment: `Percent` and `Other`",
+        ),
+    ] {
+        let distinct = source(requires, ensures, body)
+            .replace(
+                "record Battery",
+                "type Other = range 0..100; record Battery",
+            )
+            .replace("amount: Percent", "amount: Other");
+        type_error(&distinct, expected_msg);
+    }
+
+    // Reject compound addition used inside an expression position.
+    for expr_stmt in [
+        "type P = range 0..100; fn f(a: P) -> P { let mut x = a; return (x += 1); }",
+        "type P = range 0..100; fn f(a: P) -> P { let mut x = a; return x += 1; }",
+    ] {
+        let Err(FrontendError::Parse(err)) = compile_source(expr_stmt) else {
+            panic!("compound addition inside an expression must fail parsing: {expr_stmt}");
+        };
+        assert!(err.message.contains("cannot be used inside an expression"));
+    }
+
+    // Verify mutability, shared-reference, and active-borrow rejections on desugared +=.
+    type_error(
+        "type P = range 0..100; fn f(a: P) -> P { let x = a; x += 1; return x; }",
+        "cannot assign immutable local `x`",
+    );
+    type_error(
+        "type P = range 0..100; record R { v: P } fn f(a: P) -> R { let rec = R { v: a }; rec.v += 1; return rec; }",
+        "cannot assign field of immutable local `rec`",
+    );
+    type_error(
+        "type P = range 0..100; fn f(r: &P) { *r += 1; }",
+        "write-through requires an exclusive mutable reference",
+    );
+    type_error(
+        "type P = range 0..100; record R { v: P } fn f(r: &R) { r.v += 1; }",
+        "field assignment through a reference requires exact &mut Record authority",
+    );
+    let Err(FrontendError::Ownership(own_err)) = compile_source(
+        "type P = range 0..100; fn keep(r: &P) -> P { return *r; } fn f(a: P) -> P { let mut x = a; let view = &x; x += 1; return keep(view); }",
+    ) else {
+        panic!("expected ownership borrow conflict on local += while shared loan is live");
+    };
+    assert!(own_err[0].message.contains("while it is borrowed"));
+}
+
+// Verify exact convex-polygon vertex proofs and counterexample diagnostics for
+// verified replenishment contracts, mixed += and -= verified bodies, signed i64
+// addition overflow boundaries, empty precondition domains, and harness calls.
+#[test]
+fn verified_replenishment_proves_sound_contracts_and_rejects_counterexamples() {
+    // Both commuted precondition and postcondition operand orders must verify.
+    for (req, ens, body) in [
+        (
+            "battery.charge + amount <= 100",
+            "battery.charge == old(battery.charge) + amount",
+            "battery.charge += amount;",
+        ),
+        (
+            "amount + battery.charge <= 100",
+            "battery.charge == amount + old(battery.charge)",
+            "battery.charge += amount;",
+        ),
+        (
+            "battery.charge + amount <= 85",
+            "battery.charge == old(battery.charge) + amount",
+            "battery.charge += 5; battery.charge += amount; battery.charge -= 5;",
+        ),
+    ] {
+        let program = compile_source(&source(req, ens, body)).expect("compile replenishment");
+        let report = verify_report(&program);
+        assert!(
+            report.diagnostics.is_empty(),
+            "expected valid replenishment proof for `{req}` / `{ens}`, got: {:?}",
+            report.diagnostics
+        );
+        assert_eq!(report.functions_proven, 1);
+    }
+
+    // Off-by-one ceiling (101 on 0..100) must produce a field-range counterexample.
+    let over_ceiling = compile_source(&source(
+        "battery.charge + amount <= 101",
+        "battery.charge == old(battery.charge) + amount",
+        "battery.charge += amount;",
+    ))
+    .unwrap();
+    let over_report = verify_report(&over_ceiling);
+    assert_eq!(over_report.functions_proven, 0);
+    assert_eq!(
+        over_report.diagnostics[0].message,
+        "field range preservation cannot be established"
+    );
+    assert!(
+        over_report.diagnostics[0]
+            .known
+            .iter()
+            .any(|line| line.ends_with("<= 101 is true")),
+        "{:?}",
+        over_report.diagnostics[0].known
+    );
+
+    // Commuted precondition counterexample preserves the author's amount + state order.
+    let commuted_bad = compile_source(&source(
+        "amount + battery.charge <= 101",
+        "battery.charge == amount + old(battery.charge)",
+        "battery.charge += amount;",
+    ))
+    .unwrap();
+    let commuted_report = verify_report(&commuted_bad);
+    assert!(commuted_report.diagnostics[0]
+        .known
+        .iter()
+        .any(|line| line == "100 + 1 <= 101 is true" || line == "1 + 100 <= 101 is true"));
+
+    // Postcondition mismatch when body adds literal 0 instead of amount.
+    let bad_post = compile_source(&source(
+        "battery.charge + amount <= 100",
+        "battery.charge == old(battery.charge) + amount",
+        "battery.charge += 0;",
+    ))
+    .unwrap();
+    let post_report = verify_report(&bad_post);
+    assert_eq!(
+        post_report.diagnostics[0].message,
+        "postcondition cannot be established"
+    );
+
+    // Empty admissible domain (minimum sum 10 + 10 = 20 > 15) must fail closed.
+    let empty_domain = compile_source(
+        &source(
+            "battery.charge + amount <= 15",
+            "battery.charge == old(battery.charge) + amount",
+            "battery.charge += amount;",
+        )
+        .replace("0..100", "10..100"),
+    )
+    .unwrap();
+    let empty_report = verify_report(&empty_domain);
+    assert_eq!(
+        empty_report.diagnostics[0].message,
+        "precondition has no admissible inputs"
+    );
+
+    // Signed i64 addition overflow/underflow when Full64 permits negative values:
+    // at (i64::MIN, i64::MIN), x + y <= i64::MAX holds in mathematics, so +=
+    // underflows signed i64 and must fail with addition overflow cannot be excluded.
+    let i64_underflow = compile_source(
+        &source(
+            "battery.charge + amount <= 9223372036854775807",
+            "battery.charge == old(battery.charge) + amount",
+            "battery.charge += amount;",
+        )
+        .replace("0..100", "-9223372036854775808..9223372036854775807"),
+    )
+    .unwrap();
+    let underflow_report = verify_report(&i64_underflow);
+    assert_eq!(
+        underflow_report.diagnostics[0].message,
+        "addition overflow cannot be excluded"
+    );
+
+    // Positive i64 addition overflow on an intermediate += step over 0..i64::MAX.
+    let i64_pos_overflow = compile_source(
+        &source(
+            "battery.charge + amount <= 9223372036854775807",
+            "battery.charge == old(battery.charge) + amount",
+            "battery.charge += 1; battery.charge += amount; battery.charge -= 1;",
+        )
+        .replace("0..100", "0..9223372036854775807"),
+    )
+    .unwrap();
+    let pos_overflow_report = verify_report(&i64_pos_overflow);
+    assert_eq!(
+        pos_overflow_report.diagnostics[0].message,
+        "addition overflow cannot be excluded"
+    );
+
+    // Unsupported compound add-assignment operand reaches the verifier boundary cleanly.
+    let unsupported_rhs = compile_source(&source(
+        "battery.charge + amount <= 100",
+        "battery.charge == old(battery.charge) + amount",
+        "battery.charge += amount + 0;",
+    ))
+    .unwrap();
+    let unsupported_report = verify_report(&unsupported_rhs);
+    assert_eq!(
+        unsupported_report.diagnostics[0].message,
+        "well-typed expression is not yet supported by the prototype verifier"
+    );
+    assert!(unsupported_report.diagnostics[0]
+        .required
+        .contains("add-assignment operand"));
+    assert!(
+        !unsupported_report.diagnostics[0].required.contains("  "),
+        "unexpected consecutive spaces in add-assignment unsupported detail: {:?}",
+        unsupported_report.diagnostics[0].required
+    );
+
+    // Modular top-level call harness chaining consume and recharge, then rejecting overflow call.
+    let harness_ok = r#"
+// Percentage domain and single-field battery record for modular call verification.
+type Percent = range 0..100;
+record Battery {
+    charge: Percent
+}
+
+// Verified depletion contract.
+verified function consume(battery: &mut Battery, amount: Percent)
+    requires amount <= battery.charge
+    ensures battery.charge == old(battery.charge) - amount
+{
+    battery.charge -= amount;
+}
+
+// Verified replenishment contract.
+verified function recharge(battery: &mut Battery, amount: Percent)
+    requires battery.charge + amount <= 100
+    ensures battery.charge == old(battery.charge) + amount
+{
+    battery.charge += amount;
+}
+
+let mut cell = Battery { charge: 80 };
+consume(&mut cell, 50);
+recharge(&mut cell, 65);
+"#;
+    let harness_prog = compile_source(harness_ok).unwrap();
+    let harness_rep = verify_report(&harness_prog);
+    assert!(
+        harness_rep.diagnostics.is_empty(),
+        "{:?}",
+        harness_rep.diagnostics
+    );
+    assert_eq!(harness_rep.functions_proven, 2);
+    assert_eq!(harness_rep.calls_checked, 2);
+    assert_eq!(harness_rep.final_values.get("cell"), Some(&95));
+
+    let harness_fail = format!(
+        "{harness_ok}
+recharge(&mut cell, 10);
+"
+    );
+    let fail_rep = verify_report(&compile_source(&harness_fail).unwrap());
+    assert_eq!(fail_rep.diagnostics.len(), 1);
+    assert_eq!(
+        fail_rep.diagnostics[0].message,
+        "precondition cannot be established"
+    );
+    assert_eq!(
+        fail_rep.diagnostics[0].conclusion,
+        "95 + 10 <= 100 is false"
+    );
 }

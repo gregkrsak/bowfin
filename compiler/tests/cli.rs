@@ -780,8 +780,11 @@ fn cli_renders_clear_unsupported_operator_diagnostics_in_contracts() {
         ("amount < battery.charge", 21, "<="),
         ("battery.charge >= amount", 29, "<="),
         ("battery.charge != amount", 29, "=="),
-        ("amount + 1 <= battery.charge", 21, "-"),
-        ("amount * 2 <= battery.charge", 21, "-"),
+        (
+            "amount * 2 <= battery.charge",
+            21,
+            "addition (`+`) and subtraction (`-`)",
+        ),
     ] {
         let content = format!(
             "// Percentage domain for contract diagnostic check.
@@ -824,5 +827,134 @@ verified function consume(battery: &mut Battery, amount: Percent)
     }
 
     let _ = fs::remove_file(&file_path);
+    let _ = fs::remove_dir(&dir);
+}
+
+// Verify through the public CLI binary that verified replenishment contracts
+// pass strict --require-proof verification, emit clear counterexamples when the
+// upper bound can be exceeded, and execute ordinary + and += with named-range
+// overflow trapping under bowfin run.
+#[test]
+fn cli_verifies_replenishment_contracts_and_runs_ordinary_addition_with_range_traps() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("bowfin-issue-178-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    let ok_path = dir.join("replenish_ok.bow");
+    fs::write(
+        &ok_path,
+        r#"// Percentage domain for verified replenishment and ordinary simulation.
+type Percent = range 0..100;
+
+// Single-field storage pool record.
+record Pool {
+    free_slots: Percent
+}
+
+// Verified replenishment proving upper-bound preservation and exact addition.
+verified function release_slots(pool: &mut Pool, count: Percent)
+    requires pool.free_slots + count <= 100
+    ensures pool.free_slots == old(pool.free_slots) + count
+{
+    pool.free_slots += count;
+}
+
+// Helper materializing a literal at a Percent parameter boundary.
+function pct(value: Percent) -> Percent {
+    return value;
+}
+
+// Ordinary simulation using + and += across locals, fields, and mutable references.
+function simulate() -> Percent {
+    let mut copies = pct(10) + 5;
+    copies += 20;
+    let mut pool = Pool { free_slots: copies };
+    pool.free_slots += 15;
+    let slot_ref = &mut copies;
+    *slot_ref += 5;
+    return pool.free_slots + *slot_ref;
+}
+
+// Ordinary function intentionally exceeding Percent upper bound via +=.
+function trap_overflow() -> Percent {
+    let mut copies = pct(80) + 10;
+    copies += 15;
+    return copies;
+}
+"#,
+    )
+    .unwrap();
+    let ok_str = ok_path.to_str().unwrap();
+
+    let verify_out = run(&["verify", "--require-proof", ok_str]);
+    assert_eq!(
+        verify_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    assert!(verify_out.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&verify_out.stdout).contains("function bodies proven: 1"));
+
+    let run_ok = run(&["run", ok_str, "--function", "simulate"]);
+    assert_eq!(
+        run_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert!(run_ok.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&run_ok.stdout).trim(),
+        "Percent(90)"
+    );
+
+    let run_trap = run(&["run", ok_str, "--function", "trap_overflow"]);
+    assert_eq!(run_trap.status.code(), Some(1));
+    assert!(run_trap.stdout.is_empty());
+    let trap_stderr = String::from_utf8_lossy(&run_trap.stderr);
+    assert!(trap_stderr.contains("Percent"), "{trap_stderr}");
+    assert!(trap_stderr.contains("105"), "{trap_stderr}");
+
+    let bad_path = dir.join("replenish_bad.bow");
+    fs::write(
+        &bad_path,
+        r#"// Percentage domain for unprovable replenishment check.
+type Percent = range 0..100;
+
+// Single-field battery record.
+record Battery {
+    charge: Percent
+}
+
+// Ceiling 101 allows charge + amount == 101, violating Percent upper bound 100.
+verified function overcharge(battery: &mut Battery, amount: Percent)
+    requires battery.charge + amount <= 101
+    ensures battery.charge == old(battery.charge) + amount
+{
+    battery.charge += amount;
+}
+"#,
+    )
+    .unwrap();
+    let bad_str = bad_path.to_str().unwrap();
+    let bad_out = run(&["verify", "--require-proof", bad_str]);
+    assert_eq!(bad_out.status.code(), Some(1));
+    assert!(bad_out.stdout.is_empty());
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("field range preservation cannot be established"),
+        "{bad_stderr}"
+    );
+    assert!(bad_stderr.contains("<= 101 is true"), "{bad_stderr}");
+
+    let _ = fs::remove_file(&ok_path);
+    let _ = fs::remove_file(&bad_path);
     let _ = fs::remove_dir(&dir);
 }
