@@ -344,7 +344,7 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
         let Some(value) = args.next() else {
             eprintln!("error: missing run option value");
             return Err(2);
-        }
+        };
         if lint_option(
             &flag,
             &value,
