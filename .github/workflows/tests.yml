@@ -72,7 +72,7 @@ jobs:
           cargo test --locked --package bowfin-compiler --lib execution::native_v2:: -- --ignored --test-threads=1
           cargo test --locked --package bowfin-compiler --lib --release execution::native_v2:: -- --ignored --test-threads=1
 
-      - name: Run Stage N2A experimental bowfin/klyxr build CLI native smoke tests
+      - name: Run Stage N2A experimental bowfin build CLI native smoke tests
         run: |
           cargo test --locked --package bowfin-compiler --test execution_cli stage_n2a_
           cargo test --locked --package bowfin-compiler --test execution_cli stage_n2a_ -- --ignored --test-threads=1
