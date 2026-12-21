@@ -966,14 +966,20 @@ fn validate_function_soundness(
                     range,
                     site,
                 } => {
-                    // Validate SSA dominance, nominal range or integer-literal
+                    // Validate SSA dominance, ancestor/subrange or integer-literal
                     // operand pairings, and stop-site range metadata for addition.
                     let lt = temp_ty(*left, &live_in_block)?;
                     let rt = temp_ty(*right, &live_in_block)?;
                     let r_ty = PlanTypeV2::Range(*range);
-                    let valid_operands = (lt == r_ty
-                        && (rt == r_ty || rt == PlanTypeV2::IntLiteral))
-                        || (lt == PlanTypeV2::IntLiteral && rt == r_ty);
+                    let valid_operands = match (lt, rt) {
+                        (PlanTypeV2::Range(a), PlanTypeV2::Range(b)) => {
+                            (program.is_subrange_or_equal(b, a) && a == *range)
+                                || (program.is_subrange_or_equal(a, b) && b == *range)
+                        }
+                        (PlanTypeV2::Range(a), PlanTypeV2::IntLiteral)
+                        | (PlanTypeV2::IntLiteral, PlanTypeV2::Range(a)) => a == *range,
+                        _ => false,
+                    };
                     if !valid_operands {
                         return Err(err("CheckedAdd operand types invalid"));
                     }
@@ -992,11 +998,18 @@ fn validate_function_soundness(
                     range,
                     site,
                 } => {
+                    // Validate that subtraction produces the left nominal range and
+                    // subtracts that range, a declared subrange of it, or a literal.
                     let lt = temp_ty(*left, &live_in_block)?;
                     let rt = temp_ty(*right, &live_in_block)?;
-                    if lt != PlanTypeV2::Range(*range)
-                        || !(rt == PlanTypeV2::Range(*range) || rt == PlanTypeV2::IntLiteral)
-                    {
+                    let valid_operands = match (lt, rt) {
+                        (PlanTypeV2::Range(a), PlanTypeV2::Range(b)) => {
+                            a == *range && program.is_subrange_or_equal(b, a)
+                        }
+                        (PlanTypeV2::Range(a), PlanTypeV2::IntLiteral) => a == *range,
+                        _ => false,
+                    };
+                    if !valid_operands {
                         return Err(err("CheckedSub operand types invalid"));
                     }
                     let Some(s) = plan.stop_sites.get(site.0 as usize) else {
@@ -1018,7 +1031,9 @@ fn validate_function_soundness(
                     let lt = temp_ty(*left, &live_in_block)?;
                     let rt = temp_ty(*right, &live_in_block)?;
                     let valid = match (lt, rt) {
-                        (PlanTypeV2::Range(a), PlanTypeV2::Range(b)) => a == b,
+                        (PlanTypeV2::Range(a), PlanTypeV2::Range(b)) => {
+                            program.same_range_domain(a, b)
+                        }
                         (PlanTypeV2::Range(_), PlanTypeV2::IntLiteral)
                         | (PlanTypeV2::IntLiteral, PlanTypeV2::Range(_))
                         | (PlanTypeV2::IntLiteral, PlanTypeV2::IntLiteral) => true,
