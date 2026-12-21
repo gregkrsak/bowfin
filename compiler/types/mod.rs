@@ -92,9 +92,13 @@ fn verified_function(
     for statement in &f.body {
         let operand = expression(program, functions, &statement.operand)?;
         let target = ExprType::Range(statement.target.ty);
-        // Verified compound assignments require the target field's exact nominal
-        // range type or an integer literal, using operator-specific diagnostic text.
-        if operand.ty != target && operand.ty != ExprType::IntegerLiteral {
+        // Verified compound assignments admit the target field's nominal range,
+        // any declared nominal subrange of that target range, or an integer literal.
+        let compatible_range = matches!(
+            operand.ty,
+            ExprType::Range(op_ty) if program.is_subrange_or_equal(op_ty, statement.target.ty)
+        );
+        if !compatible_range && operand.ty != ExprType::IntegerLiteral {
             return Err(incompatible(
                 program,
                 statement.span,
@@ -717,7 +721,8 @@ fn exact_value(
         format!("{boundary} type mismatch between distinct named records")
     } else {
         format!("{boundary} type mismatch")
-    };
+    }
+    ;
     Err(Diagnostic::semantic(
         expression.span,
         message,
@@ -778,16 +783,16 @@ fn incompatible(
     };
     let rule = match operator {
         "&&" | "||" => "both operands must be Bool",
-        "==" => "use two Bool operands, the same named range type, or compatible range/literal operands",
-        "<=" => "use the same named range type or range/literal operands",
-        "addition" => "at least one operand must be a named range, and the other must be that same range or an integer literal",
-        "subtraction" => "the left operand must be a named range; the right must be that same range or an integer literal",
-        "add-assignment" | "subtract-assignment" => "the right operand must be the target's named range or an integer literal",
+        "==" => "use two Bool operands, named ranges in the same domain family, or compatible range/literal operands",
+        "<=" => "use named ranges in the same domain family or range/literal operands",
+        "addition" => "at least one operand must be a named range, and the other must be that range, a nominal subrange or ancestor range, or an integer literal",
+        "subtraction" => "the left operand must be a named range; the right must be that range, a nominal subrange of it, or an integer literal",
+        "add-assignment" | "subtract-assignment" => "the right operand must be the target's named range, a nominal subrange of it, or an integer literal",
         _ => "operands must satisfy the documented operator type rule",
     };
     let nominal = matches!((left, right), (ExprType::Range(a), ExprType::Range(b)) if a != b);
     let restriction = if nominal {
-        " This prototype does not permit implicit arithmetic or comparison between distinct named range types."
+        " This prototype does not permit implicit arithmetic or comparison between distinct named range types outside a compatible nominal subrange hierarchy."
     } else {
         ""
     };
@@ -812,18 +817,29 @@ fn binary_type(
     use ExprType::*;
     match (op, left, right) {
         (BinaryOp::And | BinaryOp::Or, Bool, Bool) | (BinaryOp::Equal, Bool, Bool) => Ok(Bool),
-        (BinaryOp::Equal | BinaryOp::LessEqual, Range(a), Range(b)) if a == b => Ok(Bool),
+        // Comparisons admit any two nominal ranges sharing a common root domain
+        // family while rejecting unrelated nominal domains even with equal bounds.
+        (BinaryOp::Equal | BinaryOp::LessEqual, Range(a), Range(b))
+            if program.same_range_domain(a, b) =>
+        {
+            Ok(Bool)
+        }
         (BinaryOp::Equal | BinaryOp::LessEqual, Range(_), IntegerLiteral)
         | (BinaryOp::Equal | BinaryOp::LessEqual, IntegerLiteral, Range(_))
         | (BinaryOp::Equal | BinaryOp::LessEqual, IntegerLiteral, IntegerLiteral) => Ok(Bool),
-        // Addition requires matching nominal range types or one named range and
-        // one integer literal in either operand order; two bare integer literals,
-        // Booleans, and distinct nominal ranges remain strictly rejected.
-        (BinaryOp::Add, Range(a), Range(b)) if a == b => Ok(Range(a)),
+        // Addition admits ancestor/subrange pairs in either order (returning the
+        // ancestor range) or one named range with an integer literal; sibling
+        // subranges and unrelated domains remain rejected without hidden widening.
+        (BinaryOp::Add, Range(a), Range(b)) if program.is_subrange_or_equal(b, a) => Ok(Range(a)),
+        (BinaryOp::Add, Range(a), Range(b)) if program.is_subrange_or_equal(a, b) => Ok(Range(b)),
         (BinaryOp::Add, Range(a), IntegerLiteral) | (BinaryOp::Add, IntegerLiteral, Range(a)) => {
             Ok(Range(a))
         }
-        (BinaryOp::Subtract, Range(a), Range(b)) if a == b => Ok(Range(a)),
+        // Subtraction requires the right range operand to be equal to or a
+        // declared subrange of the left range operand, returning the left range.
+        (BinaryOp::Subtract, Range(a), Range(b)) if program.is_subrange_or_equal(b, a) => {
+            Ok(Range(a))
+        }
         (BinaryOp::Subtract, Range(a), IntegerLiteral) => Ok(Range(a)),
         _ => Err(incompatible(
             program,
