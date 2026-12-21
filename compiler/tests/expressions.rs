@@ -1049,3 +1049,397 @@ recharge(&mut cell, 10);
         "95 + 10 <= 100 is false"
     );
 }
+
+// Verify nominal subrange declarations, contextual of-parent parsing, forward and
+// chained range hierarchies, domain-family comparisons, ancestor/subrange + and -
+// typing, strict nominal assignment/call/return boundaries, and fail-closed
+// diagnostics for unknown parents, non-range parents, cycles, and invalid bounds.
+#[test]
+fn nominal_subrange_declarations_domain_typing_and_fail_closed_boundaries() {
+    // Contextual word of remains usable as an ordinary identifier for types,
+    // fields, parameters, locals, and functions outside range declaration headers.
+    let contextual_ok = r#"
+// Root range named of and a subrange refining of using the contextual clause.
+type of = range 0..10;
+type Step = range 0..2 of of;
+
+// Record with a field named of.
+record Holder {
+    of: of
+}
+
+// Function named of with parameter and local usage exercising contextual parsing.
+function of(x: of, delta: Step) -> of {
+    let holder = Holder { of: x + delta };
+    return holder.of - delta;
+}
+"#;
+    let contextual_prog = compile_source(contextual_ok).expect("contextual of must compile");
+    assert_eq!(contextual_prog.ranges()[0].name, "of");
+    assert_eq!(contextual_prog.ranges()[0].parent, None);
+    assert_eq!(
+        contextual_prog.ranges()[1].parent,
+        Some(contextual_prog.ranges()[0].id)
+    );
+
+    // Out-of-order chained subranges resolve cleanly and compute exact ExprTypes.
+    let chained_ok = r#"
+// Grandchild declared before child, and child declared before root domain.
+type Tiny = range 0..1 of Step;
+type Step = range 0..3 of Slots;
+type OtherStep = range 1..4 of Slots;
+type Slots = range 0..8;
+
+function exercise(slots: Slots, step: Step, tiny: Tiny, other: OtherStep) -> Slots {
+    let cmp_ok = (tiny <= step) && (step <= slots) && (step <= other) && (tiny == slots);
+    if cmp_ok {
+        let a = slots + step;
+        let b = step + slots;
+        let c = a - tiny;
+        let d = step - tiny;
+        return (b + d) - step;
+    }
+    return slots;
+}
+"#;
+    let chained_prog = compile_source(chained_ok).expect("chained subranges must compile");
+    let tiny_id = chained_prog.ranges()[0].id;
+    let step_id = chained_prog.ranges()[1].id;
+    let other_id = chained_prog.ranges()[2].id;
+    let slots_id = chained_prog.ranges()[3].id;
+    assert_eq!(chained_prog.root_range(tiny_id), slots_id);
+    assert_eq!(chained_prog.root_range(step_id), slots_id);
+    assert_eq!(chained_prog.root_range(other_id), slots_id);
+    assert!(chained_prog.same_range_domain(tiny_id, other_id));
+    assert!(chained_prog.is_subrange_or_equal(tiny_id, step_id));
+    assert!(chained_prog.is_subrange_or_equal(tiny_id, slots_id));
+    assert!(!chained_prog.is_subrange_or_equal(slots_id, step_id));
+    assert!(!chained_prog.is_subrange_or_equal(step_id, other_id));
+
+    // Declaration-time rejections: unknown parent, non-range parents, cycles, and out-of-bounds subsets.
+    for (bad_decl, expected_msg) in [
+        (
+            "type Step = range 0..1 of Missing;",
+            "unknown range type `Missing`",
+        ),
+        (
+            "type Step = range 0..1 of bool;",
+            "subrange parent `bool` is not a range type",
+        ),
+        (
+            "type Step = range 0..1 of Result;",
+            "subrange parent `Result` is not a range type",
+        ),
+        (
+            "type Slots = range 0..8; record Boxed { v: Slots } type Bad = range 0..1 of Boxed;",
+            "subrange parent `Boxed` is not a range type",
+        ),
+        (
+            "type SelfLoop = range 0..1 of SelfLoop;",
+            "cyclic subrange parent `SelfLoop`",
+        ),
+        (
+            "type A = range 0..1 of B; type B = range 0..1 of A;",
+            "cyclic subrange parent `A`",
+        ),
+        (
+            "type A = range 0..1 of B; type B = range 0..1 of C; type C = range 0..1 of A;",
+            "cyclic subrange parent `A`",
+        ),
+        (
+            "type Slots = range 0..8; type BadLow = range -1..2 of Slots;",
+            "subrange bounds exceed parent range",
+        ),
+        (
+            "type Slots = range 0..8; type BadHigh = range 0..9 of Slots;",
+            "subrange bounds exceed parent range",
+        ),
+    ] {
+        let err = compile_source(bad_decl).expect_err(bad_decl);
+        let FrontendError::Resolve(diags) = err else {
+            panic!("expected Resolve error for {bad_decl}, got {err:?}");
+        };
+        assert_eq!(diags[0].message, expected_msg, "for {bad_decl}");
+    }
+
+    // Verify subset diagnostic names both child and parent bounds clearly.
+    let FrontendError::Resolve(bounds_diags) =
+        compile_source("type Slots = range 0..8; type Wide = range 0..12 of Slots;").unwrap_err()
+    else {
+        panic!("expected Resolve error");
+    };
+    assert!(
+        bounds_diags[0]
+            .required
+            .contains("`Wide` declares 0..12, which must lie within parent `Slots` (0..8)"),
+        "{}",
+        bounds_diags[0].required
+    );
+
+    // Operator and assignment scope boundaries:
+    // - Sub - Parent rejected
+    // - Sibling + Sibling and Sibling - Sibling rejected (no hidden widening)
+    // - Unrelated domains rejected across ==, <=, +, -
+    // - Plain variable/field/call/return/if-branch assignments remain strictly nominal
+    let preamble = r#"
+type Slots = range 0..8;
+type Step = range 0..1 of Slots;
+type PairStep = range 1..2 of Slots;
+type Percent = range 0..8;
+record Holder { v: Slots }
+function take_slots(x: Slots) -> Slots { return x; }
+function take_step(x: Step) -> Step { return x; }
+"#;
+    for (snippet, expected_sub) in [
+        (
+            "function f(a: Slots, b: Step) -> Step { return b - a; }",
+            "incompatible named range types for subtraction: `Step` and `Slots`",
+        ),
+        (
+            "function f(a: Step, b: PairStep) -> Slots { return a + b; }",
+            "incompatible named range types for addition: `Step` and `PairStep`",
+        ),
+        (
+            "function f(a: Step, b: PairStep) -> Step { return a - b; }",
+            "incompatible named range types for subtraction: `Step` and `PairStep`",
+        ),
+        (
+            "function f(a: Step, p: Percent) -> bool { return a <= p; }",
+            "incompatible named range types for <=: `Step` and `Percent`",
+        ),
+        (
+            "function f(a: Slots, p: Percent) -> bool { return a == p; }",
+            "incompatible named range types for ==: `Slots` and `Percent`",
+        ),
+        (
+            "function f(b: Step) -> Slots { return b; }",
+            "return type mismatch between distinct named ranges",
+        ),
+        (
+            "function f(a: Slots) -> Step { return a; }",
+            "return type mismatch between distinct named ranges",
+        ),
+        (
+            "function f(b: Step) -> Slots { return take_slots(b); }",
+            "call argument type mismatch between distinct named ranges",
+        ),
+        (
+            "function f(a: Slots) -> Step { return take_step(a); }",
+            "call argument type mismatch between distinct named ranges",
+        ),
+        (
+            "function f(b: Step) -> Holder { return Holder { v: b }; }",
+            "type mismatch between distinct named ranges",
+        ),
+        (
+            "function f(flag: bool, a: Slots, b: Step) -> Slots { let x = if flag { a } else { b }; return x; }",
+            "conditional branches must have the same type",
+        ),
+    ] {
+        let full = format!("{preamble}
+{snippet}");
+        let err = compile_source(&full).expect_err(snippet);
+        let FrontendError::Type(diags) = err else {
+            panic!("expected Type error for {snippet}, got {err:?}");
+        };
+        assert!(
+            diags[0].message.contains(expected_sub),
+            "for {snippet}: got {:?}",
+            diags[0].message
+        );
+    }
+}
+
+// Verify non-zero floor preconditions (amount <= state.field - F and
+// F <= state.field - amount) and distinct subrange amount parameters in
+// verified contracts and top-level modular call harnesses.
+#[test]
+fn verified_nonzero_floors_and_subrange_amounts_prove_sound_contracts_and_report_counterexamples() {
+    // 1. Non-zero lower-bound range (1..2 backup copies) verifies under both
+    //    written floor orientations without rewriting the domain into extra copies.
+    for req in ["n <= b.copies - 1", "1 <= b.copies - n"] {
+        let backup_src = format!(
+            r#"
+type Copies = range 1..2;
+record Backup {{ copies: Copies }}
+
+verified function drop_copy(b: &mut Backup, n: Copies)
+    requires {req}
+    ensures b.copies == old(b.copies) - n
+{{
+    b.copies -= n;
+}}
+"#
+        );
+        let prog = compile_source(&backup_src).expect("compile backup copy contract");
+        let rep = verify_report(&prog);
+        assert!(rep.diagnostics.is_empty(), "{req}: {:?}", rep.diagnostics);
+        assert_eq!(rep.functions_proven, 1);
+    }
+
+    // 2. Distinct subrange amount type (Step = range 0..1 of Slots) works with
+    //    zero casts across standard depletion, non-zero floor depletion (both
+    //    orientations), and replenishment, including chained subranges.
+    let subrange_contracts = r#"
+type Slots = range 0..8;
+type Step = range 0..2 of Slots;
+type SingleStep = range 0..1 of Step;
+record Pool { free: Slots }
+
+verified function take_any(p: &mut Pool, n: Step)
+    requires n <= p.free
+    ensures p.free == old(p.free) - n
+{
+    p.free -= n;
+}
+
+verified function take_keeping_reserve_lhs(p: &mut Pool, n: Step)
+    requires n <= p.free - 2
+    ensures p.free == old(p.free) - n
+{
+    p.free -= n;
+}
+
+verified function take_keeping_reserve_rhs(p: &mut Pool, n: SingleStep)
+    requires 1 <= p.free - n
+    ensures p.free == old(p.free) - n
+{
+    p.free -= n;
+}
+
+verified function give_back(p: &mut Pool, n: Step)
+    requires p.free + n <= 8
+    ensures p.free == old(p.free) + n
+{
+    p.free += n;
+}
+
+let mut pool = Pool { free: 4 };
+take_keeping_reserve_lhs(&mut pool, 2);
+take_keeping_reserve_rhs(&mut pool, 1);
+give_back(&mut pool, 2);
+take_any(&mut pool, 1);
+"#;
+    let sub_prog = compile_source(subrange_contracts).expect("compile subrange verified suite");
+    let sub_rep = verify_report(&sub_prog);
+    assert!(sub_rep.diagnostics.is_empty(), "{:?}", sub_rep.diagnostics);
+    assert_eq!(sub_rep.functions_proven, 4);
+    assert_eq!(sub_rep.calls_checked, 4);
+    assert_eq!(sub_rep.final_values.get("pool"), Some(&2));
+
+    // 3. Insufficient floor on range 1..2 fails verification and preserves the
+    //    author's exact written precondition orientation in known counterexamples.
+    for (req, expected_fact) in [
+        ("n <= b.copies - 0", "1 <= 1 - 0 is true"),
+        ("0 <= b.copies - n", "0 <= 1 - 1 is true"),
+    ] {
+        let bad_floor = format!(
+            r#"
+type Copies = range 1..2;
+record Backup {{ copies: Copies }}
+
+verified function unsafe_drop(b: &mut Backup, n: Copies)
+    requires {req}
+    ensures b.copies == old(b.copies) - n
+{{
+    b.copies -= n;
+}}
+"#
+        );
+        let rep = verify_report(&compile_source(&bad_floor).unwrap());
+        assert_eq!(rep.functions_proven, 0);
+        assert_eq!(rep.diagnostics.len(), 1);
+        assert_eq!(
+            rep.diagnostics[0].message,
+            "field range preservation cannot be established"
+        );
+        assert!(
+            rep.diagnostics[0].known.iter().any(|k| k == expected_fact),
+            "expected {expected_fact} in {:?}",
+            rep.diagnostics[0].known
+        );
+    }
+
+    // 4. Unsatisfiable floor fails closed rather than claiming a vacuous proof.
+    let empty_floor = r#"
+type Copies = range 1..2;
+record Backup { copies: Copies }
+
+verified function vacuous_drop(b: &mut Backup, n: Copies)
+    requires 2 <= b.copies - n
+    ensures b.copies == old(b.copies) - n
+{
+    b.copies -= n;
+}
+"#;
+    let empty_rep = verify_report(&compile_source(empty_floor).unwrap());
+    assert_eq!(
+        empty_rep.diagnostics[0].message,
+        "precondition has no admissible inputs"
+    );
+
+    // 5. Top-level modular call harness preserves written floor orientation on failure.
+    for (req, expected_req, expected_conclusion) in [
+        (
+            "n <= b.copies - 1",
+            "n <= vault.copies - 1",
+            "1 <= 1 - 1 is false",
+        ),
+        (
+            "1 <= b.copies - n",
+            "1 <= vault.copies - n",
+            "1 <= 1 - 1 is false",
+        ),
+    ] {
+        let call_fail = format!(
+            r#"
+type Copies = range 1..3;
+type DropStep = range 1..1 of Copies;
+record Backup {{ copies: Copies }}
+
+verified function drop_one(b: &mut Backup, n: DropStep)
+    requires {req}
+    ensures b.copies == old(b.copies) - n
+{{
+    b.copies -= n;
+}}
+
+let mut vault = Backup {{ copies: 2 }};
+drop_one(&mut vault, 1);
+drop_one(&mut vault, 1);
+"#
+        );
+        let rep = verify_report(&compile_source(&call_fail).unwrap());
+        assert_eq!(rep.functions_proven, 1);
+        assert_eq!(rep.calls_checked, 1);
+        assert_eq!(rep.diagnostics.len(), 1);
+        assert_eq!(
+            rep.diagnostics[0].message,
+            "precondition cannot be established"
+        );
+        assert_eq!(rep.diagnostics[0].required, expected_req);
+        assert_eq!(rep.diagnostics[0].conclusion, expected_conclusion);
+        assert!(!rep.diagnostics[0].required.contains("  "));
+    }
+
+    // 6. Verified body rejects subtracting a wider parent parameter from a subrange field.
+    let parent_into_child = r#"
+type Slots = range 0..8;
+type Step = range 0..1 of Slots;
+record TinyState { v: Step }
+
+verified function bad_narrow(s: &mut TinyState, n: Slots)
+    requires n <= s.v
+    ensures s.v == 0
+{
+    s.v -= n;
+}
+"#;
+    let FrontendError::Type(diags) = compile_source(parent_into_child).unwrap_err() else {
+        panic!("expected Type error");
+    };
+    assert_eq!(
+        diags[0].message,
+        "incompatible named range types for subtract-assignment: `Step` and `Slots`"
+    );
+}
