@@ -742,9 +742,10 @@ and `-=` steps with the amount parameter or integer-literal operands. A failed
 obligation reports a concrete, field-qualified integer counterexample and source
 location.
 
-This is an exact integer piecewise-linear affine proof in checked `i128`, not an
-SMT integration or real-valued LP relaxation (eliminating false counterexamples
-at fractional half-integer polytope vertices in three or more dimensions). The
+This is an exact integer piecewise-linear affine proof in wide `i128` arithmetic
+(detecting `i64` overflow without host overflow), not an SMT integration or
+real-valued LP relaxation (eliminating false counterexamples at fractional
+half-integer polytope vertices in three or more dimensions). The
 implementation and its mathematical argument are part of the prototype's trusted
 base; there are no independently checked proof certificates.
 
@@ -783,7 +784,7 @@ verification harness bindings to multi-field named-range records.
 This work implements portions of BD-005, BD-006, BD-012, BD-013, BD-014, BD-015, BD-018, BD-019, BD-020, BD-021, BD-022, BD-023, BD-024, BD-025, BD-026, BD-027, BD-028, BD-029, BD-030, BD-031, BD-032, BD-033, BD-034, BD-035, BD-036, BD-037, BD-038, BD-039, and BD-040,
 subject to BD-017 and DP-008/DP-009. It does not reopen accepted language decisions
 or freeze the broader language's syntax (OQ-018). Mixed assurance boundaries,
-general mutation framing, and snapshot semantics beyond this one-field subset
+general mutation framing, and snapshot semantics beyond this named-range record subset
 remain design work under OQ-019/OQ-020. OQ-022 records remaining ordinary-function
 and local-value questions; BD-020 now settles core moves, while OQ-023 retains
 Copy customization, partial moves, cloning, and destruction. BD-021 settles only
@@ -1423,8 +1424,9 @@ canonical table IDs, nonempty unique fields, unique spellings, valid range types
 reciprocal membership and orphan/multiple coverage, without panic on malformed
 IDs. It then checks complete construction vectors and every initializer's exact
 metadata and position. MIR retains ordered typed trees and recursively validates
-all children in every container; it does not reconstruct HIR tables. The verified
-battery state and specialized literal harness are explicitly gated to one field.
+all children in every container; it does not reconstruct HIR tables. In the BED-021
+slice, the verified battery state and specialized literal harness were gated to one
+field (later extended to multi-field named-range records under Issue #179).
 Unrelated ordinary multi-field declarations coexist with supported verified code
 without broadening proof claims or changing proof counts.
 
@@ -1539,10 +1541,11 @@ facts. This is an intentional public enum representation change.
 
 Ordinary transparent record mutation is checked/lowered, not executed or proven.
 It is not a setter/property, generalized place, whole-record replacement, invariant
-boundary or field loan. The specialized verified-state subtraction and single-field
-harness paths remain unchanged and ineligible. Broader fields/mutation, visibility,
-invariants, partial borrowing/moves, destruction and generalized cyclic analysis
-remain open under OQ-004/OQ-020/OQ-023/OQ-024/OQ-025/OQ-026.
+boundary or field loan. In the BED-023 slice, the specialized verified-state
+subtraction and single-field harness paths remained unchanged and ineligible
+(later extended to multi-field named-range records under Issue #179). Broader
+fields/mutation, visibility, invariants, partial borrowing/moves, destruction and
+generalized cyclic analysis remain open under OQ-004/OQ-020/OQ-023/OQ-024/OQ-025/OQ-026.
 
 
 ## Copy-field reads through named record references (BED-024 / BD-039)
@@ -1595,8 +1598,10 @@ BD-040 now permits `access.field = value` through named exclusive references.
 `(*view).field`, nested projections, reference returns, reborrowing/coercions,
 field loans/partial moves, general places and record replacement remain unsupported.
 This introduces no execution, runtime accessor/property or proof rule. Ordinary
-functions are checked/lowered only; verified state and harness remain single-field,
-with unchanged battery proofs, diagnostics and independent affine coverage.
+functions are checked/lowered only; in the BED-024 slice, verified state and
+harness remained single-field (later extended to multi-field named-range records
+under Issue #179), with unchanged battery proofs, diagnostics and independent
+affine coverage.
 
 ## Copy-field assignment through exclusive named record references (BED-025 / BD-040)
 
