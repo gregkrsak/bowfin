@@ -251,7 +251,7 @@ enum Reference {
 #[derive(Default, Clone)]
 struct Scope {
     values: HashMap<String, Reference>,
-    state: Option<(String, ParameterId, FieldId)>,
+    state: Option<(String, ParameterId, RecordId)>,
 }
 
 /// Collect declarations/signatures first, then resolve bodies and ordered harness statements.
@@ -619,16 +619,22 @@ impl Resolver<'_> {
             "Result admission stopped; no partial program is published",
         )
     }
-    fn prototype_field(&self, record: RecordId, span: Span) -> ResolutionResult<FieldId> {
+    // Validate that a record used in verified state or a top-level harness binding
+    // declares one or more canonical named-range fields and no non-range fields.
+    fn validate_verified_record(&self, record: RecordId, span: Span) -> ResolutionResult<()> {
         let fields = &self.program.record(record).fields;
-        if fields.len() != 1 {
+        if fields.is_empty()
+            || fields
+                .iter()
+                .any(|field_id| self.program.field(*field_id).range_type().is_none())
+        {
             return Err(error(
                 span,
-                "unsupported multi-field state in verified prototype or harness",
-                "the specialized verified-state path requires exactly one named-range field",
+                "unsupported non-range or empty state in verified prototype or harness",
+                "verified state and harness bindings require a record with one or more named-range fields",
             ));
         }
-        Ok(fields[0])
+        Ok(())
     }
     fn range(&self, name: &str, span: Span) -> ResolutionResult<RangeTypeId> {
         self.ranges.get(name).copied().ok_or_else(|| {
@@ -644,7 +650,7 @@ impl Resolver<'_> {
             error(
                 span,
                 format!("unknown record type `{name}`"),
-                "declare a one-field record",
+                "declare a record with named-range fields",
             )
         })
     }
@@ -821,7 +827,7 @@ impl Resolver<'_> {
                     return Err(duplicate(f.span, &f.state_param));
                 }
                 let state_type = self.record(&f.state_type, f.span)?;
-                self.prototype_field(state_type, f.span)?;
+                self.validate_verified_record(state_type, f.span)?;
                 let amount_type = self.range(&f.amount_type, f.span)?;
                 let state_param = self.parameter(
                     id,
@@ -878,15 +884,15 @@ impl Resolver<'_> {
         access: &ast::FieldAccess,
         scope: &Scope,
     ) -> ResolutionResult<hir::FieldAccess> {
-        let Some((state_name, parameter, field)) = &scope.state else {
+        let Some((state_name, parameter, record_id)) = &scope.state else {
             return Err(error(
                 access.span,
                 "field access is not supported in ordinary value functions",
                 "ordinary record values are indivisible owned values; field reads are not supported",
             ));
         };
-        let declaration = self.program.field(*field);
-        if access.binding != *state_name || access.field != declaration.name {
+        let record_decl = self.program.record(*record_id);
+        if access.binding != *state_name {
             return Err(error(
                 access.span,
                 format!(
@@ -894,17 +900,43 @@ impl Resolver<'_> {
                     access.binding, access.field
                 ),
                 format!(
-                    "the supported state field is `{}.{}`",
-                    state_name, declaration.name
+                    "verified expressions may access only declared fields of state parameter `{state_name}`"
                 ),
             ));
         }
+        let Some(field_id) = record_decl
+            .fields
+            .iter()
+            .copied()
+            .find(|id| self.program.field(*id).name == access.field)
+        else {
+            let available = record_decl
+                .fields
+                .iter()
+                .map(|id| format!("{state_name}.{}", self.program.field(*id).name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(error(
+                access.span,
+                format!(
+                    "invalid field reference `{}.{}`",
+                    access.binding, access.field
+                ),
+                format!("record `{}` declares fields: {available}", record_decl.name),
+            ));
+        };
+        let declaration = self.program.field(field_id);
+        let Some(ty) = declaration.range_type() else {
+            return Err(error(
+                access.span,
+                "unsupported non-range field in verified prototype",
+                "verified state fields must have canonical named-range types",
+            ));
+        };
         Ok(hir::FieldAccess {
             parameter: *parameter,
-            field: *field,
-            ty: declaration
-                .range_type()
-                .expect("resolved source fields are ranges"),
+            field: field_id,
+            ty,
             span: access.span,
         })
     }
@@ -1106,12 +1138,9 @@ impl Resolver<'_> {
                     amount_param,
                 },
             ) => {
+                self.validate_verified_record(state_type, f.span)?;
                 let mut scope = Scope {
-                    state: Some((
-                        f.state_param.clone(),
-                        state_param,
-                        self.prototype_field(state_type, f.span)?,
-                    )),
+                    state: Some((f.state_param.clone(), state_param, state_type)),
                     ..Scope::default()
                 };
                 scope
@@ -1290,16 +1319,56 @@ impl Resolver<'_> {
                     return Err(duplicate(binding.span, &binding.name));
                 }
                 let record_type = self.record(&binding.record_type, binding.span)?;
-                let field = self.prototype_field(record_type, binding.span)?;
-                if binding.field_name != self.program.field(field).name {
+                self.validate_verified_record(record_type, binding.span)?;
+                let declaration = self.program.record(record_type);
+                let mut resolved_fields = Vec::with_capacity(binding.fields.len());
+                let mut seen = HashSet::new();
+                for entry in &binding.fields {
+                    let Some(field) = declaration
+                        .fields
+                        .iter()
+                        .copied()
+                        .find(|id| self.program.field(*id).name == entry.name)
+                    else {
+                        let expected = declaration
+                            .fields
+                            .iter()
+                            .map(|id| self.program.field(*id).name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(error(
+                            entry.span,
+                            format!(
+                                "unknown initializer field `{}` for record `{}`",
+                                entry.name, declaration.name
+                            ),
+                            format!("record `{}` declares fields: {expected}", declaration.name),
+                        ));
+                    };
+                    if !seen.insert(field) {
+                        return Err(error(
+                            entry.span,
+                            format!("duplicate initializer field `{}`", entry.name),
+                            "initialize every declared field of the record exactly once",
+                        ));
+                    }
+                    resolved_fields.push(hir::BindingFieldInit {
+                        field,
+                        value: entry.value,
+                        span: entry.span,
+                    });
+                }
+                let missing = declaration
+                    .fields
+                    .iter()
+                    .filter(|id| !seen.contains(id))
+                    .map(|id| self.program.field(*id).name.as_str())
+                    .collect::<Vec<_>>();
+                if !missing.is_empty() {
                     return Err(error(
                         binding.span,
-                        format!("unknown initializer field `{}`", binding.field_name),
-                        format!(
-                            "record `{}` requires field `{}`",
-                            binding.record_type,
-                            self.program.field(field).name
-                        ),
+                        format!("missing initializer fields: {}", missing.join(", ")),
+                        "missing fields are listed in declaration order",
                     ));
                 }
                 let id = BindingId(self.program.bindings.len());
@@ -1308,8 +1377,7 @@ impl Resolver<'_> {
                     name: binding.name.clone(),
                     mutable: binding.mutable,
                     record_type,
-                    field,
-                    value: binding.value,
+                    fields: resolved_fields,
                     span: binding.span,
                 });
                 self.bindings.insert(binding.name.clone(), id);

@@ -122,7 +122,8 @@ fn ordered_construction_and_calls_resolve_to_the_correct_entities() {
     for index in 0..2 {
         let binding = &program.bindings()[index];
         assert_eq!(binding.record_type, program.records()[index].id);
-        assert_eq!(binding.field, program.records()[index].fields[0]);
+        assert_eq!(binding.fields.len(), 1);
+        assert_eq!(binding.fields[0].field, program.records()[index].fields[0]);
         assert_eq!(
             program.statements()[index * 2],
             Statement::Binding(binding.id)

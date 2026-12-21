@@ -1504,3 +1504,440 @@ verified function negative_floor(b: &mut Backup, n: Copies)
         );
     }
 }
+
+// Verify multi-field records in verified state, top-level && conjunctions in
+// requires and ensures, automatic and explicit frame preservation on untouched
+// fields, multi-field body updates with sum conservation, coupled RAID10 array
+// survival invariants, exact integer proving on half-integer LP polytopes, and
+// multi-field top-level verification harness bindings and sequential calls.
+#[test]
+fn verified_multifield_raid10_coupled_invariants_and_frame_preservation() {
+    let raid10_source = r#"
+// Bounded spare disk count per mirror leg and single-disk pull step subrange.
+type Spare = range 0..2;
+type Pull = range 1..1 of Spare;
+
+// Coupled RAID10 striped pair of two-disk mirrors.
+record Array {
+    mirror_a: Spare,
+    mirror_b: Spare
+}
+
+// Pull disks from mirror A while keeping at least one healthy disk in each leg,
+// establishing frame preservation on mirror B and the coupled survival floor.
+verified function pull_independent_survival(array: &mut Array, amount: Pull)
+    requires 1 <= array.mirror_a - amount && 1 <= array.mirror_b
+    ensures array.mirror_a == old(array.mirror_a) - amount
+        && array.mirror_b == old(array.mirror_b)
+        && 2 <= array.mirror_a + array.mirror_b
+{
+    array.mirror_a -= amount;
+}
+
+// Pull disks from mirror A under a pooled coupled spare invariant: mirror A may
+// drop to zero spares only when mirror B still holds at least one spare.
+verified function pull_pooled_spare(array: &mut Array, amount: Pull)
+    requires amount <= array.mirror_a && 1 <= array.mirror_a + array.mirror_b - amount
+    ensures array.mirror_a == old(array.mirror_a) - amount
+        && array.mirror_b == old(array.mirror_b)
+        && 1 <= array.mirror_a + array.mirror_b
+        && array.mirror_a + array.mirror_b == old(array.mirror_a) + old(array.mirror_b) - amount
+{
+    array.mirror_a -= amount;
+}
+
+// Rebuild mirror A without restating mirror B in ensures; automatic frame
+// preservation retains mirror B across modular harness calls.
+verified function rebuild_mirror_a(array: &mut Array, amount: Pull)
+    requires array.mirror_a + amount <= 2
+    ensures array.mirror_a == old(array.mirror_a) + amount
+{
+    array.mirror_a += amount;
+}
+
+// Rebalance spare capacity from mirror A into mirror B in one verified body,
+// proving exact sum conservation across both mutated fields.
+verified function rebalance_a_to_b(array: &mut Array, amount: Pull)
+    requires amount <= array.mirror_a && array.mirror_b + amount <= 2
+    ensures array.mirror_a == old(array.mirror_a) - amount
+        && array.mirror_b == old(array.mirror_b) + amount
+        && array.mirror_a + array.mirror_b == old(array.mirror_a) + old(array.mirror_b)
+{
+    array.mirror_a -= amount;
+    array.mirror_b += amount;
+}
+
+// Construct a multi-field harness binding in reverse field order with trailing comma.
+let mutable array = Array {
+    mirror_b: 1,
+    mirror_a: 2,
+};
+pull_independent_survival(&mutable array, 1);
+pull_pooled_spare(&mutable array, 1);
+rebuild_mirror_a(&mutable array, 1);
+rebalance_a_to_b(&mutable array, 1);
+"#;
+
+    let program = compile_source(raid10_source).expect("compile coupled RAID10 verified program");
+    let report = verify_report(&program);
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    assert_eq!(report.functions_proven, 4);
+    assert_eq!(report.calls_checked, 4);
+    assert_eq!(report.final_values.get("array.mirror_a"), Some(&0));
+    assert_eq!(report.final_values.get("array.mirror_b"), Some(&2));
+
+    // Exact integer soundness check on a 3D polytope whose real LP relaxation has
+    // a fractional half-integer vertex (0.5, 0.5, 0.5): over integers, satisfying
+    // amount <= a && amount <= b && 1 <= a + b forces either amount == 0 (leaving
+    // a + b >= 1) or amount >= 1 (forcing both a >= 1 and b >= 1, so (a - amount) + b >= 1).
+    let half_integer_polytope = r#"
+// Bounded spare domain including zero so amount == 0 and amount == 1 are both valid.
+type Spare = range 0..2;
+record Array {
+    mirror_a: Spare,
+    mirror_b: Spare
+}
+
+// Real LP relaxation has vertex (0.5, 0.5, 0.5) where (a - amount) + b = 0.5 < 1,
+// whereas every integer point in the domain satisfies 1 <= array.mirror_a + array.mirror_b
+// on exit. The exact integer prover must prove this without false rejection.
+verified function integer_exact_survival(array: &mut Array, amount: Spare)
+    requires amount <= array.mirror_a
+        && amount <= array.mirror_b
+        && 1 <= array.mirror_a + array.mirror_b
+    ensures array.mirror_a == old(array.mirror_a) - amount
+        && array.mirror_b == old(array.mirror_b)
+        && 1 <= array.mirror_a + array.mirror_b
+{
+    array.mirror_a -= amount;
+}
+"#;
+    let poly_prog = compile_source(half_integer_polytope).expect("compile integer polytope");
+    let poly_rep = verify_report(&poly_prog);
+    assert!(
+        poly_rep.diagnostics.is_empty(),
+        "{:?}",
+        poly_rep.diagnostics
+    );
+    assert_eq!(poly_rep.functions_proven, 1);
+
+    // Three-field record with disjoint two-field coupled sum group and third independent field.
+    let three_field_source = r#"
+type Count = range 0..4;
+type Step = range 1..2 of Count;
+record Cluster {
+    primary: Count,
+    replica: Count,
+    witness: Count
+}
+
+verified function drain_primary(cluster: &mut Cluster, step: Step)
+    requires step <= cluster.primary
+        && 2 <= cluster.primary + cluster.replica - step
+        && 1 <= cluster.witness
+    ensures cluster.primary == old(cluster.primary) - step
+        && cluster.replica == old(cluster.replica)
+        && cluster.witness == old(cluster.witness)
+        && 2 <= cluster.primary + cluster.replica
+        && 1 <= cluster.witness
+{
+    cluster.primary -= step;
+}
+
+let mut cluster = Cluster { primary: 3, replica: 1, witness: 1 };
+drain_primary(&mut cluster, 2);
+"#;
+    let cluster_prog = compile_source(three_field_source).expect("compile 3-field verified record");
+    let cluster_rep = verify_report(&cluster_prog);
+    assert!(
+        cluster_rep.diagnostics.is_empty(),
+        "{:?}",
+        cluster_rep.diagnostics
+    );
+    assert_eq!(cluster_rep.functions_proven, 1);
+    assert_eq!(cluster_rep.calls_checked, 1);
+    assert_eq!(cluster_rep.final_values.get("cluster.primary"), Some(&1));
+    assert_eq!(cluster_rep.final_values.get("cluster.replica"), Some(&1));
+    assert_eq!(cluster_rep.final_values.get("cluster.witness"), Some(&1));
+}
+
+// Verify field-qualified counterexamples on frame violations, coupled sum
+// postcondition failures, per-field range failures, top-level harness call
+// violations, out-of-range multi-field initializers, modular postcondition
+// completeness gates, and fail-closed unsupported multi-field contract shapes.
+#[test]
+fn verified_multifield_counterexamples_and_fail_closed_boundaries() {
+    // 1. Frame-violation counterexample: body mutates mirror_b while ensures
+    //    claims mirror_b == old(mirror_b).
+    let frame_violation = r#"
+type Spare = range 0..2;
+type Pull = range 1..1 of Spare;
+record Array {
+    mirror_a: Spare,
+    mirror_b: Spare
+}
+
+verified function accidental_collateral_pull(array: &mut Array, amount: Pull)
+    requires amount <= array.mirror_a && 1 <= array.mirror_b
+    ensures array.mirror_a == old(array.mirror_a) - amount
+        && array.mirror_b == old(array.mirror_b)
+{
+    array.mirror_a -= amount;
+    array.mirror_b -= 1;
+}
+"#;
+    let frame_rep = verify_report(&compile_source(frame_violation).unwrap());
+    assert_eq!(frame_rep.functions_proven, 0);
+    assert_eq!(frame_rep.diagnostics.len(), 1);
+    let frame_diag = &frame_rep.diagnostics[0];
+    assert_eq!(frame_diag.message, "postcondition cannot be established");
+    assert!(
+        frame_diag
+            .known
+            .iter()
+            .any(|line| line.starts_with("old(array.mirror_a) == ")),
+        "{:?}",
+        frame_diag.known
+    );
+    assert!(
+        frame_diag
+            .known
+            .iter()
+            .any(|line| line.starts_with("old(array.mirror_b) == ")),
+        "{:?}",
+        frame_diag.known
+    );
+    assert!(
+        frame_diag
+            .known
+            .iter()
+            .any(|line| line.starts_with("computed array.mirror_b == ")),
+        "{:?}",
+        frame_diag.known
+    );
+    assert!(!frame_diag.required.contains("  "));
+
+    // 2. Coupled sum postcondition violation: pulling from mirror_a when mirror_b
+    //    can be 0 and mirror_a == 1 violates ensures 1 <= array.mirror_a + array.mirror_b.
+    let coupled_violation = r#"
+type Spare = range 0..2;
+type Pull = range 1..1 of Spare;
+record Array {
+    mirror_a: Spare,
+    mirror_b: Spare
+}
+
+verified function unguarded_array_loss(array: &mut Array, amount: Pull)
+    requires amount <= array.mirror_a
+    ensures array.mirror_a == old(array.mirror_a) - amount
+        && 1 <= array.mirror_a + array.mirror_b
+{
+    array.mirror_a -= amount;
+}
+"#;
+    let coupled_rep = verify_report(&compile_source(coupled_violation).unwrap());
+    assert_eq!(coupled_rep.functions_proven, 0);
+    assert_eq!(coupled_rep.diagnostics.len(), 1);
+    let coupled_diag = &coupled_rep.diagnostics[0];
+    assert_eq!(coupled_diag.message, "postcondition cannot be established");
+    assert!(
+        coupled_diag
+            .known
+            .contains(&"old(array.mirror_a) == 1".to_string()),
+        "{:?}",
+        coupled_diag.known
+    );
+    assert!(
+        coupled_diag
+            .known
+            .contains(&"old(array.mirror_b) == 0".to_string()),
+        "{:?}",
+        coupled_diag.known
+    );
+    assert!(
+        coupled_diag
+            .known
+            .contains(&"computed array.mirror_a + array.mirror_b == 0".to_string()),
+        "{:?}",
+        coupled_diag.known
+    );
+
+    // 3. Second-field range preservation failure reports field-qualified computed value.
+    let second_field_range_fail = r#"
+type Spare = range 0..2;
+type Pull = range 1..1 of Spare;
+record Array {
+    mirror_a: Spare,
+    mirror_b: Spare
+}
+
+verified function underflow_mirror_b(array: &mut Array, amount: Pull)
+    requires amount <= array.mirror_a
+    ensures array.mirror_a == old(array.mirror_a) - amount
+{
+    array.mirror_a -= amount;
+    array.mirror_b -= 1;
+}
+"#;
+    let range_rep = verify_report(&compile_source(second_field_range_fail).unwrap());
+    assert_eq!(range_rep.functions_proven, 0);
+    assert_eq!(
+        range_rep.diagnostics[0].message,
+        "field range preservation cannot be established"
+    );
+    assert!(
+        range_rep.diagnostics[0]
+            .known
+            .contains(&"computed array.mirror_b == -1".to_string()),
+        "{:?}",
+        range_rep.diagnostics[0].known
+    );
+
+    // 4. Top-level multi-field harness call fails coupled sum precondition after
+    //    sequential depletion, preserving written field sum names and concrete state.
+    let harness_coupled_fail = r#"
+type Spare = range 0..2;
+type Pull = range 1..1 of Spare;
+record Array {
+    mirror_a: Spare,
+    mirror_b: Spare
+}
+
+verified function pull_a(array: &mut Array, amount: Pull)
+    requires amount <= array.mirror_a && 1 <= array.mirror_a + array.mirror_b - amount
+    ensures array.mirror_a == old(array.mirror_a) - amount
+{
+    array.mirror_a -= amount;
+}
+
+verified function pull_b(array: &mut Array, amount: Pull)
+    requires amount <= array.mirror_b && 1 <= array.mirror_a + array.mirror_b - amount
+    ensures array.mirror_b == old(array.mirror_b) - amount
+{
+    array.mirror_b -= amount;
+}
+
+let mut raid = Array { mirror_a: 1, mirror_b: 1 };
+pull_a(&mut raid, 1);
+pull_b(&mut raid, 1);
+"#;
+    let h_rep = verify_report(&compile_source(harness_coupled_fail).unwrap());
+    assert_eq!(h_rep.functions_proven, 2);
+    assert_eq!(h_rep.calls_checked, 1);
+    assert_eq!(h_rep.final_values.get("raid.mirror_a"), Some(&0));
+    assert_eq!(h_rep.final_values.get("raid.mirror_b"), Some(&1));
+    assert_eq!(h_rep.diagnostics.len(), 1);
+    assert_eq!(
+        h_rep.diagnostics[0].message,
+        "precondition cannot be established"
+    );
+    assert_eq!(
+        h_rep.diagnostics[0].required,
+        "1 <= raid.mirror_a + raid.mirror_b - amount"
+    );
+    assert_eq!(h_rep.diagnostics[0].conclusion, "1 <= 0 + 1 - 1 is false");
+
+    // 5. Out-of-range multi-field harness initializer diagnoses the offending field.
+    let bad_init = r#"
+type Spare = range 0..2;
+record Array {
+    mirror_a: Spare,
+    mirror_b: Spare
+}
+let mut raid = Array { mirror_a: 2, mirror_b: 5 };
+"#;
+    let init_rep = verify_report(&compile_source(bad_init).unwrap());
+    assert_eq!(init_rep.diagnostics.len(), 1);
+    assert_eq!(
+        init_rep.diagnostics[0].message,
+        "range constraint cannot be established"
+    );
+    assert_eq!(init_rep.diagnostics[0].required, "0 <= raid.mirror_b <= 2");
+    assert_eq!(init_rep.diagnostics[0].conclusion, "5 is outside 0..2");
+
+    // 6. Modular harness call fails closed when a verified body mutates a field
+    //    whose postcondition states only an inequality without a functional equality.
+    let non_functional_post = r#"
+type Spare = range 0..2;
+type Pull = range 1..1 of Spare;
+record Array {
+    mirror_a: Spare,
+    mirror_b: Spare
+}
+
+verified function weak_contract(array: &mut Array, amount: Pull)
+    requires amount <= array.mirror_a
+    ensures 0 <= array.mirror_a
+{
+    array.mirror_a -= amount;
+}
+
+let mut raid = Array { mirror_a: 2, mirror_b: 2 };
+weak_contract(&mut raid, 1);
+"#;
+    let nf_rep = verify_report(&compile_source(non_functional_post).unwrap());
+    assert_eq!(nf_rep.functions_proven, 1);
+    assert_eq!(nf_rep.calls_checked, 0);
+    assert_eq!(nf_rep.diagnostics.len(), 1);
+    assert!(
+        nf_rep.diagnostics[0]
+            .message
+            .contains("modular harness call requires a functional postcondition"),
+        "{:?}",
+        nf_rep.diagnostics[0]
+    );
+
+    // 7. Fail-closed unsupported contract boundaries: duplicate field in sum,
+    //    partially overlapping non-disjoint sum groups, disjunction ||, and
+    //    mismatched conservation field sets.
+    for (bad_req, bad_ens, expected_role) in [
+        (
+            "amount <= c.a && 1 <= c.a + c.a",
+            "c.a == old(c.a) - amount",
+            "requires expression",
+        ),
+        (
+            "amount <= c.a && 1 <= c.a + c.b && 1 <= c.b + c.c",
+            "c.a == old(c.a) - amount",
+            "requires expression",
+        ),
+        (
+            "amount <= c.a || amount <= c.b",
+            "c.a == old(c.a) - amount",
+            "requires expression",
+        ),
+        (
+            "amount <= c.a",
+            "c.a + c.b == old(c.a) + old(c.c) - amount",
+            "ensures expression",
+        ),
+    ] {
+        let unsupported_src = format!(
+            r#"
+type Spare = range 0..2;
+record TripleArray {{
+    a: Spare,
+    b: Spare,
+    c: Spare
+}}
+
+verified function unsupported_case(c: &mut TripleArray, amount: Spare)
+    requires {bad_req}
+    ensures {bad_ens}
+{{
+    c.a -= amount;
+}}
+"#
+        );
+        let prog = compile_source(&unsupported_src).expect("well-typed unsupported contract");
+        let rep = verify_report(&prog);
+        assert_eq!(rep.functions_proven, 0, "for {bad_req} / {bad_ens}");
+        assert_eq!(rep.diagnostics.len(), 1, "for {bad_req} / {bad_ens}");
+        assert_eq!(
+            rep.diagnostics[0].message,
+            "well-typed expression is not yet supported by the prototype verifier"
+        );
+        assert!(rep.diagnostics[0].required.contains(expected_role));
+        assert!(!rep.diagnostics[0].required.contains("  "));
+    }
+}

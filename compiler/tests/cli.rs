@@ -1117,3 +1117,123 @@ verified function broken_prune(vault: &mut Vault, count: RemoveStep)
     let _ = fs::remove_file(&bad_path);
     let _ = fs::remove_dir(&dir);
 }
+
+// Verify end-to-end CLI handling for multi-field verified state records, coupled
+// RAID10 survival invariants, multi-field top-level harness execution, and
+// field-qualified counterexample diagnostics under strict --require-proof mode.
+#[test]
+fn cli_verifies_multifield_raid10_contracts_and_reports_field_qualified_counterexamples() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!(
+        "bowfin_cli_multifield_raid10_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    let ok_path = dir.join("raid10_ok.bow");
+    fs::write(
+        &ok_path,
+        r#"// Spare disk count per mirror leg and single-disk pull step subrange.
+type Spare = range 0..2;
+type Pull = range 1..1 of Spare;
+
+// Coupled RAID10 striped pair of two-disk mirrors.
+record Array {
+    mirror_a: Spare,
+    mirror_b: Spare
+}
+
+// Pull from mirror A while preserving at least one healthy spare across the pair.
+verified function pull_mirror_a(array: &mut Array, amount: Pull)
+    requires amount <= array.mirror_a && 1 <= array.mirror_a + array.mirror_b - amount
+    ensures array.mirror_a == old(array.mirror_a) - amount
+        && array.mirror_b == old(array.mirror_b)
+        && 1 <= array.mirror_a + array.mirror_b
+{
+    array.mirror_a -= amount;
+}
+
+// Rebuild mirror A back up to full two-disk redundancy.
+verified function rebuild_mirror_a(array: &mut Array, amount: Pull)
+    requires array.mirror_a + amount <= 2
+    ensures array.mirror_a == old(array.mirror_a) + amount
+{
+    array.mirror_a += amount;
+}
+
+// Execute a three-call verification harness over the coupled two-field record.
+let mut array = Array { mirror_a: 2, mirror_b: 1 };
+pull_mirror_a(&mut array, 1);
+pull_mirror_a(&mut array, 1);
+rebuild_mirror_a(&mut array, 1);
+"#,
+    )
+    .unwrap();
+    let ok_str = ok_path.to_str().unwrap();
+
+    let verify_out = run(&["verify", "--require-proof", ok_str]);
+    assert_eq!(
+        verify_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    assert!(verify_out.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(stdout.contains("function bodies proven: 2"), "{stdout}");
+    assert!(stdout.contains("calls checked: 3"), "{stdout}");
+
+    let bad_path = dir.join("raid10_bad.bow");
+    fs::write(
+        &bad_path,
+        r#"// Spare disk count per mirror leg and single-disk pull step subrange.
+type Spare = range 0..2;
+type Pull = range 1..1 of Spare;
+
+// Coupled RAID10 striped pair of two-disk mirrors.
+record Array {
+    mirror_a: Spare,
+    mirror_b: Spare
+}
+
+// Omitting the coupled sum floor allows pulling the last healthy disk in the array.
+verified function unsafe_pull_mirror_a(array: &mut Array, amount: Pull)
+    requires amount <= array.mirror_a
+    ensures array.mirror_a == old(array.mirror_a) - amount
+        && 1 <= array.mirror_a + array.mirror_b
+{
+    array.mirror_a -= amount;
+}
+"#,
+    )
+    .unwrap();
+    let bad_str = bad_path.to_str().unwrap();
+    let bad_out = run(&["verify", "--require-proof", bad_str]);
+    assert_eq!(bad_out.status.code(), Some(1));
+    assert!(bad_out.stdout.is_empty());
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("postcondition cannot be established"),
+        "{bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("old(array.mirror_a) == 1"),
+        "{bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("old(array.mirror_b) == 0"),
+        "{bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("computed array.mirror_a + array.mirror_b == 0"),
+        "{bad_stderr}"
+    );
+
+    let _ = fs::remove_file(&ok_path);
+    let _ = fs::remove_file(&bad_path);
+    let _ = fs::remove_dir(&dir);
+}

@@ -1,9 +1,9 @@
 use std::fmt;
 
 use crate::ast::{
-    BinaryOp, Call, Expr, ExprKind, FieldAccess, FunctionDecl, Program, RangeType, RecordBinding,
-    RecordDef, Statement, UnaryOp, ValueFunction, ValueParameter, ValueStatement, VerifiedAssign,
-    VerifiedAssignOp, VerifiedFunction,
+    BinaryOp, Call, Expr, ExprKind, FieldAccess, FunctionDecl, HarnessFieldInit, Program,
+    RangeType, RecordBinding, RecordDef, Statement, UnaryOp, ValueFunction, ValueParameter,
+    ValueStatement, VerifiedAssign, VerifiedAssignOp, VerifiedFunction,
 };
 use crate::lexer::{Span, Token, TokenKind};
 
@@ -1110,6 +1110,8 @@ impl Parser<'_> {
         Ok(expression)
     }
 
+    // Parse a top-level verification harness record binding with one or more
+    // comma-separated integer-literal field initializers and an optional trailing comma.
     fn parse_binding(&mut self) -> Result<RecordBinding, ParseError> {
         let span = self.expect(&TokenKind::Let)?.span;
 
@@ -1122,9 +1124,39 @@ impl Parser<'_> {
         self.expect(&TokenKind::Equal)?;
         let record_type = self.expect_ident()?;
         self.expect(&TokenKind::LBrace)?;
-        let field_name = self.expect_ident()?;
-        self.expect(&TokenKind::Colon)?;
-        let value = self.expect_number()?;
+        if self.at(&TokenKind::RBrace) {
+            return Err(self.error(
+                "record construction requires at least one named field: initializer".into(),
+            ));
+        }
+        let mut fields = Vec::new();
+        loop {
+            let entry_start = self.tokens[self.current].span;
+            let field_name = self.expect_ident()?;
+            self.expect(&TokenKind::Colon)?;
+            let value = self.expect_number()?;
+            let entry_span = Span {
+                end: self.tokens[self.current - 1].span.end,
+                ..entry_start
+            };
+            fields.push(HarnessFieldInit {
+                name: field_name,
+                value,
+                span: entry_span,
+            });
+            if self.at(&TokenKind::RBrace) {
+                break;
+            }
+            if !self.at(&TokenKind::Comma) {
+                return Err(self.error(
+                    "record construction requires ',' between entries and a closing brace".into(),
+                ));
+            }
+            self.advance();
+            if self.at(&TokenKind::RBrace) {
+                break;
+            }
+        }
         self.expect(&TokenKind::RBrace)?;
         self.expect(&TokenKind::Semicolon)?;
 
@@ -1132,8 +1164,7 @@ impl Parser<'_> {
             name,
             mutable,
             record_type,
-            field_name,
-            value,
+            fields,
             span,
         })
     }
@@ -1343,7 +1374,7 @@ consume(&mut battery, 90);
             }
         ));
         assert!(
-            matches!(&program.statements[0], Statement::Binding(binding) if binding.value == 80)
+            matches!(&program.statements[0], Statement::Binding(binding) if binding.fields.len() == 1 && binding.fields[0].value == 80)
         );
         assert!(matches!(&program.statements[1], Statement::Call(call) if call.amount == 90));
         assert!(matches!(
