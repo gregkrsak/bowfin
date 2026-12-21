@@ -958,3 +958,162 @@ verified function overcharge(battery: &mut Battery, amount: Percent)
     let _ = fs::remove_file(&bad_path);
     let _ = fs::remove_dir(&dir);
 }
+
+// Verify end-to-end CLI behavior for non-zero floor preconditions and nominal
+// subrange types across bowfin verify --require-proof and bowfin run.
+#[test]
+fn cli_verifies_nonzero_floors_and_nominal_subranges_and_runs_ordinary_subrange_arithmetic() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("bowfin-issue-177-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    let ok_path = dir.join("subrange_floor_ok.bow");
+    fs::write(
+        &ok_path,
+        r#"// Capacity domain and single-unit step subrange within the same domain family.
+type Slots = range 0..8;
+type Step = range 0..1 of Slots;
+
+// Backup copy domain requiring at least one surviving local copy.
+type Copies = range 1..4;
+type RemoveStep = range 1..2 of Copies;
+
+// Single-field slot counter record.
+record Counter {
+    remaining: Slots
+}
+
+// Single-field backup vault record.
+record Vault {
+    copies: Copies
+}
+
+// Verified slot reserve keeping at least one slot untouched.
+verified function take_with_floor(counter: &mut Counter, step: Step)
+    requires step <= counter.remaining - 1
+    ensures counter.remaining == old(counter.remaining) - step
+{
+    counter.remaining -= step;
+}
+
+// Verified backup pruning keeping at least one backup copy in 1..4.
+verified function prune_backups(vault: &mut Vault, count: RemoveStep)
+    requires 1 <= vault.copies - count
+    ensures vault.copies == old(vault.copies) - count
+{
+    vault.copies -= count;
+}
+
+// Helper materializing a Slots value.
+function mk_slots(v: Slots) -> Slots {
+    return v;
+}
+
+// Helper materializing a Step value.
+function mk_step(v: Step) -> Step {
+    return v;
+}
+
+// Helper materializing a Copies value.
+function mk_copies(v: Copies) -> Copies {
+    return v;
+}
+
+// Helper materializing a RemoveStep value.
+function mk_remove(v: RemoveStep) -> RemoveStep {
+    return v;
+}
+
+// Ordinary simulation combining ancestor and subrange operands without casts.
+function simulate_subranges() -> Slots {
+    let base = mk_slots(5);
+    let step = mk_step(1);
+    let mut current = (step + base) - step;
+    current += step;
+    if step <= current {
+        return current - step;
+    }
+    return mk_slots(0);
+}
+
+// Ordinary function intentionally violating the Copies 1..4 lower bound at runtime.
+function trap_below_floor() -> Copies {
+    let have = mk_copies(2);
+    let drop_two = mk_remove(2);
+    return have - drop_two;
+}
+"#,
+    )
+    .unwrap();
+    let ok_str = ok_path.to_str().unwrap();
+
+    let verify_out = run(&["verify", "--require-proof", ok_str]);
+    assert_eq!(
+        verify_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    assert!(verify_out.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&verify_out.stdout).contains("function bodies proven: 2"));
+
+    let run_ok = run(&["run", ok_str, "--function", "simulate_subranges"]);
+    assert_eq!(
+        run_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert!(run_ok.stderr.is_empty());
+    assert_eq!(String::from_utf8_lossy(&run_ok.stdout).trim(), "Slots(5)");
+
+    let run_trap = run(&["run", ok_str, "--function", "trap_below_floor"]);
+    assert_eq!(run_trap.status.code(), Some(1));
+    assert!(run_trap.stdout.is_empty());
+    let trap_stderr = String::from_utf8_lossy(&run_trap.stderr);
+    assert!(trap_stderr.contains("Copies"), "{trap_stderr}");
+    assert!(trap_stderr.contains("1..4"), "{trap_stderr}");
+
+    let bad_path = dir.join("subrange_floor_bad.bow");
+    fs::write(
+        &bad_path,
+        r#"// Non-zero lower-bound copy count without a positive floor guard.
+type Copies = range 1..4;
+type RemoveStep = range 1..2 of Copies;
+
+// Single-field backup vault record.
+record Vault {
+    copies: Copies
+}
+
+// Floor 0 allows vault.copies == 1 and count == 1, producing 0 outside 1..4.
+verified function broken_prune(vault: &mut Vault, count: RemoveStep)
+    requires 0 <= vault.copies - count
+    ensures vault.copies == old(vault.copies) - count
+{
+    vault.copies -= count;
+}
+"#,
+    )
+    .unwrap();
+    let bad_str = bad_path.to_str().unwrap();
+    let bad_out = run(&["verify", "--require-proof", bad_str]);
+    assert_eq!(bad_out.status.code(), Some(1));
+    assert!(bad_out.stdout.is_empty());
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("field range preservation cannot be established"),
+        "{bad_stderr}"
+    );
+    assert!(bad_stderr.contains("0 <= 1 - 1 is true"), "{bad_stderr}");
+
+    let _ = fs::remove_file(&ok_path);
+    let _ = fs::remove_file(&bad_path);
+    let _ = fs::remove_dir(&dir);
+}

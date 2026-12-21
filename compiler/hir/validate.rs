@@ -67,6 +67,7 @@ impl Program {
                 "Result tables must be bounded, canonical, acyclic, and exact",
             ))
         })?;
+        self.validate_range_tables()?;
         self.validate_record_tables()?;
         for function in &self.functions {
             match function {
@@ -81,23 +82,28 @@ impl Program {
                     self.record_statements(f.id, &f.body)?;
                 }
                 Function::Verified(f) => {
-                    if self
-                        .records
-                        .get(f.state_type.0)
-                        .filter(|r| r.id == f.state_type)
-                        .map_or(true, |r| {
-                            r.fields.len() != 1
-                                || self
-                                    .fields
-                                    .get(r.fields[0].0)
-                                    .and_then(Field::range_type)
-                                    .is_none()
-                        })
+                    let valid_amount = self
+                        .ranges
+                        .get(f.amount_param.ty.0)
+                        .is_some_and(|r| r.id == f.amount_param.ty);
+                    if !valid_amount
+                        || self
+                            .records
+                            .get(f.state_type.0)
+                            .filter(|r| r.id == f.state_type)
+                            .map_or(true, |r| {
+                                r.fields.len() != 1
+                                    || self
+                                        .fields
+                                        .get(r.fields[0].0)
+                                        .and_then(Field::range_type)
+                                        .is_none()
+                            })
                     {
                         return Err(Box::new(Diagnostic::semantic(
                             f.span,
                             "unsupported state in verified prototype",
-                            "verified state requires exactly one named-range field",
+                            "verified state requires canonical range parameters and one named-range field",
                         )));
                     }
                     for expression in [&f.requires, &f.ensures]
@@ -551,6 +557,68 @@ impl Program {
         }
         Ok(())
     }
+    // Validate canonical range table indexing, ordered bounds, and acyclic
+    // subrange parent subset invariants across all declared and imported ranges.
+    fn validate_range_tables(&self) -> Result {
+        let invalid = |span, message| {
+            Box::new(Diagnostic::semantic(
+                span,
+                message,
+                "canonical range tables must have ordered bounds and acyclic subset parents",
+            ))
+        };
+        let count = self.ranges.len();
+        for (index, range) in self.ranges.iter().enumerate() {
+            let span = match range.origin {
+                DeclarationOrigin::Source(s) => s,
+                DeclarationOrigin::Catalog(_) => crate::bounded::START,
+            };
+            if range.id != RangeTypeId(index) {
+                return Err(invalid(span, "range table identity is invalid"));
+            }
+            if range.min > range.max {
+                return Err(invalid(span, "range declaration bounds are inverted"));
+            }
+            if let Some(parent_id) = range.parent {
+                if matches!(range.origin, DeclarationOrigin::Catalog(_)) {
+                    return Err(invalid(
+                        span,
+                        "catalog range declaration cannot carry a subrange parent",
+                    ));
+                }
+                let Some(parent) = self.ranges.get(parent_id.0).filter(|p| p.id == parent_id)
+                else {
+                    return Err(invalid(
+                        span,
+                        "subrange declaration references an invalid parent range",
+                    ));
+                };
+                if range.min < parent.min || range.max > parent.max {
+                    return Err(invalid(
+                        span,
+                        "subrange declaration bounds exceed its parent range",
+                    ));
+                }
+                let mut cursor = Some(parent_id);
+                let mut steps = 0usize;
+                while let Some(current) = cursor {
+                    if current == range.id || steps >= count {
+                        return Err(invalid(span, "subrange parent hierarchy contains a cycle"));
+                    }
+                    let Some(node) = self.ranges.get(current.0).filter(|p| p.id == current) else {
+                        return Err(invalid(
+                            span,
+                            "subrange parent chain references an invalid range",
+                        ));
+                    };
+                    cursor = node.parent;
+                    steps += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validate all declarations, including unused ones, before inspecting expressions.
     /// Checked indexing rejects malformed internal tables without repairing them.
     fn validate_record_tables(&self) -> Result {

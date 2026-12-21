@@ -6,9 +6,13 @@ This reference is for compiler engineers and contributors. It documents the exac
 
 ## Supported grammar
 
-- Distinct named ranges: `type Percent = range 0..100;`. Both endpoints are
-  inclusive. The prototype uses signed i64 values, including negative literals
-  and the full i64 bounds. This does not settle future range representation.
+- Distinct named ranges and nominal subranges: `type Percent = range 0..100;`
+  and `type Step = range 0..1 of Slots;`. Both endpoints are inclusive, using
+  signed i64 values across the full i64 range. An optional contextual `of Parent`
+  clause links a child range into `Parent`'s nominal domain family (including
+  forward or chained subrange declarations); the resolver rejects unknown or
+  non-range parents, cycles, and child bounds outside the direct parent's bounds.
+  `of` remains an ordinary unreserved identifier everywhere else.
 - Records with one or more named-range fields and complete named ordinary
   construction (BD-036). The specialized verified-state/harness path requires
   exactly one field.
@@ -18,8 +22,8 @@ This reference is for compiler engineers and contributors. It documents the exac
   as `Bool`. Contracts use ordinary expression trees, not bespoke operand records.
 - Straight-line bodies containing zero or more `state.field -= expression;` or
   `state.field += expression;` statements. Every target resolves to the mutable
-  record parameter's field. The RHS must type as that field's nominal range or
-  as an integer literal.
+  record parameter's field. The RHS must type as that field's nominal range, a
+  declared nominal subrange of that range, or an integer literal.
 - Record construction with a literal field value, followed by calls whose second
   argument is a literal. These top-level statements are a prototype execution
   harness, not a settled language entry-point design. Their source order matters.
@@ -555,22 +559,29 @@ base type or implicit conversion mechanism.
 |---|---|---|
 | `!` | Bool | Bool |
 | `&&`, `||` | Bool, Bool | Bool |
-| `==` | Bool/Bool; same-range/same-range; range/literal either way; literal/literal | Bool |
-| `<=` | Same-range/same-range; range/literal either way; literal/literal | Bool |
-| `+` | Same-range/same-range; range/literal either way | The nominal range identity |
-| `-` | Same-range/same-range; range/literal | The left range identity |
-| `field += expression` | RHS is the target's range or an integer literal | Statement |
-| `field -= expression` | RHS is the target's range or an integer literal | Statement |
+| `==` | Bool/Bool; same-domain ranges; range/literal either way; literal/literal | Bool |
+| `<=` | Same-domain ranges; range/literal either way; literal/literal | Bool |
+| `+` | Ancestor/subrange (or same range) in either order; range/literal either way | The ancestor (wider) nominal range |
+| `-` | Left range minus equal/subrange right range; range/literal | The left range identity |
+| `field += expression` | RHS is the target's range, a nominal subrange of it, or an integer literal | Statement |
+| `field -= expression` | RHS is the target's range, a nominal subrange of it, or an integer literal | Statement |
 
-Named ranges remain distinct even with identical or overlapping bounds. Operator
-compatibility uses `RangeTypeId`, never display-name equality. Addition accepts a
-named range paired with the same named range or with an integer literal on either
-side, while bare literal-plus-literal is rejected. Only the two listed subtraction
-combinations are enabled; literal-minus-range and literal-minus-literal are
-rejected. Ordinary functions also desugar statement-only `target += rhs;` across
-mutable locals, owned mutable record fields, `&mutable Record` fields, and
-`*reference` targets to `target = target + rhs;`. No generalized coercion or
-arithmetic system is introduced.
+Named ranges in unrelated domain families remain distinct even with identical or
+overlapping bounds. Operator compatibility uses `RangeTypeId` and explicit
+`of Parent` lineage, never display-name equality. Comparisons (`==`, `<=`) admit
+any two ranges sharing a common root domain declaration. Addition accepts two
+ranges when one is equal to or a nominal subrange of the other (returning the
+ancestor range) or a named range with an integer literal on either side; sibling
+subranges where neither refines the other and bare literal-plus-literal are
+rejected without hidden widening. Subtraction requires a named range on the left
+and that same range, a nominal subrange of it, or an integer literal on the
+right; subrange-minus-parent, literal-minus-range, and literal-minus-literal are
+rejected. Variable, field, call-argument, return, and conditional-branch
+assignments remain strictly nominal (no implicit widening or narrowing between a
+subrange and its parent). Ordinary functions also desugar statement-only
+`target += rhs;` across mutable locals, owned mutable record fields,
+`&mutable Record` fields, and `*reference` targets to `target = target + rhs;`. No generalized
+coercion or arithmetic system is introduced.
 
 A `Range(T)` result type does **not** prove overflow safety or membership in T's
 bounds. Those require proof or a future runtime enforcement rule; ordinary functions
@@ -679,9 +690,9 @@ and broader HIR features remain future work.
 The verifier recognizes the resolved structure of the affine depletion and replenishment proof families:
 
 ```bowfin
-requires amount <= state.field
+requires amount <= state.field // or amount <= state.field - F, or F <= state.field - amount (for integer literal F >= 0)
 ensures state.field == old(state.field) - amount
-{ state.field -= amount; } // += and integer literal operands also supported
+{ state.field -= amount; } // +=, subrange amounts, and integer literal operands also supported
 ```
 
 and:
@@ -714,7 +725,9 @@ supported function can change only that one field, using straight-line `+=` and
 an admissible counterexample and source location.
 
 This is a specialized affine proof, not an SMT integration. The admissible input
-domain is a rectangle clipped by `amount <= state` (depletion) or
+domain is a rectangle clipped by `amount <= state` or `state - amount >= F`
+(depletion, optionally preserving a non-negative integer literal floor `F >= 0`;
+negative literal floors `F < 0` fail closed as unsupported) or
 `state + amount <= C` (replenishment). The checker evaluates each
 affine intermediate value and the final equality at every vertex of that polygon.
 Affine extrema occur at vertices, so these checks establish the obligations over

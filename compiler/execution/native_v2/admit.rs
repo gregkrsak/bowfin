@@ -1442,17 +1442,20 @@ fn inspect_expr(
             );
         }
         ExprKind::Binary { op, left, right } => {
+            let prog = &executable.program;
             let valid_binary = match (op, left.ty, right.ty, expr.ty) {
                 (BinaryOp::And | BinaryOp::Or, ExprType::Bool, ExprType::Bool, ExprType::Bool) => {
                     true
                 }
                 (BinaryOp::Equal, ExprType::Bool, ExprType::Bool, ExprType::Bool) => true,
+                // Stage N2A admits comparisons across any two nominal ranges in the
+                // same root domain family, matching the frontend type rules.
                 (
                     BinaryOp::Equal | BinaryOp::LessEqual,
                     ExprType::Range(a),
                     ExprType::Range(b),
                     ExprType::Bool,
-                ) if a == b => true,
+                ) if prog.same_range_domain(a, b) => true,
                 (
                     BinaryOp::Equal | BinaryOp::LessEqual,
                     ExprType::Range(_),
@@ -1471,15 +1474,22 @@ fn inspect_expr(
                     ExprType::IntegerLiteral,
                     ExprType::Bool,
                 ) => true,
-                // Stage N2A admits checked range addition for matching nominal
-                // ranges or a named range combined with an integer literal on
-                // either side, mirroring the frontend type checker exactly.
+                // Stage N2A admits checked range addition on ancestor/subrange pairs
+                // in either order (yielding the ancestor range) and checked range
+                // subtraction when the right operand is equal to or a subrange of
+                // the left operand.
+                (BinaryOp::Add, ExprType::Range(a), ExprType::Range(b), ExprType::Range(out))
+                    if (prog.is_subrange_or_equal(b, a) && out == a)
+                        || (prog.is_subrange_or_equal(a, b) && out == b) =>
+                {
+                    true
+                }
                 (
-                    BinaryOp::Add | BinaryOp::Subtract,
+                    BinaryOp::Subtract,
                     ExprType::Range(a),
                     ExprType::Range(b),
                     ExprType::Range(out),
-                ) if a == b && a == out => true,
+                ) if prog.is_subrange_or_equal(b, a) && out == a => true,
                 (
                     BinaryOp::Add | BinaryOp::Subtract,
                     ExprType::Range(a),
