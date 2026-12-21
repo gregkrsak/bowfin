@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::diagnostics::Diagnostic;
 use crate::hir::{
     BinaryOp, BindingId, ExprKind, FieldId, Program, RangeType, RecordBinding, Statement,
-    TypedExpr, VerifiedFunction,
+    TypedExpr, VerifiedAssignOp, VerifiedFunction,
 };
 use crate::lexer::Span;
 
@@ -74,38 +74,126 @@ fn semantic_error(
     Diagnostic::semantic(span, message, detail).into()
 }
 
-/// The input domain is a rectangle clipped by amount <= state. Its vertices
-/// are rectangle corners and intersections of amount == state with its edges.
-/// All supported expressions are affine. An affine bound/equality holds over
-/// the entire polygon iff it holds at every vertex. These integral vertices
-/// establish the obligations for ALL admissible integer inputs, without
-/// enumerating a range or sampling a few calls.
-fn input_vertices(state: &RangeType, amount: &RangeType) -> Vec<(i128, i128)> {
+// Supported affine precondition shapes clipping the state-by-amount input box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProofRequires {
+    // Depletion bound: amount <= state.field (half-plane y <= x).
+    AmountAtMostState,
+    // Replenishment bound: state.field + amount <= ceiling or
+    // amount + state.field <= ceiling (half-plane x + y <= ceiling), retaining
+    // written operand order for counterexample and call-harness diagnostics.
+    SumAtMostLiteral { ceiling: i64, state_first: bool },
+}
+
+impl ProofRequires {
+    // Format the satisfied precondition witness line for counterexample output.
+    fn satisfied_fact(self, state: i128, amount: i128) -> String {
+        match self {
+            Self::AmountAtMostState => format!("{amount} <= {state} is true"),
+            Self::SumAtMostLiteral {
+                ceiling,
+                state_first: true,
+            } => format!("{state} + {amount} <= {ceiling} is true"),
+            Self::SumAtMostLiteral {
+                ceiling,
+                state_first: false,
+            } => format!("{amount} + {state} <= {ceiling} is true"),
+        }
+    }
+}
+
+// Supported affine postcondition shapes relating exit state to entry state and amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProofEnsures {
+    // Depletion postcondition: state.field == old(state.field) - amount.
+    SubtractAmount,
+    // Replenishment postcondition: state.field == old(state.field) + amount
+    // or state.field == amount + old(state.field).
+    AddAmount,
+}
+
+// Compute the exact integral vertices of the state-by-amount rectangle clipped
+// by the affine precondition half-plane. Because every supported intermediate
+// assignment and postcondition is affine and every intersection of y == x or
+// x + y == C with integer rectangle edges is integral, an affine bound or
+// equality holds over all admissible integer inputs if and only if it holds at
+// every vertex of this convex polygon.
+fn input_vertices(
+    state: &RangeType,
+    amount: &RangeType,
+    requires: ProofRequires,
+) -> Vec<(i128, i128)> {
+    let x_min = i128::from(state.min);
+    let x_max = i128::from(state.max);
+    let y_min = i128::from(amount.min);
+    let y_max = i128::from(amount.max);
     let mut points = Vec::new();
-    for x in [state.min, state.max] {
-        for y in [amount.min, amount.max] {
-            if y <= x {
-                points.push((x as i128, y as i128));
+
+    match requires {
+        ProofRequires::AmountAtMostState => {
+            for x in [x_min, x_max] {
+                for y in [y_min, y_max] {
+                    if y <= x {
+                        points.push((x, y));
+                    }
+                }
+            }
+            for value in [x_min, x_max, y_min, y_max] {
+                if value >= x_min && value <= x_max && value >= y_min && value <= y_max {
+                    points.push((value, value));
+                }
+            }
+        }
+        ProofRequires::SumAtMostLiteral { ceiling, .. } => {
+            let c = i128::from(ceiling);
+            // Collect all rectangle corners inside the half-plane x + y <= c.
+            for x in [x_min, x_max] {
+                for y in [y_min, y_max] {
+                    if x + y <= c {
+                        points.push((x, y));
+                    }
+                }
+            }
+            // Intersect x + y == c with vertical rectangle edges x == x_min and x == x_max.
+            for x in [x_min, x_max] {
+                let y = c - x;
+                if y >= y_min && y <= y_max {
+                    points.push((x, y));
+                }
+            }
+            // Intersect x + y == c with horizontal rectangle edges y == y_min and y == y_max.
+            for y in [y_min, y_max] {
+                let x = c - y;
+                if x >= x_min && x <= x_max {
+                    points.push((x, y));
+                }
             }
         }
     }
-    for value in [state.min, state.max, amount.min, amount.max] {
-        if value >= state.min && value <= state.max && value >= amount.min && value <= amount.max {
-            points.push((value as i128, value as i128));
-        }
-    }
+
     points.sort_unstable();
     points.dedup();
     points
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operand {
     Parameter,
     Literal(i64),
 }
-struct ProofSubtract {
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProofStep {
+    op: VerifiedAssignOp,
     operand: Operand,
     span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProofSpec {
+    requires: ProofRequires,
+    ensures: ProofEnsures,
+    body: Vec<ProofStep>,
 }
 
 fn unsupported(expression: &TypedExpr, role: &str) -> Box<Diagnostic> {
@@ -113,9 +201,7 @@ fn unsupported(expression: &TypedExpr, role: &str) -> Box<Diagnostic> {
         expression.span,
         "well-typed expression is not yet supported by the prototype verifier",
         format!(
-            "unsupported {role}; this verifier requires amount <= state.field, \
-             state.field == old(state.field) - amount, and body operands that are \
-             the amount parameter or an integer literal"
+            "unsupported {role}; this verifier requires amount <= state.field or              state.field + amount <= C (or amount + state.field <= C),              state.field == old(state.field) - amount or              state.field == old(state.field) + amount (or amount + old(state.field)),              and += or -= body operands that are the amount parameter or an integer literal"
         ),
     )
 }
@@ -134,11 +220,9 @@ fn is_state(
     };
     access.parameter == function.state_param && access.field == field
 }
-/// Recognize the original semantic proof shape; do not simplify richer expressions.
-fn proof_body(
-    program: &Program,
-    function: &VerifiedFunction,
-) -> VerificationResult<Vec<ProofSubtract>> {
+// Recognize the authorized depletion and replenishment proof shapes directly on
+// resolved IDs without algebraic rewriting or general solver normalization.
+fn proof_spec(program: &Program, function: &VerifiedFunction) -> VerificationResult<ProofSpec> {
     let fields = &program.record(function.state_type).fields;
     if fields.len() != 1 {
         return Err(semantic_error(
@@ -148,18 +232,50 @@ fn proof_body(
         ));
     }
     let field = fields[0];
-    let supported_requires = match &function.requires.kind {
+    let requires = match &function.requires.kind {
         ExprKind::Binary {
             op: BinaryOp::LessEqual,
             left,
             right,
-        } => is_amount(left, function) && is_state(right, function, field, false),
-        _ => false,
-    };
-    if !supported_requires {
-        return Err(unsupported(&function.requires, "requires expression"));
+        } if is_amount(left, function) && is_state(right, function, field, false) => {
+            Some(ProofRequires::AmountAtMostState)
+        }
+        ExprKind::Binary {
+            op: BinaryOp::LessEqual,
+            left,
+            right,
+        } => match (&left.kind, &right.kind) {
+            (
+                ExprKind::Binary {
+                    op: BinaryOp::Add,
+                    left: sum_left,
+                    right: sum_right,
+                },
+                ExprKind::IntegerLiteral(ceiling),
+            ) => {
+                if is_state(sum_left, function, field, false) && is_amount(sum_right, function) {
+                    Some(ProofRequires::SumAtMostLiteral {
+                        ceiling: *ceiling,
+                        state_first: true,
+                    })
+                } else if is_amount(sum_left, function)
+                    && is_state(sum_right, function, field, false)
+                {
+                    Some(ProofRequires::SumAtMostLiteral {
+                        ceiling: *ceiling,
+                        state_first: false,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
     }
-    let supported_ensures = match &function.ensures.kind {
+    .ok_or_else(|| unsupported(&function.requires, "requires expression"))?;
+
+    let ensures = match &function.ensures.kind {
         ExprKind::Binary {
             op: BinaryOp::Equal,
             left,
@@ -167,44 +283,61 @@ fn proof_body(
         } if is_state(left, function, field, false) => match &right.kind {
             ExprKind::Binary {
                 op: BinaryOp::Subtract,
-                left,
-                right,
-            } => is_state(left, function, field, true) && is_amount(right, function),
-            _ => false,
+                left: rhs_left,
+                right: rhs_right,
+            } if is_state(rhs_left, function, field, true) && is_amount(rhs_right, function) => {
+                Some(ProofEnsures::SubtractAmount)
+            }
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                left: rhs_left,
+                right: rhs_right,
+            } if (is_state(rhs_left, function, field, true) && is_amount(rhs_right, function))
+                || (is_amount(rhs_left, function)
+                    && is_state(rhs_right, function, field, true)) =>
+            {
+                Some(ProofEnsures::AddAmount)
+            }
+            _ => None,
         },
-        _ => false,
-    };
-    if !supported_ensures {
-        return Err(unsupported(&function.ensures, "ensures expression"));
+        _ => None,
     }
+    .ok_or_else(|| unsupported(&function.ensures, "ensures expression"))?;
+
     let mut body = Vec::new();
     for statement in &function.body {
+        let op_name = statement.op.diagnostic_name();
         if statement.target.parameter != function.state_param || statement.target.field != field {
             return Err(semantic_error(
                 statement.target.span,
                 "well-typed expression is not yet supported by the prototype verifier",
-                "the subtract-assignment target must be this function's resolved mutable state field",
+                format!(
+                    "the {op_name} target must be this function's resolved mutable state field"
+                ),
             ));
         }
         let operand = match statement.operand.kind {
             ExprKind::Parameter(id) if id == function.amount_param.parameter => Operand::Parameter,
             ExprKind::IntegerLiteral(value) => Operand::Literal(value),
             _ => {
-                return Err(unsupported(
-                    &statement.operand,
-                    "subtract-assignment operand",
-                ))
+                let role = format!("{op_name} operand");
+                return Err(unsupported(&statement.operand, &role));
             }
         };
-        body.push(ProofSubtract {
+        body.push(ProofStep {
+            op: statement.op,
             operand,
             span: statement.span,
         });
     }
-    Ok(body)
+    Ok(ProofSpec {
+        requires,
+        ensures,
+        body,
+    })
 }
 fn prove_function(program: &Program, function: &VerifiedFunction) -> VerificationResult {
-    let body = proof_body(program, function)?;
+    let spec = proof_spec(program, function)?;
     let state = program.range(
         program
             .field(program.record(function.state_type).fields[0])
@@ -212,19 +345,51 @@ fn prove_function(program: &Program, function: &VerifiedFunction) -> Verificatio
             .expect("verified field is range"),
     );
     let amount = program.range(function.amount_param.ty);
-    prove_affine_function(program, function, state, amount, &body)
+    prove_affine_spec(
+        program,
+        function,
+        state,
+        amount,
+        spec.requires,
+        spec.ensures,
+        &spec.body,
+    )
 }
 
-/// Private numerical kernel. Source-language nominal compatibility is checked
-/// before this is reached; unit tests can vary the numeric domains independently.
+// Private numerical kernel retained for direct depletion unit tests while
+// delegating to the unified affine polygon-vertex prover.
+#[cfg(test)]
 fn prove_affine_function(
     program: &Program,
     function: &VerifiedFunction,
     state: &RangeType,
     amount: &RangeType,
-    body: &[ProofSubtract],
+    body: &[ProofStep],
 ) -> VerificationResult {
-    let vertices = input_vertices(state, amount);
+    prove_affine_spec(
+        program,
+        function,
+        state,
+        amount,
+        ProofRequires::AmountAtMostState,
+        ProofEnsures::SubtractAmount,
+        body,
+    )
+}
+
+// Unified exact i128 polygon-vertex prover for affine depletion and replenishment
+// contracts. Source-language nominal compatibility is checked before this kernel
+// is reached; unit tests can vary numeric domains and contract bounds directly.
+fn prove_affine_spec(
+    program: &Program,
+    function: &VerifiedFunction,
+    state: &RangeType,
+    amount: &RangeType,
+    requires: ProofRequires,
+    ensures: ProofEnsures,
+    body: &[ProofStep],
+) -> VerificationResult {
+    let vertices = input_vertices(state, amount, requires);
     if vertices.is_empty() {
         return Err(semantic_error(
             function.requires.span,
@@ -237,25 +402,37 @@ fn prove_affine_function(
         for (index, &(initial, input_amount)) in vertices.iter().enumerate() {
             let operand = match &statement.operand {
                 Operand::Parameter => input_amount,
-                Operand::Literal(value) => *value as i128,
+                Operand::Literal(value) => i128::from(*value),
             };
-            // Both operands fit i64; i128 subtraction cannot overflow.
-            let next = current[index] - operand;
-            if next < i64::MIN as i128 || next > i64::MAX as i128 {
+            // Current state and operand both fit signed i64 prior to this step,
+            // so exact i128 arithmetic never overflows on the host.
+            let (next, overflow_message) = match statement.op {
+                VerifiedAssignOp::Add => (
+                    current[index] + operand,
+                    "addition overflow cannot be excluded",
+                ),
+                VerifiedAssignOp::Subtract => (
+                    current[index] - operand,
+                    "subtraction overflow cannot be excluded",
+                ),
+            };
+            if next < i128::from(i64::MIN) || next > i128::from(i64::MAX) {
                 return Err(proof_failure(
                     program,
                     function,
+                    requires,
                     statement.span,
-                    "subtraction overflow cannot be excluded",
+                    overflow_message,
                     initial,
                     input_amount,
                     next,
                 ));
             }
-            if next < state.min as i128 || next > state.max as i128 {
+            if next < i128::from(state.min) || next > i128::from(state.max) {
                 return Err(proof_failure(
                     program,
                     function,
+                    requires,
                     statement.span,
                     "field range preservation cannot be established",
                     initial,
@@ -267,10 +444,15 @@ fn prove_affine_function(
         }
     }
     for (index, &(initial, input_amount)) in vertices.iter().enumerate() {
-        if current[index] != initial - input_amount {
+        let expected = match ensures {
+            ProofEnsures::SubtractAmount => initial - input_amount,
+            ProofEnsures::AddAmount => initial + input_amount,
+        };
+        if current[index] != expected {
             return Err(proof_failure(
                 program,
                 function,
+                requires,
                 function.ensures.span,
                 "postcondition cannot be established",
                 initial,
@@ -282,9 +464,11 @@ fn prove_affine_function(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn proof_failure(
     program: &Program,
     function: &VerifiedFunction,
+    requires: ProofRequires,
     span: Span,
     message: &str,
     state: i128,
@@ -292,16 +476,28 @@ fn proof_failure(
     actual: i128,
 ) -> Box<Diagnostic> {
     Diagnostic {
-        message: message.into(), span,
-        required: format!("`{}` must preserve its field range and establish its postcondition for every input satisfying requires", function.name),
+        message: message.into(),
+        span,
+        required: format!(
+            "`{}` must preserve its field range and establish its postcondition for every input satisfying requires",
+            function.name
+        ),
         known: vec![
-            format!("old({}.{}) == {state}", program.parameter(function.state_param).name, program.field(program.record(function.state_type).fields[0]).name),
-            format!("{} == {amount}", program.parameter(function.amount_param.parameter).name),
-            format!("{amount} <= {state} is true"),
+            format!(
+                "old({}.{}) == {state}",
+                program.parameter(function.state_param).name,
+                program.field(program.record(function.state_type).fields[0]).name
+            ),
+            format!(
+                "{} == {amount}",
+                program.parameter(function.amount_param.parameter).name
+            ),
+            requires.satisfied_fact(state, amount),
             format!("computed field value == {actual}"),
         ],
         conclusion: "admissible counterexample; this function has not been verified".into(),
-    }.into()
+    }
+    .into()
 }
 
 fn validate_binding(program: &Program, binding: &RecordBinding) -> VerificationResult {
@@ -390,45 +586,88 @@ fn check_call(
         }
         .into());
     }
+    let spec = proof_spec(program, function)?;
     let initial = values[&call.binding];
-    if call.amount > initial {
-        return Err(Diagnostic {
-            message: "precondition cannot be established".into(),
-            span: call.span,
-            required: format!(
-                "{} <= {}.{}",
-                program.parameter(function.amount_param.parameter).name,
-                binding.name,
-                program
-                    .field(program.record(function.state_type).fields[0])
-                    .name
-            ),
-            known: vec![
-                format!(
-                    "{} == {}",
-                    program.parameter(function.amount_param.parameter).name,
-                    call.amount
-                ),
-                format!(
-                    "{}.{} == {initial}",
-                    binding.name,
-                    program
-                        .field(program.record(function.state_type).fields[0])
-                        .name
-                ),
-            ],
-            conclusion: format!("{} <= {initial} is false", call.amount),
+    let amount_name = &program.parameter(function.amount_param.parameter).name;
+    let field_name = &program
+        .field(program.record(function.state_type).fields[0])
+        .name;
+
+    match spec.requires {
+        ProofRequires::AmountAtMostState => {
+            if call.amount > initial {
+                return Err(Diagnostic {
+                    message: "precondition cannot be established".into(),
+                    span: call.span,
+                    required: format!("{amount_name} <= {}.{}", binding.name, field_name),
+                    known: vec![
+                        format!("{amount_name} == {}", call.amount),
+                        format!("{}.{} == {initial}", binding.name, field_name),
+                    ],
+                    conclusion: format!("{} <= {initial} is false", call.amount),
+                }
+                .into());
+            }
         }
-        .into());
+        ProofRequires::SumAtMostLiteral {
+            ceiling,
+            state_first,
+        } => {
+            if i128::from(initial) + i128::from(call.amount) > i128::from(ceiling) {
+                let (required, known, conclusion) = if state_first {
+                    (
+                        format!(
+                            "{}.{} + {amount_name} <= {ceiling}",
+                            binding.name, field_name
+                        ),
+                        vec![
+                            format!("{}.{} == {initial}", binding.name, field_name),
+                            format!("{amount_name} == {}", call.amount),
+                        ],
+                        format!("{initial} + {} <= {ceiling} is false", call.amount),
+                    )
+                } else {
+                    (
+                        format!(
+                            "{amount_name} + {}.{} <= {ceiling}",
+                            binding.name, field_name
+                        ),
+                        vec![
+                            format!("{amount_name} == {}", call.amount),
+                            format!("{}.{} == {initial}", binding.name, field_name),
+                        ],
+                        format!("{} + {initial} <= {ceiling} is false", call.amount),
+                    )
+                };
+                return Err(Diagnostic {
+                    message: "precondition cannot be established".into(),
+                    span: call.span,
+                    required,
+                    known,
+                    conclusion,
+                }
+                .into());
+            }
+        }
     }
-    // Modular reasoning uses the postcondition only AFTER the body proof.
-    let next = initial.checked_sub(call.amount).ok_or_else(|| {
-        semantic_error(
-            call.span,
-            "subtraction overflow",
-            "the checked subtraction must fit signed i64",
-        )
-    })?;
+
+    // Modular reasoning updates harness state strictly from the proven callee postcondition.
+    let next = match spec.ensures {
+        ProofEnsures::SubtractAmount => initial.checked_sub(call.amount).ok_or_else(|| {
+            semantic_error(
+                call.span,
+                "subtraction overflow",
+                "the checked subtraction must fit signed i64",
+            )
+        })?,
+        ProofEnsures::AddAmount => initial.checked_add(call.amount).ok_or_else(|| {
+            semantic_error(
+                call.span,
+                "addition overflow",
+                "the checked addition must fit signed i64",
+            )
+        })?,
+    };
     values.insert(call.binding, next);
     Ok(())
 }
@@ -494,9 +733,10 @@ mod tests {
                                 max: amount_high,
                                 origin: crate::hir::DeclarationOrigin::Source(template.span),
                             };
-                            let proof_body: Vec<ProofSubtract> = body
+                            let proof_body: Vec<ProofStep> = body
                                 .iter()
-                                .map(|operand| ProofSubtract {
+                                .map(|operand| ProofStep {
+                                    op: VerifiedAssignOp::Subtract,
                                     operand: match operand {
                                         Some(value) => Operand::Literal(*value),
                                         None => Operand::Parameter,
@@ -530,7 +770,7 @@ mod tests {
     fn numerical_kernel_preserves_extreme_and_empty_domain_coverage() {
         let program = crate::compile_source(include_str!("../../examples/battery_ok.bow")).unwrap();
         let function = program.functions[0].as_verified().unwrap();
-        let body = proof_body(&program, function).unwrap();
+        let body = proof_spec(&program, function).unwrap().body;
         let full = RangeType {
             id: function.amount_param.ty,
             name: "Full".into(),
@@ -591,5 +831,115 @@ mod tests {
             ),
             (1, 1)
         );
+    }
+
+    // Cross-check the exact polygon-vertex replenishment prover against brute-force
+    // enumeration of every integer pair in small signed domains across ceilings
+    // and mixed += and -= straight-line statement sequences.
+    #[test]
+    fn replenishment_proofs_match_exhaustive_execution_on_small_domains() {
+        let prototype =
+            crate::compile_source(include_str!("../../examples/battery_ok.bow")).unwrap();
+        let template = prototype.functions[0].as_verified().unwrap();
+        let bodies: &[&[(VerifiedAssignOp, Option<i64>)]] = &[
+            &[],
+            &[(VerifiedAssignOp::Add, None)],
+            &[(VerifiedAssignOp::Add, Some(0))],
+            &[(VerifiedAssignOp::Add, Some(1))],
+            &[(VerifiedAssignOp::Subtract, Some(-1))],
+            &[
+                (VerifiedAssignOp::Add, Some(1)),
+                (VerifiedAssignOp::Add, None),
+                (VerifiedAssignOp::Subtract, Some(1)),
+            ],
+            &[
+                (VerifiedAssignOp::Add, None),
+                (VerifiedAssignOp::Subtract, Some(1)),
+                (VerifiedAssignOp::Add, Some(1)),
+            ],
+        ];
+        let mut checked_cases = 0usize;
+        for low in -2..=2 {
+            for high in low..=2 {
+                for amount_low in -2..=2 {
+                    for amount_high in amount_low..=2 {
+                        for ceiling in -3..=3 {
+                            for body in bodies {
+                                let mut has_inputs = false;
+                                let mut valid = true;
+                                for initial in low..=high {
+                                    for amount in amount_low..=amount_high {
+                                        if initial + amount > ceiling {
+                                            continue;
+                                        }
+                                        has_inputs = true;
+                                        let mut current = initial;
+                                        for &(op, operand) in *body {
+                                            let rhs = operand.unwrap_or(amount);
+                                            match op {
+                                                VerifiedAssignOp::Add => current += rhs,
+                                                VerifiedAssignOp::Subtract => current -= rhs,
+                                            }
+                                            valid &= current >= low && current <= high;
+                                        }
+                                        valid &= current == initial + amount;
+                                    }
+                                }
+                                let state = RangeType {
+                                    id: prototype
+                                        .field(prototype.record(template.state_type).fields[0])
+                                        .range_type()
+                                        .unwrap(),
+                                    name: "State".into(),
+                                    min: low,
+                                    max: high,
+                                    origin: crate::hir::DeclarationOrigin::Source(template.span),
+                                };
+                                let amount = RangeType {
+                                    id: template.amount_param.ty,
+                                    name: "Amount".into(),
+                                    min: amount_low,
+                                    max: amount_high,
+                                    origin: crate::hir::DeclarationOrigin::Source(template.span),
+                                };
+                                let proof_body: Vec<ProofStep> = body
+                                    .iter()
+                                    .map(|&(op, operand)| ProofStep {
+                                        op,
+                                        operand: match operand {
+                                            Some(value) => Operand::Literal(value),
+                                            None => Operand::Parameter,
+                                        },
+                                        span: template.body[0].span,
+                                    })
+                                    .collect();
+                                for state_first in [true, false] {
+                                    let requires = ProofRequires::SumAtMostLiteral {
+                                        ceiling,
+                                        state_first,
+                                    };
+                                    let outcome = prove_affine_spec(
+                                        &prototype,
+                                        template,
+                                        &state,
+                                        &amount,
+                                        requires,
+                                        ProofEnsures::AddAmount,
+                                        &proof_body,
+                                    );
+                                    assert_eq!(
+                                        outcome.is_ok(),
+                                        has_inputs && valid,
+                                        "state={low}..{high}, amount={amount_low}..{amount_high}, ceiling={ceiling}, state_first={state_first}, body={body:?}"
+                                    );
+                                    checked_cases += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked_cases, 22_050);
     }
 }
