@@ -1248,7 +1248,7 @@ impl Resolver<'_> {
                     return Err(error(expression.span, "Result construction is ordinary-only", "verified and harness Result forms are excluded"));
                 }
                 ResolvedExprKind::ResultConstruct { tag: *tag, payload: Box::new(self.expression(payload, scope, false)?), variant_span: *variant_span }
-            },
+            }
             ast::ExprKind::Deref { reference } => ResolvedExprKind::Deref {
                 reference: self.reference_place(reference, scope, expression.span)?,
             },
