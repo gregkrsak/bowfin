@@ -204,7 +204,7 @@ If you are on **64-bit Linux (`x86_64`)** and want to compile a **resource-free*
 
 | Command | Plain-English summary |
 |---|---|
-| `bowfin verify <file.bow>` | Checks your code and proves supported math contracts (`requires`/`ensures`) |
+| `bowfin verify [--require-proof] <file.bow>` | Checks your code and proves supported math contracts (`requires`/`ensures`); pass `--require-proof` to exit non-zero if zero `verified` function bodies were proven |
 | `bowfin check <file.bow>` | Checks syntax, types, ownership, borrowing, and effects (same current pass as `verify`) |
 | `bowfin run <file.bow> --function <name>` | Runs a function in the safe, cross-platform interpreter ([details](../docs/BOUNDED_EXECUTION.md)) |
 | `bowfin audit <file.bow> --function <name> --profile sensor-demo` | Audits resource handling and limits under the `sensor-demo` profile |

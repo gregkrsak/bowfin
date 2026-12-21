@@ -63,31 +63,57 @@ fn run() -> Result<(), i32> {
         return Err(2);
     }
 
-    let Some(path) = args.next() else {
+    // Parse positional input path and CLI flags for check and verify in any
+    // order so callers and CI scripts can pass strict proof enforcement either
+    // before or after the source file path alongside commentless-source lint
+    // controls. Duplicate strict-proof flags, strict-proof flags passed to
+    // check, unknown flags, and extra input paths fail closed with exit code 2.
+    let mut path: Option<String> = None;
+    let mut require_proof = false;
+    let mut lint = lint_reporting::Settings::default();
+    let mut level_seen = false;
+    let mut capacity_seen = false;
+    while let Some(arg) = args.next() {
+        if arg == "--require-proof" {
+            if command != "verify" {
+                eprintln!("error: --require-proof is supported only with `{COMMAND} verify`");
+                return Err(2);
+            }
+            if require_proof {
+                eprintln!("error: duplicate --require-proof option");
+                return Err(2);
+            }
+            require_proof = true;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--allow" | "--warn" | "--deny" | "--max-lint-report-bytes"
+        ) {
+            let value = args.next().ok_or_else(|| {
+                eprintln!("error: missing lint option value");
+                2
+            })?;
+            lint_option(&arg, &value, &mut lint, &mut level_seen, &mut capacity_seen)?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            eprintln!("error: unknown check/verify option");
+            return Err(2);
+        }
+        if path.is_some() {
+            eprintln!("error: unexpected extra input path `{arg}`");
+            print_usage();
+            return Err(2);
+        }
+        path = Some(arg);
+    }
+
+    let Some(path) = path else {
         eprintln!("error: missing .bow input path");
         print_usage();
         return Err(2);
     };
-
-    let mut lint = lint_reporting::Settings::default();
-    let mut level_seen = false;
-    let mut capacity_seen = false;
-    while let Some(flag) = args.next() {
-        let value = args.next().ok_or_else(|| {
-            eprintln!("error: missing lint option value");
-            2
-        })?;
-        if !lint_option(
-            &flag,
-            &value,
-            &mut lint,
-            &mut level_seen,
-            &mut capacity_seen,
-        )? {
-            eprintln!("error: unknown check/verify option");
-            return Err(2);
-        }
-    }
 
     let source = match fs::read_to_string(&path) {
         Ok(source) => source,
@@ -130,6 +156,17 @@ fn run() -> Result<(), i32> {
     let report = verify::verify_report(&program);
 
     if report.diagnostics.is_empty() {
+        // When strict proof enforcement is requested on verify, fail closed
+        // before secondary lint reporting or stdout summary output whenever
+        // zero verified function bodies were statically proven. Primary
+        // verifier diagnostics continue to take precedence via the non-empty
+        // diagnostics branch below.
+        if require_proof && report.functions_proven == 0 {
+            eprintln!(
+                "error: --require-proof failed for `{path}`: no `verified` function bodies were proven (function bodies proven: 0; ordinary functions are type-checked only, not statically proven)"
+            );
+            return Err(1);
+        }
         lint_gate(&facts, &path, lint).map_err(lint_status)?;
         let ordinary = program
             .functions()
@@ -188,8 +225,11 @@ fn run() -> Result<(), i32> {
     Err(1)
 }
 
+// Print the top-level CLI synopsis for check and verify, documenting the
+// optional strict proof flag supported by verify and emitting the legacy alias
+// role line when invoked through the compatibility binary.
 fn print_usage() {
-    eprintln!("usage: {COMMAND} <check|verify> <file.bow>");
+    eprintln!("usage: {COMMAND} <check|verify [--require-proof]> <file.bow>");
     print_compatibility_role();
 }
 
