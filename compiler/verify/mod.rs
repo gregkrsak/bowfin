@@ -79,6 +79,11 @@ fn semantic_error(
 enum ProofRequires {
     // Depletion bound: amount <= state.field (half-plane y <= x).
     AmountAtMostState,
+    // Floor depletion bound: amount <= state.field - floor or
+    // floor <= state.field - amount (half-plane x - y >= floor), gated to
+    // non-negative floor literals at source contract admission and retaining
+    // the written inequality orientation for counterexamples and call checks.
+    FloorDepletion { floor: i64, amount_on_left: bool },
     // Replenishment bound: state.field + amount <= ceiling or
     // amount + state.field <= ceiling (half-plane x + y <= ceiling), retaining
     // written operand order for counterexample and call-harness diagnostics.
@@ -90,6 +95,14 @@ impl ProofRequires {
     fn satisfied_fact(self, state: i128, amount: i128) -> String {
         match self {
             Self::AmountAtMostState => format!("{amount} <= {state} is true"),
+            Self::FloorDepletion {
+                floor,
+                amount_on_left: true,
+            } => format!("{amount} <= {state} - {floor} is true"),
+            Self::FloorDepletion {
+                floor,
+                amount_on_left: false,
+            } => format!("{floor} <= {state} - {amount} is true"),
             Self::SumAtMostLiteral {
                 ceiling,
                 state_first: true,
@@ -141,6 +154,31 @@ fn input_vertices(
             for value in [x_min, x_max, y_min, y_max] {
                 if value >= x_min && value <= x_max && value >= y_min && value <= y_max {
                     points.push((value, value));
+                }
+            }
+        }
+        ProofRequires::FloorDepletion { floor, .. } => {
+            let f = i128::from(floor);
+            // Collect all rectangle corners inside the half-plane x - y >= f.
+            for x in [x_min, x_max] {
+                for y in [y_min, y_max] {
+                    if x - y >= f {
+                        points.push((x, y));
+                    }
+                }
+            }
+            // Intersect x - y == f with vertical rectangle edges x == x_min and x == x_max.
+            for x in [x_min, x_max] {
+                let y = x - f;
+                if y >= y_min && y <= y_max {
+                    points.push((x, y));
+                }
+            }
+            // Intersect x - y == f with horizontal rectangle edges y == y_min and y == y_max.
+            for y in [y_min, y_max] {
+                let x = y + f;
+                if x >= x_min && x <= x_max {
+                    points.push((x, y));
                 }
             }
         }
@@ -204,7 +242,8 @@ fn unsupported(expression: &TypedExpr, role: &str) -> Box<Diagnostic> {
         expression.span,
         "well-typed expression is not yet supported by the prototype verifier",
         format!(
-            "unsupported {role}; this verifier requires amount <= state.field or \
+            "unsupported {role}; this verifier requires amount <= state.field, \
+             amount <= state.field - F or F <= state.field - amount (for non-negative integer literal F >= 0), or \
              state.field + amount <= C (or amount + state.field <= C), \
              state.field == old(state.field) - amount or \
              state.field == old(state.field) + amount (or amount + old(state.field)), \
@@ -252,6 +291,44 @@ fn proof_spec(program: &Program, function: &VerifiedFunction) -> VerificationRes
             left,
             right,
         } => match (&left.kind, &right.kind) {
+            // Floor depletion form: amount <= state.field - F for non-negative F (F >= 0).
+            // Negative integer literal floors fall through to None and fail closed via unsupported.
+            (
+                _,
+                ExprKind::Binary {
+                    op: BinaryOp::Subtract,
+                    left: diff_left,
+                    right: diff_right,
+                },
+            ) if is_amount(left, function) && is_state(diff_left, function, field, false) => {
+                match &diff_right.kind {
+                    ExprKind::IntegerLiteral(floor) if *floor >= 0 => {
+                        Some(ProofRequires::FloorDepletion {
+                            floor: *floor,
+                            amount_on_left: true,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            // Floor depletion form: F <= state.field - amount for non-negative F (F >= 0).
+            // Negative integer literal floors fall through to None and fail closed via unsupported.
+            (
+                ExprKind::IntegerLiteral(floor),
+                ExprKind::Binary {
+                    op: BinaryOp::Subtract,
+                    left: diff_left,
+                    right: diff_right,
+                },
+            ) if *floor >= 0
+                && is_state(diff_left, function, field, false)
+                && is_amount(diff_right, function) =>
+            {
+                Some(ProofRequires::FloorDepletion {
+                    floor: *floor,
+                    amount_on_left: false,
+                })
+            }
             (
                 ExprKind::Binary {
                     op: BinaryOp::Add,
@@ -616,6 +693,40 @@ fn check_call(
                 .into());
             }
         }
+        ProofRequires::FloorDepletion {
+            floor,
+            amount_on_left,
+        } => {
+            if i128::from(initial) - i128::from(call.amount) < i128::from(floor) {
+                let (required, known, conclusion) = if amount_on_left {
+                    (
+                        format!("{amount_name} <= {}.{} - {floor}", binding.name, field_name),
+                        vec![
+                            format!("{amount_name} == {}", call.amount),
+                            format!("{}.{} == {initial}", binding.name, field_name),
+                        ],
+                        format!("{} <= {initial} - {floor} is false", call.amount),
+                    )
+                } else {
+                    (
+                        format!("{floor} <= {}.{} - {amount_name}", binding.name, field_name),
+                        vec![
+                            format!("{}.{} == {initial}", binding.name, field_name),
+                            format!("{amount_name} == {}", call.amount),
+                        ],
+                        format!("{floor} <= {initial} - {} is false", call.amount),
+                    )
+                };
+                return Err(Diagnostic {
+                    message: "precondition cannot be established".into(),
+                    span: call.span,
+                    required,
+                    known,
+                    conclusion,
+                }
+                .into());
+            }
+        }
         ProofRequires::SumAtMostLiteral {
             ceiling,
             state_first,
@@ -731,6 +842,7 @@ mod tests {
                                 name: "State".into(),
                                 min: low,
                                 max: high,
+                                parent: None,
                                 origin: crate::hir::DeclarationOrigin::Source(template.span),
                             };
                             let amount = RangeType {
@@ -738,6 +850,7 @@ mod tests {
                                 name: "Amount".into(),
                                 min: amount_low,
                                 max: amount_high,
+                                parent: None,
                                 origin: crate::hir::DeclarationOrigin::Source(template.span),
                             };
                             let proof_body: Vec<ProofStep> = body
@@ -783,6 +896,7 @@ mod tests {
             name: "Full".into(),
             min: i64::MIN,
             max: i64::MAX,
+            parent: None,
             origin: crate::hir::DeclarationOrigin::Source(function.span),
         };
         let zero = RangeType {
@@ -790,6 +904,7 @@ mod tests {
             name: "Zero".into(),
             min: 0,
             max: 0,
+            parent: None,
             origin: crate::hir::DeclarationOrigin::Source(function.span),
         };
         assert!(prove_affine_function(&program, function, &full, &zero, &body).is_ok());
@@ -798,6 +913,7 @@ mod tests {
             name: "Small".into(),
             min: 0,
             max: 100,
+            parent: None,
             origin: crate::hir::DeclarationOrigin::Source(function.span),
         };
         let too_much = RangeType {
@@ -805,6 +921,7 @@ mod tests {
             name: "TooMuch".into(),
             min: 101,
             max: 200,
+            parent: None,
             origin: crate::hir::DeclarationOrigin::Source(function.span),
         };
         let error =
@@ -900,6 +1017,7 @@ mod tests {
                                     name: "State".into(),
                                     min: low,
                                     max: high,
+                                    parent: None,
                                     origin: crate::hir::DeclarationOrigin::Source(template.span),
                                 };
                                 let amount = RangeType {
@@ -907,6 +1025,7 @@ mod tests {
                                     name: "Amount".into(),
                                     min: amount_low,
                                     max: amount_high,
+                                    parent: None,
                                     origin: crate::hir::DeclarationOrigin::Source(template.span),
                                 };
                                 let proof_body: Vec<ProofStep> = body
@@ -938,6 +1057,118 @@ mod tests {
                                         outcome.is_ok(),
                                         has_inputs && valid,
                                         "state={low}..{high}, amount={amount_low}..{amount_high}, ceiling={ceiling}, state_first={state_first}, body={body:?}"
+                                    );
+                                    checked_cases += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked_cases, 22_050);
+    }
+
+    // Cross-check the exact polygon-vertex floor-depletion prover against brute-force
+    // enumeration of every integer pair in small signed domains across signed floors,
+    // both written precondition orientations, and mixed += and -= body sequences.
+    #[test]
+    fn floor_depletion_proofs_match_exhaustive_execution_on_small_domains() {
+        let prototype =
+            crate::compile_source(include_str!("../../examples/battery_ok.bow")).unwrap();
+        let template = prototype.functions[0].as_verified().unwrap();
+        let bodies: &[&[(VerifiedAssignOp, Option<i64>)]] = &[
+            &[],
+            &[(VerifiedAssignOp::Subtract, None)],
+            &[(VerifiedAssignOp::Subtract, Some(0))],
+            &[(VerifiedAssignOp::Subtract, Some(1))],
+            &[(VerifiedAssignOp::Add, Some(-1))],
+            &[
+                (VerifiedAssignOp::Subtract, Some(1)),
+                (VerifiedAssignOp::Subtract, None),
+                (VerifiedAssignOp::Add, Some(1)),
+            ],
+            &[
+                (VerifiedAssignOp::Subtract, None),
+                (VerifiedAssignOp::Add, Some(1)),
+                (VerifiedAssignOp::Subtract, Some(1)),
+            ],
+        ];
+        let mut checked_cases = 0usize;
+        for low in -2..=2 {
+            for high in low..=2 {
+                for amount_low in -2..=2 {
+                    for amount_high in amount_low..=2 {
+                        for floor in -3..=3 {
+                            for body in bodies {
+                                let mut has_inputs = false;
+                                let mut valid = true;
+                                for initial in low..=high {
+                                    for amount in amount_low..=amount_high {
+                                        if initial - amount < floor {
+                                            continue;
+                                        }
+                                        has_inputs = true;
+                                        let mut current = initial;
+                                        for &(op, operand) in *body {
+                                            let rhs = operand.unwrap_or(amount);
+                                            match op {
+                                                VerifiedAssignOp::Add => current += rhs,
+                                                VerifiedAssignOp::Subtract => current -= rhs,
+                                            }
+                                            valid &= current >= low && current <= high;
+                                        }
+                                        valid &= current == initial - amount;
+                                    }
+                                }
+                                let state = RangeType {
+                                    id: prototype
+                                        .field(prototype.record(template.state_type).fields[0])
+                                        .range_type()
+                                        .unwrap(),
+                                    name: "State".into(),
+                                    min: low,
+                                    max: high,
+                                    parent: None,
+                                    origin: crate::hir::DeclarationOrigin::Source(template.span),
+                                };
+                                let amount = RangeType {
+                                    id: template.amount_param.ty,
+                                    name: "Amount".into(),
+                                    min: amount_low,
+                                    max: amount_high,
+                                    parent: None,
+                                    origin: crate::hir::DeclarationOrigin::Source(template.span),
+                                };
+                                let proof_body: Vec<ProofStep> = body
+                                    .iter()
+                                    .map(|&(op, operand)| ProofStep {
+                                        op,
+                                        operand: match operand {
+                                            Some(value) => Operand::Literal(value),
+                                            None => Operand::Parameter,
+                                        },
+                                        span: template.body[0].span,
+                                    })
+                                    .collect();
+                                for amount_on_left in [true, false] {
+                                    let requires = ProofRequires::FloorDepletion {
+                                        floor,
+                                        amount_on_left,
+                                    };
+                                    let outcome = prove_affine_spec(
+                                        &prototype,
+                                        template,
+                                        &state,
+                                        &amount,
+                                        requires,
+                                        ProofEnsures::SubtractAmount,
+                                        &proof_body,
+                                    );
+                                    assert_eq!(
+                                        outcome.is_ok(),
+                                        has_inputs && valid,
+                                        "state={low}..{high}, amount={amount_low}..{amount_high}, floor={floor}, amount_on_left={amount_on_left}, body={body:?}"
                                     );
                                     checked_cases += 1;
                                 }

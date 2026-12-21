@@ -285,7 +285,7 @@ pub(super) fn expression(
         }
         ExprKind::Binary { op, left, right } => {
             let numeric = |a, b| {
-                matches!((a,b), (ExprType::Range(x),ExprType::Range(y)) if x == y)
+                matches!((a, b), (ExprType::Range(x), ExprType::Range(y)) if p.same_range_domain(x, y))
                     || matches!(
                         (a, b),
                         (ExprType::Range(_), ExprType::IntegerLiteral)
@@ -305,21 +305,26 @@ pub(super) fn expression(
                             || numeric(left.ty, right.ty))
                 }
                 hir::BinaryOp::LessEqual => e.ty == ExprType::Bool && numeric(left.ty, right.ty),
-                // Addition permits matching nominal range operands or one named
-                // range paired with an integer literal in either operand position.
+                // Addition admits ancestor/subrange pairs in either order (producing
+                // the ancestor range) or one named range paired with an integer literal.
                 hir::BinaryOp::Add => match (left.ty, right.ty) {
                     (ExprType::Range(a), ExprType::Range(b)) => {
-                        a == b && e.ty == ExprType::Range(a)
+                        (p.is_subrange_or_equal(b, a) && e.ty == ExprType::Range(a))
+                            || (p.is_subrange_or_equal(a, b) && e.ty == ExprType::Range(b))
                     }
                     (ExprType::Range(a), ExprType::IntegerLiteral)
                     | (ExprType::IntegerLiteral, ExprType::Range(a)) => e.ty == ExprType::Range(a),
                     _ => false,
                 },
-                hir::BinaryOp::Subtract => {
-                    matches!(left.ty, ExprType::Range(_))
-                        && e.ty == left.ty
-                        && (right.ty == left.ty || right.ty == ExprType::IntegerLiteral)
-                }
+                // Subtraction requires a named range on the left and that same range,
+                // a declared subrange of it, or an integer literal on the right.
+                hir::BinaryOp::Subtract => match (left.ty, right.ty) {
+                    (ExprType::Range(a), ExprType::Range(b)) => {
+                        p.is_subrange_or_equal(b, a) && e.ty == ExprType::Range(a)
+                    }
+                    (ExprType::Range(a), ExprType::IntegerLiteral) => e.ty == ExprType::Range(a),
+                    _ => false,
+                },
             };
             if !valid {
                 return Err(bad());
@@ -536,9 +541,33 @@ pub(super) fn program_shape(p: &hir::Program, c: &Context) -> Result<(), Executi
     {
         return Err(bad());
     }
+    let range_count = p.ranges().len();
     for (i, r) in p.ranges().iter().enumerate() {
         if r.id != hir::RangeTypeId(i) || r.min > r.max {
             return Err(bad());
+        }
+        if let Some(parent_id) = r.parent {
+            if matches!(r.origin, hir::DeclarationOrigin::Catalog(_)) {
+                return Err(bad());
+            }
+            let Some(parent) = p.ranges().get(parent_id.0).filter(|pr| pr.id == parent_id) else {
+                return Err(bad());
+            };
+            if r.min < parent.min || r.max > parent.max {
+                return Err(bad());
+            }
+            let mut cursor = Some(parent_id);
+            let mut steps = 0usize;
+            while let Some(current) = cursor {
+                if current == r.id || steps >= range_count {
+                    return Err(bad());
+                }
+                let Some(node) = p.ranges().get(current.0).filter(|pr| pr.id == current) else {
+                    return Err(bad());
+                };
+                cursor = node.parent;
+                steps += 1;
+            }
         }
     }
     for (i, l) in p.locals().iter().enumerate() {

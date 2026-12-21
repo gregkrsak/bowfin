@@ -15,11 +15,14 @@ pub enum Statement {
     Call(Call),
 }
 
+// Parsed nominal signed 64-bit integer range declaration, optionally refined
+// from an existing parent range declaration via an explicit of-parent clause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeType {
     pub name: String,
     pub min: i64,
     pub max: i64,
+    pub parent: Option<(String, Span)>,
     pub span: Span,
 }
 

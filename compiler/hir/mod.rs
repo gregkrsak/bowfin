@@ -94,14 +94,83 @@ impl Program {
     pub fn binding(&self, id: BindingId) -> &RecordBinding {
         &self.bindings[id.0]
     }
+
+    // Walk the optional nominal subrange parent chain to its root domain range,
+    // bounding traversal by the range table length so malformed tables never loop.
+    pub fn root_range(&self, id: RangeTypeId) -> RangeTypeId {
+        let mut current = id;
+        let limit = self.ranges.len();
+        for _ in 0..limit {
+            let Some(range) = self.ranges.get(current.0).filter(|r| r.id == current) else {
+                break;
+            };
+            let Some(parent) = range.parent else {
+                break;
+            };
+            if self
+                .ranges
+                .get(parent.0)
+                .filter(|r| r.id == parent)
+                .is_none()
+            {
+                break;
+            }
+            current = parent;
+        }
+        current
+    }
+
+    // Return true when two canonical nominal ranges belong to the same root domain family.
+    pub fn same_range_domain(&self, a: RangeTypeId, b: RangeTypeId) -> bool {
+        self.ranges.get(a.0).is_some_and(|r| r.id == a)
+            && self.ranges.get(b.0).is_some_and(|r| r.id == b)
+            && self.root_range(a) == self.root_range(b)
+    }
+
+    // Return true when child equals ancestor or reaches ancestor along its
+    // declared nominal subrange parent chain within the bounded range table.
+    pub fn is_subrange_or_equal(&self, child: RangeTypeId, ancestor: RangeTypeId) -> bool {
+        if self.ranges.get(child.0).filter(|r| r.id == child).is_none()
+            || self
+                .ranges
+                .get(ancestor.0)
+                .filter(|r| r.id == ancestor)
+                .is_none()
+        {
+            return false;
+        }
+        let mut current = child;
+        let limit = self.ranges.len();
+        for _ in 0..=limit {
+            if current == ancestor {
+                return true;
+            }
+            let Some(parent) = self.ranges[current.0].parent else {
+                return false;
+            };
+            if self
+                .ranges
+                .get(parent.0)
+                .filter(|r| r.id == parent)
+                .is_none()
+            {
+                return false;
+            }
+            current = parent;
+        }
+        false
+    }
 }
 
+// Canonical resolved nominal range descriptor, recording optional direct parent
+// subrange lineage within a shared domain family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeType {
     pub id: RangeTypeId,
     pub name: String,
     pub min: i64,
     pub max: i64,
+    pub parent: Option<RangeTypeId>,
     pub origin: DeclarationOrigin,
 }
 /// Catalog rows have no source declaration or source location.

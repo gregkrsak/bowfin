@@ -2236,3 +2236,284 @@ function trap_neg_128() -> Full64 {
         .expect("CheckedAdd with OOB StopSiteId must fail validation");
     assert!(site_err.to_string().contains("CheckedAdd stop site OOB"));
 }
+
+// Verify Stage N2A support for nominal subrange declarations (including forward
+// and chained parent hierarchies), domain-family comparisons, commutative
+// ancestor/subrange addition, parent-minus-subrange subtraction, compound
+// assignments across locals/fields/references, 128-bit range traps, forged-plan
+// and tampered-HIR rejections, and 3-way native execution parity whenever
+// authentic llc and gcc binaries are available on the host.
+#[test]
+fn nominal_subranges_emit_valid_deterministic_llvm_ir_and_c17_and_match_three_way_execution() {
+    use super::admit::admit_named_entry;
+    use super::plan::{lower_plan, NumericCmpOp, PlanTypeV2};
+    use super::validate::validate_plan;
+    use crate::execution::RuntimeValue;
+
+    let source = r#"
+// Forward-declared chained subranges, sibling subrange, root domain, and unrelated domain.
+type Tiny = range 0..1 of Step;
+type Step = range 0..3 of Slots;
+type Sibling = range 2..5 of Slots;
+type Slots = range 0..10;
+type Unrelated = range 0..10;
+
+// Two-field counter record storing root and child subrange fields.
+record Counter {
+    total: Slots,
+    stride: Step
+}
+
+function mk_slots(v: Slots) -> Slots { return v; }
+function mk_step(v: Step) -> Step { return v; }
+function mk_tiny(v: Tiny) -> Tiny { return v; }
+function mk_sibling(v: Sibling) -> Sibling { return v; }
+function mk_unrelated(v: Unrelated) -> Unrelated { return v; }
+
+function adjust_counter(c: &mut Counter, slot_ref: &mut Slots, step: Step, tiny: Tiny) {
+    c.total += step;
+    c.total = c.total - tiny;
+    c.stride += tiny;
+    *slot_ref += step;
+    *slot_ref = *slot_ref - tiny;
+}
+
+function run_subrange_flow() -> Slots {
+    let base = mk_slots(4);
+    let step = mk_step(3);
+    let tiny = mk_tiny(1);
+    let sib = mk_sibling(4);
+    let unused_unrel = mk_unrelated(4);
+    let mut acc = (step + base) - tiny;
+    let chained = step - tiny;
+    acc = acc + chained;
+    let mut counter = Counter { total: acc, stride: chained };
+    counter.total = counter.total - step;
+    let mut extra = mk_slots(1);
+    adjust_counter(&mut counter, &mut extra, step, tiny);
+    if (tiny <= step) && (step <= sib) && (sib == base) && (unused_unrel == 4) {
+        return (counter.total + counter.stride) - extra;
+    }
+    return mk_slots(0);
+}
+
+function trap_subrange_add() -> Slots {
+    let near_top = mk_slots(9);
+    let step = mk_step(2);
+    return step + near_top;
+}
+
+function trap_subrange_sub() -> Slots {
+    let near_zero = mk_slots(1);
+    let step = mk_step(3);
+    return near_zero - step;
+}
+"#;
+
+    let exec =
+        prepare_execution(source, AdmissionLimits::default()).expect("prepare subrange module");
+
+    // Trace expected value of run_subrange_flow:
+    // acc = (3 + 4) - 1 = 6; chained = 3 - 1 = 2; acc = 6 + 2 = 8.
+    // counter = { total: 8, stride: 2 }; counter.total -= 3 -> 5; extra = 1.
+    // adjust_counter: counter.total = 5 + 3 - 1 = 7; counter.stride = 2 + 1 = 3;
+    // extra = 1 + 3 - 1 = 3.
+    // branch condition true -> returns (7 + 3) - 3 = 7 as Slots(7).
+    let flow_val = execute(
+        &exec,
+        exec.entry("run_subrange_flow").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .expect("run_subrange_flow must succeed");
+    assert!(matches!(
+        flow_val,
+        ExecutionResult::Value(RuntimeValue::Range(rv)) if rv.value == 7
+    ));
+
+    let add_trap = execute(
+        &exec,
+        exec.entry("trap_subrange_add").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .expect_err("2 + 9 must overflow Slots 0..10");
+    assert!(matches!(
+        add_trap.kind,
+        ErrorKind::RangeTrap {
+            computed: 11,
+            min: 0,
+            max: 10,
+            ..
+        }
+    ));
+
+    let sub_trap = execute(
+        &exec,
+        exec.entry("trap_subrange_sub").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .expect_err("1 - 3 must underflow Slots 0..10");
+    assert!(matches!(
+        sub_trap.kind,
+        ErrorKind::RangeTrap {
+            computed: -2,
+            min: 0,
+            max: 10,
+            ..
+        }
+    ));
+
+    for root in [
+        "run_subrange_flow",
+        "trap_subrange_add",
+        "trap_subrange_sub",
+    ] {
+        let prepared = prepare_named_native_module_v2(&exec, root).expect("admit and plan");
+        let ir_a = prepared.emit_llvm_ir().expect("emit llvm A");
+        let ir_b = prepared.emit_llvm_ir().expect("emit llvm B");
+        assert_eq!(ir_a, ir_b);
+        let c_a = prepared.emit_c17().expect("emit c17 A");
+        let c_b = prepared.emit_c17().expect("emit c17 B");
+        assert_eq!(c_a, c_b);
+        audit_llvm_ir_zero_libc_and_abi(&ir_a, prepared.plan(), root);
+        audit_c17_zero_libc_and_abi(&c_a, prepared.plan(), root);
+    }
+
+    // When authentic llc and gcc are installed, verify full 3-way native execution parity.
+    if resolve_pinned_llc(None).is_ok() && driver_resolve_gcc(None).is_ok() {
+        let tc = AuthenticToolchain::resolve_and_stage("nominal-subranges");
+        for root in [
+            "run_subrange_flow",
+            "trap_subrange_add",
+            "trap_subrange_sub",
+        ] {
+            let entry = exec.entry(root).unwrap();
+            let prepared = prepare_named_native_module_v2(&exec, root).unwrap();
+            let (llvm_bin, c_bin) = tc.compile_both_backends(&prepared, root);
+            assert_three_way_run(
+                &exec,
+                prepared.plan(),
+                entry,
+                &llvm_bin,
+                &c_bin,
+                ExecutionLimits::default(),
+                root,
+            );
+        }
+    }
+
+    // Forged CheckedSub subtracting parent Slots from child Step must fail plan validation.
+    let admitted = admit_named_entry(&exec, "run_subrange_flow").expect("admit run_subrange_flow");
+    let clean_plan = lower_plan(&admitted).expect("lower run_subrange_flow");
+    assert!(validate_plan(&admitted, &clean_plan).is_ok());
+
+    let step_id = exec
+        .program
+        .ranges()
+        .iter()
+        .find(|r| r.name == "Step")
+        .unwrap()
+        .id;
+    let slots_id = exec
+        .program
+        .ranges()
+        .iter()
+        .find(|r| r.name == "Slots")
+        .unwrap()
+        .id;
+    let unrelated_id = exec
+        .program
+        .ranges()
+        .iter()
+        .find(|r| r.name == "Unrelated")
+        .unwrap()
+        .id;
+
+    let flow_fn_idx = clean_plan
+        .functions
+        .iter()
+        .position(|f| f.name == "run_subrange_flow")
+        .unwrap();
+
+    let mut forged_sub_plan = clean_plan.clone();
+    {
+        let func = &mut forged_sub_plan.functions[flow_fn_idx];
+        let sub_pair = func.blocks[0]
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                PlanOpV2::CheckedSub {
+                    dst,
+                    left,
+                    right,
+                    range,
+                    site,
+                } if *range == step_id => Some((*dst, *left, *right, *site)),
+                _ => None,
+            })
+            .expect("expected CheckedSub producing Step");
+        func.temps[sub_pair.2 .0 as usize].ty = PlanTypeV2::Range(slots_id);
+    }
+    assert!(
+        validate_plan(&admitted, &forged_sub_plan).is_err(),
+        "forged CheckedSub(Step, Slots) must fail plan validation"
+    );
+
+    // Forged CompareNumeric comparing Slots against Unrelated must fail plan validation.
+    let mut forged_cmp_plan = clean_plan;
+    {
+        let func = &mut forged_cmp_plan.functions[flow_fn_idx];
+        let cmp_right = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .find_map(|op| match op {
+                PlanOpV2::CompareNumeric {
+                    op: NumericCmpOp::Equal,
+                    left,
+                    right,
+                    ..
+                } if func.temps[left.0 as usize].ty
+                    == PlanTypeV2::Range(
+                        exec.program
+                            .ranges()
+                            .iter()
+                            .find(|r| r.name == "Sibling")
+                            .unwrap()
+                            .id,
+                    ) =>
+                {
+                    Some(*right)
+                }
+                _ => None,
+            })
+            .expect("expected Sibling == Slots CompareNumeric");
+        func.temps[cmp_right.0 as usize].ty = PlanTypeV2::Range(unrelated_id);
+    }
+    assert!(
+        validate_plan(&admitted, &forged_cmp_plan).is_err(),
+        "forged CompareNumeric across unrelated domains must fail plan validation"
+    );
+
+    // Tampered HIR range tables (cyclic parent links, out-of-bounds parent IDs,
+    // and child bounds exceeding parent bounds) must fail HIR table validation.
+    let mut cyclic_hir = exec.program.clone();
+    cyclic_hir.ranges[slots_id.0].parent = Some(step_id);
+    assert!(
+        cyclic_hir.validate_record_expressions().is_err(),
+        "cyclic HIR range parent hierarchy must fail HIR validation"
+    );
+
+    let mut oob_parent_hir = exec.program.clone();
+    oob_parent_hir.ranges[step_id.0].parent = Some(RangeTypeId(999));
+    assert!(
+        oob_parent_hir.validate_record_expressions().is_err(),
+        "out-of-bounds HIR range parent ID must fail HIR validation"
+    );
+
+    let mut widened_child_hir = exec.program.clone();
+    widened_child_hir.ranges[step_id.0].max = 99;
+    assert!(
+        widened_child_hir.validate_record_expressions().is_err(),
+        "child range exceeding parent max bound must fail HIR validation"
+    );
+}

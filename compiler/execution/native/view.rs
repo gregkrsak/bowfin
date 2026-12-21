@@ -3198,6 +3198,7 @@ mod tests {
             name: "bounded".into(),
             min: -3,
             max: 7,
+            parent: None,
             origin: DeclarationOrigin::Source(span),
         }];
         let literal = TypedExpr {
