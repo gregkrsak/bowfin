@@ -721,8 +721,7 @@ fn exact_value(
         format!("{boundary} type mismatch between distinct named records")
     } else {
         format!("{boundary} type mismatch")
-    }
-    ;
+    };
     Err(Diagnostic::semantic(
         expression.span,
         message,
