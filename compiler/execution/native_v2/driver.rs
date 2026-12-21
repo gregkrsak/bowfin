@@ -760,6 +760,10 @@ mod tests {
             .expect("tool-free --emit-c must never probe llc or gcc");
 
         let c_text = fs::read_to_string(&out_c).expect("read .c");
+        assert!(
+            !c_text.contains('`'),
+            "emitted C17 must contain zero backticks"
+        );
         for section in [
             "Section 1: Runtime Include & 128-Bit Integer Typedefs",
             "Section 2: Nominal Record Struct Definitions",
