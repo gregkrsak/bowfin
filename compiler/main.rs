@@ -902,8 +902,7 @@ fn write_bounded_build_diagnostic(
         "error: detected host/tool failure [diagnostic truncated: rendering allowance exhausted]"
     } else {
         "error: diagnostic rendering allowance exhausted [truncated]"
-    }
-    ;
+    };
     execution::write_output(std::io::stderr().lock(), emergency).map_err(|_| 2)?;
     Err(exit_code)
 }
