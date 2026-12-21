@@ -87,15 +87,15 @@ function monitor() -> Result<success: Report, failure: Failure> effects io {
             Ok(sensor) => {
                 match sensor_read(&sensor) {
                     Ok(reading) => {
-                        // Subtraction of raw -1 increments with immediate range checks.
-                        summary.observations = summary.observations - -1;
+                        // Compound addition increments each report counter with immediate range checks.
+                        summary.observations += 1;
                         if summary.peak <= reading { summary.peak = reading; }
                         if 80 <= reading {
-                            summary.critical = summary.critical - -1;
+                            summary.critical += 1;
                             summary.disposition = 2;
                         } else {
                             if 50 <= reading {
-                                summary.warnings = summary.warnings - -1;
+                                summary.warnings += 1;
                                 if summary.disposition == 0 { summary.disposition = 1; }
                             }
                         }
@@ -106,7 +106,7 @@ function monitor() -> Result<success: Report, failure: Failure> effects io {
                         // below is reachable only after a successful read.
                         match sensor_finish(sensor) {
                             Ok(receipt) => {
-                                summary.completed = summary.completed - -1;
+                                summary.completed += 1;
                                 return Error(failed(&summary, 2, read_problem,
                                                     read_code(read_problem), 1));
                             }
@@ -118,7 +118,7 @@ function monitor() -> Result<success: Report, failure: Failure> effects io {
                     }
                 }
                 match sensor_finish(sensor) {
-                    Ok(receipt) => { summary.completed = summary.completed - -1; }
+                    Ok(receipt) => { summary.completed += 1; }
                     Error(problem) => {
                         return Error(failed(&summary, 3, problem, 0, 2));
                     }
