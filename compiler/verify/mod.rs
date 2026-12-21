@@ -79,8 +79,9 @@ fn semantic_error(
 enum ProofRequires {
     // Depletion bound: amount <= state.field (half-plane y <= x).
     AmountAtMostState,
-    // Non-zero floor depletion bound: amount <= state.field - floor or
-    // floor <= state.field - amount (half-plane x - y >= floor), retaining
+    // Floor depletion bound: amount <= state.field - floor or
+    // floor <= state.field - amount (half-plane x - y >= floor), gated to
+    // non-negative floor literals at source contract admission and retaining
     // the written inequality orientation for counterexamples and call checks.
     FloorDepletion { floor: i64, amount_on_left: bool },
     // Replenishment bound: state.field + amount <= ceiling or
@@ -242,7 +243,7 @@ fn unsupported(expression: &TypedExpr, role: &str) -> Box<Diagnostic> {
         "well-typed expression is not yet supported by the prototype verifier",
         format!(
             "unsupported {role}; this verifier requires amount <= state.field, \
-             amount <= state.field - F, F <= state.field - amount, or \
+             amount <= state.field - F or F <= state.field - amount (for non-negative integer literal F >= 0), or \
              state.field + amount <= C (or amount + state.field <= C), \
              state.field == old(state.field) - amount or \
              state.field == old(state.field) + amount (or amount + old(state.field)), \
@@ -290,7 +291,8 @@ fn proof_spec(program: &Program, function: &VerifiedFunction) -> VerificationRes
             left,
             right,
         } => match (&left.kind, &right.kind) {
-            // Floor depletion form: amount <= state.field - F.
+            // Floor depletion form: amount <= state.field - F for non-negative F (F >= 0).
+            // Negative integer literal floors fall through to None and fail closed via unsupported.
             (
                 _,
                 ExprKind::Binary {
@@ -299,16 +301,18 @@ fn proof_spec(program: &Program, function: &VerifiedFunction) -> VerificationRes
                     right: diff_right,
                 },
             ) if is_amount(left, function) && is_state(diff_left, function, field, false) => {
-                if let ExprKind::IntegerLiteral(floor) = diff_right.kind {
-                    Some(ProofRequires::FloorDepletion {
-                        floor,
-                        amount_on_left: true,
-                    })
-                } else {
-                    None
+                match &diff_right.kind {
+                    ExprKind::IntegerLiteral(floor) if *floor >= 0 => {
+                        Some(ProofRequires::FloorDepletion {
+                            floor: *floor,
+                            amount_on_left: true,
+                        })
+                    }
+                    _ => None,
                 }
             }
-            // Floor depletion form: F <= state.field - amount.
+            // Floor depletion form: F <= state.field - amount for non-negative F (F >= 0).
+            // Negative integer literal floors fall through to None and fail closed via unsupported.
             (
                 ExprKind::IntegerLiteral(floor),
                 ExprKind::Binary {
@@ -316,7 +320,10 @@ fn proof_spec(program: &Program, function: &VerifiedFunction) -> VerificationRes
                     left: diff_left,
                     right: diff_right,
                 },
-            ) if is_state(diff_left, function, field, false) && is_amount(diff_right, function) => {
+            ) if *floor >= 0
+                && is_state(diff_left, function, field, false)
+                && is_amount(diff_right, function) =>
+            {
                 Some(ProofRequires::FloorDepletion {
                     floor: *floor,
                     amount_on_left: false,

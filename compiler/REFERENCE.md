@@ -690,7 +690,7 @@ and broader HIR features remain future work.
 The verifier recognizes the resolved structure of the affine depletion and replenishment proof families:
 
 ```bowfin
-requires amount <= state.field // or amount <= state.field - F, or F <= state.field - amount
+requires amount <= state.field // or amount <= state.field - F, or F <= state.field - amount (for integer literal F >= 0)
 ensures state.field == old(state.field) - amount
 { state.field -= amount; } // +=, subrange amounts, and integer literal operands also supported
 ```
@@ -726,7 +726,8 @@ an admissible counterexample and source location.
 
 This is a specialized affine proof, not an SMT integration. The admissible input
 domain is a rectangle clipped by `amount <= state` or `state - amount >= F`
-(depletion, optionally preserving a non-zero integer floor `F`) or
+(depletion, optionally preserving a non-negative integer literal floor `F >= 0`;
+negative literal floors `F < 0` fail closed as unsupported) or
 `state + amount <= C` (replenishment). The checker evaluates each
 affine intermediate value and the final equality at every vertex of that polygon.
 Affine extrema occur at vertices, so these checks establish the obligations over

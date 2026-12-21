@@ -1442,4 +1442,65 @@ verified function bad_narrow(s: &mut TinyState, n: Slots)
         diags[0].message,
         "incompatible named range types for subtract-assignment: `Step` and `Slots`"
     );
+
+    // 7. Regression guard for BOW185-M01: negative integer literal floors in both
+    //    written orientations must fail closed at the unsupported verifier boundary
+    //    with single-spaced required detail text rather than admitting F < 0.
+    for neg_req in ["n <= b.copies - -1", "-1 <= b.copies - n"] {
+        let neg_floor_src = format!(
+            r#"
+type Copies = range 1..2;
+record Backup {{ copies: Copies }}
+
+verified function negative_floor(b: &mut Backup, n: Copies)
+    requires {neg_req}
+    ensures b.copies == old(b.copies) - n
+{{
+    b.copies -= n;
+}}
+"#
+        );
+        let prog = compile_source(&neg_floor_src)
+            .expect("negative floor contract remains well-typed before verifier admission");
+        let rep = verify_report(&prog);
+        assert_eq!(rep.functions_proven, 0, "for {neg_req}");
+        assert_eq!(rep.diagnostics.len(), 1, "for {neg_req}");
+        let diag = &rep.diagnostics[0];
+        assert_eq!(
+            diag.message, "well-typed expression is not yet supported by the prototype verifier",
+            "for {neg_req}"
+        );
+        assert!(
+            diag.required.contains("requires expression"),
+            "for {neg_req}: {}",
+            diag.required
+        );
+        assert!(
+            diag.required.contains("F >= 0"),
+            "for {neg_req}: {}",
+            diag.required
+        );
+        assert!(
+            !diag.required.contains("  "),
+            "unexpected consecutive spaces in raw required detail for {neg_req}: {:?}",
+            diag.required
+        );
+        let rendered = diag.render("negative_floor.bow", &neg_floor_src);
+        let rendered_required = rendered
+            .lines()
+            .skip_while(|line| *line != "required:")
+            .nth(1)
+            .and_then(|line| line.strip_prefix("    "))
+            .expect("rendered diagnostic must include an indented required detail line");
+        assert!(
+            !rendered_required.contains("  "),
+            "unexpected consecutive spaces in rendered required line for {neg_req}: {:?}",
+            rendered_required
+        );
+        assert_eq!(
+            diag.span,
+            prog.functions()[0].as_verified().unwrap().requires.span,
+            "for {neg_req}"
+        );
+    }
 }
