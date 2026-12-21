@@ -285,6 +285,10 @@ fn stage_n2a_cli_build_emit_llvm_and_emit_c_offline_and_klyxr_parity() {
         let c_1 = fs::read_to_string(&c_inline).unwrap();
         let c_2 = fs::read_to_string(&c_flag_o).unwrap();
         assert_eq!(c_1, c_2);
+        assert!(
+            !c_1.contains('`'),
+            "CLI --emit-c output must contain zero backticks"
+        );
         for sec in [
             "Section 1: Runtime Include & 128-Bit Integer Typedefs",
             "Section 2: Nominal Record Struct Definitions",
