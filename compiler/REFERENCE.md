@@ -16,9 +16,10 @@ This reference is for compiler engineers and contributors. It documents the exac
   range-valued amount parameter.
 - Exactly one `requires expression` and one `ensures expression`; both must type
   as `Bool`. Contracts use ordinary expression trees, not bespoke operand records.
-- Straight-line bodies containing zero or more `state.field -= expression;`
-  statements. Every target resolves to the mutable record parameter's field.
-  The RHS must type as that field's nominal range or as an integer literal.
+- Straight-line bodies containing zero or more `state.field -= expression;` or
+  `state.field += expression;` statements. Every target resolves to the mutable
+  record parameter's field. The RHS must type as that field's nominal range or
+  as an integer literal.
 - Record construction with a literal field value, followed by calls whose second
   argument is a literal. These top-level statements are a prototype execution
   harness, not a settled language entry-point design. Their source order matters.
@@ -535,7 +536,7 @@ Only these operators are implemented, in order from highest to lowest precedence
 |---|---|
 | Primary / calls / `old(...)` / named `*reference` | Grouping |
 | `!` | Prefix Boolean negation |
-| `-` | Left |
+| `+`, `-` | Left |
 | `<=` | Non-associative |
 | `==` | Non-associative |
 | `&&` | Left |
@@ -556,13 +557,20 @@ base type or implicit conversion mechanism.
 | `&&`, `||` | Bool, Bool | Bool |
 | `==` | Bool/Bool; same-range/same-range; range/literal either way; literal/literal | Bool |
 | `<=` | Same-range/same-range; range/literal either way; literal/literal | Bool |
+| `+` | Same-range/same-range; range/literal either way | The nominal range identity |
 | `-` | Same-range/same-range; range/literal | The left range identity |
+| `field += expression` | RHS is the target's range or an integer literal | Statement |
 | `field -= expression` | RHS is the target's range or an integer literal | Statement |
 
 Named ranges remain distinct even with identical or overlapping bounds. Operator
-compatibility uses `RangeTypeId`, never display-name equality. Only the two listed
-subtraction combinations are enabled; literal-minus-range and literal-minus-literal
-are rejected. No generalized coercion or arithmetic system is introduced.
+compatibility uses `RangeTypeId`, never display-name equality. Addition accepts a
+named range paired with the same named range or with an integer literal on either
+side, while bare literal-plus-literal is rejected. Only the two listed subtraction
+combinations are enabled; literal-minus-range and literal-minus-literal are
+rejected. Ordinary functions also desugar statement-only `target += rhs;` across
+mutable locals, owned mutable record fields, `&mutable Record` fields, and
+`*reference` targets to `target = target + rhs;`. No generalized coercion or
+arithmetic system is introduced.
 
 A `Range(T)` result type does **not** prove overflow safety or membership in T's
 bounds. Those require proof or a future runtime enforcement rule; ordinary functions
@@ -668,12 +676,20 @@ and broader HIR features remain future work.
 
 ## What the proof establishes
 
-The verifier recognizes the resolved structure of exactly this proof family:
+The verifier recognizes the resolved structure of the affine depletion and replenishment proof families:
 
 ```bowfin
 requires amount <= state.field
 ensures state.field == old(state.field) - amount
-{ state.field -= amount; } // integer literal operands also supported
+{ state.field -= amount; } // += and integer literal operands also supported
+```
+
+and:
+
+```bowfin
+requires state.field + amount <= C // or amount + state.field <= C
+ensures state.field == old(state.field) + amount // or amount + old(state.field)
+{ state.field += amount; } // -= and integer literal operands also supported
 ```
 
 Parentheses that preserve this structure are accepted. Recognition uses parameter
@@ -685,19 +701,21 @@ relevant expression span. The adapter does not simplify expressions or prove
 Boolean formulas. It lowers only supported body operands to private numerical
 inputs; there is no second contract representation or broadened proof kernel.
 
-For **each verified function in that proof family**, including uncalled functions, the checker proves
+For **each verified function in those proof families**, including uncalled functions, the checker proves
 that for every input within the two declared ranges satisfying its precondition:
 
-1. Every body subtraction fits signed i64.
+1. Every body addition or subtraction fits signed i64.
 2. Every assigned field value remains within its declared range.
-3. The final field value equals its entry value minus the amount.
+3. The final field value equals its entry value minus or plus the amount, matching the declared `ensures` clause.
 
 `old(state.field)` means the field's value at function entry. The currently
-supported function can change only that one field. A failed obligation includes
+supported function can change only that one field, using straight-line `+=` and
+`-=` steps with amount or integer-literal operands. A failed obligation includes
 an admissible counterexample and source location.
 
 This is a specialized affine proof, not an SMT integration. The admissible input
-domain is a rectangle clipped by `amount <= state`. The checker evaluates each
+domain is a rectangle clipped by `amount <= state` (depletion) or
+`state + amount <= C` (replenishment). The checker evaluates each
 affine intermediate value and the final equality at every vertex of that polygon.
 Affine extrema occur at vertices, so these checks establish the obligations over
 the entire domain, rather than just observed calls. Vertex coordinates are

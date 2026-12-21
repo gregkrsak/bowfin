@@ -1103,6 +1103,17 @@ fn emit_op_comment_c(
                 r.max
             );
         }
+        PlanOpV2::CheckedAdd { range, site, .. } => {
+            let r = find_range(plan, *range, Some(func.id))?;
+            let site_desc = describe_stop_site(plan, site.0, Some(func.id))?;
+            let _ = writeln!(
+                out,
+                "    /* Checked 128-bit addition & range trap guard: {} [{}..={}] ({site_desc}) */",
+                sanitize_c_comment(&r.name),
+                r.min,
+                r.max
+            );
+        }
         PlanOpV2::CheckedSub { range, site, .. } => {
             let r = find_range(plan, *range, Some(func.id))?;
             let site_desc = describe_stop_site(plan, site.0, Some(func.id))?;
@@ -1320,6 +1331,21 @@ fn emit_op_c(
                 "    tmp_{} = (uint8_t)(tmp_{} == 0u ? 1u : 0u);",
                 dst.0, operand.0
             );
+        }
+        PlanOpV2::CheckedAdd {
+            dst,
+            left,
+            right,
+            range,
+            site,
+        } => {
+            // Widen both signed 64-bit operands to 128-bit integers before adding
+            // so C17 signed overflow is impossible and trap witnesses are exact.
+            let expr = format!(
+                "((bowfin_i128)tmp_{} + (bowfin_i128)tmp_{})",
+                left.0, right.0
+            );
+            emit_checked_i128_range_store_c(out, plan, func.id, &expr, *range, site.0, *dst)?;
         }
         PlanOpV2::CheckedSub {
             dst,

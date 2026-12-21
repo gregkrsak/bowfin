@@ -156,10 +156,12 @@ pub(crate) struct ResolvedVerifiedFunction {
     pub amount_param: hir::RangeParameter,
     pub requires: ResolvedExpr,
     pub ensures: ResolvedExpr,
-    pub body: Vec<ResolvedSubtract>,
+    pub body: Vec<ResolvedVerifiedAssign>,
 }
+// Resolved compound state-field assignment inside a verified function body.
 #[derive(Debug)]
-pub(crate) struct ResolvedSubtract {
+pub(crate) struct ResolvedVerifiedAssign {
+    pub op: ast::VerifiedAssignOp,
     pub target: hir::FieldAccess,
     pub operand: ResolvedExpr,
     pub span: Span,
@@ -1040,7 +1042,8 @@ impl Resolver<'_> {
                 let ensures = self.expression(&f.ensures, &scope, true)?;
                 let mut body = Vec::new();
                 for s in &f.body {
-                    body.push(ResolvedSubtract {
+                    body.push(ResolvedVerifiedAssign {
+                        op: s.op,
                         target: self.access(&s.target, &scope)?,
                         operand: self.expression(&s.operand, &scope, false)?,
                         span: s.span,

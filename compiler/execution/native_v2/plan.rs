@@ -214,6 +214,14 @@ pub(in crate::execution) enum PlanOpV2 {
         dst: TempId,
         operand: TempId,
     },
+    // Checked 128-bit addition trapping when the sum exits the nominal range.
+    CheckedAdd {
+        dst: TempId,
+        left: TempId,
+        right: TempId,
+        range: RangeTypeId,
+        site: StopSiteId,
+    },
     CheckedSub {
         dst: TempId,
         left: TempId,
@@ -850,6 +858,36 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 *cur_block = join_block;
                 let dst = self.alloc_temp(PlanTypeV2::Bool, expr.span)?;
                 self.push_op(*cur_block, PlanOpV2::ReadShortCircuitSlot { dst, slot });
+                Ok(dst)
+            }
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                left,
+                right,
+            } => {
+                // Evaluate left and right operands in source order before checking
+                // the 128-bit sum against the destination nominal range bounds.
+                let left_t =
+                    self.lower_expr(fn_id, mir_block, cur_block, left, next_depth, op_span)?;
+                let right_t =
+                    self.lower_expr(fn_id, mir_block, cur_block, right, next_depth, op_span)?;
+                let ExprType::Range(range) = expr.ty else {
+                    return Err(ExecutionError::integrity(
+                        "Stage N2A Add lacks Range result type",
+                    ));
+                };
+                let trap_site = self.expr_stop_site(op_span, expr.span, Some(range))?;
+                let dst = self.alloc_temp(PlanTypeV2::Range(range), expr.span)?;
+                self.push_op(
+                    *cur_block,
+                    PlanOpV2::CheckedAdd {
+                        dst,
+                        left: left_t,
+                        right: right_t,
+                        range,
+                        site: trap_site,
+                    },
+                );
                 Ok(dst)
             }
             ExprKind::Binary {

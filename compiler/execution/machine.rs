@@ -1556,6 +1556,14 @@ impl<'a> Machine<'a> {
         let a = self.number(left)?;
         let b = self.number(right)?;
         match op {
+            // Evaluate binary addition in i128 and enforce the destination named
+            // range bounds identically to subtraction so overflow traps cleanly.
+            BinaryOp::Add => {
+                let ExprType::Range(r) = ty else {
+                    return Err(self.integrity("addition result type"));
+                };
+                self.range(r, a + b)
+            }
             BinaryOp::Subtract => {
                 let ExprType::Range(r) = ty else {
                     return Err(self.integrity("subtraction result type"));

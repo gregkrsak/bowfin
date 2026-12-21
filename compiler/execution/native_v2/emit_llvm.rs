@@ -1101,6 +1101,27 @@ fn emit_op_ir(
             let _ = writeln!(out, "  {inv} = xor i8 {v}, 1");
             let _ = writeln!(out, "  store i8 {inv}, ptr %tmp_{}, align 1", dst.0);
         }
+        PlanOpV2::CheckedAdd {
+            dst,
+            left,
+            right,
+            range,
+            site,
+        } => {
+            // Sign-extend both i64 operands to i128 prior to addition so range
+            // checks and 128-bit trap witnesses match the interpreter and C17.
+            let lv = ssa.reg("lhs64");
+            let rv = ssa.reg("rhs64");
+            let l128 = ssa.reg("lhs128");
+            let r128 = ssa.reg("rhs128");
+            let sum = ssa.reg("sum128");
+            let _ = writeln!(out, "  {lv} = load i64, ptr %tmp_{}, align 8", left.0);
+            let _ = writeln!(out, "  {rv} = load i64, ptr %tmp_{}, align 8", right.0);
+            let _ = writeln!(out, "  {l128} = sext i64 {lv} to i128");
+            let _ = writeln!(out, "  {r128} = sext i64 {rv} to i128");
+            let _ = writeln!(out, "  {sum} = add i128 {l128}, {r128}");
+            emit_checked_i128_range_store(out, plan, func.id, &sum, *range, site.0, *dst, ssa)?;
+        }
         PlanOpV2::CheckedSub {
             dst,
             left,
