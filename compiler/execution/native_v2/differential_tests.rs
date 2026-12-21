@@ -1526,9 +1526,36 @@ fn under_min_trap() -> Signed { return mk_signed(-20) - 31; }
 fn exact_max_ok() -> Signed { return mk_signed(20) - -30; }
 fn over_max_trap() -> Signed { return mk_signed(20) - -31; }
 
+fn add_exact_max_ok() -> Signed { return 30 + mk_signed(20); }
+fn add_over_max_trap() -> Signed { return mk_signed(20) + 31; }
+fn add_exact_min_ok() -> Signed { return -30 + mk_signed(-20); }
+fn add_under_min_trap() -> Signed { return -31 + mk_signed(-20); }
+
+fn bump_compound_targets(slot: &mut Signed, pair_ref: &mut Pair, step: Signed) {
+    *slot += step;
+    *slot += 2;
+    pair_ref.first_decl += step;
+    pair_ref.second_decl += -3;
+}
+
+fn compound_add_all_targets_ok() -> Signed {
+    let mut local_s = mk_signed(5);
+    local_s += 4;
+    let mut p = Pair { first_decl: local_s, second_decl: mk_signed(10) };
+    p.first_decl += 3;
+    bump_compound_targets(&mut local_s, &mut p, mk_signed(6));
+    return local_s + p.first_decl + p.second_decl;
+}
+
+fn compound_add_trap_field() -> Signed {
+    let mut p = Pair { first_decl: mk_signed(45), second_decl: mk_signed(0) };
+    p.first_decl += 6;
+    return p.first_decl;
+}
+
 fn full64_extremes_ok() -> bool {
     let lo = mk_full(-9223372036854775807) - 1;
-    let hi = mk_full(9223372036854775807) - 0;
+    let hi = mk_full(9223372036854775807) + 0;
     return lo <= hi;
 }
 
@@ -1542,6 +1569,16 @@ fn trap_min_minus_max_neg_128() -> Full64 {
     let lo = mk_full(-9223372036854775807) - 1;
     let hi = mk_full(9223372036854775807);
     return lo - hi;
+}
+
+fn trap_max_plus_max_pos_128() -> Full64 {
+    let hi = mk_full(9223372036854775807);
+    return hi + hi;
+}
+
+fn trap_min_plus_min_neg_128() -> Full64 {
+    let lo = mk_full(-9223372036854775807) - 1;
+    return lo + lo;
 }
 
 fn fail_a() -> Signed { return mk_signed(40) - -20; }
@@ -1570,9 +1607,17 @@ fn trigger_deep_trap() -> Signed {
         "under_min_trap",
         "exact_max_ok",
         "over_max_trap",
+        "add_exact_max_ok",
+        "add_over_max_trap",
+        "add_exact_min_ok",
+        "add_under_min_trap",
+        "compound_add_all_targets_ok",
+        "compound_add_trap_field",
         "full64_extremes_ok",
         "trap_max_minus_min_pos_128",
         "trap_min_minus_max_neg_128",
+        "trap_max_plus_max_pos_128",
+        "trap_min_plus_min_neg_128",
         "written_record_init_trap_order",
         "trigger_deep_trap",
     ] {
@@ -1989,4 +2034,153 @@ int main(int argc, char **argv) {
         String::from_utf8_lossy(&bad_ret.stderr),
         "error: diagnostic rendering integrity failure [diagnostic unavailable]\n"
     );
+}
+
+// Verify without external toolchain dependencies that binary addition and all
+// four ordinary compound addition forms lower to CheckedAdd in NativePlanV2,
+// pass 1-to-1 MIR replay validation, emit deterministic zero-libc Direct LLVM IR
+// and 5-section Restricted C17, match interpreter 128-bit trap witnesses, and
+// fail closed when CheckedAdd operands or stop-site range metadata are forged.
+#[test]
+fn addition_and_compound_assign_emit_valid_deterministic_llvm_ir_and_c17_and_reject_forged_plans() {
+    use super::admit::admit_named_entry;
+    use super::plan::{lower_plan, PlanTypeV2, StopSiteId};
+    use super::validate::validate_plan;
+    use crate::execution::RuntimeValue;
+
+    let source = r#"
+// Signed and full-width domains exercising binary addition and compound addition.
+type Signed = range -50..50;
+type Full64 = range -9223372036854775808..9223372036854775807;
+record Pair { first: Signed, second: Signed }
+
+function mk_signed(v: Signed) -> Signed { return v; }
+function mk_full(v: Full64) -> Full64 { return v; }
+
+function mutate_through_refs(slot: &mut Signed, pair_ref: &mut Pair, delta: Signed) {
+    *slot += delta;
+    *slot += 3;
+    pair_ref.first += delta;
+    pair_ref.second += -2;
+}
+
+function compute_sum() -> Signed {
+    let left_lit = 4 + mk_signed(6);
+    let right_lit = mk_signed(5) + 5;
+    let mut acc = left_lit + right_lit;
+    acc += 2;
+    let mut pair = Pair { first: acc, second: mk_signed(-10) };
+    pair.first += 3;
+    mutate_through_refs(&mut acc, &mut pair, mk_signed(5));
+    return (acc + pair.second) + pair.first;
+}
+
+function trap_pos_128() -> Full64 {
+    let hi = mk_full(9223372036854775807);
+    return hi + hi;
+}
+
+function trap_neg_128() -> Full64 {
+    let lo = mk_full(-9223372036854775807) - 1;
+    return lo + lo;
+}
+"#;
+
+    let exec =
+        prepare_execution(source, AdmissionLimits::default()).expect("prepare addition module");
+
+    // Verify interpreter execution and exact 128-bit positive/negative trap witnesses.
+    let ok_val = execute(
+        &exec,
+        exec.entry("compute_sum").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .expect("compute_sum must succeed");
+    assert!(matches!(
+        ok_val,
+        ExecutionResult::Value(RuntimeValue::Range(rv)) if rv.value == 48
+    ));
+
+    let pos_trap = execute(
+        &exec,
+        exec.entry("trap_pos_128").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .expect_err("i64::MAX + i64::MAX must trap");
+    assert!(matches!(
+        pos_trap.kind,
+        ErrorKind::RangeTrap { computed, .. } if computed == i128::from(i64::MAX) * 2
+    ));
+
+    let neg_trap = execute(
+        &exec,
+        exec.entry("trap_neg_128").unwrap(),
+        ExecutionLimits::default(),
+    )
+    .expect_err("i64::MIN + i64::MIN must trap");
+    assert!(matches!(
+        neg_trap.kind,
+        ErrorKind::RangeTrap { computed, .. } if computed == i128::from(i64::MIN) * 2
+    ));
+
+    // Verify deterministic LLVM IR and Restricted C17 emission plus zero-libc and ABI audits.
+    for root in ["compute_sum", "trap_pos_128", "trap_neg_128"] {
+        let prepared = prepare_named_native_module_v2(&exec, root).expect("admit and plan");
+        let ir_a = prepared.emit_llvm_ir().expect("emit llvm A");
+        let ir_b = prepared.emit_llvm_ir().expect("emit llvm B");
+        assert_eq!(ir_a, ir_b);
+        assert!(
+            ir_a.contains("add i128 "),
+            "expected 128-bit add in LLVM IR for {root}"
+        );
+
+        let c_a = prepared.emit_c17().expect("emit c17 A");
+        let c_b = prepared.emit_c17().expect("emit c17 B");
+        assert_eq!(c_a, c_b);
+        assert!(
+            c_a.contains("/* Checked 128-bit addition & range trap guard:"),
+            "expected CheckedAdd inline C17 annotation for {root}"
+        );
+        audit_llvm_ir_zero_libc_and_abi(&ir_a, prepared.plan(), root);
+        audit_c17_zero_libc_and_abi(&c_a, prepared.plan(), root);
+    }
+
+    // Forged CheckedAdd with two IntLiteral operands must be rejected by validate_plan.
+    let admitted = admit_named_entry(&exec, "compute_sum").expect("admit compute_sum");
+    let clean_plan = lower_plan(&admitted).expect("lower compute_sum");
+    assert!(validate_plan(&admitted, &clean_plan).is_ok());
+
+    let mut bad_lit_plan = clean_plan.clone();
+    let compute_fn = &mut bad_lit_plan.functions[0];
+    let checked_add_operands = compute_fn.blocks[0]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            PlanOpV2::CheckedAdd { left, right, .. } => Some((*left, *right)),
+            _ => None,
+        })
+        .expect("compute_sum must contain CheckedAdd");
+    compute_fn.temps[checked_add_operands.0 .0 as usize].ty = PlanTypeV2::IntLiteral;
+    compute_fn.temps[checked_add_operands.1 .0 as usize].ty = PlanTypeV2::IntLiteral;
+    let err = validate_plan(&admitted, &bad_lit_plan)
+        .err()
+        .expect("CheckedAdd(IntLiteral, IntLiteral) must fail validation");
+    assert!(
+        err.to_string().contains("TempId static type disagrees")
+            || err.to_string().contains("CheckedAdd operand types invalid"),
+        "unexpected validation error: {err}"
+    );
+
+    // Forged CheckedAdd pointing at an out-of-bounds StopSiteId must fail validation.
+    let mut bad_site_plan = clean_plan;
+    for op in &mut bad_site_plan.functions[0].blocks[0].ops {
+        if let PlanOpV2::CheckedAdd { site, .. } = op {
+            *site = StopSiteId(9999);
+            break;
+        }
+    }
+    let site_err = validate_plan(&admitted, &bad_site_plan)
+        .err()
+        .expect("CheckedAdd with OOB StopSiteId must fail validation");
+    assert!(site_err.to_string().contains("CheckedAdd stop site OOB"));
 }
