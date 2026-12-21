@@ -396,6 +396,25 @@ fn well_typed_richer_expressions_reach_only_the_verifier_support_boundary() {
             "well-typed expression is not yet supported by the prototype verifier"
         );
         assert!(error.required.contains(role));
+        // Regression guard for BOW183-m01: ensure the unsupported verifier detail
+        // contains no accidental multi-space indentation runs in raw or rendered output.
+        assert!(
+            !error.required.contains("  "),
+            "unexpected consecutive spaces in unsupported diagnostic detail: {:?}",
+            error.required
+        );
+        let rendered_diag = error.render("unsupported.bow", &text);
+        let required_line = rendered_diag
+            .lines()
+            .skip_while(|line| *line != "required:")
+            .nth(1)
+            .and_then(|line| line.strip_prefix("    "))
+            .expect("rendered diagnostic must include an indented required detail line");
+        assert!(
+            !required_line.contains("  "),
+            "unexpected consecutive spaces in rendered required line: {:?}",
+            required_line
+        );
         let expr_span = if role == "requires expression" {
             program.functions()[0].as_verified().unwrap().requires.span
         } else if role == "ensures expression" {
@@ -969,6 +988,11 @@ fn verified_replenishment_proves_sound_contracts_and_rejects_counterexamples() {
     assert!(unsupported_report.diagnostics[0]
         .required
         .contains("add-assignment operand"));
+    assert!(
+        !unsupported_report.diagnostics[0].required.contains("  "),
+        "unexpected consecutive spaces in add-assignment unsupported detail: {:?}",
+        unsupported_report.diagnostics[0].required
+    );
 
     // Modular top-level call harness chaining consume and recharge, then rejecting overflow call.
     let harness_ok = r#"

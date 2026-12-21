@@ -196,12 +196,19 @@ struct ProofSpec {
     body: Vec<ProofStep>,
 }
 
+// Construct a semantic diagnostic for well-typed expressions outside the
+// specialized affine depletion and replenishment verifier subset, keeping
+// single-spaced prose in the rendered required detail.
 fn unsupported(expression: &TypedExpr, role: &str) -> Box<Diagnostic> {
     semantic_error(
         expression.span,
         "well-typed expression is not yet supported by the prototype verifier",
         format!(
-            "unsupported {role}; this verifier requires amount <= state.field or              state.field + amount <= C (or amount + state.field <= C),              state.field == old(state.field) - amount or              state.field == old(state.field) + amount (or amount + old(state.field)),              and += or -= body operands that are the amount parameter or an integer literal"
+            "unsupported {role}; this verifier requires amount <= state.field or \
+             state.field + amount <= C (or amount + state.field <= C), \
+             state.field == old(state.field) - amount or \
+             state.field == old(state.field) + amount (or amount + old(state.field)), \
+             and += or -= body operands that are the amount parameter or an integer literal"
         ),
     )
 }
