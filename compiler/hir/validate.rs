@@ -86,25 +86,35 @@ impl Program {
                         .ranges
                         .get(f.amount_param.ty.0)
                         .is_some_and(|r| r.id == f.amount_param.ty);
-                    if !valid_amount
-                        || self
-                            .records
-                            .get(f.state_type.0)
-                            .filter(|r| r.id == f.state_type)
-                            .map_or(true, |r| {
-                                r.fields.len() != 1
-                                    || self
-                                        .fields
-                                        .get(r.fields[0].0)
-                                        .and_then(Field::range_type)
-                                        .is_none()
-                            })
-                    {
+                    let valid_state_record = self
+                        .records
+                        .get(f.state_type.0)
+                        .filter(|r| r.id == f.state_type)
+                        .is_some_and(|r| {
+                            !r.fields.is_empty()
+                                && !self.resources.is_leaf(r.id)
+                                && r.fields
+                                    .iter()
+                                    .all(|fid| self.record_field(r.id, *fid).is_some())
+                        });
+                    if !valid_amount || !valid_state_record {
                         return Err(Box::new(Diagnostic::semantic(
                             f.span,
                             "unsupported state in verified prototype",
-                            "verified state requires canonical range parameters and one named-range field",
+                            "verified state requires canonical range parameters and a record of one or more named-range fields",
                         )));
+                    }
+                    for statement in &f.body {
+                        if statement.target.parameter != f.state_param
+                            || self.record_field(f.state_type, statement.target.field)
+                                != Some(statement.target.ty)
+                        {
+                            return Err(Box::new(Diagnostic::semantic(
+                                statement.span,
+                                "invalid verified field assignment target",
+                                "every verified body target must reference a canonical named-range field of the function state parameter",
+                            )));
+                        }
                     }
                     for expression in [&f.requires, &f.ensures]
                         .into_iter()
@@ -115,6 +125,7 @@ impl Program {
                 }
             }
         }
+        self.validate_harness_bindings()?;
         Ok(())
     }
     fn record_statements(&self, function: FunctionId, body: &[ValueStatement]) -> Result {
@@ -547,9 +558,24 @@ impl Program {
                     "verified-state field representation is ineligible in ordinary expressions",
                 ))
             }
-            ExprKind::FieldAccess(_)
-            | ExprKind::OldField(_)
-            | ExprKind::Parameter(_)
+            ExprKind::FieldAccess(access) | ExprKind::OldField(access) => {
+                let valid_access = self
+                    .functions
+                    .get(function.0)
+                    .and_then(Function::as_verified)
+                    .is_some_and(|vf| {
+                        vf.id == function
+                            && access.parameter == vf.state_param
+                            && self.record_field(vf.state_type, access.field) == Some(access.ty)
+                            && expression.ty == ExprType::Range(access.ty)
+                    });
+                if !valid_access {
+                    return Err(invalid(
+                        "verified field expression must reference a canonical named-range field of the enclosing state parameter",
+                    ));
+                }
+            }
+            ExprKind::Parameter(_)
             | ExprKind::Local(_)
             | ExprKind::Deref { .. }
             | ExprKind::Borrow { .. }
@@ -704,6 +730,69 @@ impl Program {
             .filter(|f| f.id == field && f.record == record)?;
         self.resources.field_type_valid(self, f.ty).then_some(f.ty)
     }
+    // Validate canonical top-level harness record bindings against declared
+    // non-empty named-range record schemas without panicking on forged IDs.
+    fn validate_harness_bindings(&self) -> Result {
+        for (index, binding) in self.bindings.iter().enumerate() {
+            if binding.id != BindingId(index) {
+                return Err(Box::new(Diagnostic::semantic(
+                    binding.span,
+                    "harness binding table identity is invalid",
+                    "top-level harness bindings must follow canonical BindingId indexing",
+                )));
+            }
+            let Some(record) = self
+                .records
+                .get(binding.record_type.0)
+                .filter(|r| r.id == binding.record_type)
+            else {
+                return Err(Box::new(Diagnostic::semantic(
+                    binding.span,
+                    "harness binding references an invalid canonical record",
+                    "top-level harness bindings require a declared record of named-range fields",
+                )));
+            };
+            if record.fields.is_empty()
+                || self.resources.is_leaf(record.id)
+                || record
+                    .fields
+                    .iter()
+                    .any(|fid| self.record_field(record.id, *fid).is_none())
+            {
+                return Err(Box::new(Diagnostic::semantic(
+                    binding.span,
+                    "unsupported state in prototype harness",
+                    "top-level harness bindings require a record of one or more named-range fields",
+                )));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in &binding.fields {
+                if self.record_field(record.id, entry.field).is_none() {
+                    return Err(Box::new(Diagnostic::semantic(
+                        entry.span,
+                        "harness binding initializer field does not belong to the canonical record",
+                        "initialize every declared field of the target record",
+                    )));
+                }
+                if !seen.insert(entry.field) {
+                    return Err(Box::new(Diagnostic::semantic(
+                        entry.span,
+                        "harness binding has a duplicate canonical field",
+                        "initialize every declared field of the target record exactly once",
+                    )));
+                }
+            }
+            if seen != record.fields.iter().copied().collect() {
+                return Err(Box::new(Diagnostic::semantic(
+                    binding.span,
+                    "harness binding field set does not equal its complete declaration",
+                    "initialize every declared field of the target record exactly once",
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn record_field(&self, record: RecordId, field: FieldId) -> Option<RangeTypeId> {
         let r = self
             .records
