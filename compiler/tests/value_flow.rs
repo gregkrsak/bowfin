@@ -367,19 +367,19 @@ fn ordinary_old_and_additional_operators_remain_rejected() {
             .message
             .contains("only in ensures")
     );
-    for expr in [
-        "value + 1",
-        "value * 2",
-        "value / 2",
-        "value < 1",
-        "value != 1",
-    ] {
+    // Binary addition with a named range and integer literal on either side compiles,
+    // while bare literal-plus-literal and unimplemented operators stay rejected.
+    compile("fn add_ok(value: Percent) -> Percent { return (1 + value) + 1; }");
+    for expr in ["value * 2", "value / 2", "value < 1", "value != 1"] {
         assert!(compile_source(&format!(
             "{RANGE} fn bad(value: Percent) -> Percent {{ return {expr}; }}"
         ))
         .is_err());
     }
     assert!(type_error("fn bad() -> Percent { return 5 - 1; }")
+        .message
+        .contains("incompatible operand types"));
+    assert!(type_error("fn bad() -> Percent { return 5 + 1; }")
         .message
         .contains("incompatible operand types"));
 }
