@@ -323,6 +323,7 @@ fn resolve_with(
                 name: name.into(),
                 min,
                 max,
+                parent: None,
                 origin: hir::DeclarationOrigin::Catalog(catalog.origin(if index == 2 {
                     6
                 } else {
@@ -356,6 +357,10 @@ fn resolve_with(
                 })?;
         }
     }
+    // Register all range and record declarations before linking optional nominal
+    // subrange parents so forward range declarations and non-range rejections work
+    // regardless of source declaration order.
+    let mut pending_parents: Vec<(RangeTypeId, Span, String, Span)> = Vec::new();
     for range in &ast.ranges {
         unreserved(&range.name, range.span).map_err(|e| vec![*e])?;
         if !types.insert(&range.name) {
@@ -379,8 +384,12 @@ fn resolve_with(
             name: range.name.clone(),
             min: range.min,
             max: range.max,
+            parent: None,
             origin: hir::DeclarationOrigin::Source(range.span),
         });
+        if let Some((parent_name, parent_span)) = &range.parent {
+            pending_parents.push((id, range.span, parent_name.clone(), *parent_span));
+        }
     }
     for (index, record) in ast.records.iter().enumerate() {
         unreserved(&record.name, record.span).map_err(|e| vec![*e])?;
@@ -391,6 +400,80 @@ fn resolve_with(
         resolver
             .records
             .insert(record.name.clone(), RecordId(index));
+    }
+    // Resolve and validate every declared subrange parent relationship, failing
+    // closed on unknown names, non-range types, self or multi-hop cycles, and
+    // child bounds that fall outside the direct parent bounds.
+    let range_count = resolver.program.ranges.len();
+    for (child_id, child_span, parent_name, parent_span) in pending_parents {
+        let Some(&parent_id) = resolver.ranges.get(&parent_name) else {
+            let is_non_range_type = parent_name == "bool"
+                || parent_name == "Result"
+                || resolver.records.contains_key(&parent_name)
+                || (parent_name == "Sensor" && resolver.program.trusted.is_some());
+            if is_non_range_type {
+                diagnostics.push(Diagnostic::semantic(
+                    parent_span,
+                    format!("subrange parent `{parent_name}` is not a range type"),
+                    "a nominal subrange must refine a declared signed i64 range type",
+                ));
+            } else {
+                diagnostics.push(Diagnostic::semantic(
+                    parent_span,
+                    format!("unknown range type `{parent_name}`"),
+                    "declare a signed i64 parent range type",
+                ));
+            }
+            continue;
+        };
+        if parent_id == child_id {
+            let child_name = resolver.program.ranges[child_id.0].name.clone();
+            diagnostics.push(Diagnostic::semantic(
+                parent_span,
+                format!("cyclic subrange parent `{parent_name}`"),
+                format!("range `{child_name}` cannot declare itself as a parent range"),
+            ));
+            continue;
+        }
+        let mut cursor = Some(parent_id);
+        let mut forms_cycle = false;
+        for _ in 0..=range_count {
+            let Some(current) = cursor else {
+                break;
+            };
+            if current == child_id {
+                forms_cycle = true;
+                break;
+            }
+            cursor = resolver.program.ranges[current.0].parent;
+        }
+        if forms_cycle {
+            let child_name = resolver.program.ranges[child_id.0].name.clone();
+            diagnostics.push(Diagnostic::semantic(
+                parent_span,
+                format!("cyclic subrange parent `{parent_name}`"),
+                format!(
+                    "subrange hierarchy for `{child_name}` forms a cycle through `{parent_name}`"
+                ),
+            ));
+            continue;
+        }
+        let child = &resolver.program.ranges[child_id.0];
+        let parent = &resolver.program.ranges[parent_id.0];
+        if child.min <= child.max
+            && parent.min <= parent.max
+            && (child.min < parent.min || child.max > parent.max)
+        {
+            diagnostics.push(Diagnostic::semantic(
+                child_span,
+                "subrange bounds exceed parent range",
+                format!(
+                    "`{}` declares {}..{}, which must lie within parent `{}` ({}..{})",
+                    child.name, child.min, child.max, parent.name, parent.min, parent.max
+                ),
+            ));
+        }
+        resolver.program.ranges[child_id.0].parent = Some(parent_id);
     }
     for (index, function) in ast.functions.iter().enumerate() {
         unreserved(function.name(), function.span()).map_err(|e| vec![*e])?;

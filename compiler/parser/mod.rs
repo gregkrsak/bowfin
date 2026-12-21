@@ -88,6 +88,8 @@ impl Parser<'_> {
         Ok(program)
     }
 
+    // Parse a nominal range declaration and an optional contextual of-parent
+    // subrange clause without reserving the word of outside range headers.
     fn parse_range_type(&mut self) -> Result<RangeType, ParseError> {
         let span = self.expect(&TokenKind::Type)?.span;
         let name = self.expect_ident()?;
@@ -96,12 +98,29 @@ impl Parser<'_> {
         let min = self.expect_number()?;
         self.expect(&TokenKind::DotDot)?;
         let max = self.expect_number()?;
+        let parent = if matches!(self.peek_kind(), TokenKind::Ident(word) if word == "of") {
+            self.advance();
+            let parent_span = self.tokens[self.current].span;
+            let parent_name = if self.at(&TokenKind::Bool) {
+                self.advance();
+                "bool".into()
+            } else if self.at(&TokenKind::Result) {
+                self.advance();
+                "Result".into()
+            } else {
+                self.expect_ident()?
+            };
+            Some((parent_name, parent_span))
+        } else {
+            None
+        };
         self.expect(&TokenKind::Semicolon)?;
 
         Ok(RangeType {
             name,
             min,
             max,
+            parent,
             span,
         })
     }

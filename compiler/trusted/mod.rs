@@ -365,6 +365,7 @@ impl Catalog {
                 || range.name != name
                 || range.min != min
                 || range.max != max
+                || range.parent.is_some()
                 || range.origin
                     != hir::DeclarationOrigin::Catalog(self.origin(if index == 2 {
                         6

@@ -105,6 +105,7 @@ fn exact_canonical_result_count_succeeds_and_next_distinct_pair_is_limit() {
             name: format!("R{i}"),
             min: 0,
             max: 1,
+            parent: None,
             origin: crate::hir::DeclarationOrigin::Source(START),
         });
     }
