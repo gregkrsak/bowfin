@@ -185,8 +185,7 @@ fn run() -> Result<(), i32> {
             "verified supported integer contracts"
         } else {
             "checked supported integer contracts"
-        }
-        .to_owned();
+        };
         println!("{status}: {path}");
         if ordinary > 0 {
             println!("  ordinary MIR control-flow lowering passed: {} functions (not executed or verified)", mir.functions().len());
@@ -369,7 +368,7 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
         let Some(value) = args.next() else {
             eprintln!("error: missing run option value");
             return Err(2);
-        }
+        };
         if lint_option(
             &flag,
             &value,
