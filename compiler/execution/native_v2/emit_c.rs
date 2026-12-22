@@ -1,30 +1,32 @@
-//! Program-specific Restricted C17 (`-O0`) emitter over sealed [`ValidatedNativePlanV2`].
+//! Program-specific Restricted C17 (-O0) emitter over sealed ValidatedNativePlanV2.
 //!
-//! Consumes only [`ValidatedNativePlanV2`] (never raw MIR or unvalidated
-//! [`NativePlanV2`]) and emits self-contained C17 translation units targeting
-//! authentic `gcc` with `-std=c17 -O0 -m64 -fPIC -fno-strict-aliasing -Wall -Wextra -Werror`:
-//! - includes only `"bowfin_rt_v2.h"` (freestanding `<stddef.h>` / `<stdint.h>`),
-//! - declares `__extension__ typedef __int128 bowfin_i128;`,
+//! Consumes only ValidatedNativePlanV2 (never raw MIR or unvalidated
+//! NativePlanV2) and emits self-contained C17 translation units targeting
+//! authentic gcc with -std=c17 -O0 -m64 -fPIC -fno-strict-aliasing -Wall -Wextra -Werror:
+//! - includes only bowfin_rt_v2.h (freestanding stddef.h and stdint.h),
+//! - declares __extension__ typedef __int128 bowfin_i128,
 //! - uses canonical numeric C identifiers so Bowfin identifiers can never
 //!   collide with C17 keywords or runtime symbols,
-//! - performs field-by-field scalar record transfers and initializations so
-//!   `gcc -O0` never synthesizes implicit `memcpy` or `memset` calls,
-//! - invokes zero raw `libc` functions.
+//! - performs recursive scalar-by-scalar transfers and zero-initializations
+//!   across records and two-payload Result structs (without C17 unions) so
+//!   gcc -O0 never synthesizes implicit memcpy or memset calls,
+//! - invokes zero raw libc functions.
 //!
-//! Per TC-001 (`scripts/verify-rustc-164250.py`), all structs and enums in this
+//! Per TC-001 (scripts/verify-rustc-164250.py), all structs and enums in this
 //! module are concrete types with zero generic bounds.
 
 use std::fmt::{self, Write as _};
 
 use crate::hir::{
     FieldId, FunctionId, LocalId, ParameterId, Place, RangeTypeId, RecordId, ReferentType,
+    ResultTag, ResultTypeId,
 };
 
 use super::abi::{BOWFIN_ABI_V2_VERSION, TARGET_TRIPLE_X86_64_LINUX_GNU};
-use super::emit_llvm::root_return_metadata;
+use super::emit_llvm::{plan_type_meta_tag, root_return_metadata};
 use super::plan::{
     NativePlanV2, NumericCmpOp, PlanFunctionV2, PlanOpV2, PlanRangeDeclV2, PlanRecordDeclV2,
-    PlanTerminatorV2, PlanTypeV2, TempId,
+    PlanResultDeclV2, PlanTerminatorV2, PlanTypeV2, TempId,
 };
 use super::validate::ValidatedNativePlanV2;
 
@@ -45,20 +47,20 @@ impl fmt::Display for CEmitErrorV2 {
         match self.function {
             Some(fn_id) => write!(
                 f,
-                "Stage N2A Restricted C17 emission failed in fn#{}: {}",
+                "Stage N2B-1 Restricted C17 emission failed in fn#{}: {}",
                 fn_id.0, self.message
             ),
             None => write!(
                 f,
-                "Stage N2A Restricted C17 emission failed: {}",
+                "Stage N2B-1 Restricted C17 emission failed: {}",
                 self.message
             ),
         }
     }
 }
 
-/// Format an `i64` as a strictly conforming C17 constant expression without
-/// out-of-range negated signed integer literals on `i64::MIN`.
+/// Format an i64 as a strictly conforming C17 constant expression without
+/// out-of-range negated signed integer literals on i64::MIN.
 fn c_i64_literal(value: i64) -> String {
     if value == i64::MIN {
         "(-INT64_C(9223372036854775807) - INT64_C(1))".to_owned()
@@ -85,8 +87,8 @@ fn escape_c_string(text: &str) -> String {
 
 // Sanitize arbitrary text for inclusion inside a C17 block comment, replacing
 // non-printable bytes, question marks (preventing C17 trigraphs), and ASCII
-// grave accents / backticks (0x60) with underscores and breaking nested comment
-// delimiters.
+// grave accents or backticks (0x60) with underscores and breaking nested
+// comment delimiters.
 pub(super) fn sanitize_c_comment(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for &b in text.as_bytes() {
@@ -116,7 +118,7 @@ fn c_referent_ptr_type(referent: ReferentType) -> Result<String, &'static str> {
         ReferentType::Bool => Ok("uint8_t *".to_owned()),
         ReferentType::Range(_) => Ok("int64_t *".to_owned()),
         ReferentType::Record(rid) => Ok(format!("BowfinRec_{} *", rid.0)),
-        ReferentType::Resource(_) => Err("Stage N2A excludes Resource referents"),
+        ReferentType::Resource(_) => Err("Stage N2B-1 excludes Resource referents"),
     }
 }
 
@@ -125,6 +127,7 @@ fn c_storage_type(ty: PlanTypeV2) -> Result<String, &'static str> {
         PlanTypeV2::Bool => Ok("uint8_t".to_owned()),
         PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) => Ok("int64_t".to_owned()),
         PlanTypeV2::Record(rid) => Ok(format!("BowfinRec_{}", rid.0)),
+        PlanTypeV2::Result(res_id) => Ok(format!("BowfinRes_{}", res_id.0)),
         PlanTypeV2::SharedRef(r) | PlanTypeV2::MutableRef(r) => c_referent_ptr_type(r),
     }
 }
@@ -149,6 +152,17 @@ fn find_record(
         .iter()
         .find(|r| r.id == record)
         .ok_or_else(|| CEmitErrorV2::new(fn_id, "unregistered RecordId in plan"))
+}
+
+fn find_result(
+    plan: &NativePlanV2,
+    result: ResultTypeId,
+    fn_id: Option<FunctionId>,
+) -> Result<&PlanResultDeclV2, CEmitErrorV2> {
+    plan.results
+        .iter()
+        .find(|r| r.id == result)
+        .ok_or_else(|| CEmitErrorV2::new(fn_id, "unregistered ResultTypeId in plan"))
 }
 
 fn find_field_decl_and_label(
@@ -193,7 +207,7 @@ fn bowfin_referent_name(
         ReferentType::Record(rid) => Ok(sanitize_c_comment(&find_record(plan, rid, fn_id)?.name)),
         ReferentType::Resource(_) => Err(CEmitErrorV2::new(
             fn_id,
-            "Stage N2A excludes Resource referents",
+            "Stage N2B-1 excludes Resource referents",
         )),
     }
 }
@@ -208,6 +222,12 @@ fn bowfin_type_name(
         PlanTypeV2::IntLiteral => Ok("int".to_owned()),
         PlanTypeV2::Range(rid) => Ok(sanitize_c_comment(&find_range(plan, rid, fn_id)?.name)),
         PlanTypeV2::Record(rid) => Ok(sanitize_c_comment(&find_record(plan, rid, fn_id)?.name)),
+        PlanTypeV2::Result(res_id) => {
+            let res = find_result(plan, res_id, fn_id)?;
+            let ok_name = bowfin_type_name(plan, res.ok_ty, fn_id)?;
+            let err_name = bowfin_type_name(plan, res.err_ty, fn_id)?;
+            Ok(format!("Result<success: {ok_name}, failure: {err_name}>"))
+        }
         PlanTypeV2::SharedRef(r) => Ok(format!("&{}", bowfin_referent_name(plan, r, fn_id)?)),
         PlanTypeV2::MutableRef(r) => Ok(format!("&mut {}", bowfin_referent_name(plan, r, fn_id)?)),
     }
@@ -301,6 +321,8 @@ fn resolve_temp_type(func: &PlanFunctionV2, tid: TempId) -> Result<PlanTypeV2, C
         .ok_or_else(|| CEmitErrorV2::new(Some(func.id), "TempId out of bounds"))
 }
 
+// Zero-initialize any scalar, pointer, record, or nested two-payload Result
+// variable strictly leaf-by-leaf so gcc -O0 never emits implicit memset calls.
 fn emit_c_zero_init(
     out: &mut String,
     plan: &NativePlanV2,
@@ -325,10 +347,32 @@ fn emit_c_zero_init(
                 let _ = writeln!(out, "{indent}{lhs_expr}.f_{f_idx} = INT64_C(0);");
             }
         }
+        PlanTypeV2::Result(res_id) => {
+            let res = find_result(plan, res_id, Some(fn_id))?;
+            let _ = writeln!(out, "{indent}{lhs_expr}.tag = 0u;");
+            emit_c_zero_init(
+                out,
+                plan,
+                fn_id,
+                &format!("{lhs_expr}.ok_val"),
+                res.ok_ty,
+                indent,
+            )?;
+            emit_c_zero_init(
+                out,
+                plan,
+                fn_id,
+                &format!("{lhs_expr}.err_val"),
+                res.err_ty,
+                indent,
+            )?;
+        }
     }
     Ok(())
 }
 
+// Copy any scalar, pointer, record, or nested two-payload Result value
+// strictly leaf-by-leaf so gcc -O0 never emits implicit memcpy calls.
 fn emit_c_copy_value(
     out: &mut String,
     plan: &NativePlanV2,
@@ -352,11 +396,33 @@ fn emit_c_copy_value(
                 let _ = writeln!(out, "{indent}{dst_expr}.f_{f_idx} = {src_expr}.f_{f_idx};");
             }
         }
+        PlanTypeV2::Result(res_id) => {
+            let res = find_result(plan, res_id, Some(fn_id))?;
+            let _ = writeln!(out, "{indent}{dst_expr}.tag = {src_expr}.tag;");
+            emit_c_copy_value(
+                out,
+                plan,
+                fn_id,
+                &format!("{dst_expr}.ok_val"),
+                &format!("{src_expr}.ok_val"),
+                res.ok_ty,
+                indent,
+            )?;
+            emit_c_copy_value(
+                out,
+                plan,
+                fn_id,
+                &format!("{dst_expr}.err_val"),
+                &format!("{src_expr}.err_val"),
+                res.err_ty,
+                indent,
+            )?;
+        }
     }
     Ok(())
 }
 
-/// Emit complete Restricted C17 (`-O0`) source for a sealed [`ValidatedNativePlanV2`].
+/// Emit complete Restricted C17 (-O0) source for a sealed ValidatedNativePlanV2.
 pub(in crate::execution) fn emit_c17(
     validated: &ValidatedNativePlanV2<'_, '_>,
 ) -> Result<String, CEmitErrorV2> {
@@ -393,16 +459,17 @@ pub(in crate::execution) fn emit_c17(
     let _ = writeln!(
         out,
         "/* ==========================================================================\n \
-         * Generated by Bowfin Stage N2A Restricted C17 Emitter (BED-038)\n \
+         * Generated by Bowfin Stage N2B-1 Restricted C17 Emitter (BED-038)\n \
          *\n \
          * ABI Version    : BowfinAbiV2 (v{})\n \
          * Target Triple  : {}\n \
          * Root Entry     : {} (FunctionId({}) -> {})\n \
          * Runtime Header : \"bowfin_rt_v2.h\" (ISO C17 freestanding <stddef.h>, <stdint.h>)\n \
          * Runtime Model  : Freestanding / zero-libc contract via bowfin_rt_v2_*;\n \
-         *                  field-by-field scalar record transfers (zero implicit\n \
-         *                  memcpy/memset under -O0); deterministic 128-bit trap\n \
-         *                  witnesses and static rodata stop/call-site descriptors.\n \
+         *                  recursive scalar record and tagged Result transfers\n \
+         *                  (zero unions, zero implicit memcpy/memset under -O0);\n \
+         *                  deterministic 128-bit trap witnesses and static rodata\n \
+         *                  stop/call-site and Result layout descriptors.\n \
          * ========================================================================== */\n",
         plan.abi_version,
         sanitize_c_comment(&plan.target_triple),
@@ -425,7 +492,7 @@ pub(in crate::execution) fn emit_c17(
     );
     let _ = writeln!(
         out,
-        "_Static_assert(sizeof(bowfin_i128) == 16u, \"Stage N2A requires 128-bit integer support\");\n"
+        "_Static_assert(sizeof(bowfin_i128) == 16u, \"Stage N2B-1 requires 128-bit integer support\");\n"
     );
 
     let _ = writeln!(
@@ -434,15 +501,15 @@ pub(in crate::execution) fn emit_c17(
          * Section 2: Nominal Record Struct Definitions\n \
          * -------------------------------------------------------------------------- */\n"
     );
-    if plan.records.is_empty() {
+    if plan.records.is_empty() && plan.results.is_empty() {
         let _ = writeln!(
             out,
-            "/* No nominal records in reachable module closure. */\n"
+            "/* No nominal records or tagged Result structs in reachable module closure. */\n"
         );
     } else {
         for rec in &plan.records {
             if rec.fields.is_empty() {
-                return Err(CEmitErrorV2::new(None, "empty record in Stage N2A plan"));
+                return Err(CEmitErrorV2::new(None, "empty record in Stage N2B-1 plan"));
             }
             let _ = writeln!(
                 out,
@@ -463,6 +530,44 @@ pub(in crate::execution) fn emit_c17(
                 );
             }
             let _ = writeln!(out, "}} BowfinRec_{};\n", rec.id.0);
+        }
+
+        // Emit two-payload tagged Result structs in topological ResultTypeId
+        // order alongside compile-time System V AMD64 layout assertions.
+        for res in &plan.results {
+            let res_label = bowfin_type_name(plan, PlanTypeV2::Result(res.id), None)?;
+            let ok_c = c_storage_type(res.ok_ty).map_err(|m| CEmitErrorV2::new(None, m))?;
+            let err_c = c_storage_type(res.err_ty).map_err(|m| CEmitErrorV2::new(None, m))?;
+            let ok_decl = format_c_decl(&ok_c, "ok_val");
+            let err_decl = format_c_decl(&err_c, "err_val");
+            let ok_label = bowfin_type_name(plan, res.ok_ty, None)?;
+            let err_label = bowfin_type_name(plan, res.err_ty, None)?;
+            let _ = writeln!(out, "/* Bowfin {res_label} (ResultTypeId({})) */", res.id.0);
+            let _ = writeln!(out, "typedef struct {} {{", res.symbol);
+            let _ = writeln!(out, "    uint8_t tag; /* 0u = Ok, 1u = Error */");
+            let _ = writeln!(out, "    {ok_decl}; /* success: {ok_label} */");
+            let _ = writeln!(out, "    {err_decl}; /* failure: {err_label} */");
+            let _ = writeln!(out, "}} {};", res.symbol);
+            let _ = writeln!(
+                out,
+                "_Static_assert(sizeof({}) == {}u, \"{} size\");",
+                res.symbol, res.byte_size, res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "_Static_assert(_Alignof({}) == {}u, \"{} align\");",
+                res.symbol, res.align, res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "_Static_assert(offsetof({}, ok_val) == {}u, \"{} ok_val offset\");",
+                res.symbol, res.ok_offset, res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "_Static_assert(offsetof({}, err_val) == {}u, \"{} err_val offset\");\n",
+                res.symbol, res.err_offset, res.symbol
+            );
         }
     }
 
@@ -738,6 +843,38 @@ fn emit_rodata_metadata_c(
         "bowfin_v2_functions".to_owned()
     };
 
+    let results_ptr = if plan.results.is_empty() {
+        "NULL".to_owned()
+    } else {
+        let _ = writeln!(
+            out,
+            "/* Tagged Result descriptors: {{ result_id, byte_size, ok_kind, ok_type_id, ok_offset, err_kind, err_type_id, err_offset }} */"
+        );
+        let _ = writeln!(
+            out,
+            "static const BowfinResultMetaV2 bowfin_v2_results[{}] = {{",
+            plan.results.len()
+        );
+        for (idx, res) in plan.results.iter().enumerate() {
+            let res_id = u32::try_from(res.id.0)
+                .map_err(|_| CEmitErrorV2::new(None, "result_id overflow"))?;
+            let (ok_kind, ok_type_id) =
+                plan_type_meta_tag(res.ok_ty).map_err(|e| CEmitErrorV2::new(None, e.message()))?;
+            let (err_kind, err_type_id) =
+                plan_type_meta_tag(res.err_ty).map_err(|e| CEmitErrorV2::new(None, e.message()))?;
+            let _ = writeln!(
+                out,
+                "    /* [{idx}] {} */ {{ UINT32_C({res_id}), UINT32_C({}), UINT32_C({ok_kind}), UINT32_C({ok_type_id}), UINT32_C({}), UINT32_C({err_kind}), UINT32_C({err_type_id}), UINT32_C({}) }},",
+                res.symbol,
+                res.byte_size,
+                res.ok_offset,
+                res.err_offset
+            );
+        }
+        let _ = writeln!(out, "}};\n");
+        "bowfin_v2_results".to_owned()
+    };
+
     let (ret_kind, ret_type_id, ret_bytes) = root_return_metadata(plan, root_fn)
         .map_err(|e| CEmitErrorV2::new(Some(root_fn.id), e.message()))?;
     let root_id = u32::try_from(plan.root.entry.0)
@@ -752,6 +889,8 @@ fn emit_rodata_metadata_c(
         .map_err(|_| CEmitErrorV2::new(None, "call_site_count overflow"))?;
     let function_count = u32::try_from(plan.functions.len())
         .map_err(|_| CEmitErrorV2::new(None, "function_count overflow"))?;
+    let result_count = u32::try_from(plan.results.len())
+        .map_err(|_| CEmitErrorV2::new(None, "result_count overflow"))?;
 
     let _ = writeln!(
         out,
@@ -793,13 +932,14 @@ fn emit_rodata_metadata_c(
         "    UINT32_C({call_site_count}), /* call_site_count */"
     );
     let _ = writeln!(out, "    UINT32_C({function_count}), /* function_count */");
-    let _ = writeln!(out, "    0u, /* reserved_meta_pad */");
+    let _ = writeln!(out, "    UINT32_C({result_count}), /* result_count */");
     let _ = writeln!(out, "    bowfin_v2_root_thunk,");
     let _ = writeln!(out, "    {ranges_ptr},");
     let _ = writeln!(out, "    {records_ptr},");
     let _ = writeln!(out, "    {stop_sites_ptr},");
     let _ = writeln!(out, "    {call_sites_ptr},");
-    let _ = writeln!(out, "    {functions_ptr}");
+    let _ = writeln!(out, "    {functions_ptr},");
+    let _ = writeln!(out, "    {results_ptr}");
     let _ = writeln!(out, "}};");
 
     Ok(())
@@ -825,6 +965,11 @@ pub(super) fn compute_reachable_blocks(func: &PlanFunctionV2) -> Vec<bool> {
             PlanTerminatorV2::Branch {
                 then_target,
                 else_target,
+                ..
+            }
+            | PlanTerminatorV2::BranchResult {
+                ok_target: then_target,
+                error_target: else_target,
                 ..
             } => {
                 for t in [then_target.0 as usize, else_target.0 as usize] {
@@ -942,10 +1087,14 @@ fn emit_function_c(
             sanitize_c_comment(&l.name)
         );
     }
-    if !func.temps.is_empty() || !func.short_circuit_slots.is_empty() {
+    if !func.temps.is_empty()
+        || !func.short_circuit_slots.is_empty()
+        || !func.result_scrutinee_slots.is_empty()
+        || !func.temp_region_counters.is_empty()
+    {
         let _ = writeln!(
             out,
-            "    /* ANF evaluation temporaries and short-circuit merge slots */"
+            "    /* ANF evaluation temporaries, merge slots, and region counters */"
         );
     }
     for (idx, t) in func.temps.iter().enumerate() {
@@ -956,8 +1105,17 @@ fn emit_function_c(
     for idx in 0..func.short_circuit_slots.len() {
         let _ = writeln!(out, "    uint8_t sc_{idx};");
     }
+    for (idx, slot) in func.result_scrutinee_slots.iter().enumerate() {
+        let c_ty = c_storage_type(PlanTypeV2::Result(slot.result))
+            .map_err(|m| CEmitErrorV2::new(Some(func.id), m))?;
+        let decl = format_c_decl(&c_ty, &format!("rslot_{idx}"));
+        let _ = writeln!(out, "    {decl};");
+    }
+    for idx in 0..func.temp_region_counters.len() {
+        let _ = writeln!(out, "    uint32_t treg_{idx};");
+    }
 
-    // Enforce BowfinAbiV2 three-pointer NULL / non-NULL contract.
+    // Enforce BowfinAbiV2 three-pointer NULL and non-NULL contract.
     let args_check = if func.parameters.is_empty() {
         "args != NULL"
     } else {
@@ -977,12 +1135,14 @@ fn emit_function_c(
         "    if (ctx == NULL || {args_check} || {ret_check}) {{\n        return BOWFIN_STATUS_INTERNAL_INTEGRITY;\n    }}"
     );
 
-    // Zero-initialize all slots field-by-field (zero implicit memset) and mark
-    // used so valid Bowfin unused `let` bindings never trigger -Werror.
+    // Zero-initialize all slots scalar-by-scalar (zero implicit memset) and mark
+    // used so valid Bowfin unused let bindings never trigger -Werror.
     if !func.parameters.is_empty()
         || !func.locals.is_empty()
         || !func.temps.is_empty()
         || !func.short_circuit_slots.is_empty()
+        || !func.result_scrutinee_slots.is_empty()
+        || !func.temp_region_counters.is_empty()
     {
         let _ = writeln!(
             out,
@@ -1012,6 +1172,21 @@ fn emit_function_c(
     for idx in 0..func.short_circuit_slots.len() {
         let _ = writeln!(out, "    sc_{idx} = 0u;");
         let _ = writeln!(out, "    (void)sc_{idx};");
+    }
+    for (idx, slot) in func.result_scrutinee_slots.iter().enumerate() {
+        emit_c_zero_init(
+            out,
+            plan,
+            func.id,
+            &format!("rslot_{idx}"),
+            PlanTypeV2::Result(slot.result),
+            "    ",
+        )?;
+        let _ = writeln!(out, "    (void)rslot_{idx};");
+    }
+    for idx in 0..func.temp_region_counters.len() {
+        let _ = writeln!(out, "    treg_{idx} = 0u;");
+        let _ = writeln!(out, "    (void)treg_{idx};");
     }
 
     let reachable = compute_reachable_blocks(func);
@@ -1137,6 +1312,17 @@ fn emit_op_comment_c(
                 sanitize_c_comment(&rec.name)
             );
         }
+        PlanOpV2::ConstructResult { result, tag, .. } => {
+            let variant = match tag {
+                ResultTag::Ok => "Ok",
+                ResultTag::Error => "Error",
+            };
+            let _ = writeln!(
+                out,
+                "    /* Assemble tagged Result variant {variant} (BowfinRes_{}) */",
+                result.0
+            );
+        }
         PlanOpV2::CallValue {
             callee, call_site, ..
         }
@@ -1165,6 +1351,35 @@ fn emit_op_comment_c(
                 out,
                 "    /* {verb} local {} (local_{idx}) */",
                 sanitize_c_comment(&func.locals[idx].name)
+            );
+        }
+        PlanOpV2::ReplaceOwnedRecord { local, record, .. } => {
+            let (idx, _) = find_local_slot(func, *local)?;
+            let rec = find_record(plan, *record, Some(func.id))?;
+            let _ = writeln!(
+                out,
+                "    /* Replace owned record {} in local {} (local_{idx}) */",
+                sanitize_c_comment(&rec.name),
+                sanitize_c_comment(&func.locals[idx].name)
+            );
+        }
+        PlanOpV2::BindResultPayload { local, tag, .. } => {
+            let (idx, _) = find_local_slot(func, *local)?;
+            let variant = match tag {
+                ResultTag::Ok => "Ok",
+                ResultTag::Error => "Error",
+            };
+            let _ = writeln!(
+                out,
+                "    /* Bind matched {variant} payload into local {} (local_{idx}) */",
+                sanitize_c_comment(&func.locals[idx].name)
+            );
+        }
+        PlanOpV2::ForwardResultError { inner, outer, .. } => {
+            let _ = writeln!(
+                out,
+                "    /* Forward propagated Error payload from BowfinRes_{} to BowfinRes_{} */",
+                inner.0, outer.0
             );
         }
         _ => {}
@@ -1252,7 +1467,7 @@ fn emit_op_c(
         }
         PlanOpV2::ReadPlace { dst, place } => {
             let (var, ty, place_label) = resolve_place_var(func, *place)?;
-            if matches!(ty, PlanTypeV2::Record(_)) {
+            if matches!(ty, PlanTypeV2::Record(_) | PlanTypeV2::Result(_)) {
                 let _ = writeln!(out, "    /* Copy {place_label} */");
                 emit_c_copy_value(
                     out,
@@ -1289,7 +1504,7 @@ fn emit_op_c(
             if !matches!(referent, ReferentType::Bool | ReferentType::Range(_)) {
                 return Err(CEmitErrorV2::new(
                     Some(func.id),
-                    "non-scalar DerefRead in Stage N2A plan",
+                    "non-scalar DerefRead in Stage N2B-1 plan",
                 ));
             }
             let (ref_var, _, place_label) = resolve_place_var(func, *reference)?;
@@ -1396,22 +1611,93 @@ fn emit_op_c(
                 let _ = writeln!(out, "    tmp_{}.f_{decl_idx} = tmp_{};", dst.0, src_tid.0);
             }
         }
+        PlanOpV2::ConstructResult {
+            dst,
+            result,
+            tag,
+            payload,
+        } => {
+            let res = find_result(plan, *result, Some(func.id))?;
+            match tag {
+                ResultTag::Ok => {
+                    let _ = writeln!(out, "    tmp_{}.tag = 0u;", dst.0);
+                    emit_c_copy_value(
+                        out,
+                        plan,
+                        func.id,
+                        &format!("tmp_{}.ok_val", dst.0),
+                        &format!("tmp_{}", payload.0),
+                        res.ok_ty,
+                        "    ",
+                    )?;
+                    emit_c_zero_init(
+                        out,
+                        plan,
+                        func.id,
+                        &format!("tmp_{}.err_val", dst.0),
+                        res.err_ty,
+                        "    ",
+                    )?;
+                }
+                ResultTag::Error => {
+                    let _ = writeln!(out, "    tmp_{}.tag = 1u;", dst.0);
+                    emit_c_zero_init(
+                        out,
+                        plan,
+                        func.id,
+                        &format!("tmp_{}.ok_val", dst.0),
+                        res.ok_ty,
+                        "    ",
+                    )?;
+                    emit_c_copy_value(
+                        out,
+                        plan,
+                        func.id,
+                        &format!("tmp_{}.err_val", dst.0),
+                        &format!("tmp_{}", payload.0),
+                        res.err_ty,
+                        "    ",
+                    )?;
+                }
+            }
+        }
         PlanOpV2::CallValue {
             dst,
             callee,
             args,
             call_site,
+            invoke_site,
         } => {
-            emit_call_c(out, plan, func, *callee, args, call_site.0, Some(*dst))?;
+            emit_call_c(
+                out,
+                plan,
+                func,
+                *callee,
+                args,
+                call_site.0,
+                invoke_site.0,
+                Some(*dst),
+            )?;
         }
         PlanOpV2::CallVoid {
             callee,
             args,
             call_site,
+            invoke_site,
         } => {
-            emit_call_c(out, plan, func, *callee, args, call_site.0, None)?;
+            emit_call_c(
+                out,
+                plan,
+                func,
+                *callee,
+                args,
+                call_site.0,
+                invoke_site.0,
+                None,
+            )?;
         }
-        PlanOpV2::WriteLocal { local, src, .. } => {
+        PlanOpV2::WriteLocal { local, src, .. }
+        | PlanOpV2::ReplaceOwnedRecord { local, src, .. } => {
             let (idx, ty) = find_local_slot(func, *local)?;
             emit_c_copy_value(
                 out,
@@ -1462,7 +1748,7 @@ fn emit_op_c(
             if !matches!(referent, ReferentType::Bool | ReferentType::Range(_)) {
                 return Err(CEmitErrorV2::new(
                     Some(func.id),
-                    "non-scalar DerefWrite in Stage N2A plan",
+                    "non-scalar DerefWrite in Stage N2B-1 plan",
                 ));
             }
             let (ref_var, _, place_label) = resolve_place_var(func, *reference)?;
@@ -1486,10 +1772,88 @@ fn emit_op_c(
                 dst.0, slot.0
             );
         }
+        PlanOpV2::WriteResultScrutineeSlot { slot, result, src } => {
+            emit_c_copy_value(
+                out,
+                plan,
+                func.id,
+                &format!("rslot_{}", slot.0),
+                &format!("tmp_{}", src.0),
+                PlanTypeV2::Result(*result),
+                "    ",
+            )?;
+        }
+        PlanOpV2::BindResultPayload {
+            local,
+            slot,
+            result,
+            tag,
+        } => {
+            let (local_idx, local_ty) = find_local_slot(func, *local)?;
+            let _ = find_result(plan, *result, Some(func.id))?;
+            let src_field = match tag {
+                ResultTag::Ok => format!("rslot_{}.ok_val", slot.0),
+                ResultTag::Error => format!("rslot_{}.err_val", slot.0),
+            };
+            emit_c_copy_value(
+                out,
+                plan,
+                func.id,
+                &format!("local_{local_idx}"),
+                &src_field,
+                local_ty,
+                "    ",
+            )?;
+        }
+        PlanOpV2::ForwardResultError {
+            dst,
+            slot,
+            inner,
+            outer,
+        } => {
+            let _ = find_result(plan, *inner, Some(func.id))?;
+            let outer_res = find_result(plan, *outer, Some(func.id))?;
+            let _ = writeln!(out, "    tmp_{}.tag = 1u;", dst.0);
+            emit_c_zero_init(
+                out,
+                plan,
+                func.id,
+                &format!("tmp_{}.ok_val", dst.0),
+                outer_res.ok_ty,
+                "    ",
+            )?;
+            emit_c_copy_value(
+                out,
+                plan,
+                func.id,
+                &format!("tmp_{}.err_val", dst.0),
+                &format!("rslot_{}.err_val", slot.0),
+                outer_res.err_ty,
+                "    ",
+            )?;
+        }
+        PlanOpV2::ResetTempRegionCounter { counter } => {
+            let _ = writeln!(out, "    treg_{} = 0u;", counter.0);
+        }
+        PlanOpV2::IncrementTempRegionCounter { counter } => {
+            let _ = writeln!(out, "    treg_{} += 1u;", counter.0);
+        }
+        PlanOpV2::RetireTempRegionOwners { counter, site } => {
+            let _ = writeln!(out, "    while (treg_{} > 0u) {{", counter.0);
+            let _ = writeln!(
+                out,
+                "        BowfinStatus st = bowfin_rt_v2_charge_fuel(ctx, UINT32_C(1), UINT32_C({}));",
+                site.0
+            );
+            let _ = writeln!(out, "        if (st != BOWFIN_STATUS_OK) {{ return st; }}");
+            let _ = writeln!(out, "        treg_{} -= 1u;", counter.0);
+            let _ = writeln!(out, "    }}");
+        }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_call_c(
     out: &mut String,
     plan: &NativePlanV2,
@@ -1497,9 +1861,15 @@ fn emit_call_c(
     callee: FunctionId,
     args: &[TempId],
     call_site_id: u32,
+    invoke_site_id: u32,
     dst: Option<TempId>,
 ) -> Result<(), CEmitErrorV2> {
     let callee_fn = find_function(plan, callee, Some(func.id))?;
+    let result_param_count = callee_fn
+        .parameters
+        .iter()
+        .filter(|p| matches!(p.ty, PlanTypeV2::Result(_)))
+        .count();
     let _ = writeln!(out, "    {{");
     let _ = writeln!(out, "        BowfinStatus st;");
     let args_expr = if args.is_empty() {
@@ -1544,6 +1914,21 @@ fn emit_call_c(
 
     let _ = writeln!(out, "        st = bowfin_rt_v2_enter_frame(ctx);");
     let _ = writeln!(out, "        if (st != BOWFIN_STATUS_OK) {{ return st; }}");
+    // Match Machine::enter parameter temporary_take charges after pushing the
+    // callee frame so fuel exhaustion unwinds with the callee on trace_call_sites.
+    for _ in 0..result_param_count {
+        let _ = writeln!(
+            out,
+            "        st = bowfin_rt_v2_charge_fuel(ctx, UINT32_C(1), UINT32_C({invoke_site_id}));"
+        );
+        let _ = writeln!(out, "        if (st != BOWFIN_STATUS_OK) {{");
+        let _ = writeln!(
+            out,
+            "            bowfin_rt_v2_leave_frame_err(ctx, UINT32_C({call_site_id}));"
+        );
+        let _ = writeln!(out, "            return st;");
+        let _ = writeln!(out, "        }}");
+    }
     let _ = writeln!(
         out,
         "        st = {}(ctx, {args_expr}, {ret_expr});",
@@ -1633,7 +2018,26 @@ fn emit_terminator_c(
                 cond.0, then_target.0, else_target.0
             );
         }
-        PlanTerminatorV2::ReturnValue { value } => {
+        PlanTerminatorV2::BranchResult {
+            slot,
+            ok_target,
+            error_target,
+            ..
+        } => {
+            let ok_blk = &func.blocks[ok_target.0 as usize];
+            let err_blk = &func.blocks[error_target.0 as usize];
+            let _ = writeln!(
+                out,
+                "    /* Result tag dispatch on rslot_{}: Ok -> plan_bb_{} (MIR bb{}), Error -> plan_bb_{} (MIR bb{}) */",
+                slot.0, ok_target.0, ok_blk.mir_block.0, error_target.0, err_blk.mir_block.0
+            );
+            let _ = writeln!(
+                out,
+                "    if (rslot_{}.tag == 0u) {{ goto plan_bb_{}; }} else {{ goto plan_bb_{}; }}",
+                slot.0, ok_target.0, error_target.0
+            );
+        }
+        PlanTerminatorV2::ReturnValue { value, site } => {
             let val_ty = resolve_temp_type(func, *value)?;
             let _ = writeln!(
                 out,
@@ -1648,6 +2052,11 @@ fn emit_terminator_c(
                 val_ty,
                 "    ",
             )?;
+            let _ = writeln!(
+                out,
+                "    bowfin_rt_v2_note_return_site(ctx, UINT32_C({}));",
+                site.0
+            );
             let _ = writeln!(out, "    return BOWFIN_STATUS_OK;");
         }
         PlanTerminatorV2::ReturnVoid => {
