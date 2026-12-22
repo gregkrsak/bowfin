@@ -95,7 +95,7 @@ bowfin --version
 ```
 You should see:
 ```text
-bowfin 0.0.1 (vertical-slice prototype)
+Bowfin v0.0.1 (Goldfish)
 ```
 
 > **Seeing `command not found` after restarting your terminal?**
@@ -209,7 +209,9 @@ If you are on **64-bit Linux (`x86_64`)** and want to compile an admitted ordina
 | `bowfin run <file.bow> --function <name>` | Runs a function in the safe, cross-platform interpreter ([details](../docs/BOUNDED_EXECUTION.md)) |
 | `bowfin audit <file.bow> --function <name> --profile sensor-demo` | Audits resource handling and limits under the `sensor-demo` profile |
 | `bowfin build <file.bow> --function <name> --experimental-native (--backend <llvm\|c> \| --emit-llvm \| --emit-c) [-o <path>] [--profile sensor-demo ...]` | Compiles an admitted ordinary or `sensor-demo` function to a Linux x86-64 binary or writes out LLVM IR / Restricted C17 |
-| `bowfin --version` / `-V` | Prints the installed Bowfin version |
+| `bowfin` | Prints the Bowfin welcome screen and quick command overview |
+| `bowfin --help` / `-h` / `help` | Prints the complete CLI reference (commands, options, budget ceilings, and exit codes) |
+| `bowfin --version` / `-V` | Prints the installed Bowfin version and release codename |
 
 - **Exit codes:** `0` = success, `1` = code/proof/runtime/lint failure, `2` = command usage, missing toolchain, or file error.
 - **Comment reminder:** By default, Bowfin prints a gentle warning if a nonempty `.bow` file has no `//` comments. Override with `--allow commentless-source`, `--warn commentless-source`, or `--deny commentless-source`.
