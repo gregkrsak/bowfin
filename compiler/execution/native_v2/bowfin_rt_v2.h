@@ -1,6 +1,6 @@
 /*
- * BED-038 Stage N2A Frozen Private Native ABI & Minimal Host Adapter Header
- * (`bowfin_rt_v2.h`).
+ * BED-038 Stage N2 Private Native ABI & Minimal Host Adapter Header
+ * (bowfin_rt_v2.h, BowfinAbiV2 v3).
  *
  * Includes only ISO C17 freestanding headers (<stddef.h> and <stdint.h>) so
  * generated Restricted C17 translation units see zero raw libc declarations.
@@ -15,8 +15,10 @@
 extern "C" {
 #endif
 
-#define BOWFIN_ABI_V2_VERSION UINT32_C(2)
+#define BOWFIN_ABI_V2_VERSION UINT32_C(3)
 #define BOWFIN_V2_TRACE_CAPACITY 64u
+#define BOWFIN_V2_MAX_ROOT_RET_BYTES 4096u
+#define BOWFIN_V2_MAX_RESULT_DEPTH 32u
 #define BOWFIN_V2_NO_SITE_ID UINT32_MAX
 #define BOWFIN_V2_NO_RANGE_ID UINT32_MAX
 
@@ -38,10 +40,11 @@ enum BowfinReturnKindV2 {
     BOWFIN_RET_KIND_VOID = 0u,
     BOWFIN_RET_KIND_BOOL = 1u,
     BOWFIN_RET_KIND_RANGE = 2u,
-    BOWFIN_RET_KIND_RECORD = 3u
+    BOWFIN_RET_KIND_RECORD = 3u,
+    BOWFIN_RET_KIND_RESULT = 4u
 };
 
-/* Pinned Stage N2B linear Resource ABI handle (slot_index | (generation << 32)). */
+/* Pinned Stage N2B-2 linear Resource ABI handle (slot_index | (generation << 32)). */
 typedef uint64_t BowfinResourceHandleV2;
 
 typedef struct BowfinStopSiteV2 {
@@ -75,7 +78,7 @@ typedef struct BowfinExecCtx {
     uint32_t trace_align_pad;
     uint32_t trace_call_sites[BOWFIN_V2_TRACE_CAPACITY];
 
-    /* Zeroed/inert Stage N2B custody slots (activated in Stage N2B). */
+    /* Zeroed/inert Stage N2B-2 custody slots (activated in Stage N2B-2). */
     void *cleanup_frame_head;
     void *custody_table;
     void *host_ops;
@@ -108,6 +111,22 @@ typedef struct BowfinRecordMetaV2 {
     const BowfinFieldMetaV2 *fields;
 } BowfinRecordMetaV2;
 
+/*
+ * Static descriptor for one two-payload tagged Result struct BowfinRes_<id>:
+ * tag == 0 selects ok_kind / ok_type_id at byte offset ok_offset, and
+ * tag == 1 selects err_kind / err_type_id at byte offset err_offset.
+ */
+typedef struct BowfinResultMetaV2 {
+    uint32_t result_id;
+    uint32_t byte_size;
+    uint32_t ok_kind;
+    uint32_t ok_type_id;
+    uint32_t ok_offset;
+    uint32_t err_kind;
+    uint32_t err_type_id;
+    uint32_t err_offset;
+} BowfinResultMetaV2;
+
 typedef struct BowfinFunctionMetaV2 {
     uint32_t function_id;
     uint32_t name_len;
@@ -133,13 +152,14 @@ typedef struct BowfinModuleMetaV2 {
     uint32_t stop_site_count;
     uint32_t call_site_count;
     uint32_t function_count;
-    uint32_t reserved_pad;
+    uint32_t result_count;
     BowfinRootThunkV2 root_thunk;
     const BowfinRangeMetaV2 *ranges;
     const BowfinRecordMetaV2 *records;
     const BowfinStopSiteV2 *stop_sites;
     const BowfinCallSiteV2 *call_sites;
     const BowfinFunctionMetaV2 *functions;
+    const BowfinResultMetaV2 *results;
 } BowfinModuleMetaV2;
 
 /* Compile-time BowfinAbiV2 layout & offset assertions matching abi.rs. */
@@ -151,6 +171,8 @@ _Static_assert(sizeof(BowfinStopSiteV2) == 24u, "BowfinStopSiteV2 size");
 _Static_assert(_Alignof(BowfinStopSiteV2) == 4u, "BowfinStopSiteV2 align");
 _Static_assert(sizeof(BowfinCallSiteV2) == 12u, "BowfinCallSiteV2 size");
 _Static_assert(_Alignof(BowfinCallSiteV2) == 4u, "BowfinCallSiteV2 align");
+_Static_assert(sizeof(BowfinResultMetaV2) == 32u, "BowfinResultMetaV2 size");
+_Static_assert(_Alignof(BowfinResultMetaV2) == 4u, "BowfinResultMetaV2 align");
 
 _Static_assert(_Alignof(BowfinExecCtx) == 8u, "BowfinExecCtx align");
 _Static_assert(offsetof(BowfinExecCtx, fuel_remaining) == 0u, "offset fuel_remaining");
@@ -180,7 +202,7 @@ _Static_assert(sizeof(BowfinRangeMetaV2) == 32u, "BowfinRangeMetaV2 64-bit size"
 _Static_assert(sizeof(BowfinFieldMetaV2) == 24u, "BowfinFieldMetaV2 64-bit size");
 _Static_assert(sizeof(BowfinRecordMetaV2) == 32u, "BowfinRecordMetaV2 64-bit size");
 _Static_assert(sizeof(BowfinFunctionMetaV2) == 16u, "BowfinFunctionMetaV2 64-bit size");
-_Static_assert(sizeof(BowfinModuleMetaV2) == 104u, "BowfinModuleMetaV2 64-bit size");
+_Static_assert(sizeof(BowfinModuleMetaV2) == 112u, "BowfinModuleMetaV2 64-bit size");
 #endif
 
 /* Versioned runtime primitive boundary invoked by Direct LLVM and Restricted C17. */
@@ -190,6 +212,7 @@ BowfinStatus bowfin_rt_v2_check_call_depth(BowfinExecCtx *ctx, uint32_t site_id)
 BowfinStatus bowfin_rt_v2_enter_frame(BowfinExecCtx *ctx);
 void bowfin_rt_v2_leave_frame_ok(BowfinExecCtx *ctx);
 void bowfin_rt_v2_leave_frame_err(BowfinExecCtx *ctx, uint32_t call_site_id);
+void bowfin_rt_v2_note_return_site(BowfinExecCtx *ctx, uint32_t site_id);
 BowfinStatus bowfin_rt_v2_trap_range(
     BowfinExecCtx *ctx,
     uint32_t site_id,

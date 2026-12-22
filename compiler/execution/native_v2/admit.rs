@@ -1,8 +1,17 @@
-//! Stage N2A transitive fail-closed MIR admission over `CheckedExecutable`.
+//! Stage N2B-1 transitive fail-closed MIR admission over CheckedExecutable.
 //!
-//! Admission consumes the existing approved `CheckedExecutable` and its
-//! validated `Contract` closure directly. It introduces no second type/ownership
-//! solver and mints no independent approval authority.
+//! Admission consumes the existing approved CheckedExecutable and its validated
+//! Contract closure directly. It introduces no second type or ownership solver
+//! and mints no independent approval authority.
+//!
+//! Stage N2B-1 admits resource-free Result values (including nested Results up
+//! to depth 32 within the 4096-byte BowfinAbiV2 aggregate ceiling), Result
+//! variant construction, exhaustive match dispatch, or return error propagation
+//! (Propagate and ForwardError), BindResult payload bindings, ReplaceOwned
+//! whole-record replacement when cleanup_plan is absent, inert lexical cleanup
+//! flow, and resource-free temporary custody flow. Non-empty effects, trusted
+//! profiles, Resource handles, TrustedCall expressions, and resource-bearing
+//! cleanup or temporary flows fail closed for Stage N2B-2.
 
 use std::fmt;
 
@@ -11,17 +20,23 @@ use crate::execution::contract::{Contract, Limits as ContractLimits};
 use crate::execution::{CheckedExecutable, ExecutionError};
 use crate::hir::{
     self, BinaryOp, BorrowKind, ExprKind, ExprType, FieldId, FunctionId, LocalId, ParameterType,
-    Place, RecordId, ReferentType, TypedExpr, UnaryOp, ValueType,
+    Place, RecordId, ReferentType, ResultTag, ResultTypeId, TypedExpr, UnaryOp, ValueType,
 };
 use crate::lexer::Span;
-use crate::mir::{BasicBlockId, Statement, Terminator};
+use crate::mir::{BasicBlockId, MirFunction, OriginKind, Statement, Terminator};
+
+use super::abi::{compute_result_abi_layout, MAX_ROOT_RET_BYTES};
 
 /// Upper bound on distinct rejection sites retained in one diagnostic report so
 /// fail-closed reporting never performs unbounded allocation.
 pub(in crate::execution) const MAX_REJECTION_SITES: usize = 64;
 
-/// Structured Stage N2A rejection reason for constructs outside the frozen
-/// Stage N2.0 resource-free contract.
+/// Maximum number of 8-byte named-range fields permitted in a native record so
+/// every materialized record fits within the 4096-byte BowfinAbiV2 ceiling.
+const MAX_NATIVE_RECORD_FIELDS: usize = (MAX_ROOT_RET_BYTES as usize) / 8;
+
+/// Structured Stage N2B-1 rejection reason for constructs deferred to Stage
+/// N2B-2 or outside the ordinary executable native closure contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::execution) enum RejectionReason {
     TrustedProfile,
@@ -31,17 +46,11 @@ pub(in crate::execution) enum RejectionReason {
     NonEmptyEffects,
     CleanupFlowPresent,
     TemporariesFlowPresent,
-    ResultType,
     ResourceType,
     InvalidRecordLayout,
+    InvalidResultLayout,
     InvalidRangeBounds,
-    BindResult,
-    ReplaceOwned,
-    MatchTerminator,
-    PropagateTerminator,
-    ForwardErrorTerminator,
     IfValueInMir,
-    ResultConstruct,
     TrustedCall,
     VerifiedFieldAccess,
     VerifiedOldField,
@@ -49,29 +58,26 @@ pub(in crate::execution) enum RejectionReason {
 }
 
 impl RejectionReason {
+    // Return a plain-English diagnostic label describing why admission failed.
     pub(in crate::execution) const fn label(self) -> &'static str {
         match self {
-            Self::TrustedProfile => "trusted profile / session custody deferred to Stage N2B",
+            Self::TrustedProfile => "trusted profile / session custody deferred to Stage N2B-2",
             Self::VerifiedFunction => "verified contract function is not ordinary executable MIR",
             Self::VerifiedParameterType => "verified-only parameter representation in ordinary MIR",
             Self::EscapingReferenceReturn => "reference return type cannot cross function boundary",
-            Self::NonEmptyEffects => "non-empty effect set deferred to Stage N2B",
-            Self::CleanupFlowPresent => "MIR cleanup flow present (deferred to Stage N2B)",
+            Self::NonEmptyEffects => "non-empty effect set deferred to Stage N2B-2",
+            Self::CleanupFlowPresent => "resource-bearing MIR cleanup flow deferred to Stage N2B-2",
             Self::TemporariesFlowPresent => {
-                "MIR temporaries custody flow present (deferred to Stage N2B)"
+                "resource-bearing MIR temporaries custody flow deferred to Stage N2B-2"
             }
-            Self::ResultType => "Result type deferred to Stage N2B",
-            Self::ResourceType => "Resource / resource-bearing type deferred to Stage N2B",
-            Self::InvalidRecordLayout => "Stage N2A records require >= 1 named-range fields",
+            Self::ResourceType => "Resource / resource-bearing type deferred to Stage N2B-2",
+            Self::InvalidRecordLayout => "native records require 1..=512 named-range fields",
+            Self::InvalidResultLayout => {
+                "Result value layout exceeds 4096-byte native ABI ceiling or Result DAG invariants"
+            }
             Self::InvalidRangeBounds => "named range declaration has invalid or missing bounds",
-            Self::BindResult => "MIR Statement::BindResult deferred to Stage N2B",
-            Self::ReplaceOwned => "MIR Statement::ReplaceOwned deferred to Stage N2B",
-            Self::MatchTerminator => "MIR Terminator::Match deferred to Stage N2B",
-            Self::PropagateTerminator => "MIR Terminator::Propagate deferred to Stage N2B",
-            Self::ForwardErrorTerminator => "MIR Terminator::ForwardError deferred to Stage N2B",
             Self::IfValueInMir => "unlowered ExprKind::IfValue is forbidden in MIR",
-            Self::ResultConstruct => "ExprKind::ResultConstruct deferred to Stage N2B",
-            Self::TrustedCall => "ExprKind::TrustedCall deferred to Stage N2B",
+            Self::TrustedCall => "ExprKind::TrustedCall deferred to Stage N2B-2",
             Self::VerifiedFieldAccess => "contract-only ExprKind::FieldAccess is forbidden in MIR",
             Self::VerifiedOldField => "contract-only ExprKind::OldField is forbidden in MIR",
             Self::MalformedMirCoordinate => {
@@ -81,6 +87,7 @@ impl RejectionReason {
     }
 }
 
+/// One deduplicated source coordinate where native admission rejected an item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::execution) struct RejectionSite {
     pub(in crate::execution) reason: RejectionReason,
@@ -89,6 +96,7 @@ pub(in crate::execution) struct RejectionSite {
     pub(in crate::execution) span: Span,
 }
 
+/// Bounded report of one or more fail-closed native admission rejection sites.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::execution) struct NativeRejectionReport {
     sites: Vec<RejectionSite>,
@@ -118,7 +126,7 @@ impl fmt::Display for NativeRejectionReport {
         let primary = self.primary();
         write!(
             f,
-            "Stage N2A native admission rejected at {}:{}: {}",
+            "Stage N2B-1 native admission rejected at {}:{}: {}",
             primary.span.line,
             primary.span.column,
             primary.reason.label()
@@ -126,6 +134,7 @@ impl fmt::Display for NativeRejectionReport {
     }
 }
 
+/// Outcome failure classification for transitive Stage N2B-1 admission.
 #[derive(Debug)]
 pub(in crate::execution) enum NativeAdmitError {
     Entry(ExecutionError),
@@ -142,8 +151,8 @@ impl fmt::Display for NativeAdmitError {
     }
 }
 
-/// Sealed witness that `executable` and its transitive `contract` closure from
-/// `entry` satisfy every Stage N2A fail-closed admission rule.
+/// Sealed witness proving that executable and its transitive contract closure
+/// from entry satisfy every Stage N2B-1 fail-closed admission rule.
 pub(in crate::execution) struct AdmittedProgramV2<'a> {
     executable: &'a CheckedExecutable,
     contract: Contract<'a>,
@@ -230,7 +239,7 @@ pub(in crate::execution) fn admit_entry_with_limits(
     contract.validate().map_err(NativeAdmitError::Integrity)?;
     if contract.entry() != entry {
         return Err(NativeAdmitError::Integrity(ExecutionError::integrity(
-            "Stage N2A contract entry mismatch",
+            "Stage N2B-1 contract entry mismatch",
         )));
     }
 
@@ -245,7 +254,7 @@ pub(in crate::execution) fn admit_entry_with_limits(
     let closure = contract.functions();
     if closure.is_empty() || closure[0] != entry {
         return Err(NativeAdmitError::Integrity(ExecutionError::integrity(
-            "Stage N2A contract closure missing root",
+            "Stage N2B-1 contract closure missing root",
         )));
     }
 
@@ -285,7 +294,7 @@ fn inspect_function(
     let program = &executable.program;
     let Some(hir_fn) = program.functions().get(fn_id.0).filter(|f| f.id() == fn_id) else {
         return Err(NativeAdmitError::Integrity(ExecutionError::integrity(
-            "Stage N2A closure references unknown HIR function",
+            "Stage N2B-1 closure references unknown HIR function",
         )));
     };
     let fn_span = hir_fn.span();
@@ -376,20 +385,23 @@ fn inspect_function(
         );
     }
 
-    // Walk every block in the MIR function, including statically dead blocks.
+    // Walk every block in the MIR function, including statically unreachable blocks.
     for (bb_id, block) in mir_fn.blocks() {
         let block_origin = executable
             .origin(fn_id, bb_id)
             .map_err(NativeAdmitError::Integrity)?;
 
-        for stmt in block.statements() {
-            inspect_statement(executable, closure, fn_id, bb_id, ordinary, stmt, collector);
+        for (stmt_idx, stmt) in block.statements().iter().enumerate() {
+            inspect_statement(
+                executable, closure, fn_id, mir_fn, bb_id, stmt_idx, ordinary, stmt, collector,
+            );
         }
 
         inspect_terminator(
             executable,
             closure,
             fn_id,
+            mir_fn,
             bb_id,
             block_count,
             ordinary,
@@ -399,28 +411,248 @@ fn inspect_function(
         );
     }
 
-    // Backstop closure invariants: recorded after scanning statements/types so
-    // specific source causes (such as `Statement::ReplaceOwned` or `Result`)
-    // appear first as `report.primary()` while still failing closed on any
-    // synthetic MIR carrying `cleanup` or `temporaries`.
-    if mir_fn.cleanup.is_some() {
+    // Inspect optional MIR cleanup and temporary custody authorities after
+    // statement and expression scanning so specific source causes appear first
+    // as report.primary() while resource-bearing or malformed flows still fail
+    // closed.
+    inspect_cleanup_flow(mir_fn, fn_id, block_count, fn_span, collector);
+    inspect_temporaries_flow(executable, mir_fn, fn_id, block_count, fn_span, collector);
+
+    Ok(())
+}
+
+// Validate inert lexical cleanup flow admitted in Stage N2B-1 and reject any
+// resource-bearing cleanup responsibilities deferred to Stage N2B-2.
+fn inspect_cleanup_flow(
+    mir_fn: &MirFunction,
+    fn_id: FunctionId,
+    block_count: usize,
+    fn_span: Span,
+    collector: &mut Collector,
+) {
+    let Some(flow) = &mir_fn.cleanup else {
+        return;
+    };
+
+    let has_resource_cleanup = !flow.parameters.is_empty()
+        || flow.protected_return
+        || flow.blocks.iter().any(|b| !b.initialize.is_empty());
+    if has_resource_cleanup {
         collector.record(
             RejectionReason::CleanupFlowPresent,
             Some(fn_id),
             None,
             fn_span,
         );
+        return;
     }
-    if mir_fn.temporaries.is_some() {
+
+    if flow.blocks.len() != block_count
+        || flow.validate_bounded(mir_fn).is_err()
+        || flow
+            .blocks
+            .iter()
+            .any(|b| !b.exit.is_empty() && b.exit_origin.is_none())
+    {
         collector.record(
-            RejectionReason::TemporariesFlowPresent,
+            RejectionReason::MalformedMirCoordinate,
             Some(fn_id),
             None,
             fn_span,
         );
     }
+}
 
-    Ok(())
+// Validate resource-free temporary custody metadata admitted in Stage N2B-1 and
+// reject any resource-bearing temporary site or result plan deferred to Stage
+// N2B-2.
+fn inspect_temporaries_flow(
+    executable: &CheckedExecutable,
+    mir_fn: &MirFunction,
+    fn_id: FunctionId,
+    block_count: usize,
+    fn_span: Span,
+    collector: &mut Collector,
+) {
+    let Some(temp_flow) = &mir_fn.temporaries else {
+        // When a program declares one or more Result types, ordinary MIR
+        // lowering always attaches temporary authority so Result and Record
+        // evaluation sites carry explicit custody coordinates.
+        if !executable.program.result_types().is_empty() && function_uses_temporary_sites(mir_fn) {
+            collector.record(
+                RejectionReason::MalformedMirCoordinate,
+                Some(fn_id),
+                None,
+                fn_span,
+            );
+        }
+        return;
+    };
+
+    for (r_idx, reg) in temp_flow.regions.iter().enumerate() {
+        if reg.id.0 != r_idx
+            || reg.parent.is_some_and(|p| p.0 >= r_idx)
+            || reg.roots.iter().any(|s| s.0 >= temp_flow.sites.len())
+        {
+            collector.record(
+                RejectionReason::MalformedMirCoordinate,
+                Some(fn_id),
+                None,
+                reg.origin.span,
+            );
+        }
+    }
+
+    for (s_idx, site) in temp_flow.sites.iter().enumerate() {
+        if site.id.0 != s_idx
+            || site.region.0 >= temp_flow.regions.len()
+            || site.children.iter().any(|c| c.0 >= temp_flow.sites.len())
+        {
+            collector.record(
+                RejectionReason::MalformedMirCoordinate,
+                Some(fn_id),
+                None,
+                site.origin.span,
+            );
+        }
+        if site.plan.is_some() {
+            collector.record(
+                RejectionReason::TemporariesFlowPresent,
+                Some(fn_id),
+                None,
+                site.origin.span,
+            );
+        }
+        if let Some(res_id) = site.result_plan {
+            if executable
+                .result_plans
+                .get(res_id.0)
+                .is_some_and(hir::results::VariantPlan::bearing)
+            {
+                collector.record(
+                    RejectionReason::TemporariesFlowPresent,
+                    Some(fn_id),
+                    None,
+                    site.origin.span,
+                );
+            }
+            check_value_type(
+                executable,
+                ValueType::Result(res_id),
+                Some(fn_id),
+                None,
+                site.origin.span,
+                collector,
+            );
+        }
+    }
+
+    for point in &temp_flow.points {
+        let valid_block = point.block.0 < block_count;
+        let valid_stmt = valid_block && {
+            let stmts_len = mir_fn.block(point.block).statements().len();
+            point.statement <= stmts_len
+        };
+        if !valid_stmt
+            || point.region.0 >= temp_flow.regions.len()
+            || point.site.is_some_and(|s| s.0 >= temp_flow.sites.len())
+        {
+            collector.record(
+                RejectionReason::MalformedMirCoordinate,
+                Some(fn_id),
+                None,
+                fn_span,
+            );
+        }
+    }
+}
+
+// Detect whether mir_fn evaluates any Result-bearing expression or Result
+// dispatch terminator that requires MIR temporary authority. Pure scalar or
+// range helper functions in a program that also declares Result types legitimately
+// carry mir_fn.temporaries == None because temporaries::Flow::lower omits empty
+// region tables.
+fn function_uses_temporary_sites(mir_fn: &MirFunction) -> bool {
+    for (_, block) in mir_fn.blocks() {
+        for stmt in block.statements() {
+            match stmt {
+                Statement::Let { initializer, .. } => {
+                    if expr_requires_temporary_authority(initializer) {
+                        return true;
+                    }
+                }
+                Statement::Assign { value, .. }
+                | Statement::CopyFieldAssign { value, .. }
+                | Statement::CopyReferenceFieldAssign { value, .. }
+                | Statement::DerefAssign { value, .. }
+                | Statement::ReplaceOwned { value, .. } => {
+                    if expr_requires_temporary_authority(value) {
+                        return true;
+                    }
+                }
+                Statement::CallNoValue { arguments, .. } => {
+                    if arguments.iter().any(expr_requires_temporary_authority) {
+                        return true;
+                    }
+                }
+                Statement::BindResult { .. } => {}
+            }
+        }
+        match block.terminator() {
+            Terminator::Branch { condition, .. } => {
+                if expr_requires_temporary_authority(condition) {
+                    return true;
+                }
+            }
+            Terminator::Return { value } => {
+                if expr_requires_temporary_authority(value) {
+                    return true;
+                }
+            }
+            Terminator::Match { .. } | Terminator::Propagate { .. } => return true,
+            Terminator::Goto { .. }
+            | Terminator::ReturnNoValue
+            | Terminator::ForwardError { .. } => {}
+        }
+    }
+    false
+}
+
+fn expr_requires_temporary_authority(expr: &TypedExpr) -> bool {
+    if matches!(expr.ty, ExprType::Result(_) | ExprType::Resource(_)) {
+        return true;
+    }
+    match &expr.kind {
+        ExprKind::ResultConstruct { .. } | ExprKind::TrustedCall { .. } => true,
+        ExprKind::Call { arguments, .. } => arguments.iter().any(expr_requires_temporary_authority),
+        ExprKind::RecordConstruct { fields, .. } => fields
+            .iter()
+            .any(|init| expr_requires_temporary_authority(&init.value)),
+        ExprKind::IfValue {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            expr_requires_temporary_authority(condition)
+                || expr_requires_temporary_authority(then_value)
+                || expr_requires_temporary_authority(else_value)
+        }
+        ExprKind::Unary { operand, .. } => expr_requires_temporary_authority(operand),
+        ExprKind::Binary { left, right, .. } => {
+            expr_requires_temporary_authority(left) || expr_requires_temporary_authority(right)
+        }
+        ExprKind::BoolLiteral(_)
+        | ExprKind::IntegerLiteral(_)
+        | ExprKind::FormedRangeLiteral(_)
+        | ExprKind::Parameter(_)
+        | ExprKind::Local(_)
+        | ExprKind::Borrow { .. }
+        | ExprKind::Deref { .. }
+        | ExprKind::CopyFieldRead { .. }
+        | ExprKind::CopyReferenceFieldRead { .. }
+        | ExprKind::FieldAccess(_)
+        | ExprKind::OldField(_) => false,
+    }
 }
 
 fn check_value_type(
@@ -449,13 +681,225 @@ fn check_value_type(
         ValueType::SharedRef(referent) | ValueType::MutableRef(referent) => {
             check_referent_type(executable, referent, fn_id, bb_id, span, collector);
         }
-        ValueType::Result(_) => {
-            collector.record(RejectionReason::ResultType, fn_id, bb_id, span);
+        ValueType::Result(res_id) => {
+            check_result_type(executable, res_id, fn_id, bb_id, span, collector, 0);
         }
         ValueType::Resource(_) => {
             collector.record(RejectionReason::ResourceType, fn_id, bb_id, span);
         }
     }
+}
+
+// Compute the materialized System V AMD64 (byte_size, align) for an owned
+// non-reference value type, returning None if the type is malformed, contains
+// deferred Resource handles, exceeds MAX_RESULT_DEPTH, or exceeds the 4096-byte
+// MAX_ROOT_RET_BYTES ceiling.
+pub(in crate::execution) fn compute_owned_value_abi_layout(
+    executable: &CheckedExecutable,
+    ty: ValueType,
+    depth: usize,
+) -> Option<(u32, u32)> {
+    if depth > hir::results::MAX_RESULT_DEPTH {
+        return None;
+    }
+    let program = &executable.program;
+    match ty {
+        ValueType::Bool => Some((1, 1)),
+        ValueType::Range(range_id) => {
+            let valid = program
+                .ranges()
+                .get(range_id.0)
+                .is_some_and(|r| r.id == range_id && r.min <= r.max);
+            valid.then_some((8, 8))
+        }
+        ValueType::Record(rec_id) => {
+            if program.resources.is_leaf(rec_id)
+                || executable
+                    .cleanup_plans
+                    .get(rec_id.0)
+                    .is_some_and(Option::is_some)
+            {
+                return None;
+            }
+            let rec = program.records().get(rec_id.0).filter(|r| r.id == rec_id)?;
+            if rec.fields.is_empty() || rec.fields.len() > MAX_NATIVE_RECORD_FIELDS {
+                return None;
+            }
+            for &field_id in &rec.fields {
+                let field = program
+                    .fields()
+                    .get(field_id.0)
+                    .filter(|f| f.id == field_id && f.record == rec_id)?;
+                let ValueType::Range(range_id) = field.ty else {
+                    return None;
+                };
+                if !program
+                    .ranges()
+                    .get(range_id.0)
+                    .is_some_and(|r| r.id == range_id && r.min <= r.max)
+                {
+                    return None;
+                }
+            }
+            let byte_size = u32::try_from(rec.fields.len().checked_mul(8)?).ok()?;
+            (byte_size <= MAX_ROOT_RET_BYTES).then_some((byte_size, 8))
+        }
+        ValueType::Result(res_id) => {
+            if executable
+                .result_plans
+                .get(res_id.0)
+                .is_some_and(hir::results::VariantPlan::bearing)
+            {
+                return None;
+            }
+            let res_decl = program.result_type(res_id)?;
+            if res_decl.depth == 0 || res_decl.depth > hir::results::MAX_RESULT_DEPTH {
+                return None;
+            }
+            if let ValueType::Result(child) = res_decl.success {
+                if child.0 >= res_id.0 {
+                    return None;
+                }
+            }
+            if let ValueType::Result(child) = res_decl.failure {
+                if child.0 >= res_id.0 {
+                    return None;
+                }
+            }
+            let (ok_size, ok_align) =
+                compute_owned_value_abi_layout(executable, res_decl.success, depth + 1)?;
+            let (err_size, err_align) =
+                compute_owned_value_abi_layout(executable, res_decl.failure, depth + 1)?;
+            let (byte_size, struct_align, _, _) =
+                compute_result_abi_layout(ok_size, ok_align, err_size, err_align)?;
+            Some((byte_size, struct_align))
+        }
+        ValueType::SharedRef(_) | ValueType::MutableRef(_) | ValueType::Resource(_) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_result_type(
+    executable: &CheckedExecutable,
+    res_id: ResultTypeId,
+    fn_id: Option<FunctionId>,
+    bb_id: Option<BasicBlockId>,
+    span: Span,
+    collector: &mut Collector,
+    walk_depth: usize,
+) {
+    if walk_depth >= hir::results::MAX_RESULT_DEPTH {
+        collector.record(RejectionReason::InvalidResultLayout, fn_id, bb_id, span);
+        return;
+    }
+    let program = &executable.program;
+    let Some(res_decl) = program.result_type(res_id) else {
+        collector.record(RejectionReason::InvalidResultLayout, fn_id, bb_id, span);
+        return;
+    };
+    if res_decl.depth == 0 || res_decl.depth > hir::results::MAX_RESULT_DEPTH {
+        collector.record(RejectionReason::InvalidResultLayout, fn_id, bb_id, span);
+        return;
+    }
+
+    // Enforce strict topological ResultTypeId ordering so cyclic synthetic
+    // Result tables fail closed immediately without unbounded recursion.
+    for payload in [res_decl.success, res_decl.failure] {
+        if let ValueType::Result(child) = payload {
+            if child.0 >= res_id.0 {
+                collector.record(RejectionReason::InvalidResultLayout, fn_id, bb_id, span);
+                return;
+            }
+        }
+        if matches!(payload, ValueType::SharedRef(_) | ValueType::MutableRef(_)) {
+            collector.record(RejectionReason::InvalidResultLayout, fn_id, bb_id, span);
+        }
+    }
+
+    if executable
+        .result_plans
+        .get(res_id.0)
+        .is_some_and(hir::results::VariantPlan::bearing)
+    {
+        collector.record(RejectionReason::ResourceType, fn_id, bb_id, span);
+    }
+
+    for payload in [res_decl.success, res_decl.failure] {
+        match payload {
+            ValueType::Result(child) => {
+                check_result_type(
+                    executable,
+                    child,
+                    fn_id,
+                    bb_id,
+                    span,
+                    collector,
+                    walk_depth + 1,
+                );
+            }
+            other => check_value_type(executable, other, fn_id, bb_id, span, collector),
+        }
+    }
+
+    // Only record InvalidResultLayout for 4096-byte aggregate overflow when
+    // neither variant failed due to a deferred Resource or invalid range/record.
+    if compute_owned_value_abi_layout(executable, ValueType::Result(res_id), 0).is_none()
+        && !result_contains_resource_or_invalid_leaf(executable, res_id, 0)
+    {
+        collector.record(RejectionReason::InvalidResultLayout, fn_id, bb_id, span);
+    }
+}
+
+fn result_contains_resource_or_invalid_leaf(
+    executable: &CheckedExecutable,
+    res_id: ResultTypeId,
+    depth: usize,
+) -> bool {
+    if depth >= hir::results::MAX_RESULT_DEPTH {
+        return false;
+    }
+    if executable
+        .result_plans
+        .get(res_id.0)
+        .is_some_and(hir::results::VariantPlan::bearing)
+    {
+        return true;
+    }
+    let Some(res_decl) = executable.program.result_type(res_id) else {
+        return false;
+    };
+    for payload in [res_decl.success, res_decl.failure] {
+        match payload {
+            ValueType::Resource(_) | ValueType::SharedRef(_) | ValueType::MutableRef(_) => {
+                return true;
+            }
+            ValueType::Range(rid) => {
+                if !executable
+                    .program
+                    .ranges()
+                    .get(rid.0)
+                    .is_some_and(|r| r.id == rid && r.min <= r.max)
+                {
+                    return true;
+                }
+            }
+            ValueType::Record(rec_id) => {
+                if compute_owned_value_abi_layout(executable, ValueType::Record(rec_id), 0)
+                    .is_none()
+                {
+                    return true;
+                }
+            }
+            ValueType::Result(child) if child.0 < res_id.0 => {
+                if result_contains_resource_or_invalid_leaf(executable, child, depth + 1) {
+                    return true;
+                }
+            }
+            ValueType::Result(_) => return false,
+            ValueType::Bool => {}
+        }
+    }
+    false
 }
 
 fn check_referent_type(
@@ -509,7 +953,7 @@ fn check_record_type(
         collector.record(RejectionReason::InvalidRecordLayout, fn_id, bb_id, span);
         return;
     };
-    if record.fields.is_empty() {
+    if record.fields.is_empty() || record.fields.len() > MAX_NATIVE_RECORD_FIELDS {
         collector.record(RejectionReason::InvalidRecordLayout, fn_id, bb_id, span);
         return;
     }
@@ -533,11 +977,21 @@ fn check_record_type(
                     collector,
                 );
             }
-            ValueType::Result(_) => {
-                collector.record(RejectionReason::ResultType, fn_id, bb_id, span);
-            }
             ValueType::Resource(_) => {
                 collector.record(RejectionReason::ResourceType, fn_id, bb_id, span);
+            }
+            ValueType::Result(res_id) => {
+                if executable
+                    .result_plans
+                    .get(res_id.0)
+                    .is_some_and(hir::results::VariantPlan::bearing)
+                {
+                    collector.record(RejectionReason::ResourceType, fn_id, bb_id, span);
+                } else {
+                    // Records containing Result fields remain permanently excluded
+                    // from the flat named-range native record representation.
+                    collector.record(RejectionReason::InvalidRecordLayout, fn_id, bb_id, span);
+                }
             }
             ValueType::Record(nested) => {
                 if program.resources.is_leaf(nested)
@@ -611,9 +1065,14 @@ fn check_expr_type(
             span,
             collector,
         ),
-        ExprType::Result(_) => {
-            collector.record(RejectionReason::ResultType, Some(fn_id), Some(bb_id), span);
-        }
+        ExprType::Result(id) => check_value_type(
+            executable,
+            ValueType::Result(id),
+            Some(fn_id),
+            Some(bb_id),
+            span,
+            collector,
+        ),
         ExprType::Resource(_) => {
             collector.record(
                 RejectionReason::ResourceType,
@@ -693,11 +1152,14 @@ fn check_record_field_coord(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_statement(
     executable: &CheckedExecutable,
     closure: &[FunctionId],
     fn_id: FunctionId,
+    mir_fn: &MirFunction,
     bb_id: BasicBlockId,
+    stmt_idx: usize,
     ordinary: &hir::ValueFunction,
     stmt: &Statement,
     collector: &mut Collector,
@@ -853,21 +1315,98 @@ fn inspect_statement(
                 inspect_expr(executable, closure, fn_id, bb_id, ordinary, arg, collector);
             }
         }
-        Statement::BindResult { match_origin, .. } => {
-            collector.record(
-                RejectionReason::BindResult,
+        Statement::BindResult {
+            result,
+            tag,
+            local,
+            match_origin,
+            pattern_origin,
+        } => {
+            check_value_type(
+                executable,
+                ValueType::Result(*result),
                 Some(fn_id),
                 Some(bb_id),
-                *match_origin,
+                *pattern_origin,
+                collector,
             );
+            let expected_payload = program.result_payload(*result, *tag);
+            let actual_local = program
+                .locals()
+                .get(local.0)
+                .filter(|l| l.id == *local && l.function == fn_id);
+            if stmt_idx != 0
+                || bb_id == mir_fn.entry()
+                || pattern_origin.start < match_origin.start
+                || pattern_origin.end > match_origin.end
+                || expected_payload.is_none()
+                || actual_local.map_or(true, |l| Some(l.ty) != expected_payload)
+            {
+                collector.record(
+                    RejectionReason::MalformedMirCoordinate,
+                    Some(fn_id),
+                    Some(bb_id),
+                    *pattern_origin,
+                );
+            }
+            if let Some(loc) = actual_local {
+                check_value_type(
+                    executable,
+                    loc.ty,
+                    Some(fn_id),
+                    Some(bb_id),
+                    *pattern_origin,
+                    collector,
+                );
+            }
         }
-        Statement::ReplaceOwned { value, span, .. } => {
-            collector.record(
-                RejectionReason::ReplaceOwned,
+        Statement::ReplaceOwned {
+            local,
+            record,
+            owning_scope,
+            cleanup_plan,
+            value,
+            origin,
+            span,
+        } => {
+            check_record_type(
+                executable,
+                *record,
                 Some(fn_id),
                 Some(bb_id),
                 *span,
+                collector,
             );
+            if cleanup_plan.is_some() {
+                collector.record(
+                    RejectionReason::CleanupFlowPresent,
+                    Some(fn_id),
+                    Some(bb_id),
+                    *span,
+                );
+            }
+            let valid_local = matches!(
+                place_value_type(program, fn_id, ordinary, Place::Local(*local)),
+                Some((ValueType::Record(actual_rec), true)) if actual_rec == *record
+            );
+            let valid_scope = mir_fn.cleanup.as_ref().is_some_and(|flow| {
+                flow.scopes
+                    .get(*owning_scope)
+                    .is_some_and(|s| s.owners.contains(local))
+            });
+            if !valid_local
+                || !valid_scope
+                || value.ty != ExprType::Record(*record)
+                || origin.kind != OriginKind::Replacement
+                || origin.span != *span
+            {
+                collector.record(
+                    RejectionReason::MalformedMirCoordinate,
+                    Some(fn_id),
+                    Some(bb_id),
+                    *span,
+                );
+            }
             inspect_expr(
                 executable, closure, fn_id, bb_id, ordinary, value, collector,
             );
@@ -900,6 +1439,9 @@ fn check_local_write(
         );
         return;
     };
+    // Mutable Statement::Assign remains restricted to Copy scalar locals (Bool
+    // and Range). Whole-record replacement uses Statement::ReplaceOwned, and
+    // mutable Result reassignment is not emitted as Statement::Assign.
     if require_mutable
         && (!local.mutable || !matches!(local.ty, ValueType::Bool | ValueType::Range(_)))
     {
@@ -1004,6 +1546,7 @@ fn inspect_terminator(
     executable: &CheckedExecutable,
     closure: &[FunctionId],
     fn_id: FunctionId,
+    mir_fn: &MirFunction,
     bb_id: BasicBlockId,
     block_count: usize,
     ordinary: &hir::ValueFunction,
@@ -1011,6 +1554,7 @@ fn inspect_terminator(
     span: Span,
     collector: &mut Collector,
 ) {
+    let program = &executable.program;
     match terminator {
         Terminator::Goto { target } => {
             if target.0 >= block_count {
@@ -1066,26 +1610,120 @@ fn inspect_terminator(
                 );
             }
         }
-        Terminator::Match { scrutinee, .. } => {
-            collector.record(
-                RejectionReason::MatchTerminator,
+        Terminator::Match {
+            result,
+            scrutinee,
+            ok_target,
+            error_target,
+        } => {
+            check_value_type(
+                executable,
+                ValueType::Result(*result),
                 Some(fn_id),
                 Some(bb_id),
                 span,
+                collector,
             );
+            let ok_arm_valid = ok_target.0 < block_count
+                && matches!(
+                    mir_fn.block(*ok_target).statements().first(),
+                    Some(Statement::BindResult { result: r, tag: ResultTag::Ok, .. }) if r == result
+                );
+            let err_arm_valid = error_target.0 < block_count
+                && matches!(
+                    mir_fn.block(*error_target).statements().first(),
+                    Some(Statement::BindResult { result: r, tag: ResultTag::Error, .. }) if r == result
+                );
+            if scrutinee.ty != ExprType::Result(*result)
+                || ok_target == error_target
+                || !ok_arm_valid
+                || !err_arm_valid
+            {
+                collector.record(
+                    RejectionReason::MalformedMirCoordinate,
+                    Some(fn_id),
+                    Some(bb_id),
+                    span,
+                );
+            }
             inspect_expr(
                 executable, closure, fn_id, bb_id, ordinary, scrutinee, collector,
             );
         }
         Terminator::Propagate {
-            initializer, span, ..
+            operation,
+            local,
+            owning_scope,
+            initializer,
+            span,
+            ok_target,
+            error_target,
         } => {
-            collector.record(
-                RejectionReason::PropagateTerminator,
+            check_value_type(
+                executable,
+                ValueType::Result(operation.inner),
                 Some(fn_id),
                 Some(bb_id),
                 *span,
+                collector,
             );
+            check_value_type(
+                executable,
+                ValueType::Result(operation.outer),
+                Some(fn_id),
+                Some(bb_id),
+                *span,
+                collector,
+            );
+            let expected_ok_ty = program.result_payload(operation.inner, ResultTag::Ok);
+            let local_ty =
+                place_value_type(program, fn_id, ordinary, Place::Local(*local)).map(|(vt, _)| vt);
+            let inner_err = program.result_payload(operation.inner, ResultTag::Error);
+            let outer_err = program.result_payload(operation.outer, ResultTag::Error);
+            let ok_arm_valid = ok_target.0 < block_count
+                && matches!(
+                    mir_fn.block(*ok_target).statements().first(),
+                    Some(Statement::BindResult {
+                        result: r,
+                        tag: ResultTag::Ok,
+                        local: l,
+                        match_origin,
+                        pattern_origin,
+                    }) if *r == operation.inner
+                        && l == local
+                        && *match_origin == operation.span
+                        && *pattern_origin == operation.syntax.binding
+                );
+            let err_arm_valid = error_target.0 < block_count && {
+                let err_bb = mir_fn.block(*error_target);
+                err_bb.statements().is_empty()
+                    && matches!(
+                        err_bb.terminator(),
+                        Terminator::ForwardError { operation: out } if out == operation
+                    )
+            };
+            let scope_valid = mir_fn
+                .cleanup
+                .as_ref()
+                .map_or(true, |flow| flow.scopes.get(*owning_scope).is_some());
+            if ordinary.return_type != Some(ValueType::Result(operation.outer))
+                || initializer.ty != ExprType::Result(operation.inner)
+                || expected_ok_ty.is_none()
+                || expected_ok_ty != local_ty
+                || inner_err != Some(operation.failure)
+                || outer_err != Some(operation.failure)
+                || ok_target == error_target
+                || !ok_arm_valid
+                || !err_arm_valid
+                || !scope_valid
+            {
+                collector.record(
+                    RejectionReason::MalformedMirCoordinate,
+                    Some(fn_id),
+                    Some(bb_id),
+                    *span,
+                );
+            }
             inspect_expr(
                 executable,
                 closure,
@@ -1096,13 +1734,37 @@ fn inspect_terminator(
                 collector,
             );
         }
-        Terminator::ForwardError { .. } => {
-            collector.record(
-                RejectionReason::ForwardErrorTerminator,
+        Terminator::ForwardError { operation } => {
+            let phrase_span = operation.syntax.phrase;
+            check_value_type(
+                executable,
+                ValueType::Result(operation.inner),
                 Some(fn_id),
                 Some(bb_id),
-                span,
+                phrase_span,
+                collector,
             );
+            check_value_type(
+                executable,
+                ValueType::Result(operation.outer),
+                Some(fn_id),
+                Some(bb_id),
+                phrase_span,
+                collector,
+            );
+            let inner_err = program.result_payload(operation.inner, ResultTag::Error);
+            let outer_err = program.result_payload(operation.outer, ResultTag::Error);
+            if ordinary.return_type != Some(ValueType::Result(operation.outer))
+                || inner_err != Some(operation.failure)
+                || outer_err != Some(operation.failure)
+            {
+                collector.record(
+                    RejectionReason::MalformedMirCoordinate,
+                    Some(fn_id),
+                    Some(bb_id),
+                    phrase_span,
+                );
+            }
         }
     }
 }
@@ -1210,15 +1872,9 @@ fn inspect_expr(
                             );
                             None
                         }
-                        (_, ValueType::Result(_)) => {
-                            collector.record(
-                                RejectionReason::ResultType,
-                                Some(fn_id),
-                                Some(bb_id),
-                                expr.span,
-                            );
-                            None
-                        }
+                        // Borrowing a Result place is impossible in ReferentType
+                        // and fails closed as a malformed MIR coordinate.
+                        (_, ValueType::Result(_)) => None,
                     };
                     if let Some(expected) = expected_ref {
                         if expr.ty != expected {
@@ -1229,7 +1885,7 @@ fn inspect_expr(
                                 expr.span,
                             );
                         }
-                    } else if !matches!(place_ty, ValueType::Resource(_) | ValueType::Result(_)) {
+                    } else if !matches!(place_ty, ValueType::Resource(_)) {
                         collector.record(
                             RejectionReason::MalformedMirCoordinate,
                             Some(fn_id),
@@ -1448,8 +2104,8 @@ fn inspect_expr(
                     true
                 }
                 (BinaryOp::Equal, ExprType::Bool, ExprType::Bool, ExprType::Bool) => true,
-                // Stage N2A admits comparisons across any two nominal ranges in the
-                // same root domain family, matching the frontend type rules.
+                // Comparisons across any two nominal ranges in the same root
+                // domain family match the frontend type rules.
                 (
                     BinaryOp::Equal | BinaryOp::LessEqual,
                     ExprType::Range(a),
@@ -1474,10 +2130,10 @@ fn inspect_expr(
                     ExprType::IntegerLiteral,
                     ExprType::Bool,
                 ) => true,
-                // Stage N2A admits checked range addition on ancestor/subrange pairs
-                // in either order (yielding the ancestor range) and checked range
-                // subtraction when the right operand is equal to or a subrange of
-                // the left operand.
+                // Checked range addition on ancestor and subrange pairs in either
+                // order yields the ancestor range, and checked range subtraction
+                // requires the right operand to be equal to or a subrange of the
+                // left operand.
                 (BinaryOp::Add, ExprType::Range(a), ExprType::Range(b), ExprType::Range(out))
                     if (prog.is_subrange_or_equal(b, a) && out == a)
                         || (prog.is_subrange_or_equal(a, b) && out == b) =>
@@ -1505,10 +2161,10 @@ fn inspect_expr(
                 _ => false,
             };
             // Suppress a redundant MalformedMirCoordinate if an operand is
-            // already a rejected Result/Resource type.
-            let has_deferred_ty = matches!(left.ty, ExprType::Result(_) | ExprType::Resource(_))
-                || matches!(right.ty, ExprType::Result(_) | ExprType::Resource(_))
-                || matches!(expr.ty, ExprType::Result(_) | ExprType::Resource(_));
+            // already a deferred Resource type.
+            let has_deferred_ty = matches!(left.ty, ExprType::Resource(_))
+                || matches!(right.ty, ExprType::Resource(_))
+                || matches!(expr.ty, ExprType::Resource(_));
             if !valid_binary && !has_deferred_ty {
                 collector.record(
                     RejectionReason::MalformedMirCoordinate,
@@ -1543,13 +2199,29 @@ fn inspect_expr(
                 executable, closure, fn_id, bb_id, ordinary, else_value, collector,
             );
         }
-        ExprKind::ResultConstruct { payload, .. } => {
-            collector.record(
-                RejectionReason::ResultConstruct,
+        ExprKind::ResultConstruct {
+            result,
+            tag,
+            payload,
+            ..
+        } => {
+            check_value_type(
+                executable,
+                ValueType::Result(*result),
                 Some(fn_id),
                 Some(bb_id),
                 expr.span,
+                collector,
             );
+            let expected_payload = program.result_payload(*result, *tag).map(ExprType::from);
+            if expr.ty != ExprType::Result(*result) || expected_payload != Some(payload.ty) {
+                collector.record(
+                    RejectionReason::MalformedMirCoordinate,
+                    Some(fn_id),
+                    Some(bb_id),
+                    expr.span,
+                );
+            }
             inspect_expr(
                 executable, closure, fn_id, bb_id, ordinary, payload, collector,
             );
@@ -1597,9 +2269,6 @@ fn check_place_read(
 ) {
     match place_value_type(program, fn_id, ordinary, place) {
         Some((vt, _)) if ExprType::from(vt) == expected_ty => {}
-        Some((ValueType::Result(_), _)) => {
-            collector.record(RejectionReason::ResultType, Some(fn_id), Some(bb_id), span);
-        }
         Some((ValueType::Resource(_), _)) => {
             collector.record(
                 RejectionReason::ResourceType,
@@ -1646,7 +2315,7 @@ mod tests {
             span,
         };
 
-        // 1. Forbidden `ExprKind::IfValue` in MIR.
+        // 1. Forbidden ExprKind::IfValue in MIR.
         let if_val = TypedExpr {
             kind: ExprKind::IfValue {
                 condition: Box::new(bool_lit.clone()),
@@ -1668,7 +2337,7 @@ mod tests {
         );
         assert_eq!(collector.sites[0].reason, RejectionReason::IfValueInMir);
 
-        // 2. Contract-only `FieldAccess` and `OldField` in MIR.
+        // 2. Contract-only FieldAccess and OldField in MIR.
         let fa = FieldAccess {
             parameter: ParameterId(0),
             field: FieldId(0),
@@ -1709,7 +2378,7 @@ mod tests {
         );
         assert_eq!(c_old.sites[0].reason, RejectionReason::VerifiedOldField);
 
-        // 3. Unknown / empty RecordId fails closed with `InvalidRecordLayout`.
+        // 3. Unknown or empty RecordId fails closed with InvalidRecordLayout.
         let mut c_rec = Collector::new();
         check_record_type(
             &executable,
@@ -1720,6 +2389,19 @@ mod tests {
             &mut c_rec,
         );
         assert_eq!(c_rec.sites[0].reason, RejectionReason::InvalidRecordLayout);
+
+        // 4. Unknown ResultTypeId fails closed with InvalidResultLayout.
+        let mut c_res = Collector::new();
+        check_result_type(
+            &executable,
+            ResultTypeId(99),
+            Some(fn_id),
+            Some(bb),
+            span,
+            &mut c_res,
+            0,
+        );
+        assert_eq!(c_res.sites[0].reason, RejectionReason::InvalidResultLayout);
     }
 
     #[test]
@@ -1740,6 +2422,7 @@ fn demo() -> bool {
 "#;
         let executable = prepare_execution(source, AdmissionLimits::default()).unwrap();
         let fn_id = executable.entry("demo").unwrap();
+        let mir_fn = executable.function(fn_id).unwrap();
         let ordinary = executable.program.function(fn_id).as_ordinary().unwrap();
         let bb = BasicBlockId(0);
         let span = Span {
@@ -1774,7 +2457,9 @@ fn demo() -> bool {
             &executable,
             &[fn_id],
             fn_id,
+            mir_fn,
             bb,
+            0,
             ordinary,
             &Statement::Assign {
                 local: flag_id,
@@ -1792,7 +2477,9 @@ fn demo() -> bool {
             &executable,
             &[fn_id],
             fn_id,
+            mir_fn,
             bb,
+            1,
             ordinary,
             &Statement::Assign {
                 local: pct_id,
@@ -1814,7 +2501,9 @@ fn demo() -> bool {
             &executable,
             &[fn_id],
             fn_id,
+            mir_fn,
             bb,
+            0,
             ordinary,
             &Statement::Assign {
                 local: rec_id,
@@ -1839,7 +2528,9 @@ fn demo() -> bool {
             &executable,
             &[fn_id],
             fn_id,
+            mir_fn,
             bb,
+            0,
             ordinary,
             &Statement::Assign {
                 local: ref_id,

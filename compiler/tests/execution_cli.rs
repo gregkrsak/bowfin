@@ -450,37 +450,26 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
         assert!(String::from_utf8_lossy(&deny_res.stderr).starts_with("error[commentless-source]"));
         assert!(!denied_out.exists());
 
-        // Non-N2A / Stage N2B programs fail closed with exit code 1 and guidance to `<cmd> run`.
+        // Stage N2B-2 programs (non-empty effects, linear resources, and trusted profiles)
+        // fail closed with exit code 1 and guidance to bowfin run.
         let n2b_cases: &[(&str, &str, &[&str], &str)] = &[
-            (
-                "owned_replacement.bow",
-                "demo",
-                &[],
-                "MIR Statement::ReplaceOwned deferred to Stage N2B",
-            ),
-            (
-                "result_handling.bow",
-                "demo",
-                &[],
-                "Result type deferred to Stage N2B",
-            ),
-            (
-                "result_propagation.bow",
-                "demo",
-                &[],
-                "Result type deferred to Stage N2B",
-            ),
             (
                 "explicit_effects.bow",
                 "demo",
                 &[],
-                "non-empty effect set deferred to Stage N2B",
+                "non-empty effect set deferred to Stage N2B-2",
             ),
             (
                 "trusted_sensor.bow",
                 "sample",
                 &["--profile", "sensor-demo"],
-                "deferred to Stage N2B",
+                "deferred to Stage N2B-2",
+            ),
+            (
+                "sensor_finish.bow",
+                "sample",
+                &["--profile", "sensor-demo"],
+                "deferred to Stage N2B-2",
             ),
         ];
 
@@ -509,7 +498,7 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
             assert!(!never_out.exists());
             let err_text = String::from_utf8_lossy(&res.stderr);
             assert!(
-                err_text.contains("Stage N2A native admission rejected"),
+                err_text.contains("Stage N2B-1 native admission rejected"),
                 "missing rejection header on {file_name}: {err_text}"
             );
             assert!(
@@ -527,7 +516,7 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
 #[test]
 fn stage_n2a_cli_build_honors_max_output_bytes_on_rejections_and_tool_failures() {
     let scratch = CliScratchDir::new("max-output-bytes");
-    let result_handling = example_path("result_handling.bow");
+    let explicit_effects = example_path("explicit_effects.bow");
     let ordinary = example_path("ordinary_run.bow");
     let missing_llc = scratch
         .0
@@ -539,7 +528,7 @@ fn stage_n2a_cli_build_honors_max_output_bytes_on_rejections_and_tool_failures()
         let rej_64 = Command::new(bin)
             .args([
                 "build",
-                &result_handling,
+                &explicit_effects,
                 "--function",
                 "demo",
                 "--experimental-native",
@@ -610,7 +599,7 @@ fn stage_n2a_cli_build_honors_max_output_bytes_on_rejections_and_tool_failures()
         let rej_16 = Command::new(bin)
             .args([
                 "build",
-                &result_handling,
+                &explicit_effects,
                 "--function",
                 "demo",
                 "--experimental-native",
@@ -644,6 +633,10 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
     )
     .unwrap();
 
+    let owned_rep = example_path("owned_replacement.bow");
+    let res_handling = example_path("result_handling.bow");
+    let res_prop = example_path("result_propagation.bow");
+
     let cases: &[(&str, &str, i32, &str, &str)] = &[
         (
             &ordinary,
@@ -655,6 +648,17 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
         (&ordinary, "loop_demo", 0, "Percent(0)\n", ""),
         (&ordinary, "trap_demo", 1, "", "computed -101"),
         (void_bow.to_str().unwrap(), "void_root", 0, "NoValue\n", ""),
+        (
+            &owned_rep,
+            "demo",
+            0,
+            "Reading { value: Percent(59) }\n",
+            "",
+        ),
+        (&res_handling, "demo", 0, "Error(ErrorCode(1))\n", ""),
+        (&res_handling, "success_demo", 0, "Reading(42)\n", ""),
+        (&res_prop, "demo", 0, "Ok(Reading(42))\n", ""),
+        (&res_prop, "failure_demo", 0, "Error(ReadError(1))\n", ""),
     ];
 
     for (idx, &(src_path, entry_fn, expected_code, expected_out, expected_err_sub)) in
@@ -769,6 +773,101 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
                 assert_eq!(native_step1.status.code(), interp_step1.status.code());
                 assert_eq!(native_step1.stdout, interp_step1.stdout);
                 assert_eq!(native_step1.stderr, interp_step1.stderr);
+            }
+        }
+    }
+}
+
+// Verify tool-free offline Direct LLVM IR and 5-section Restricted C17 emission
+// across all three newly promoted Stage N2B-1 examples (owned_replacement.bow,
+// result_handling.bow, and result_propagation.bow).
+#[test]
+fn stage_n2b1_cli_build_emit_llvm_and_emit_c_for_results_and_owned_replacement() {
+    let scratch = CliScratchDir::new("n2b1-offline-emit");
+    let missing_llc = scratch.0.join("missing-llc-18");
+    let missing_gcc = scratch.0.join("missing-gcc");
+
+    let targets: &[(&str, &[&str], bool)] = &[
+        ("owned_replacement.bow", &["demo"], false),
+        ("result_handling.bow", &["demo", "success_demo"], true),
+        ("result_propagation.bow", &["demo", "failure_demo"], true),
+    ];
+
+    for (bin, cmd_name) in N2A_COMMANDS {
+        for &(file_name, roots, expects_result_struct) in targets {
+            let src_path = example_path(file_name);
+            let stem = file_name.trim_end_matches(".bow");
+            for &root_fn in roots {
+                let ll_out = scratch.0.join(format!("{cmd_name}_{stem}_{root_fn}.ll"));
+                let c_out = scratch.0.join(format!("{cmd_name}_{stem}_{root_fn}.c"));
+
+                let res_ll = Command::new(bin)
+                    .env("BOWFIN_LLC", &missing_llc)
+                    .env("BOWFIN_GCC", &missing_gcc)
+                    .args([
+                        "build",
+                        &src_path,
+                        "--function",
+                        root_fn,
+                        "--experimental-native",
+                        "--emit-llvm",
+                        "-o",
+                        ll_out.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    res_ll.status.success(),
+                    "{cmd_name} --emit-llvm failed on {file_name}::{root_fn}: {}",
+                    String::from_utf8_lossy(&res_ll.stderr)
+                );
+                assert!(res_ll.stdout.is_empty());
+                assert!(res_ll.stderr.is_empty());
+                let ll_text = fs::read_to_string(&ll_out).unwrap();
+                assert!(ll_text.contains("target triple = \"x86_64-unknown-linux-gnu\""));
+                if expects_result_struct {
+                    assert!(ll_text.contains("%BowfinRes_0 = type { i8, "));
+                }
+
+                let res_c = Command::new(bin)
+                    .env("BOWFIN_LLC", &missing_llc)
+                    .env("BOWFIN_GCC", &missing_gcc)
+                    .args([
+                        "build",
+                        &src_path,
+                        "--function",
+                        root_fn,
+                        "--experimental-native",
+                        "--emit-c",
+                        "-o",
+                        c_out.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    res_c.status.success(),
+                    "{cmd_name} --emit-c failed on {file_name}::{root_fn}: {}",
+                    String::from_utf8_lossy(&res_c.stderr)
+                );
+                assert!(res_c.stdout.is_empty());
+                assert!(res_c.stderr.is_empty());
+                let c_text = fs::read_to_string(&c_out).unwrap();
+                assert!(
+                    !c_text.contains('`'),
+                    "CLI --emit-c output for {file_name}::{root_fn} must contain zero backticks"
+                );
+                for sec in [
+                    "Section 1: Runtime Include & 128-Bit Integer Typedefs",
+                    "Section 2: Nominal Record Struct Definitions",
+                    "Section 3: Function ABI Structs & BowfinAbiV2 Prototypes",
+                    "Section 4: Function Definitions",
+                    "Section 5: Root Invocation Thunk & Static Rodata Metadata Tables",
+                ] {
+                    assert!(c_text.contains(sec), "missing C17 section {sec}");
+                }
+                if expects_result_struct {
+                    assert!(c_text.contains("typedef struct BowfinRes_0 {"));
+                }
             }
         }
     }

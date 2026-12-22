@@ -176,6 +176,54 @@ ISSUE_198_MIGRATIONS_SHA256 = "bd3642ed9873cea956bde885f7f5914ef952a02badd6bfd7d
 ISSUE_198_EXPECTED_TARGETS = 39
 ISSUE_198_COMPLETE_COUNT = 2840
 ISSUE_198_COMPLETE_SHA256 = "f4d16e319ea74ec20cc24ec00dce337fd06806598df25951add51a3acd9077e0"
+
+# Classified post-Issue-#198 test inventory reconciliation for BED-038 Stage
+# N2B-1 (resource-free Result, match, BindResult, or-return propagation, and
+# ReplaceOwned across BowfinAbiV2 v3, Restricted C17, and Direct LLVM IR).
+# Stage N2B-1 promotes three repository examples into the positive native
+# corpus (31 -> 34 eligible examples), renames four active corpus/admission
+# controls and one toolchain-backed ignored corpus control one-to-one so every
+# test identifier reflects its live 34-example and positive N2B-1 semantics,
+# and adds five classified active controls plus one toolchain-backed ignored
+# step-by-step fuel-sweep control. The live 39-target Stage N2B-1 inventory is
+# verified and hash-pinned before projecting back to the exact Issue #198
+# baseline so every predecessor SHA-256 digest remains byte-identical.
+STAGE_N2B1_ADDITIONS = {
+    "lib.rs::execution::native_v2::abi::tests::result_abi_layout_matches_sysv_amd64_alignment_and_enforces_4096_byte_ceiling": "stage_n2b1_abi_v3_result_layout_and_4096_byte_ceiling",
+    "lib.rs::execution::native_v2::differential_tests::stage_n2b1_results_propagation_and_replace_owned_emit_valid_ir_and_c17_and_match_three_way": "stage_n2b1_emission_canonical_render_and_three_way_parity",
+    "lib.rs::execution::native_v2::tests::stage_n2b1_admission_enforces_result_depth_and_4096_byte_abi_layout_ceilings": "stage_n2b1_admission_result_depth_and_layout_ceilings",
+    "lib.rs::execution::native_v2::tests::stage_n2b1_validator_rejects_adversarial_result_cleanup_temp_region_and_replace_owned_mutations": "stage_n2b1_two_pass_validator_adversarial_mutations",
+    "tests/execution_cli.rs::stage_n2b1_cli_build_emit_llvm_and_emit_c_for_results_and_owned_replacement": "stage_n2b1_cli_offline_llvm_and_c17_emission",
+}
+STAGE_N2B1_ADDITIONS_COUNT = 5
+STAGE_N2B1_ADDITIONS_SHA256 = "af40310d1a4086861e6ff51518a12b6b21b7bcc282a30c2eab898024e3d762ea"
+STAGE_N2B1_IGNORED_ADDITIONS = {
+    "lib.rs::execution::native_v2::differential_tests::three_way_stage_n2b1_nested_results_propagation_replace_owned_and_fuel_cut_matrix": "stage_n2b1_three_way_step_by_step_fuel_cut_matrix",
+}
+STAGE_N2B1_IGNORED_ADDITIONS_COUNT = 1
+STAGE_N2B1_IGNORED_ADDITIONS_SHA256 = "056072e82294b802801c65b1d085378909654ab99a28ce071493a41466bbf805"
+STAGE_N2B1_IDENTITY_MIGRATIONS = {
+    "lib.rs::execution::native_v2::differential_tests::emitters_consume_validated_plan_and_are_deterministic_across_all_4_n1_roots_and_31_examples":
+    "lib.rs::execution::native_v2::differential_tests::emitters_consume_validated_plan_and_are_deterministic_across_all_4_n1_roots_and_34_examples",
+    "lib.rs::execution::native_v2::tests::all_31_eligible_examples_admit_lower_and_validate_with_complete_filesystem_census":
+    "lib.rs::execution::native_v2::tests::all_34_eligible_examples_admit_lower_and_validate_with_complete_filesystem_census",
+    "lib.rs::execution::native_v2::tests::negative_owned_replacement_example_fails_closed_with_replace_owned":
+    "lib.rs::execution::native_v2::tests::positive_owned_replacement_example_admits_lowers_and_validates_while_resource_replacement_fails_closed",
+    "lib.rs::execution::native_v2::tests::negative_result_examples_fail_closed_with_result_reasons":
+    "lib.rs::execution::native_v2::tests::positive_result_examples_admit_lower_and_validate_while_resource_results_fail_closed",
+}
+STAGE_N2B1_MIGRATIONS_COUNT = 4
+STAGE_N2B1_MIGRATIONS_SHA256 = "6e489451037995dabd05052efd2e52493e5ebf1e0fc2976334b166f09198b72d"
+STAGE_N2B1_IGNORED_MIGRATIONS = {
+    "lib.rs::execution::native_v2::differential_tests::three_way_all_31_eligible_examples_default_exact_and_n_minus_1_fuel":
+    "lib.rs::execution::native_v2::differential_tests::three_way_all_34_eligible_examples_default_exact_and_n_minus_1_fuel",
+}
+STAGE_N2B1_IGNORED_MIGRATIONS_COUNT = 1
+STAGE_N2B1_IGNORED_MIGRATIONS_SHA256 = "9aeb4bd6427ae3447ceaf96751fb1908059bc9478bbbc25229a99084e1f8f88e"
+STAGE_N2B1_LIVE_IGNORED_COUNT = 8
+STAGE_N2B1_LIVE_IGNORED_SHA256 = "b3db78cb5c88b1363a117b46ae7a1b61810b2a9abae19681a581e8740ed9bf32"
+STAGE_N2B1_COMPLETE_COUNT = 2845
+STAGE_N2B1_COMPLETE_SHA256 = "1b06dd303939fea763e5a0a0e2fa4e2e960fd62e044c98478cb676368830ef3f"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -274,6 +322,7 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
         elif identity.startswith((
             "lib.rs::execution::native_v2::",
             "tests/execution_cli.rs::stage_n2a_",
+            "tests/execution_cli.rs::stage_n2b1_",
         )):
             stage_n2a_ignored.add(identity)
         else:
@@ -290,6 +339,74 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
+
+# First verify and hash-pin the live post-Stage-N2B-1 active and ignored test
+# inventories across all 39 Cargo targets before projecting back to Issue #198.
+stage_n2b1_complete_actual = dict(actual)
+stage_n2b1_live_ignored = set(stage_n2a_ignored)
+assert len(STAGE_N2B1_ADDITIONS) == STAGE_N2B1_ADDITIONS_COUNT, "unexpected Stage N2B-1 addition definition count"
+assert inventory_digest(STAGE_N2B1_ADDITIONS) == STAGE_N2B1_ADDITIONS_SHA256, "changed Stage N2B-1 addition inventory"
+assert all(stage_n2b1_complete_actual.get(identity) == "ok" for identity in STAGE_N2B1_ADDITIONS), "missing or failing Stage N2B-1 active control"
+assert not (set(STAGE_N2B1_ADDITIONS) & (stage_n1_ignored | stage_n2b1_live_ignored)), "Stage N2B-1 active and ignored inventories overlap"
+
+assert len(STAGE_N2B1_IGNORED_ADDITIONS) == STAGE_N2B1_IGNORED_ADDITIONS_COUNT, "unexpected Stage N2B-1 ignored addition definition count"
+assert inventory_digest(STAGE_N2B1_IGNORED_ADDITIONS) == STAGE_N2B1_IGNORED_ADDITIONS_SHA256, "changed Stage N2B-1 ignored addition inventory"
+assert set(STAGE_N2B1_IGNORED_ADDITIONS) <= stage_n2b1_live_ignored, "missing Stage N2B-1 ignored control"
+assert len(stage_n2b1_live_ignored) == STAGE_N2A_IGNORED_COUNT + STAGE_N2B1_IGNORED_ADDITIONS_COUNT == STAGE_N2B1_LIVE_IGNORED_COUNT, "unexpected live Stage N2B-1 ignored control count"
+assert inventory_digest(stage_n2b1_live_ignored) == STAGE_N2B1_LIVE_IGNORED_SHA256, "changed live Stage N2B-1 ignored control inventory"
+
+stage_n2b1_inverse = {current: legacy for legacy, current in STAGE_N2B1_IDENTITY_MIGRATIONS.items()}
+assert len(stage_n2b1_inverse) == len(STAGE_N2B1_IDENTITY_MIGRATIONS) == STAGE_N2B1_MIGRATIONS_COUNT, "non-injective Stage N2B-1 identity migration map"
+assert inventory_digest(f"{k} -> {v}" for k, v in STAGE_N2B1_IDENTITY_MIGRATIONS.items()) == STAGE_N2B1_MIGRATIONS_SHA256, "changed Stage N2B-1 migration map"
+for legacy_id, current_id in STAGE_N2B1_IDENTITY_MIGRATIONS.items():
+    assert legacy_id.split("::", 1)[0] == current_id.split("::", 1)[0], "cross-target Stage N2B-1 rename is forbidden"
+    assert legacy_id not in stage_n2b1_complete_actual, "legacy pre-Stage-N2B-1 identity still present: " + legacy_id
+    assert stage_n2b1_complete_actual.get(current_id) == "ok", "missing or failing Stage N2B-1 renamed control: " + current_id
+    assert current_id not in STAGE_N2B1_ADDITIONS, "Stage N2B-1 renamed control overlaps additions"
+    assert current_id not in (stage_n1_ignored | stage_n2b1_live_ignored), "Stage N2B-1 renamed control overlaps ignored set"
+
+stage_n2b1_ig_inverse = {current: legacy for legacy, current in STAGE_N2B1_IGNORED_MIGRATIONS.items()}
+assert len(stage_n2b1_ig_inverse) == len(STAGE_N2B1_IGNORED_MIGRATIONS) == STAGE_N2B1_IGNORED_MIGRATIONS_COUNT, "non-injective Stage N2B-1 ignored migration map"
+assert inventory_digest(f"{k} -> {v}" for k, v in STAGE_N2B1_IGNORED_MIGRATIONS.items()) == STAGE_N2B1_IGNORED_MIGRATIONS_SHA256, "changed Stage N2B-1 ignored migration map"
+for legacy_ig, current_ig in STAGE_N2B1_IGNORED_MIGRATIONS.items():
+    assert legacy_ig.split("::", 1)[0] == current_ig.split("::", 1)[0], "cross-target Stage N2B-1 ignored rename is forbidden"
+    assert legacy_ig not in stage_n2b1_live_ignored, "legacy pre-Stage-N2B-1 ignored identity still present: " + legacy_ig
+    assert current_ig in stage_n2b1_live_ignored, "missing Stage N2B-1 renamed ignored control: " + current_ig
+    assert current_ig not in STAGE_N2B1_IGNORED_ADDITIONS, "Stage N2B-1 renamed ignored control overlaps ignored additions"
+
+assert len(stage_n2b1_complete_actual) == ISSUE_198_COMPLETE_COUNT + STAGE_N2B1_ADDITIONS_COUNT == STAGE_N2B1_COMPLETE_COUNT, "unexpected Stage N2B-1 complete test count"
+assert inventory_digest(stage_n2b1_complete_actual) == STAGE_N2B1_COMPLETE_SHA256, "changed Stage N2B-1 complete test inventory"
+
+# Project out Stage N2B-1 additions and invert the verified one-to-one renames
+# to recover the exact Issue #198 active and Stage N2A ignored inventories.
+actual = {
+    stage_n2b1_inverse.get(identity, identity): outcome
+    for identity, outcome in stage_n2b1_complete_actual.items()
+    if identity not in STAGE_N2B1_ADDITIONS
+}
+groups = [
+    [
+        (stage_n2b1_inverse.get(target + "::" + name, target + "::" + name).split("::", 1)[1], outcome)
+        for name, outcome in group
+        if target + "::" + name not in STAGE_N2B1_ADDITIONS
+    ]
+    for target, group in zip(targets, groups)
+]
+ignored_groups = [
+    [
+        (stage_n2b1_ig_inverse.get(target + "::" + name, target + "::" + name).split("::", 1)[1], outcome)
+        for name, outcome in ig_group
+        if target + "::" + name not in STAGE_N2B1_IGNORED_ADDITIONS
+    ]
+    for target, ig_group in zip(targets, ignored_groups)
+]
+stage_n2a_ignored = {
+    stage_n2b1_ig_inverse.get(identity, identity)
+    for identity in stage_n2b1_live_ignored
+    if identity not in STAGE_N2B1_IGNORED_ADDITIONS
+}
+summaries = [len(group) for group in groups]
+
 assert len(stage_n2a_ignored) == STAGE_N2A_IGNORED_COUNT, "unexpected Stage N2A ignored control count"
 assert inventory_digest(stage_n2a_ignored) == STAGE_N2A_IGNORED_SHA256, "changed Stage N2A ignored control inventory"
 # First verify the live post-Issue-#198 workspace observation directly across
@@ -769,3 +886,18 @@ print(
 print(f"Issue #198 retired {ISSUE_198_RETIRED_TARGET} inventory SHA-256: {inventory_digest(ISSUE_198_RETIRED_COMPAT_IDENTITIES)}")
 print(f"Issue #198 one-to-one rename map SHA-256: {ISSUE_198_MIGRATIONS_SHA256}")
 print(f"Issue #198 live complete inventory SHA-256: {inventory_digest(issue_198_complete_actual)}")
+
+print(
+    f"BED-038 Stage N2B-1 complete-profile reconciliation: {ISSUE_198_COMPLETE_COUNT} exact Issue #198 predecessors + "
+    f"{STAGE_N2B1_ADDITIONS_COUNT} classified Stage N2B-1 active additions "
+    f"({STAGE_N2B1_MIGRATIONS_COUNT} one-to-one corpus/admission test renames) = "
+    f"{STAGE_N2B1_COMPLETE_COUNT} passed across {ISSUE_198_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{STAGE_N2B1_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(STAGE_N2B1_ADDITIONS.items()):
+    print(f"BED-038 Stage N2B-1 control: {identity}; class={classification}")
+for identity, classification in sorted(STAGE_N2B1_IGNORED_ADDITIONS.items()):
+    print(f"BED-038 Stage N2B-1 ignored control: {identity}; class={classification}")
+print(f"BED-038 Stage N2B-1 additions SHA-256: {inventory_digest(STAGE_N2B1_ADDITIONS)}")
+print(f"BED-038 Stage N2B-1 live ignored controls SHA-256: {inventory_digest(stage_n2b1_live_ignored)}")
+print(f"BED-038 Stage N2B-1 live complete inventory SHA-256: {inventory_digest(stage_n2b1_complete_actual)}")

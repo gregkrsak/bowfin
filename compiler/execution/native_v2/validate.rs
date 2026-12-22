@@ -1,34 +1,41 @@
-//! Independent 1-to-1 structural and semantic validator for `NativePlanV2`
-//! against the original approved `CheckedExecutable` and `MirFunction` closure.
+//! Independent 1-to-1 structural and semantic validator for NativePlanV2
+//! against the original approved CheckedExecutable and MirFunction closure.
 //!
-//! Only `validate_plan` can mint a `ValidatedNativePlanV2` seal. Validation
+//! Only validate_plan can mint a ValidatedNativePlanV2 seal. Validation
 //! performs two distinct passes:
-//! 1. Low-level ABI, metadata-table, SSA single-definition/def-before-use,
-//!    short-circuit slot initialization, and instruction type-soundness checks.
-//! 2. An independent 1-to-1 cursor walk over the original approved MIR verifying
-//!    exact operation order, written argument/initializer evaluation order,
-//!    fuel/depth/range-trap sites, short-circuit diamonds, and zero orphaned or
-//!    injected ANF blocks or instructions (`#117` Section 4.3).
+//! 1. Low-level ABI, metadata-table, topological Result layout, 4096-byte
+//!    root-return ceiling, SSA single-definition and dominance checks across
+//!    TempId, ShortCircuitSlotId, ResultScrutineeSlotId, and
+//!    TempRegionCounterId, plus instruction and terminator type soundness.
+//! 2. An independent 1-to-1 cursor walk over the original approved MIR
+//!    verifying exact operation order, written argument and field-initializer
+//!    evaluation order, fuel, depth, and range-trap sites, inert lexical
+//!    cleanup charges, resource-free temporary region accounting, short-circuit
+//!    diamonds, Result dispatch and propagation, and zero orphaned or injected
+//!    ANF blocks or instructions (Issue #117 Section 4.3).
 
 use std::fmt;
 
 use crate::execution::{CheckedExecutable, ExecutionError};
 use crate::hir::{
     self, BinaryOp, BorrowKind, ExprKind, ExprType, FieldId, FunctionId, ParameterType, Place,
-    RangeTypeId, RecordId, ReferentType, TypedExpr, UnaryOp, ValueType,
+    RangeTypeId, RecordId, ReferentType, ResultTag, ResultTypeId, TypedExpr, UnaryOp, ValueType,
 };
 use crate::lexer::Span;
+use crate::mir::temporaries::{Destination as TempDestination, Flow as TempFlow, Point, SiteId};
 use crate::mir::{BasicBlockId, MirFunction, Statement, Terminator};
 
 use super::abi::{
-    args_type_symbol, function_symbol, ret_type_symbol, BowfinCallSiteV2, BowfinStopSiteV2,
-    BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU, NO_RANGE_ID,
+    args_type_symbol, compute_result_abi_layout, function_symbol, result_type_symbol,
+    ret_type_symbol, BowfinCallSiteV2, BowfinStopSiteV2, BOWFIN_ABI_V2_VERSION,
+    LLVM_DATALAYOUT_X86_64_LINUX_GNU, MAX_ROOT_RET_BYTES, NO_RANGE_ID,
     TARGET_TRIPLE_X86_64_LINUX_GNU,
 };
 use super::admit::AdmittedProgramV2;
 use super::plan::{
     CallSiteId, NativePlanV2, NumericCmpOp, PlanBlockId, PlanFunctionV2, PlanOpV2,
-    PlanTerminatorV2, PlanTypeV2, ShortCircuitSlotId, StopSiteId, TempId,
+    PlanTerminatorV2, PlanTypeV2, ResultScrutineeSlotId, ShortCircuitSlotId, StopSiteId, TempId,
+    TempRegionCounterId,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +87,7 @@ impl From<ExecutionError> for PlanValidationError {
     }
 }
 
-/// Sealed witness proving `plan` has been verified 1-to-1 against `admitted`.
+/// Sealed witness proving plan has been verified 1-to-1 against admitted.
 pub(in crate::execution) struct ValidatedNativePlanV2<'p, 'a> {
     executable: &'a CheckedExecutable,
     plan: &'p NativePlanV2,
@@ -143,9 +150,6 @@ pub(in crate::execution) fn validate_plan<'p, 'a>(
         ));
     }
 
-    validate_schema_tables(executable, closure, plan)?;
-    validate_root_preflight(executable, plan)?;
-
     if plan.functions.len() != closure.len() {
         return Err(PlanValidationError::new(
             None,
@@ -153,6 +157,9 @@ pub(in crate::execution) fn validate_plan<'p, 'a>(
             "plan function count does not match Contract closure",
         ));
     }
+
+    validate_schema_tables(executable, closure, plan)?;
+    validate_root_preflight(executable, plan)?;
 
     let mut used_stop_sites = vec![false; plan.stop_sites.len()];
     let mut used_call_sites = vec![false; plan.call_sites.len()];
@@ -196,6 +203,32 @@ pub(in crate::execution) fn validate_plan<'p, 'a>(
     }
 
     Ok(ValidatedNativePlanV2 { executable, plan })
+}
+
+// Compute the System V AMD64 (byte_size, align) of an owned non-reference
+// PlanTypeV2 using already-validated plan.ranges, plan.records, and earlier
+// topological entries in plan.results[..before_res_idx].
+fn compute_plan_owned_layout(
+    plan: &NativePlanV2,
+    ty: PlanTypeV2,
+    before_res_idx: usize,
+) -> Option<(u32, u32)> {
+    match ty {
+        PlanTypeV2::Bool => Some((1, 1)),
+        PlanTypeV2::Range(rid) => plan.ranges.iter().any(|r| r.id == rid).then_some((8, 8)),
+        PlanTypeV2::Record(rec_id) => {
+            let rec = plan.records.iter().find(|r| r.id == rec_id)?;
+            let bytes = u32::try_from(rec.fields.len().checked_mul(8)?).ok()?;
+            (bytes > 0 && bytes <= MAX_ROOT_RET_BYTES).then_some((bytes, 8))
+        }
+        PlanTypeV2::Result(res_id) => {
+            let decl = plan.results[..before_res_idx]
+                .iter()
+                .find(|r| r.id == res_id)?;
+            Some((decl.byte_size, decl.align))
+        }
+        PlanTypeV2::IntLiteral | PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => None,
+    }
 }
 
 fn validate_schema_tables(
@@ -246,7 +279,7 @@ fn validate_schema_tables(
             return Err(PlanValidationError::new(
                 None,
                 None,
-                "resource-bearing record present in Stage N2A plan.records",
+                "resource-bearing record present in Stage N2B-1 plan.records",
             ));
         }
         let orig = program
@@ -256,11 +289,21 @@ fn validate_schema_tables(
             .ok_or_else(|| {
                 PlanValidationError::new(None, None, "unknown RecordId in plan.records")
             })?;
-        if rec.name != orig.name || rec.fields.is_empty() || rec.fields.len() != orig.fields.len() {
+        let byte_size = rec
+            .fields
+            .len()
+            .checked_mul(8)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(u32::MAX);
+        if rec.name != orig.name
+            || rec.fields.is_empty()
+            || rec.fields.len() != orig.fields.len()
+            || byte_size > MAX_ROOT_RET_BYTES
+        {
             return Err(PlanValidationError::new(
                 None,
                 None,
-                "plan.records layout disagrees with HIR Record",
+                "plan.records layout disagrees with HIR Record or exceeds 4096-byte ceiling",
             ));
         }
         for (f_idx, (pf, &orig_fid)) in rec.fields.iter().zip(orig.fields.iter()).enumerate() {
@@ -283,6 +326,80 @@ fn validate_schema_tables(
                     "plan.records field disagrees with HIR Field",
                 ));
             }
+        }
+    }
+
+    for (idx, res) in plan.results.iter().enumerate() {
+        if idx > 0 && plan.results[idx - 1].id.0 >= res.id.0 {
+            return Err(PlanValidationError::new(
+                None,
+                None,
+                "plan.results must be strictly sorted and deduplicated in topological order",
+            ));
+        }
+        if executable
+            .result_plans
+            .get(res.id.0)
+            .is_some_and(hir::results::VariantPlan::bearing)
+        {
+            return Err(PlanValidationError::new(
+                None,
+                None,
+                "resource-bearing Result present in Stage N2B-1 plan.results",
+            ));
+        }
+        let orig = program.result_type(res.id).ok_or_else(|| {
+            PlanValidationError::new(None, None, "unknown ResultTypeId in plan.results")
+        })?;
+        let expected_ok = PlanTypeV2::from_value_type(orig.success)
+            .map_err(|m| PlanValidationError::new(None, None, m))?;
+        let expected_err = PlanTypeV2::from_value_type(orig.failure)
+            .map_err(|m| PlanValidationError::new(None, None, m))?;
+        if res.symbol != result_type_symbol(res.id)
+            || res.ok_ty != expected_ok
+            || res.err_ty != expected_err
+        {
+            return Err(PlanValidationError::new(
+                None,
+                None,
+                "plan.results variant types or symbol disagree with HIR ResultType",
+            ));
+        }
+        // Require strict topological declaration order so nested Result fields
+        // are already defined before any enclosing Result struct in C17 and LLVM.
+        let Some((ok_size, ok_align)) = compute_plan_owned_layout(plan, res.ok_ty, idx) else {
+            return Err(PlanValidationError::new(
+                None,
+                None,
+                "plan.results ok_ty missing from preceding schema declarations",
+            ));
+        };
+        let Some((err_size, err_align)) = compute_plan_owned_layout(plan, res.err_ty, idx) else {
+            return Err(PlanValidationError::new(
+                None,
+                None,
+                "plan.results err_ty missing from preceding schema declarations",
+            ));
+        };
+        let Some((exp_size, exp_align, exp_ok_off, exp_err_off)) =
+            compute_result_abi_layout(ok_size, ok_align, err_size, err_align)
+        else {
+            return Err(PlanValidationError::new(
+                None,
+                None,
+                "plan.results entry exceeds 4096-byte BowfinAbiV2 aggregate ceiling",
+            ));
+        };
+        if res.byte_size != exp_size
+            || res.align != exp_align
+            || res.ok_offset != exp_ok_off
+            || res.err_offset != exp_err_off
+        {
+            return Err(PlanValidationError::new(
+                None,
+                None,
+                "plan.results byte offsets or alignment disagree with System V AMD64 layout",
+            ));
         }
     }
 
@@ -373,6 +490,27 @@ fn validate_root_preflight(
             "root preflight site rows disagree with entry function span",
         ));
     }
+
+    if let Some(root_fn) = plan.functions.first() {
+        if let Some(ret_ty) = root_fn.return_type {
+            let Some((ret_bytes, _)) = compute_plan_owned_layout(plan, ret_ty, plan.results.len())
+            else {
+                return Err(PlanValidationError::new(
+                    Some(plan.root.entry),
+                    None,
+                    "root return type lacks valid owned ABI layout",
+                ));
+            };
+            if ret_bytes == 0 || ret_bytes > MAX_ROOT_RET_BYTES {
+                return Err(PlanValidationError::new(
+                    Some(plan.root.entry),
+                    None,
+                    "root return byte width exceeds 4096-byte BowfinAbiV2 ceiling",
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -381,6 +519,7 @@ fn check_plan_type_registered(plan: &NativePlanV2, ty: PlanTypeV2) -> bool {
         PlanTypeV2::Bool | PlanTypeV2::IntLiteral => true,
         PlanTypeV2::Range(id) => plan.ranges.iter().any(|r| r.id == id),
         PlanTypeV2::Record(id) => plan.records.iter().any(|r| r.id == id),
+        PlanTypeV2::Result(id) => plan.results.iter().any(|r| r.id == id),
         PlanTypeV2::SharedRef(r) | PlanTypeV2::MutableRef(r) => match r {
             ReferentType::Bool => true,
             ReferentType::Range(id) => plan.ranges.iter().any(|x| x.id == id),
@@ -388,6 +527,18 @@ fn check_plan_type_registered(plan: &NativePlanV2, ty: PlanTypeV2) -> bool {
             ReferentType::Resource(_) => false,
         },
     }
+}
+
+fn lookup_result_payload_type(
+    plan: &NativePlanV2,
+    result: ResultTypeId,
+    tag: ResultTag,
+) -> Option<PlanTypeV2> {
+    let decl = plan.results.iter().find(|r| r.id == result)?;
+    Some(match tag {
+        ResultTag::Ok => decl.ok_ty,
+        ResultTag::Error => decl.err_ty,
+    })
 }
 
 fn lookup_place_in_fn(plan_fn: &PlanFunctionV2, place: Place) -> Option<(PlanTypeV2, bool)> {
@@ -539,6 +690,34 @@ fn validate_function_soundness(
             ));
         }
     }
+    for (idx, rs) in plan_fn.result_scrutinee_slots.iter().enumerate() {
+        if rs.id.0 as usize != idx
+            || !check_plan_type_registered(plan, PlanTypeV2::Result(rs.result))
+        {
+            return Err(PlanValidationError::new(
+                Some(fn_id),
+                None,
+                "malformed result_scrutinee_slots table",
+            ));
+        }
+    }
+    let expected_treg_count = mir_fn.temporaries.as_ref().map_or(0, |tf| tf.regions.len());
+    if plan_fn.temp_region_counters.len() != expected_treg_count {
+        return Err(PlanValidationError::new(
+            Some(fn_id),
+            None,
+            "temp_region_counters count disagrees with MIR temporary regions",
+        ));
+    }
+    for (idx, tc) in plan_fn.temp_region_counters.iter().enumerate() {
+        if tc.id.0 as usize != idx {
+            return Err(PlanValidationError::new(
+                Some(fn_id),
+                None,
+                "malformed temp_region_counters table",
+            ));
+        }
+    }
 
     let mir_block_count = mir_fn.blocks().len();
     if plan_fn.blocks.is_empty() || plan_fn.mir_block_entries.len() != mir_block_count {
@@ -591,14 +770,19 @@ fn validate_function_soundness(
     }
 
     // Compute CFG reachability and must-definition availability (dominance) at
-    // block entries for both SSA `TempId`s and `ShortCircuitSlotId`s.
+    // block entries across SSA TempId, ShortCircuitSlotId,
+    // ResultScrutineeSlotId, and TempRegionCounterId.
     let block_len = plan_fn.blocks.len();
     let temp_len = plan_fn.temps.len();
     let sc_len = plan_fn.short_circuit_slots.len();
+    let rs_len = plan_fn.result_scrutinee_slots.len();
+    let tc_len = plan_fn.temp_region_counters.len();
 
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); block_len];
     let mut block_gen_temps: Vec<Vec<bool>> = vec![vec![false; temp_len]; block_len];
     let mut block_gen_sc: Vec<Vec<bool>> = vec![vec![false; sc_len]; block_len];
+    let mut block_gen_rs: Vec<Vec<bool>> = vec![vec![false; rs_len]; block_len];
+    let mut block_gen_tc: Vec<Vec<bool>> = vec![vec![false; tc_len]; block_len];
 
     for (b_idx, block) in plan_fn.blocks.iter().enumerate() {
         let err = |msg: &'static str| PlanValidationError::new(Some(fn_id), Some(block.id), msg);
@@ -618,8 +802,10 @@ fn validate_function_soundness(
                 | PlanOpV2::CompareNumeric { dst, .. }
                 | PlanOpV2::CompareBoolEq { dst, .. }
                 | PlanOpV2::ConstructRecord { dst, .. }
+                | PlanOpV2::ConstructResult { dst, .. }
                 | PlanOpV2::CallValue { dst, .. }
-                | PlanOpV2::ReadShortCircuitSlot { dst, .. } => Some(*dst),
+                | PlanOpV2::ReadShortCircuitSlot { dst, .. }
+                | PlanOpV2::ForwardResultError { dst, .. } => Some(*dst),
                 PlanOpV2::WriteShortCircuitSlot { slot, .. } => {
                     let s_idx = slot.0 as usize;
                     if s_idx >= sc_len {
@@ -628,14 +814,34 @@ fn validate_function_soundness(
                     block_gen_sc[b_idx][s_idx] = true;
                     None
                 }
+                PlanOpV2::WriteResultScrutineeSlot { slot, .. } => {
+                    let s_idx = slot.0 as usize;
+                    if s_idx >= rs_len {
+                        return Err(err("WriteResultScrutineeSlot OOB"));
+                    }
+                    block_gen_rs[b_idx][s_idx] = true;
+                    None
+                }
+                PlanOpV2::ResetTempRegionCounter { counter } => {
+                    let c_idx = counter.0 as usize;
+                    if c_idx >= tc_len {
+                        return Err(err("ResetTempRegionCounter OOB"));
+                    }
+                    block_gen_tc[b_idx][c_idx] = true;
+                    None
+                }
                 PlanOpV2::ChargeFuel { .. }
                 | PlanOpV2::CheckExprDepth { .. }
                 | PlanOpV2::CheckCallDepth { .. }
                 | PlanOpV2::CallVoid { .. }
                 | PlanOpV2::WriteLocal { .. }
+                | PlanOpV2::ReplaceOwnedRecord { .. }
                 | PlanOpV2::WriteField { .. }
                 | PlanOpV2::WriteRefField { .. }
-                | PlanOpV2::DerefWrite { .. } => None,
+                | PlanOpV2::DerefWrite { .. }
+                | PlanOpV2::BindResultPayload { .. }
+                | PlanOpV2::IncrementTempRegionCounter { .. }
+                | PlanOpV2::RetireTempRegionOwners { .. } => None,
             };
             if let Some(tid) = defined_tid {
                 let t_idx = tid.0 as usize;
@@ -659,11 +865,16 @@ fn validate_function_soundness(
                 then_target,
                 else_target,
                 ..
+            }
+            | PlanTerminatorV2::BranchResult {
+                ok_target: then_target,
+                error_target: else_target,
+                ..
             } => {
                 let tt = then_target.0 as usize;
                 let et = else_target.0 as usize;
                 if tt >= block_len || et >= block_len {
-                    return Err(err("Branch target OOB"));
+                    return Err(err("Branch or BranchResult target OOB"));
                 }
                 if !preds[tt].contains(&b_idx) {
                     preds[tt].push(b_idx);
@@ -693,6 +904,11 @@ fn validate_function_soundness(
                 then_target,
                 else_target,
                 ..
+            }
+            | PlanTerminatorV2::BranchResult {
+                ok_target: then_target,
+                error_target: else_target,
+                ..
             } => {
                 for t in [then_target.0 as usize, else_target.0 as usize] {
                     if !reachable[t] {
@@ -721,12 +937,21 @@ fn validate_function_soundness(
     let mut avail_temps_out = vec![vec![true; temp_len]; block_len];
     let mut avail_sc_in = vec![vec![true; sc_len]; block_len];
     let mut avail_sc_out = vec![vec![true; sc_len]; block_len];
+    let mut avail_rs_in = vec![vec![true; rs_len]; block_len];
+    let mut avail_rs_out = vec![vec![true; rs_len]; block_len];
+    let mut avail_tc_in = vec![vec![true; tc_len]; block_len];
+    let mut avail_tc_out = vec![vec![true; tc_len]; block_len];
+
     for b_idx in 0..block_len {
         if b_idx == entry_idx || !reachable[b_idx] {
             avail_temps_in[b_idx].fill(false);
             avail_sc_in[b_idx].fill(false);
+            avail_rs_in[b_idx].fill(false);
+            avail_tc_in[b_idx].fill(false);
             avail_temps_out[b_idx].clone_from(&block_gen_temps[b_idx]);
             avail_sc_out[b_idx].clone_from(&block_gen_sc[b_idx]);
+            avail_rs_out[b_idx].clone_from(&block_gen_rs[b_idx]);
+            avail_tc_out[b_idx].clone_from(&block_gen_tc[b_idx]);
         }
     }
 
@@ -739,6 +964,8 @@ fn validate_function_soundness(
             }
             let mut next_t_in = vec![true; temp_len];
             let mut next_sc_in = vec![true; sc_len];
+            let mut next_rs_in = vec![true; rs_len];
+            let mut next_tc_in = vec![true; tc_len];
             let mut saw_pred = false;
             for &p in &preds[b_idx] {
                 if !reachable[p] {
@@ -751,10 +978,18 @@ fn validate_function_soundness(
                 for (dst, &src) in next_sc_in.iter_mut().zip(&avail_sc_out[p]) {
                     *dst &= src;
                 }
+                for (dst, &src) in next_rs_in.iter_mut().zip(&avail_rs_out[p]) {
+                    *dst &= src;
+                }
+                for (dst, &src) in next_tc_in.iter_mut().zip(&avail_tc_out[p]) {
+                    *dst &= src;
+                }
             }
             if !saw_pred {
                 next_t_in.fill(false);
                 next_sc_in.fill(false);
+                next_rs_in.fill(false);
+                next_tc_in.fill(false);
             }
             let mut next_t_out = next_t_in.clone();
             for (dst, &gen_t) in next_t_out.iter_mut().zip(&block_gen_temps[b_idx]) {
@@ -764,15 +999,31 @@ fn validate_function_soundness(
             for (dst, &gen_sc) in next_sc_out.iter_mut().zip(&block_gen_sc[b_idx]) {
                 *dst |= gen_sc;
             }
+            let mut next_rs_out = next_rs_in.clone();
+            for (dst, &gen_rs) in next_rs_out.iter_mut().zip(&block_gen_rs[b_idx]) {
+                *dst |= gen_rs;
+            }
+            let mut next_tc_out = next_tc_in.clone();
+            for (dst, &gen_tc) in next_tc_out.iter_mut().zip(&block_gen_tc[b_idx]) {
+                *dst |= gen_tc;
+            }
             if next_t_in != avail_temps_in[b_idx]
                 || next_t_out != avail_temps_out[b_idx]
                 || next_sc_in != avail_sc_in[b_idx]
                 || next_sc_out != avail_sc_out[b_idx]
+                || next_rs_in != avail_rs_in[b_idx]
+                || next_rs_out != avail_rs_out[b_idx]
+                || next_tc_in != avail_tc_in[b_idx]
+                || next_tc_out != avail_tc_out[b_idx]
             {
                 avail_temps_in[b_idx] = next_t_in;
                 avail_temps_out[b_idx] = next_t_out;
                 avail_sc_in[b_idx] = next_sc_in;
                 avail_sc_out[b_idx] = next_sc_out;
+                avail_rs_in[b_idx] = next_rs_in;
+                avail_rs_out[b_idx] = next_rs_out;
+                avail_tc_in[b_idx] = next_tc_in;
+                avail_tc_out[b_idx] = next_tc_out;
                 changed = true;
             }
         }
@@ -780,11 +1031,15 @@ fn validate_function_soundness(
 
     let mut temp_def_block: Vec<Option<PlanBlockId>> = vec![None; temp_len];
     let mut sc_written_anywhere = vec![false; sc_len];
+    let mut rs_written_anywhere = vec![false; rs_len];
+    let mut tc_reset_anywhere = vec![false; tc_len];
 
     for block in &plan_fn.blocks {
         let b_idx = block.id.0 as usize;
         let mut live_in_block = avail_temps_in[b_idx].clone();
         let mut sc_live_in_block = avail_sc_in[b_idx].clone();
+        let mut rs_live_in_block = avail_rs_in[b_idx].clone();
+        let mut tc_live_in_block = avail_tc_in[b_idx].clone();
         let err = |msg: &'static str| PlanValidationError::new(Some(fn_id), Some(block.id), msg);
         let temp_ty = |tid: TempId, live: &[bool]| -> Result<PlanTypeV2, PlanValidationError> {
             let idx = tid.0 as usize;
@@ -816,7 +1071,9 @@ fn validate_function_soundness(
         for op in &block.ops {
             match op {
                 PlanOpV2::ChargeFuel { units, site } => {
-                    if *units == 0 || (site.0 as usize) >= plan.stop_sites.len() {
+                    // Every logical fuel charge must be an atomic 1-unit debit
+                    // so partial N - 1 fuel exhaustion matches Machine::charge.
+                    if *units != 1 || (site.0 as usize) >= plan.stop_sites.len() {
                         return Err(err("invalid ChargeFuel units or site"));
                     }
                 }
@@ -966,8 +1223,6 @@ fn validate_function_soundness(
                     range,
                     site,
                 } => {
-                    // Validate SSA dominance, ancestor/subrange or integer-literal
-                    // operand pairings, and stop-site range metadata for addition.
                     let lt = temp_ty(*left, &live_in_block)?;
                     let rt = temp_ty(*right, &live_in_block)?;
                     let r_ty = PlanTypeV2::Range(*range);
@@ -998,8 +1253,6 @@ fn validate_function_soundness(
                     range,
                     site,
                 } => {
-                    // Validate that subtraction produces the left nominal range and
-                    // subtracts that range, a declared subrange of it, or a literal.
                     let lt = temp_ty(*left, &live_in_block)?;
                     let rt = temp_ty(*right, &live_in_block)?;
                     let valid_operands = match (lt, rt) {
@@ -1091,14 +1344,36 @@ fn validate_function_soundness(
                         &mut live_in_block,
                     )?;
                 }
+                PlanOpV2::ConstructResult {
+                    dst,
+                    result,
+                    tag,
+                    payload,
+                } => {
+                    let expected_payload = lookup_result_payload_type(plan, *result, *tag)
+                        .ok_or_else(|| err("ConstructResult unknown ResultTypeId"))?;
+                    if temp_ty(*payload, &live_in_block)? != expected_payload {
+                        return Err(err("ConstructResult payload type mismatch"));
+                    }
+                    def_temp(
+                        *dst,
+                        PlanTypeV2::Result(*result),
+                        &mut temp_def_block,
+                        &mut live_in_block,
+                    )?;
+                }
                 PlanOpV2::CallValue {
                     dst,
                     callee,
                     args,
                     call_site,
+                    invoke_site,
                 } => {
                     if !closure.contains(callee) {
                         return Err(err("CallValue callee outside closure"));
+                    }
+                    if (invoke_site.0 as usize) >= plan.stop_sites.len() {
+                        return Err(err("CallValue invoke_site OOB"));
                     }
                     let cs = plan
                         .call_sites
@@ -1129,9 +1404,13 @@ fn validate_function_soundness(
                     callee,
                     args,
                     call_site,
+                    invoke_site,
                 } => {
                     if !closure.contains(callee) {
                         return Err(err("CallVoid callee outside closure"));
+                    }
+                    if (invoke_site.0 as usize) >= plan.stop_sites.len() {
+                        return Err(err("CallVoid invoke_site OOB"));
                     }
                     let cs = plan
                         .call_sites
@@ -1169,12 +1448,27 @@ fn validate_function_soundness(
                         }
                         if !matches!(lty, PlanTypeV2::Bool | PlanTypeV2::Range(_)) {
                             return Err(err(
-                                "WriteLocal reassignment requires Bool or Range local in Stage N2A",
+                                "WriteLocal reassignment requires Bool or Range local",
                             ));
                         }
                     }
                     if temp_ty(*src, &live_in_block)? != lty {
                         return Err(err("WriteLocal RHS type mismatch"));
+                    }
+                }
+                PlanOpV2::ReplaceOwnedRecord { local, record, src } => {
+                    let (lty, mutable) = lookup_place_in_fn(plan_fn, Place::Local(*local))
+                        .ok_or_else(|| err("ReplaceOwnedRecord unknown local"))?;
+                    if !mutable
+                        || lty != PlanTypeV2::Record(*record)
+                        || !plan.records.iter().any(|r| r.id == *record)
+                    {
+                        return Err(err(
+                            "ReplaceOwnedRecord requires mutable registered Record local",
+                        ));
+                    }
+                    if temp_ty(*src, &live_in_block)? != PlanTypeV2::Record(*record) {
+                        return Err(err("ReplaceOwnedRecord RHS type mismatch"));
                     }
                 }
                 PlanOpV2::WriteField {
@@ -1203,7 +1497,7 @@ fn validate_function_soundness(
                     let (pty, _) = lookup_place_in_fn(plan_fn, *reference)
                         .ok_or_else(|| err("WriteRefField unknown reference"))?;
                     if pty != PlanTypeV2::MutableRef(ReferentType::Record(*record)) {
-                        return Err(err("WriteRefField requires &mut Record"));
+                        return Err(err("WriteRefField requires mutable Record reference"));
                     }
                     let f_range = lookup_record_field_range(plan, *record, *field)
                         .ok_or_else(|| err("WriteRefField unknown field"))?;
@@ -1221,7 +1515,7 @@ fn validate_function_soundness(
                     if pty != PlanTypeV2::MutableRef(*referent)
                         || !matches!(referent, ReferentType::Bool | ReferentType::Range(_))
                     {
-                        return Err(err("DerefWrite requires &mut Bool or &mut Range"));
+                        return Err(err("DerefWrite requires mutable Bool or Range reference"));
                     }
                     let expected =
                         PlanTypeV2::from_value_type(referent.value_type()).map_err(err)?;
@@ -1254,6 +1548,102 @@ fn validate_function_soundness(
                         &mut live_in_block,
                     )?;
                 }
+                PlanOpV2::WriteResultScrutineeSlot { slot, result, src } => {
+                    let idx = slot.0 as usize;
+                    let Some(decl) = plan_fn.result_scrutinee_slots.get(idx) else {
+                        return Err(err("WriteResultScrutineeSlot OOB"));
+                    };
+                    if decl.result != *result
+                        || temp_ty(*src, &live_in_block)? != PlanTypeV2::Result(*result)
+                    {
+                        return Err(err("WriteResultScrutineeSlot Result type mismatch"));
+                    }
+                    rs_live_in_block[idx] = true;
+                    rs_written_anywhere[idx] = true;
+                }
+                PlanOpV2::BindResultPayload {
+                    local,
+                    slot,
+                    result,
+                    tag,
+                } => {
+                    let idx = slot.0 as usize;
+                    let Some(decl) = plan_fn.result_scrutinee_slots.get(idx) else {
+                        return Err(err("BindResultPayload slot OOB"));
+                    };
+                    if !rs_live_in_block[idx] || decl.result != *result {
+                        return Err(err(
+                            "BindResultPayload slot type mismatch or not written on all incoming paths",
+                        ));
+                    }
+                    let expected_payload = lookup_result_payload_type(plan, *result, *tag)
+                        .ok_or_else(|| err("BindResultPayload unknown ResultTypeId"))?;
+                    let (lty, _) = lookup_place_in_fn(plan_fn, Place::Local(*local))
+                        .ok_or_else(|| err("BindResultPayload unknown local"))?;
+                    if lty != expected_payload {
+                        return Err(err("BindResultPayload local type mismatch"));
+                    }
+                }
+                PlanOpV2::ForwardResultError {
+                    dst,
+                    slot,
+                    inner,
+                    outer,
+                } => {
+                    let idx = slot.0 as usize;
+                    let Some(decl) = plan_fn.result_scrutinee_slots.get(idx) else {
+                        return Err(err("ForwardResultError slot OOB"));
+                    };
+                    if !rs_live_in_block[idx] || decl.result != *inner {
+                        return Err(err(
+                            "ForwardResultError slot type mismatch or not written on all incoming paths",
+                        ));
+                    }
+                    let inner_err = lookup_result_payload_type(plan, *inner, ResultTag::Error)
+                        .ok_or_else(|| err("ForwardResultError unknown inner ResultTypeId"))?;
+                    let outer_err = lookup_result_payload_type(plan, *outer, ResultTag::Error)
+                        .ok_or_else(|| err("ForwardResultError unknown outer ResultTypeId"))?;
+                    if inner_err != outer_err
+                        || plan_fn.return_type != Some(PlanTypeV2::Result(*outer))
+                    {
+                        return Err(err(
+                            "ForwardResultError inner/outer failure type or return_type mismatch",
+                        ));
+                    }
+                    def_temp(
+                        *dst,
+                        PlanTypeV2::Result(*outer),
+                        &mut temp_def_block,
+                        &mut live_in_block,
+                    )?;
+                }
+                PlanOpV2::ResetTempRegionCounter { counter } => {
+                    let idx = counter.0 as usize;
+                    if idx >= plan_fn.temp_region_counters.len() {
+                        return Err(err("ResetTempRegionCounter OOB"));
+                    }
+                    tc_live_in_block[idx] = true;
+                    tc_reset_anywhere[idx] = true;
+                }
+                PlanOpV2::IncrementTempRegionCounter { counter } => {
+                    let idx = counter.0 as usize;
+                    if idx >= plan_fn.temp_region_counters.len() || !tc_live_in_block[idx] {
+                        return Err(err(
+                            "IncrementTempRegionCounter OOB or not reset on all incoming paths",
+                        ));
+                    }
+                }
+                PlanOpV2::RetireTempRegionOwners { counter, site } => {
+                    let idx = counter.0 as usize;
+                    if idx >= plan_fn.temp_region_counters.len()
+                        || !tc_live_in_block[idx]
+                        || (site.0 as usize) >= plan.stop_sites.len()
+                    {
+                        return Err(err(
+                            "RetireTempRegionOwners OOB, uninitialized counter, or invalid stop site",
+                        ));
+                    }
+                }
             }
         }
 
@@ -1277,7 +1667,32 @@ fn validate_function_soundness(
                     return Err(err("Branch target OOB"));
                 }
             }
-            PlanTerminatorV2::ReturnValue { value } => {
+            PlanTerminatorV2::BranchResult {
+                slot,
+                result,
+                ok_target,
+                error_target,
+            } => {
+                let idx = slot.0 as usize;
+                let Some(decl) = plan_fn.result_scrutinee_slots.get(idx) else {
+                    return Err(err("BranchResult slot OOB"));
+                };
+                if !rs_live_in_block[idx] || decl.result != result {
+                    return Err(err(
+                        "BranchResult slot type mismatch or not written before dispatch",
+                    ));
+                }
+                if ok_target == error_target
+                    || (ok_target.0 as usize) >= plan_fn.blocks.len()
+                    || (error_target.0 as usize) >= plan_fn.blocks.len()
+                {
+                    return Err(err("BranchResult targets invalid or identical"));
+                }
+            }
+            PlanTerminatorV2::ReturnValue { value, site } => {
+                if (site.0 as usize) >= plan.stop_sites.len() {
+                    return Err(err("ReturnValue stop site OOB"));
+                }
                 let Some(expected) = plan_fn.return_type else {
                     return Err(err("ReturnValue in void function"));
                 };
@@ -1297,7 +1712,7 @@ fn validate_function_soundness(
         return Err(PlanValidationError::new(
             Some(fn_id),
             None,
-            "unused/undefined TempId declaration in plan_fn.temps",
+            "unused or undefined TempId declaration in plan_fn.temps",
         ));
     }
     if sc_written_anywhere.contains(&false) {
@@ -1305,6 +1720,20 @@ fn validate_function_soundness(
             Some(fn_id),
             None,
             "unwritten ShortCircuitSlotId in plan_fn.short_circuit_slots",
+        ));
+    }
+    if rs_written_anywhere.contains(&false) {
+        return Err(PlanValidationError::new(
+            Some(fn_id),
+            None,
+            "unwritten ResultScrutineeSlotId in plan_fn.result_scrutinee_slots",
+        ));
+    }
+    if tc_reset_anywhere.contains(&false) {
+        return Err(PlanValidationError::new(
+            Some(fn_id),
+            None,
+            "unreset TempRegionCounterId in plan_fn.temp_region_counters",
         ));
     }
 
@@ -1318,6 +1747,18 @@ fn lookup_record_field_range(
 ) -> Option<RangeTypeId> {
     let rec = plan.records.iter().find(|r| r.id == record)?;
     rec.fields.iter().find(|f| f.id == field).map(|f| f.range)
+}
+
+fn find_temp_point(
+    temp_flow: Option<&TempFlow>,
+    block: BasicBlockId,
+    stmt: usize,
+) -> Option<&Point> {
+    temp_flow.and_then(|tf| {
+        tf.points
+            .iter()
+            .find(|p| p.block == block && p.statement == stmt)
+    })
 }
 
 struct MirReplayCursor<'p> {
@@ -1440,7 +1881,122 @@ impl<'p> MirReplayCursor<'p> {
         }
     }
 
-    fn replay_expr(
+    fn expect_expr_fuel(
+        &mut self,
+        op_span: Span,
+        expr_span: Span,
+    ) -> Result<(), PlanValidationError> {
+        match self.next_op()? {
+            PlanOpV2::ChargeFuel { units: 1, site } => {
+                self.check_stop_site(*site, op_span, Some(expr_span), None)
+            }
+            _ => Err(self.err("expected 1-unit expression ChargeFuel")),
+        }
+    }
+
+    fn replay_cleanup_exit(
+        &mut self,
+        mir_fn: &MirFunction,
+        bb_id: BasicBlockId,
+    ) -> Result<(), PlanValidationError> {
+        let Some(flow) = &mir_fn.cleanup else {
+            return Ok(());
+        };
+        let block_flow = flow
+            .blocks
+            .get(bb_id.0)
+            .ok_or_else(|| self.err("missing cleanup block row in MIR"))?;
+        if block_flow.exit.is_empty() {
+            return Ok(());
+        }
+        let exit_span = block_flow
+            .exit_origin
+            .ok_or_else(|| self.err("missing cleanup exit_origin in MIR"))?
+            .span;
+        for _ in &block_flow.exit {
+            self.expect_op_fuel(exit_span)?;
+        }
+        Ok(())
+    }
+
+    fn replay_finish_temporary(
+        &mut self,
+        temp_flow: &TempFlow,
+        point: &Point,
+        push_op_span: Span,
+        root_is_result_temp: bool,
+    ) -> Result<(), PlanValidationError> {
+        if !point.complete {
+            return Ok(());
+        }
+        let reg = temp_flow
+            .regions
+            .get(point.region.0)
+            .ok_or_else(|| self.err("temporary region OOB in replay"))?;
+        let expected_counter = TempRegionCounterId(reg.id.0 as u32);
+        self.expect_op_fuel(push_op_span)?;
+        if !matches!(reg.destination, TempDestination::NoValue(_)) && root_is_result_temp {
+            self.expect_op_fuel(push_op_span)?;
+        }
+        self.expect_op_fuel(push_op_span)?;
+        match self.next_op()? {
+            PlanOpV2::RetireTempRegionOwners { counter, site } if *counter == expected_counter => {
+                self.check_stop_site(*site, reg.retirement.span, None, None)?;
+            }
+            _ => return Err(self.err("RetireTempRegionOwners mismatch in FinishTemporary")),
+        }
+        self.expect_op_fuel(reg.retirement.span)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_point_expr(
+        &mut self,
+        program: &hir::Program,
+        mir_block: BasicBlockId,
+        expr: &TypedExpr,
+        base_op_span: Span,
+        temp_flow: Option<&TempFlow>,
+        point: Option<&Point>,
+    ) -> Result<TempId, PlanValidationError> {
+        if let (Some(tf), Some(p)) = (temp_flow, point) {
+            let reg = tf
+                .regions
+                .get(p.region.0)
+                .ok_or_else(|| self.err("temporary region OOB in replay"))?;
+            let expected_counter = TempRegionCounterId(reg.id.0 as u32);
+            if p.begin {
+                self.expect_op_fuel(base_op_span)?;
+                match self.next_op()? {
+                    PlanOpV2::ResetTempRegionCounter { counter }
+                        if *counter == expected_counter => {}
+                    _ => return Err(self.err("ResetTempRegionCounter mismatch at point begin")),
+                }
+            }
+            let push_op_span = if p.begin {
+                reg.origin.span
+            } else {
+                base_op_span
+            };
+            let site_id = p
+                .site
+                .ok_or_else(|| self.err("missing root SiteId in temporary Point"))?;
+            let val =
+                self.replay_expr_at_site(program, mir_block, expr, 1, push_op_span, tf, site_id)?;
+            let root_is_result = tf
+                .sites
+                .get(site_id.0)
+                .ok_or_else(|| self.err("temporary SiteId OOB"))?
+                .result_plan
+                .is_some();
+            self.replay_finish_temporary(tf, p, push_op_span, root_is_result)?;
+            Ok(val)
+        } else {
+            self.replay_expr_plain(program, mir_block, expr, 1, base_op_span)
+        }
+    }
+
+    fn replay_expr_plain(
         &mut self,
         program: &hir::Program,
         mir_block: BasicBlockId,
@@ -1448,12 +2004,91 @@ impl<'p> MirReplayCursor<'p> {
         depth: u32,
         op_span: Span,
     ) -> Result<TempId, PlanValidationError> {
-        match self.next_op()? {
-            PlanOpV2::ChargeFuel { units: 1, site } => {
-                self.check_stop_site(*site, op_span, Some(expr.span), None)?;
+        self.replay_expr_core(program, mir_block, expr, depth, op_span, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_expr_at_site(
+        &mut self,
+        program: &hir::Program,
+        mir_block: BasicBlockId,
+        expr: &TypedExpr,
+        depth: u32,
+        parent_op_span: Span,
+        temp_flow: &TempFlow,
+        site_id: SiteId,
+    ) -> Result<TempId, PlanValidationError> {
+        let site_meta = temp_flow
+            .sites
+            .get(site_id.0)
+            .ok_or_else(|| self.err("temporary SiteId OOB in replay"))?;
+        let active_op_span = site_meta.origin.span;
+        let dst = self.replay_expr_core(
+            program,
+            mir_block,
+            expr,
+            depth,
+            active_op_span,
+            Some(temp_flow),
+            Some(site_id),
+        )?;
+        if site_meta.result_plan.is_some() {
+            self.expect_expr_fuel(parent_op_span, expr.span)?;
+            let expected_counter = TempRegionCounterId(site_meta.region.0 as u32);
+            match self.next_op()? {
+                PlanOpV2::IncrementTempRegionCounter { counter }
+                    if *counter == expected_counter => {}
+                _ => return Err(self.err("IncrementTempRegionCounter mismatch after SiteEval")),
             }
-            _ => return Err(self.err("expected 1-unit expression ChargeFuel")),
         }
+        Ok(dst)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_child_expr(
+        &mut self,
+        program: &hir::Program,
+        mir_block: BasicBlockId,
+        child_expr: &TypedExpr,
+        depth: u32,
+        active_op_span: Span,
+        temp_flow: Option<&TempFlow>,
+        parent_site: Option<SiteId>,
+        child_idx: usize,
+    ) -> Result<TempId, PlanValidationError> {
+        if let (Some(tf), Some(ps)) = (temp_flow, parent_site) {
+            let child_site = tf
+                .sites
+                .get(ps.0)
+                .and_then(|s| s.children.get(child_idx))
+                .copied()
+                .ok_or_else(|| self.err("missing child SiteId in replay"))?;
+            self.replay_expr_at_site(
+                program,
+                mir_block,
+                child_expr,
+                depth,
+                active_op_span,
+                tf,
+                child_site,
+            )
+        } else {
+            self.replay_expr_plain(program, mir_block, child_expr, depth, active_op_span)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_expr_core(
+        &mut self,
+        program: &hir::Program,
+        mir_block: BasicBlockId,
+        expr: &TypedExpr,
+        depth: u32,
+        op_span: Span,
+        temp_flow: Option<&TempFlow>,
+        site_id: Option<SiteId>,
+    ) -> Result<TempId, PlanValidationError> {
+        self.expect_expr_fuel(op_span, expr.span)?;
         match self.next_op()? {
             PlanOpV2::CheckExprDepth {
                 depth: actual_d,
@@ -1552,10 +2187,78 @@ impl<'p> MirReplayCursor<'p> {
             },
             ExprKind::RecordConstruct { record, fields } => {
                 let mut written = Vec::with_capacity(fields.len());
-                for init in fields {
-                    let t =
-                        self.replay_expr(program, mir_block, &init.value, next_depth, op_span)?;
-                    written.push((init.field, t));
+                if let (Some(tf), Some(ps)) = (temp_flow, site_id) {
+                    let parent_meta = tf
+                        .sites
+                        .get(ps.0)
+                        .ok_or_else(|| self.err("RecordConstruct parent site OOB"))?;
+                    for (f_idx, init) in fields.iter().enumerate() {
+                        let check_step_fuel = |c: &mut Self| -> Result<(), PlanValidationError> {
+                            if f_idx == 0 {
+                                c.expect_expr_fuel(op_span, expr.span)
+                            } else {
+                                c.expect_op_fuel(fields[f_idx - 1].span)
+                            }
+                        };
+                        let child_site = *parent_meta
+                            .children
+                            .get(f_idx)
+                            .ok_or_else(|| self.err("RecordConstruct missing child SiteId"))?;
+                        let child_meta = tf
+                            .sites
+                            .get(child_site.0)
+                            .ok_or_else(|| self.err("RecordConstruct child site OOB"))?;
+                        let expected_counter = TempRegionCounterId(child_meta.region.0 as u32);
+                        check_step_fuel(self)?;
+                        check_step_fuel(self)?;
+                        match self.next_op()? {
+                            PlanOpV2::ResetTempRegionCounter { counter }
+                                if *counter == expected_counter => {}
+                            _ => {
+                                return Err(self
+                                    .err("RecordConstruct child ResetTempRegionCounter mismatch"));
+                            }
+                        }
+                        let t = self.replay_expr_at_site(
+                            program,
+                            mir_block,
+                            &init.value,
+                            next_depth,
+                            init.span,
+                            tf,
+                            child_site,
+                        )?;
+                        check_step_fuel(self)?;
+                        match self.next_op()? {
+                            PlanOpV2::RetireTempRegionOwners { counter, site }
+                                if *counter == expected_counter =>
+                            {
+                                self.check_stop_site(*site, init.span, None, None)?;
+                            }
+                            _ => {
+                                return Err(self
+                                    .err("RecordConstruct child RetireTempRegionOwners mismatch"));
+                            }
+                        }
+                        self.expect_op_fuel(init.span)?;
+                        written.push((init.field, t));
+                    }
+                    if let Some(last) = fields.last() {
+                        self.expect_op_fuel(last.span)?;
+                    } else {
+                        self.expect_expr_fuel(op_span, expr.span)?;
+                    }
+                } else {
+                    for init in fields {
+                        let t = self.replay_expr_plain(
+                            program,
+                            mir_block,
+                            &init.value,
+                            next_depth,
+                            op_span,
+                        )?;
+                        written.push((init.field, t));
+                    }
                 }
                 let rec_decl = program.record(*record);
                 let mut expected_decl_order = Vec::with_capacity(rec_decl.fields.len());
@@ -1575,21 +2278,40 @@ impl<'p> MirReplayCursor<'p> {
                     _ => Err(self.err("ConstructRecord mismatch or wrong evaluation order")),
                 }
             }
+            ExprKind::ResultConstruct {
+                result,
+                tag,
+                payload,
+                ..
+            } => {
+                let payload_t = self.replay_child_expr(
+                    program, mir_block, payload, next_depth, op_span, temp_flow, site_id, 0,
+                )?;
+                self.expect_expr_fuel(op_span, expr.span)?;
+                if matches!(payload.ty, ExprType::Result(_)) {
+                    self.expect_expr_fuel(op_span, expr.span)?;
+                }
+                match self.next_op()? {
+                    PlanOpV2::ConstructResult {
+                        dst,
+                        result: ar,
+                        tag: at,
+                        payload: ap,
+                    } if ar == result && at == tag && *ap == payload_t => Ok(*dst),
+                    _ => Err(self.err("ConstructResult mismatch")),
+                }
+            }
             ExprKind::Call {
                 function: callee,
                 arguments,
             } => {
                 let mut expected_args = Vec::with_capacity(arguments.len());
-                for arg in arguments {
-                    expected_args
-                        .push(self.replay_expr(program, mir_block, arg, next_depth, op_span)?);
+                for (a_idx, arg) in arguments.iter().enumerate() {
+                    expected_args.push(self.replay_child_expr(
+                        program, mir_block, arg, next_depth, op_span, temp_flow, site_id, a_idx,
+                    )?);
                 }
-                match self.next_op()? {
-                    PlanOpV2::ChargeFuel { units: 1, site } => {
-                        self.check_stop_site(*site, op_span, Some(expr.span), None)?;
-                    }
-                    _ => return Err(self.err("expected Call Invoke entry ChargeFuel")),
-                }
+                self.expect_expr_fuel(op_span, expr.span)?;
                 match self.next_op()? {
                     PlanOpV2::CheckCallDepth { site } => {
                         self.check_stop_site(*site, op_span, Some(expr.span), None)?;
@@ -1602,8 +2324,10 @@ impl<'p> MirReplayCursor<'p> {
                         callee: ac,
                         args,
                         call_site,
+                        invoke_site,
                     } if ac == callee && *args == expected_args => {
                         self.check_call_site(*call_site, *callee, expr.span)?;
+                        self.check_stop_site(*invoke_site, op_span, Some(expr.span), None)?;
                         Ok(*dst)
                     }
                     _ => Err(self.err("CallValue mismatch or reordered arguments")),
@@ -1613,7 +2337,9 @@ impl<'p> MirReplayCursor<'p> {
                 op: UnaryOp::Not,
                 operand,
             } => {
-                let op_t = self.replay_expr(program, mir_block, operand, next_depth, op_span)?;
+                let op_t = self.replay_child_expr(
+                    program, mir_block, operand, next_depth, op_span, temp_flow, site_id, 0,
+                )?;
                 match self.next_op()? {
                     PlanOpV2::UnaryNot { dst, operand: ao } if *ao == op_t => Ok(*dst),
                     _ => Err(self.err("UnaryNot mismatch")),
@@ -1624,7 +2350,9 @@ impl<'p> MirReplayCursor<'p> {
                 left,
                 right,
             } => {
-                let left_t = self.replay_expr(program, mir_block, left, next_depth, op_span)?;
+                let left_t = self.replay_child_expr(
+                    program, mir_block, left, next_depth, op_span, temp_flow, site_id, 0,
+                )?;
                 let PlanTerminatorV2::Branch {
                     cond,
                     then_target,
@@ -1661,7 +2389,9 @@ impl<'p> MirReplayCursor<'p> {
 
                 // Validate evaluated-RHS arm.
                 self.enter_block(rhs_block, mir_block, false)?;
-                let right_t = self.replay_expr(program, mir_block, right, next_depth, op_span)?;
+                let right_t = self.replay_child_expr(
+                    program, mir_block, right, next_depth, op_span, temp_flow, site_id, 1,
+                )?;
                 match self.next_op()? {
                     PlanOpV2::WriteShortCircuitSlot { slot, src }
                         if *slot == sc_slot && *src == right_t => {}
@@ -1689,10 +2419,12 @@ impl<'p> MirReplayCursor<'p> {
                 left,
                 right,
             } => {
-                // Verify 1-to-1 correspondence between MIR binary addition and
-                // left-then-right ANF evaluation followed by CheckedAdd.
-                let left_t = self.replay_expr(program, mir_block, left, next_depth, op_span)?;
-                let right_t = self.replay_expr(program, mir_block, right, next_depth, op_span)?;
+                let left_t = self.replay_child_expr(
+                    program, mir_block, left, next_depth, op_span, temp_flow, site_id, 0,
+                )?;
+                let right_t = self.replay_child_expr(
+                    program, mir_block, right, next_depth, op_span, temp_flow, site_id, 1,
+                )?;
                 let ExprType::Range(expected_range) = expr.ty else {
                     return Err(self.err("Add expression lacks Range type"));
                 };
@@ -1720,8 +2452,12 @@ impl<'p> MirReplayCursor<'p> {
                 left,
                 right,
             } => {
-                let left_t = self.replay_expr(program, mir_block, left, next_depth, op_span)?;
-                let right_t = self.replay_expr(program, mir_block, right, next_depth, op_span)?;
+                let left_t = self.replay_child_expr(
+                    program, mir_block, left, next_depth, op_span, temp_flow, site_id, 0,
+                )?;
+                let right_t = self.replay_child_expr(
+                    program, mir_block, right, next_depth, op_span, temp_flow, site_id, 1,
+                )?;
                 let ExprType::Range(expected_range) = expr.ty else {
                     return Err(self.err("Subtract expression lacks Range type"));
                 };
@@ -1749,8 +2485,12 @@ impl<'p> MirReplayCursor<'p> {
                 left,
                 right,
             } => {
-                let left_t = self.replay_expr(program, mir_block, left, next_depth, op_span)?;
-                let right_t = self.replay_expr(program, mir_block, right, next_depth, op_span)?;
+                let left_t = self.replay_child_expr(
+                    program, mir_block, left, next_depth, op_span, temp_flow, site_id, 0,
+                )?;
+                let right_t = self.replay_child_expr(
+                    program, mir_block, right, next_depth, op_span, temp_flow, site_id, 1,
+                )?;
                 if *op == BinaryOp::Equal && left.ty == ExprType::Bool {
                     match self.next_op()? {
                         PlanOpV2::CompareBoolEq {
@@ -1780,7 +2520,6 @@ impl<'p> MirReplayCursor<'p> {
                 }
             }
             ExprKind::IfValue { .. }
-            | ExprKind::ResultConstruct { .. }
             | ExprKind::TrustedCall { .. }
             | ExprKind::FieldAccess(_)
             | ExprKind::OldField(_) => Err(self.err("inadmissible MIR expression in replay")),
@@ -1797,6 +2536,7 @@ fn validate_function_mir_correspondence(
     used_call_sites: &mut [bool],
 ) -> Result<(), PlanValidationError> {
     let program = &executable.program;
+    let temp_flow = mir_fn.temporaries.as_ref();
     let visited_ops: Vec<Vec<bool>> = plan_fn
         .blocks
         .iter()
@@ -1813,11 +2553,32 @@ fn validate_function_mir_correspondence(
         cur_op: 0,
     };
 
+    // Track which ResultScrutineeSlotId each Match or Propagate dispatch block
+    // assigns to its ok_target and error_target blocks so Pass 2 enforces exact
+    // 1-to-1 slot correspondence at BindResult and ForwardError.
+    let mir_block_count = mir_fn.blocks().len();
+    let mut expected_incoming_slot: Vec<Option<ResultScrutineeSlotId>> =
+        vec![None; mir_block_count];
+    let mut observed_bind_or_forward_slot: Vec<Option<ResultScrutineeSlotId>> =
+        vec![None; mir_block_count];
+
     for (bb_id, mir_block) in mir_fn.blocks() {
         let entry_pid = plan_fn.mir_block_entries[bb_id.0];
         cursor.enter_block(entry_pid, bb_id, true)?;
 
-        for stmt in mir_block.statements() {
+        if let Some(cleanup_flow) = &mir_fn.cleanup {
+            let block_cleanup = cleanup_flow
+                .blocks
+                .get(bb_id.0)
+                .ok_or_else(|| cursor.err("missing cleanup block row"))?;
+            if let Some((_scope, enter_origin)) = block_cleanup.enter {
+                cursor.expect_op_fuel(enter_origin.span)?;
+            }
+        }
+
+        let stmts = mir_block.statements();
+        for (stmt_idx, stmt) in stmts.iter().enumerate() {
+            let point = find_temp_point(temp_flow, bb_id, stmt_idx);
             match stmt {
                 Statement::Let {
                     local,
@@ -1825,7 +2586,14 @@ fn validate_function_mir_correspondence(
                     span,
                 } => {
                     cursor.expect_op_fuel(*span)?;
-                    let val = cursor.replay_expr(program, bb_id, initializer, 1, *span)?;
+                    let val = cursor.replay_point_expr(
+                        program,
+                        bb_id,
+                        initializer,
+                        *span,
+                        temp_flow,
+                        point,
+                    )?;
                     match cursor.next_op()? {
                         PlanOpV2::WriteLocal {
                             local: al,
@@ -1837,7 +2605,8 @@ fn validate_function_mir_correspondence(
                 }
                 Statement::Assign { local, value, span } => {
                     cursor.expect_op_fuel(*span)?;
-                    let val = cursor.replay_expr(program, bb_id, value, 1, *span)?;
+                    let val =
+                        cursor.replay_point_expr(program, bb_id, value, *span, temp_flow, point)?;
                     match cursor.next_op()? {
                         PlanOpV2::WriteLocal {
                             local: al,
@@ -1845,6 +2614,70 @@ fn validate_function_mir_correspondence(
                             is_init: false,
                         } if al == local && *src == val => {}
                         _ => return Err(cursor.err("Assign WriteLocal correspondence mismatch")),
+                    }
+                }
+                Statement::ReplaceOwned {
+                    local,
+                    record,
+                    value,
+                    origin,
+                    span,
+                    ..
+                } => {
+                    cursor.expect_op_fuel(*span)?;
+                    let val = if let (Some(tf), Some(p)) = (temp_flow, point) {
+                        let reg = tf
+                            .regions
+                            .get(p.region.0)
+                            .ok_or_else(|| cursor.err("ReplaceOwned region OOB"))?;
+                        let expected_counter = TempRegionCounterId(reg.id.0 as u32);
+                        if p.begin {
+                            cursor.expect_op_fuel(*span)?;
+                            match cursor.next_op()? {
+                                PlanOpV2::ResetTempRegionCounter { counter }
+                                    if *counter == expected_counter => {}
+                                _ => {
+                                    return Err(
+                                        cursor.err("ReplaceOwned ResetTempRegionCounter mismatch")
+                                    );
+                                }
+                            }
+                        }
+                        cursor.expect_op_fuel(origin.span)?;
+                        let site_id = p
+                            .site
+                            .ok_or_else(|| cursor.err("ReplaceOwned missing SiteId"))?;
+                        let v = cursor.replay_expr_at_site(
+                            program,
+                            bb_id,
+                            value,
+                            1,
+                            origin.span,
+                            tf,
+                            site_id,
+                        )?;
+                        let root_is_res = tf
+                            .sites
+                            .get(site_id.0)
+                            .ok_or_else(|| cursor.err("ReplaceOwned site OOB"))?
+                            .result_plan
+                            .is_some();
+                        cursor.replay_finish_temporary(tf, p, origin.span, root_is_res)?;
+                        v
+                    } else {
+                        cursor.expect_op_fuel(origin.span)?;
+                        cursor.replay_expr_plain(program, bb_id, value, 1, origin.span)?
+                    };
+                    for _ in 0..5 {
+                        cursor.expect_op_fuel(origin.span)?;
+                    }
+                    match cursor.next_op()? {
+                        PlanOpV2::ReplaceOwnedRecord {
+                            local: al,
+                            record: ar,
+                            src,
+                        } if al == local && ar == record && *src == val => {}
+                        _ => return Err(cursor.err("ReplaceOwnedRecord correspondence mismatch")),
                     }
                 }
                 Statement::CopyFieldAssign {
@@ -1856,7 +2689,8 @@ fn validate_function_mir_correspondence(
                     ..
                 } => {
                     cursor.expect_op_fuel(*span)?;
-                    let val = cursor.replay_expr(program, bb_id, value, 1, *span)?;
+                    let val =
+                        cursor.replay_point_expr(program, bb_id, value, *span, temp_flow, point)?;
                     match cursor.next_op()? {
                         PlanOpV2::WriteField {
                             owner: ao,
@@ -1876,7 +2710,8 @@ fn validate_function_mir_correspondence(
                     ..
                 } => {
                     cursor.expect_op_fuel(*span)?;
-                    let val = cursor.replay_expr(program, bb_id, value, 1, *span)?;
+                    let val =
+                        cursor.replay_point_expr(program, bb_id, value, *span, temp_flow, point)?;
                     match cursor.next_op()? {
                         PlanOpV2::WriteRefField {
                             reference: aref,
@@ -1897,7 +2732,8 @@ fn validate_function_mir_correspondence(
                     span,
                 } => {
                     cursor.expect_op_fuel(*span)?;
-                    let val = cursor.replay_expr(program, bb_id, value, 1, *span)?;
+                    let val =
+                        cursor.replay_point_expr(program, bb_id, value, *span, temp_flow, point)?;
                     match cursor.next_op()? {
                         PlanOpV2::DerefWrite {
                             reference: aref,
@@ -1914,43 +2750,128 @@ fn validate_function_mir_correspondence(
                 } => {
                     cursor.expect_op_fuel(*span)?;
                     let mut expected_args = Vec::with_capacity(arguments.len());
-                    for arg in arguments {
-                        expected_args.push(cursor.replay_expr(program, bb_id, arg, 1, *span)?);
-                    }
-                    match cursor.next_op()? {
-                        PlanOpV2::ChargeFuel { units: 1, site } => {
-                            cursor.check_stop_site(*site, *span, None, None)?;
+                    if let (Some(tf), Some(p)) = (temp_flow, point) {
+                        let reg = tf
+                            .regions
+                            .get(p.region.0)
+                            .ok_or_else(|| cursor.err("CallNoValue region OOB"))?;
+                        let expected_counter = TempRegionCounterId(reg.id.0 as u32);
+                        if p.begin {
+                            cursor.expect_op_fuel(*span)?;
+                            match cursor.next_op()? {
+                                PlanOpV2::ResetTempRegionCounter { counter }
+                                    if *counter == expected_counter => {}
+                                _ => {
+                                    return Err(
+                                        cursor.err("CallNoValue ResetTempRegionCounter mismatch")
+                                    );
+                                }
+                            }
                         }
-                        _ => return Err(cursor.err("CallNoValue Invoke ChargeFuel mismatch")),
-                    }
-                    match cursor.next_op()? {
-                        PlanOpV2::CheckCallDepth { site } => {
-                            cursor.check_stop_site(*site, *span, None, None)?;
+                        let invoke_op_span = if p.begin { reg.origin.span } else { *span };
+                        if reg.roots.len() != arguments.len() {
+                            return Err(cursor.err("CallNoValue temporary root arity mismatch"));
                         }
-                        _ => return Err(cursor.err("CallNoValue Invoke CheckCallDepth mismatch")),
-                    }
-                    match cursor.next_op()? {
-                        PlanOpV2::CallVoid {
-                            callee: ac,
-                            args,
-                            call_site,
-                        } if ac == callee && *args == expected_args => {
-                            cursor.check_call_site(*call_site, *callee, *span)?;
+                        for (pos, arg) in arguments.iter().enumerate() {
+                            expected_args.push(cursor.replay_expr_at_site(
+                                program,
+                                bb_id,
+                                arg,
+                                1,
+                                invoke_op_span,
+                                tf,
+                                reg.roots[pos],
+                            )?);
                         }
-                        _ => return Err(cursor.err("CallVoid mismatch or reordered arguments")),
+                        cursor.expect_op_fuel(invoke_op_span)?;
+                        match cursor.next_op()? {
+                            PlanOpV2::CheckCallDepth { site } => {
+                                cursor.check_stop_site(*site, invoke_op_span, None, None)?;
+                            }
+                            _ => {
+                                return Err(
+                                    cursor.err("CallNoValue Invoke CheckCallDepth mismatch")
+                                );
+                            }
+                        }
+                        match cursor.next_op()? {
+                            PlanOpV2::CallVoid {
+                                callee: ac,
+                                args,
+                                call_site,
+                                invoke_site,
+                            } if ac == callee && *args == expected_args => {
+                                cursor.check_call_site(*call_site, *callee, *span)?;
+                                cursor.check_stop_site(*invoke_site, invoke_op_span, None, None)?;
+                            }
+                            _ => {
+                                return Err(cursor.err("CallVoid mismatch or reordered arguments"));
+                            }
+                        }
+                        cursor.replay_finish_temporary(tf, p, invoke_op_span, false)?;
+                    } else {
+                        for arg in arguments {
+                            expected_args
+                                .push(cursor.replay_expr_plain(program, bb_id, arg, 1, *span)?);
+                        }
+                        cursor.expect_op_fuel(*span)?;
+                        match cursor.next_op()? {
+                            PlanOpV2::CheckCallDepth { site } => {
+                                cursor.check_stop_site(*site, *span, None, None)?;
+                            }
+                            _ => {
+                                return Err(
+                                    cursor.err("CallNoValue Invoke CheckCallDepth mismatch")
+                                );
+                            }
+                        }
+                        match cursor.next_op()? {
+                            PlanOpV2::CallVoid {
+                                callee: ac,
+                                args,
+                                call_site,
+                                invoke_site,
+                            } if ac == callee && *args == expected_args => {
+                                cursor.check_call_site(*call_site, *callee, *span)?;
+                                cursor.check_stop_site(*invoke_site, *span, None, None)?;
+                            }
+                            _ => {
+                                return Err(cursor.err("CallVoid mismatch or reordered arguments"));
+                            }
+                        }
                     }
                 }
-                Statement::BindResult { .. } | Statement::ReplaceOwned { .. } => {
-                    return Err(cursor.err("inadmissible MIR statement in replay"));
+                Statement::BindResult {
+                    result,
+                    tag,
+                    local,
+                    pattern_origin,
+                    ..
+                } => {
+                    cursor.expect_op_fuel(*pattern_origin)?;
+                    cursor.expect_op_fuel(*pattern_origin)?;
+                    let bound_slot = match cursor.next_op()? {
+                        PlanOpV2::BindResultPayload {
+                            local: al,
+                            slot,
+                            result: ar,
+                            tag: at,
+                        } if al == local && ar == result && at == tag => *slot,
+                        _ => return Err(cursor.err("BindResultPayload correspondence mismatch")),
+                    };
+                    cursor.expect_op_fuel(*pattern_origin)?;
+                    observed_bind_or_forward_slot[bb_id.0] = Some(bound_slot);
                 }
             }
         }
 
         let term_span = executable.origin(plan_fn.id, bb_id)?.span;
+        let term_point = find_temp_point(temp_flow, bb_id, stmts.len());
         cursor.expect_op_fuel(term_span)?;
 
         match mir_block.terminator() {
             Terminator::Goto { target } => {
+                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
                 let expected_target = plan_fn.mir_block_entries[target.0];
                 match cursor.expect_end_of_ops()? {
                     PlanTerminatorV2::Goto { target: actual } if actual == expected_target => {}
@@ -1962,7 +2883,10 @@ fn validate_function_mir_correspondence(
                 then_target,
                 else_target,
             } => {
-                let cond_t = cursor.replay_expr(program, bb_id, condition, 1, term_span)?;
+                let cond_t = cursor.replay_point_expr(
+                    program, bb_id, condition, term_span, temp_flow, term_point,
+                )?;
+                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
                 let expected_then = plan_fn.mir_block_entries[then_target.0];
                 let expected_else = plan_fn.mir_block_entries[else_target.0];
                 match cursor.expect_end_of_ops()? {
@@ -1974,30 +2898,153 @@ fn validate_function_mir_correspondence(
                     _ => return Err(cursor.err("Branch terminator correspondence mismatch")),
                 }
             }
-            Terminator::Return { value } => {
-                let val_t = cursor.replay_expr(program, bb_id, value, 1, term_span)?;
+            Terminator::Match {
+                result,
+                scrutinee,
+                ok_target,
+                error_target,
+            } => {
+                let scrut_t = cursor.replay_point_expr(
+                    program, bb_id, scrutinee, term_span, temp_flow, term_point,
+                )?;
+                cursor.expect_op_fuel(term_span)?;
+                let written_slot = match cursor.next_op()? {
+                    PlanOpV2::WriteResultScrutineeSlot {
+                        slot,
+                        result: ar,
+                        src,
+                    } if ar == result && *src == scrut_t => *slot,
+                    _ => return Err(cursor.err("Match WriteResultScrutineeSlot mismatch")),
+                };
+                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                let expected_ok = plan_fn.mir_block_entries[ok_target.0];
+                let expected_err = plan_fn.mir_block_entries[error_target.0];
                 match cursor.expect_end_of_ops()? {
-                    PlanTerminatorV2::ReturnValue { value: av } if av == val_t => {}
+                    PlanTerminatorV2::BranchResult {
+                        slot,
+                        result: ar,
+                        ok_target: ao,
+                        error_target: ae,
+                    } if slot == written_slot
+                        && ar == *result
+                        && ao == expected_ok
+                        && ae == expected_err => {}
+                    _ => return Err(cursor.err("Match BranchResult terminator mismatch")),
+                }
+                if expected_incoming_slot[ok_target.0]
+                    .replace(written_slot)
+                    .is_some()
+                    || expected_incoming_slot[error_target.0]
+                        .replace(written_slot)
+                        .is_some()
+                {
+                    return Err(cursor.err("duplicate incoming Match target scrutinee slot"));
+                }
+            }
+            Terminator::Propagate {
+                operation,
+                initializer,
+                ok_target,
+                error_target,
+                ..
+            } => {
+                let init_t = cursor.replay_point_expr(
+                    program,
+                    bb_id,
+                    initializer,
+                    term_span,
+                    temp_flow,
+                    term_point,
+                )?;
+                cursor.expect_op_fuel(term_span)?;
+                let written_slot = match cursor.next_op()? {
+                    PlanOpV2::WriteResultScrutineeSlot {
+                        slot,
+                        result: ar,
+                        src,
+                    } if *ar == operation.inner && *src == init_t => *slot,
+                    _ => return Err(cursor.err("Propagate WriteResultScrutineeSlot mismatch")),
+                };
+                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                let expected_ok = plan_fn.mir_block_entries[ok_target.0];
+                let expected_err = plan_fn.mir_block_entries[error_target.0];
+                match cursor.expect_end_of_ops()? {
+                    PlanTerminatorV2::BranchResult {
+                        slot,
+                        result: ar,
+                        ok_target: ao,
+                        error_target: ae,
+                    } if slot == written_slot
+                        && ar == operation.inner
+                        && ao == expected_ok
+                        && ae == expected_err => {}
+                    _ => return Err(cursor.err("Propagate BranchResult terminator mismatch")),
+                }
+                if expected_incoming_slot[ok_target.0]
+                    .replace(written_slot)
+                    .is_some()
+                    || expected_incoming_slot[error_target.0]
+                        .replace(written_slot)
+                        .is_some()
+                {
+                    return Err(cursor.err("duplicate incoming Propagate target scrutinee slot"));
+                }
+            }
+            Terminator::ForwardError { operation } => {
+                cursor.expect_op_fuel(term_span)?;
+                cursor.expect_op_fuel(term_span)?;
+                let (fwd_dst, fwd_slot) = match cursor.next_op()? {
+                    PlanOpV2::ForwardResultError {
+                        dst,
+                        slot,
+                        inner,
+                        outer,
+                    } if *inner == operation.inner && *outer == operation.outer => (*dst, *slot),
+                    _ => return Err(cursor.err("ForwardResultError correspondence mismatch")),
+                };
+                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                match cursor.expect_end_of_ops()? {
+                    PlanTerminatorV2::ReturnValue { value, site } if value == fwd_dst => {
+                        cursor.check_stop_site(site, term_span, None, None)?;
+                    }
+                    _ => return Err(cursor.err("ForwardError ReturnValue terminator mismatch")),
+                }
+                observed_bind_or_forward_slot[bb_id.0] = Some(fwd_slot);
+            }
+            Terminator::Return { value } => {
+                let val_t = cursor
+                    .replay_point_expr(program, bb_id, value, term_span, temp_flow, term_point)?;
+                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                match cursor.expect_end_of_ops()? {
+                    PlanTerminatorV2::ReturnValue { value: av, site } if av == val_t => {
+                        cursor.check_stop_site(site, term_span, None, None)?;
+                    }
                     _ => return Err(cursor.err("ReturnValue terminator correspondence mismatch")),
                 }
             }
-            Terminator::ReturnNoValue => match cursor.expect_end_of_ops()? {
-                PlanTerminatorV2::ReturnVoid => {}
-                _ => return Err(cursor.err("ReturnVoid terminator correspondence mismatch")),
-            },
-            Terminator::Match { .. }
-            | Terminator::Propagate { .. }
-            | Terminator::ForwardError { .. } => {
-                return Err(cursor.err("inadmissible MIR terminator in replay"));
+            Terminator::ReturnNoValue => {
+                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                match cursor.expect_end_of_ops()? {
+                    PlanTerminatorV2::ReturnVoid => {}
+                    _ => return Err(cursor.err("ReturnVoid terminator correspondence mismatch")),
+                }
             }
         }
+    }
+
+    if expected_incoming_slot != observed_bind_or_forward_slot {
+        return Err(PlanValidationError::new(
+            Some(plan_fn.id),
+            None,
+            "ResultScrutineeSlotId handoff mismatch between Match/Propagate and BindResult/ForwardError",
+        ));
     }
 
     if cursor.visited_blocks.contains(&false) {
         return Err(PlanValidationError::new(
             Some(plan_fn.id),
             None,
-            "unvisited / injected PlanBlockV2 in function",
+            "unvisited or injected PlanBlockV2 in function",
         ));
     }
     if cursor
@@ -2008,7 +3055,7 @@ fn validate_function_mir_correspondence(
         return Err(PlanValidationError::new(
             Some(plan_fn.id),
             None,
-            "unvisited / injected PlanOpV2 in function",
+            "unvisited or injected PlanOpV2 in function",
         ));
     }
 

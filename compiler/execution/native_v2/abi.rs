@@ -1,42 +1,49 @@
-//! Frozen Stage N2.0 private native ABI (`BowfinAbiV2`).
+//! Frozen Stage N2 private native ABI (BowfinAbiV2, version 3).
 //!
-//! Every compiled Bowfin function in Direct LLVM (`-O0`) and Restricted C17
-//! (`-O0`) uses the uniform three-pointer entry signature:
+//! Every compiled Bowfin function in Direct LLVM (-O0) and Restricted C17
+//! (-O0) uses the uniform three-pointer entry signature:
 //!
-//! ```c
-//! BowfinStatus bowfin_fn_<id>(
-//!     BowfinExecCtx *ctx,
-//!     const BowfinArgs_<id> *args,   // NULL for 0-arg functions
-//!     BowfinRet_<id> *out_ret        // NULL for ReturnNoValue; write-on-OK only
-//! );
-//! ```
+//!   BowfinStatus bowfin_fn_N(
+//!       BowfinExecCtx *ctx,
+//!       const BowfinArgs_N *args,   // NULL for 0-arg functions
+//!       BowfinRet_N *out_ret        // NULL for ReturnNoValue; write-on-OK only
+//!   );
 //!
-//! Recoverable Stage N2B `Result::Error` values travel through `*out_ret` with
-//! `BowfinStatus::Ok`. Non-`Ok` status codes denote unrecoverable traps,
-//! configured execution-limit stops, host failures, or internal integrity stops.
+//! Recoverable Stage N2B-1 Result::Error values travel through *out_ret with
+//! BowfinStatus::Ok inside explicit two-payload tagged structs BowfinRes_N.
+//! Non-Ok status codes denote unrecoverable traps, configured execution-limit
+//! stops, host failures, or internal integrity stops.
 
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 
 use crate::execution::ExecutionLimits;
-use crate::hir::{FunctionId, RangeTypeId};
+use crate::hir::{FunctionId, RangeTypeId, ResultTypeId};
 use crate::lexer::Span;
 
-pub(in crate::execution) const BOWFIN_ABI_V2_VERSION: u32 = 2;
+// Version 3 extends BowfinModuleMetaV2 with static BowfinResultMetaV2 tables
+// and BOWFIN_RET_KIND_RESULT while keeping BowfinExecCtx layout unchanged at
+// 352 bytes with all Stage N2B-2 custody tail slots zeroed.
+pub(in crate::execution) const BOWFIN_ABI_V2_VERSION: u32 = 3;
 pub(in crate::execution) const TARGET_TRIPLE_X86_64_LINUX_GNU: &str = "x86_64-unknown-linux-gnu";
 pub(in crate::execution) const LLVM_DATALAYOUT_X86_64_LINUX_GNU: &str =
     "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
 
-/// Maximum call-trace frames retained in `BowfinExecCtx`, matching
-/// `ExecutionLimits::MAX.trace_depth`.
+// Maximum materialized byte width permitted for any root return value or
+// BowfinAbiV2 aggregate slot, matching BOWFIN_V2_MAX_ROOT_RET_BYTES (4096) in
+// bowfin_rt_v2.h so admitted roots never exceed the fixed stack return buffer.
+pub(in crate::execution) const MAX_ROOT_RET_BYTES: u32 = 4096;
+
+/// Maximum call-trace frames retained in BowfinExecCtx, matching
+/// ExecutionLimits::MAX.trace_depth.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const TRACE_CALL_SITES_CAPACITY: usize = 64;
 
-/// Sentinel stored in `BowfinExecCtx::stop_site_id` before a trap or limit stop.
+/// Sentinel stored in BowfinExecCtx::stop_site_id before a trap or limit stop.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const NO_SITE_ID: u32 = u32::MAX;
 
-/// Sentinel stored in `BowfinStopSiteV2::range_id` for non-range-trap sites.
+/// Sentinel stored in BowfinStopSiteV2::range_id for non-range-trap sites.
 pub(in crate::execution) const NO_RANGE_ID: u32 = u32::MAX;
 
 pub(in crate::execution) fn function_symbol(id: FunctionId) -> String {
@@ -51,7 +58,66 @@ pub(in crate::execution) fn ret_type_symbol(id: FunctionId) -> String {
     format!("BowfinRet_{}", id.0)
 }
 
-/// Fixed 32-bit status tag returned by every generated `bowfin_fn_<id>` entry.
+// Return the canonical C17 typedef and LLVM struct stem for a ResultTypeId.
+pub(in crate::execution) fn result_type_symbol(id: ResultTypeId) -> String {
+    format!("BowfinRes_{}", id.0)
+}
+
+// Round offset upward to the next multiple of align (where align is 1 or 8),
+// returning None on arithmetic overflow or invalid alignment.
+pub(in crate::execution) const fn align_up_u32(offset: u32, align: u32) -> Option<u32> {
+    if align != 1 && align != 8 {
+        return None;
+    }
+    let rem = offset % align;
+    if rem == 0 {
+        Some(offset)
+    } else {
+        offset.checked_add(align - rem)
+    }
+}
+
+// Compute the System V AMD64 C17 and Direct LLVM IR layout (byte_size, align,
+// ok_offset, err_offset) for a two-payload tagged Result struct:
+//   struct BowfinRes_N { uint8_t tag; ok_type ok_val; err_type err_val; }
+// Returns None if any offset or total size overflows u32 or exceeds the
+// 4096-byte MAX_ROOT_RET_BYTES ceiling.
+pub(in crate::execution) const fn compute_result_abi_layout(
+    ok_size: u32,
+    ok_align: u32,
+    err_size: u32,
+    err_align: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if ok_size == 0 || err_size == 0 {
+        return None;
+    }
+    let Some(ok_offset) = align_up_u32(1, ok_align) else {
+        return None;
+    };
+    let Some(after_ok) = ok_offset.checked_add(ok_size) else {
+        return None;
+    };
+    let Some(err_offset) = align_up_u32(after_ok, err_align) else {
+        return None;
+    };
+    let Some(after_err) = err_offset.checked_add(err_size) else {
+        return None;
+    };
+    let struct_align = if ok_align >= err_align {
+        ok_align
+    } else {
+        err_align
+    };
+    let Some(byte_size) = align_up_u32(after_err, struct_align) else {
+        return None;
+    };
+    if byte_size > MAX_ROOT_RET_BYTES {
+        return None;
+    }
+    Some((byte_size, struct_align, ok_offset, err_offset))
+}
+
+/// Fixed 32-bit status tag returned by every generated bowfin_fn_N entry.
 #[cfg_attr(not(test), allow(dead_code))]
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,10 +155,10 @@ impl BowfinStatus {
     }
 }
 
-/// Stage N2.0 pinned representation for Stage N2B linear `Resource` values:
-/// an opaque 64-bit custody-table handle (`slot_index` in low 32 bits,
-/// `generation` in high 32 bits). Passing opaque handles keeps
-/// `const BowfinArgs_<id> *` invariant across Stage N2A and Stage N2B.
+/// Stage N2.0 pinned representation for Stage N2B-2 linear Resource values:
+/// an opaque 64-bit custody-table handle (slot_index in low 32 bits,
+/// generation in high 32 bits). Passing opaque handles keeps
+/// const BowfinArgs_N * invariant across Stage N2A and Stage N2B.
 #[cfg_attr(not(test), allow(dead_code))]
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,9 +185,9 @@ impl BowfinResourceHandleV2 {
     }
 }
 
-/// One row of the generated static `rodata` stop-site table indexed by
-/// `BowfinExecCtx::stop_site_id`. Captures the enclosing statement/terminator
-/// span, optional failing subexpression span, and optional `RangeTypeId`.
+/// One row of the generated static rodata stop-site table indexed by
+/// BowfinExecCtx::stop_site_id. Captures the enclosing statement or terminator
+/// span, optional failing subexpression span, and optional RangeTypeId.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::execution) struct BowfinStopSiteV2 {
@@ -165,8 +231,8 @@ impl BowfinStopSiteV2 {
     }
 }
 
-/// One row of the generated static `rodata` call-site table indexed by entries
-/// in `BowfinExecCtx::trace_call_sites`.
+/// One row of the generated static rodata call-site table indexed by entries
+/// in BowfinExecCtx::trace_call_sites.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::execution) struct BowfinCallSiteV2 {
@@ -189,8 +255,25 @@ impl BowfinCallSiteV2 {
     }
 }
 
-/// Split a signed 128-bit mathematical trap witness into `(lo, hi)` 64-bit
-/// scalars without putting a 16-byte-aligned `__int128` field in `BowfinExecCtx`.
+// One row of the generated static rodata Result descriptor table consumed by
+// bowfin_rt_v2_render_ok to format arbitrarily nested Ok(...) and Error(...)
+// root values without dynamic allocation or C17 unions.
+#[cfg_attr(not(test), allow(dead_code))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::execution) struct BowfinResultMetaV2 {
+    pub(in crate::execution) result_id: u32,
+    pub(in crate::execution) byte_size: u32,
+    pub(in crate::execution) ok_kind: u32,
+    pub(in crate::execution) ok_type_id: u32,
+    pub(in crate::execution) ok_offset: u32,
+    pub(in crate::execution) err_kind: u32,
+    pub(in crate::execution) err_type_id: u32,
+    pub(in crate::execution) err_offset: u32,
+}
+
+/// Split a signed 128-bit mathematical trap witness into (lo, hi) 64-bit
+/// scalars without putting a 16-byte-aligned 128-bit integer field in BowfinExecCtx.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const fn split_trap_value(computed: i128) -> (u64, i64) {
     let bits = computed as u128;
@@ -199,7 +282,7 @@ pub(in crate::execution) const fn split_trap_value(computed: i128) -> (u64, i64)
     (lo, hi)
 }
 
-/// Reconstruct the signed 128-bit mathematical trap witness from `(lo, hi)`.
+/// Reconstruct the signed 128-bit mathematical trap witness from (lo, hi).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const fn reconstruct_trap_value(lo: u64, hi: i64) -> i128 {
     let bits = (lo as u128) | (((hi as u64) as u128) << 64);
@@ -207,7 +290,7 @@ pub(in crate::execution) const fn reconstruct_trap_value(lo: u64, hi: i64) -> i1
 }
 
 /// Custody-ready Stage N2.0 execution context passed as the first pointer to
-/// every generated `bowfin_fn_<id>`.
+/// every generated bowfin_fn_N.
 ///
 /// Alignment is pinned to 8 bytes across both 32-bit and 64-bit targets by
 /// avoiding raw 128-bit fields and making every internal alignment boundary
@@ -216,7 +299,7 @@ pub(in crate::execution) const fn reconstruct_trap_value(lo: u64, hi: i64) -> i1
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::execution) struct BowfinExecCtx {
-    // --- Active Stage N2A accounting, trap, and call-trace fields ---
+    // --- Active Stage N2A and Stage N2B-1 accounting, trap, and call-trace fields ---
     pub(in crate::execution) fuel_remaining: u64,
     pub(in crate::execution) fuel_spent: u64,
     pub(in crate::execution) call_depth: u32,
@@ -232,7 +315,7 @@ pub(in crate::execution) struct BowfinExecCtx {
     pub(in crate::execution) trace_align_pad: u32,
     pub(in crate::execution) trace_call_sites: [u32; TRACE_CALL_SITES_CAPACITY],
 
-    // --- Zeroed/inert Stage N2B custody slots (activated in Stage N2B) ---
+    // --- Zeroed/inert Stage N2B-2 custody slots (activated in Stage N2B-2) ---
     pub(in crate::execution) cleanup_frame_head: *mut c_void,
     pub(in crate::execution) custody_table: *mut c_void,
     pub(in crate::execution) host_ops: *mut c_void,
@@ -266,8 +349,8 @@ impl BowfinExecCtx {
         }
     }
 
-    /// Initialize an execution context from validated `ExecutionLimits`,
-    /// keeping all Stage N2B custody fields explicitly zeroed/null.
+    /// Initialize an execution context from validated ExecutionLimits,
+    /// keeping all Stage N2B-2 custody fields explicitly zeroed and null.
     pub(in crate::execution) fn for_limits(limits: ExecutionLimits) -> Result<Self, &'static str> {
         limits
             .validate()
@@ -309,6 +392,8 @@ const _: () = {
     assert!(align_of::<BowfinStopSiteV2>() == 4);
     assert!(size_of::<BowfinCallSiteV2>() == 12);
     assert!(align_of::<BowfinCallSiteV2>() == 4);
+    assert!(size_of::<BowfinResultMetaV2>() == 32);
+    assert!(align_of::<BowfinResultMetaV2>() == 4);
 
     assert!(align_of::<BowfinExecCtx>() == 8);
     assert!(offset_of!(BowfinExecCtx, fuel_remaining) == 0);
@@ -396,5 +481,33 @@ mod tests {
             ..ExecutionLimits::default()
         };
         assert!(BowfinExecCtx::for_limits(oversized_trace_depth).is_err());
+    }
+
+    // Verify System V AMD64 layout computation across pure-Bool, mixed Bool/Range,
+    // multi-field Record, nested Result, and 4096-byte ceiling overflow cases.
+    #[test]
+    fn result_abi_layout_matches_sysv_amd64_alignment_and_enforces_4096_byte_ceiling() {
+        assert_eq!(result_type_symbol(ResultTypeId(3)), "BowfinRes_3");
+
+        // Result<Bool, Bool>: { u8 tag @ 0, u8 ok @ 1, u8 err @ 2 } -> size 3, align 1.
+        assert_eq!(compute_result_abi_layout(1, 1, 1, 1), Some((3, 1, 1, 2)));
+
+        // Result<Bool, Range>: { u8 tag @ 0, u8 ok @ 1, [6B pad], i64 err @ 8 } -> size 16, align 8.
+        assert_eq!(compute_result_abi_layout(1, 1, 8, 8), Some((16, 8, 1, 8)));
+
+        // Result<Range, Bool>: { u8 tag @ 0, [7B pad], i64 ok @ 8, u8 err @ 16, [7B pad] } -> size 24, align 8.
+        assert_eq!(compute_result_abi_layout(8, 8, 1, 1), Some((24, 8, 8, 16)));
+
+        // Result<Record(16B), Range(8B)>: { u8 tag @ 0, [7B pad], 16B ok @ 8, 8B err @ 24 } -> size 32, align 8.
+        assert_eq!(compute_result_abi_layout(16, 8, 8, 8), Some((32, 8, 8, 24)));
+
+        // Exact 4096-byte ceiling succeeds (8 + 2040 + 2048 = 4096), while 4104 fails closed.
+        assert_eq!(
+            compute_result_abi_layout(2040, 8, 2048, 8),
+            Some((MAX_ROOT_RET_BYTES, 8, 8, 2048))
+        );
+        assert_eq!(compute_result_abi_layout(2048, 8, 2048, 8), None);
+        assert_eq!(compute_result_abi_layout(0, 8, 8, 8), None);
+        assert_eq!(compute_result_abi_layout(8, 4, 8, 8), None);
     }
 }

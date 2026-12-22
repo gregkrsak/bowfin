@@ -1,13 +1,15 @@
 /*
- * BED-038 Stage N2A Replaceable Host Runtime Adapter (`bowfin_rt_v2.c`).
+ * BED-038 Stage N2 Replaceable Host Runtime Adapter (bowfin_rt_v2.c, BowfinAbiV2 v3).
  *
  * Implements:
- * 1. The versioned `bowfin_rt_v2_*` accounting, depth, call-trace unwind, and
- *    128-bit range-trap primitives called by Direct LLVM and Restricted C17.
- * 2. Root invocation harness (`bowfin_rt_v2_invoke_root`) matching
- *    `Machine::start` -> `Machine::enter`.
- * 3. `render.rs`-identical bounded value and diagnostic rendering plus
- *    optional `--machine-receipt` structured verification output.
+ * 1. The versioned bowfin_rt_v2_* accounting, depth, call-trace unwind, return
+ *    export-site tracking, and 128-bit range-trap primitives called by Direct
+ *    LLVM and Restricted C17.
+ * 2. Root invocation harness (bowfin_rt_v2_invoke_root) matching
+ *    Machine::start -> Machine::enter -> Machine::result_export.
+ * 3. render.rs-identical bounded value and diagnostic rendering (including
+ *    arbitrarily nested Ok(...) and canonical Error(...) tagged Results) plus
+ *    optional --machine-receipt structured verification output.
  */
 #include "bowfin_rt_v2.h"
 
@@ -152,6 +154,18 @@ void bowfin_rt_v2_leave_frame_err(BowfinExecCtx *ctx, uint32_t call_site_id) {
     }
 }
 
+/*
+ * Record the completing Return or ForwardError stop-site index right before
+ * returning BOWFIN_STATUS_OK so bowfin_rt_v2_invoke_root can charge the
+ * post-frame root Result export step at the exact outermost return origin
+ * without modifying BowfinExecCtx layout or any Stage N2B-2 custody slot.
+ */
+void bowfin_rt_v2_note_return_site(BowfinExecCtx *ctx, uint32_t site_id) {
+    if (ctx != NULL) {
+        ctx->trap_value_lo = (uint64_t)site_id;
+    }
+}
+
 BowfinStatus bowfin_rt_v2_trap_range(
     BowfinExecCtx *ctx,
     uint32_t site_id,
@@ -175,14 +189,15 @@ BowfinStatus bowfin_rt_v2_invoke_root(
     BowfinStatus st;
     if (ctx == NULL || meta == NULL || meta->abi_version != BOWFIN_ABI_V2_VERSION ||
         meta->root_thunk == NULL || ctx->call_depth != 0u ||
+        meta->root_ret_bytes > BOWFIN_V2_MAX_ROOT_RET_BYTES ||
         !bowfin_rt_v2_n2b_slots_are_zeroed(ctx)) {
         return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
     if (meta->root_ret_kind == BOWFIN_RET_KIND_VOID) {
-        if (out_ret != NULL) {
+        if (out_ret != NULL || meta->root_ret_bytes != 0u) {
             return BOWFIN_STATUS_INTERNAL_INTEGRITY;
         }
-    } else if (out_ret == NULL) {
+    } else if (out_ret == NULL || meta->root_ret_bytes == 0u) {
         return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
 
@@ -199,11 +214,26 @@ BowfinStatus bowfin_rt_v2_invoke_root(
         return st;
     }
 
+    ctx->trap_value_lo = UINT64_C(0);
     st = meta->root_thunk(ctx, out_ret);
     if (st == BOWFIN_STATUS_OK) {
+        uint32_t export_site_id = (uint32_t)ctx->trap_value_lo;
+        ctx->trap_value_lo = UINT64_C(0);
         bowfin_rt_v2_leave_frame_ok(ctx);
         if (ctx->call_depth != 0u || !bowfin_rt_v2_n2b_slots_are_zeroed(ctx)) {
             return BOWFIN_STATUS_INTERNAL_INTEGRITY;
+        }
+        /*
+         * Match Machine::resume_inner -> Machine::result_export: when the root
+         * entry returns a Result value, exporting the outer-to-inner Result
+         * chain charges 1 fuel unit after the root frame has popped (call_depth
+         * == 0, empty call trace) at the outermost Return or ForwardError site.
+         */
+        if (meta->root_ret_kind == BOWFIN_RET_KIND_RESULT) {
+            st = bowfin_rt_v2_charge_fuel(ctx, 1u, export_site_id);
+            if (st != BOWFIN_STATUS_OK) {
+                return st;
+            }
         }
     } else {
         bowfin_rt_v2_leave_frame_err(ctx, meta->root_call_site_id);
@@ -336,6 +366,9 @@ static const BowfinRangeMetaV2 *bowfin_find_range_meta(
     uint32_t range_id
 ) {
     uint32_t i;
+    if (meta->ranges == NULL) {
+        return NULL;
+    }
     for (i = 0u; i < meta->range_count; ++i) {
         if (meta->ranges[i].range_id == range_id) {
             return &meta->ranges[i];
@@ -349,9 +382,28 @@ static const BowfinRecordMetaV2 *bowfin_find_record_meta(
     uint32_t record_id
 ) {
     uint32_t i;
+    if (meta->records == NULL) {
+        return NULL;
+    }
     for (i = 0u; i < meta->record_count; ++i) {
         if (meta->records[i].record_id == record_id) {
             return &meta->records[i];
+        }
+    }
+    return NULL;
+}
+
+static const BowfinResultMetaV2 *bowfin_find_result_meta(
+    const BowfinModuleMetaV2 *meta,
+    uint32_t result_id
+) {
+    uint32_t i;
+    if (meta->results == NULL) {
+        return NULL;
+    }
+    for (i = 0u; i < meta->result_count; ++i) {
+        if (meta->results[i].result_id == result_id) {
+            return &meta->results[i];
         }
     }
     return NULL;
@@ -362,6 +414,9 @@ static const BowfinFunctionMetaV2 *bowfin_find_fn_meta(
     uint32_t fn_id
 ) {
     uint32_t i;
+    if (meta->functions == NULL) {
+        return NULL;
+    }
     for (i = 0u; i < meta->function_count; ++i) {
         if (meta->functions[i].function_id == fn_id) {
             return &meta->functions[i];
@@ -387,27 +442,38 @@ static int bowfin_render_range_val(
     return bowfin_out_push_cstr(out, ")");
 }
 
-static int bowfin_render_ok_result(
+/*
+ * Recursively format any materialized Bowfin root return value (Bool, Range,
+ * Record, or nested two-payload Result) in exact byte-for-byte parity with
+ * compiler/execution/render.rs. Result error variants always render with the
+ * canonical "Error(...)" prefix even when constructed via the Err(...) alias.
+ */
+static int bowfin_render_typed_value(
     BowfinOutputBuf *out,
     const BowfinModuleMetaV2 *meta,
-    const void *ret_buf
+    uint32_t kind,
+    uint32_t type_id,
+    const void *val_ptr,
+    uint32_t result_depth
 ) {
-    switch (meta->root_ret_kind) {
-        case BOWFIN_RET_KIND_VOID:
-            return bowfin_out_push_cstr(out, "NoValue");
+    if (val_ptr == NULL) {
+        out->fail_kind = BOWFIN_RENDER_INTEGRITY;
+        return 0;
+    }
+    switch (kind) {
         case BOWFIN_RET_KIND_BOOL: {
-            uint8_t b = *(const uint8_t *)ret_buf;
+            uint8_t b = *(const uint8_t *)val_ptr;
             return bowfin_out_push_cstr(out, b != 0u ? "Bool(true)" : "Bool(false)");
         }
         case BOWFIN_RET_KIND_RANGE: {
-            int64_t v = *(const int64_t *)ret_buf;
-            return bowfin_render_range_val(out, meta, meta->root_ret_type_id, v);
+            int64_t v = *(const int64_t *)val_ptr;
+            return bowfin_render_range_val(out, meta, type_id, v);
         }
         case BOWFIN_RET_KIND_RECORD: {
-            const BowfinRecordMetaV2 *rec = bowfin_find_record_meta(meta, meta->root_ret_type_id);
-            const int64_t *fields = (const int64_t *)ret_buf;
+            const BowfinRecordMetaV2 *rec = bowfin_find_record_meta(meta, type_id);
+            const int64_t *fields = (const int64_t *)val_ptr;
             uint32_t i;
-            if (rec == NULL || rec->field_count == 0u) {
+            if (rec == NULL || rec->field_count == 0u || rec->fields == NULL) {
                 out->fail_kind = BOWFIN_RENDER_INTEGRITY;
                 return 0;
             }
@@ -422,10 +488,77 @@ static int bowfin_render_ok_result(
             }
             return bowfin_out_push_cstr(out, " }");
         }
+        case BOWFIN_RET_KIND_RESULT: {
+            const BowfinResultMetaV2 *res = bowfin_find_result_meta(meta, type_id);
+            const uint8_t *bytes = (const uint8_t *)val_ptr;
+            uint8_t tag;
+            if (res == NULL || result_depth >= BOWFIN_V2_MAX_RESULT_DEPTH ||
+                res->byte_size == 0u || res->byte_size > BOWFIN_V2_MAX_ROOT_RET_BYTES) {
+                out->fail_kind = BOWFIN_RENDER_INTEGRITY;
+                return 0;
+            }
+            tag = bytes[0];
+            if (tag == 0u) {
+                if (res->ok_offset == 0u || res->ok_offset >= res->byte_size) {
+                    out->fail_kind = BOWFIN_RENDER_INTEGRITY;
+                    return 0;
+                }
+                if (!bowfin_out_push_cstr(out, "Ok(")) return 0;
+                if (!bowfin_render_typed_value(
+                        out,
+                        meta,
+                        res->ok_kind,
+                        res->ok_type_id,
+                        (const void *)(bytes + res->ok_offset),
+                        result_depth + 1u
+                    )) {
+                    return 0;
+                }
+                return bowfin_out_push_cstr(out, ")");
+            }
+            if (tag == 1u) {
+                if (res->err_offset == 0u || res->err_offset >= res->byte_size) {
+                    out->fail_kind = BOWFIN_RENDER_INTEGRITY;
+                    return 0;
+                }
+                if (!bowfin_out_push_cstr(out, "Error(")) return 0;
+                if (!bowfin_render_typed_value(
+                        out,
+                        meta,
+                        res->err_kind,
+                        res->err_type_id,
+                        (const void *)(bytes + res->err_offset),
+                        result_depth + 1u
+                    )) {
+                    return 0;
+                }
+                return bowfin_out_push_cstr(out, ")");
+            }
+            out->fail_kind = BOWFIN_RENDER_INTEGRITY;
+            return 0;
+        }
         default:
             out->fail_kind = BOWFIN_RENDER_INTEGRITY;
             return 0;
     }
+}
+
+static int bowfin_render_ok_result(
+    BowfinOutputBuf *out,
+    const BowfinModuleMetaV2 *meta,
+    const void *ret_buf
+) {
+    if (meta->root_ret_kind == BOWFIN_RET_KIND_VOID) {
+        return bowfin_out_push_cstr(out, "NoValue");
+    }
+    return bowfin_render_typed_value(
+        out,
+        meta,
+        meta->root_ret_kind,
+        meta->root_ret_type_id,
+        ret_buf,
+        0u
+    );
 }
 
 static int bowfin_render_stop_error(
@@ -442,7 +575,7 @@ static int bowfin_render_stop_error(
     uint32_t range_id = BOWFIN_V2_NO_RANGE_ID;
     uint32_t i;
 
-    if (ctx->stop_site_id < meta->stop_site_count) {
+    if (ctx->stop_site_id < meta->stop_site_count && meta->stop_sites != NULL) {
         const BowfinStopSiteV2 *site = &meta->stop_sites[ctx->stop_site_id];
         op_line = site->op_line;
         op_col = site->op_col;
@@ -521,7 +654,7 @@ static int bowfin_render_stop_error(
 
     for (i = 0u; i < ctx->trace_len && out->fail_kind == BOWFIN_RENDER_OK; ++i) {
         uint32_t cs_id = ctx->trace_call_sites[i];
-        if (cs_id < meta->call_site_count) {
+        if (cs_id < meta->call_site_count && meta->call_sites != NULL) {
             const BowfinCallSiteV2 *cs = &meta->call_sites[cs_id];
             const BowfinFunctionMetaV2 *fnm = bowfin_find_fn_meta(meta, cs->callee_function_id);
             (void)bowfin_out_push_cstr(out, "\n  call ");
@@ -590,14 +723,18 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
     int machine_receipt = 0;
     int i;
 
-    int64_t stack_ret_words[512];
-    void *heap_ret = NULL;
+    int64_t stack_ret_words[BOWFIN_V2_MAX_ROOT_RET_BYTES / sizeof(int64_t)];
     void *ret_ptr = NULL;
     BowfinExecCtx ctx;
     BowfinStatus status;
     BowfinOutputBuf rendered;
     int rendered_ok;
     int exit_code;
+
+    _Static_assert(
+        sizeof(stack_ret_words) == BOWFIN_V2_MAX_ROOT_RET_BYTES,
+        "stack_ret_words must match BOWFIN_V2_MAX_ROOT_RET_BYTES"
+    );
 
     for (i = 1; i < argc; ++i) {
         uint64_t tmp = 0u;
@@ -646,25 +783,14 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
     }
 
     if (meta->root_ret_kind != BOWFIN_RET_KIND_VOID) {
-        size_t need = meta->root_ret_bytes == 0u ? 8u : (size_t)meta->root_ret_bytes;
-        if (need <= sizeof(stack_ret_words)) {
-            memset(stack_ret_words, 0, sizeof(stack_ret_words));
-            ret_ptr = (void *)stack_ret_words;
-        } else {
-            heap_ret = calloc(1u, need);
-            if (heap_ret == NULL) {
-                fprintf(stderr, "error: detected host/tool failure: return buffer allocation\n");
-                return 2;
-            }
-            ret_ptr = heap_ret;
-        }
+        memset(stack_ret_words, 0, sizeof(stack_ret_words));
+        ret_ptr = (void *)stack_ret_words;
     }
 
     bowfin_rt_v2_ctx_init(&ctx, steps, call_depth, expr_depth, trace_depth);
     status = bowfin_rt_v2_invoke_root(&ctx, meta, ret_ptr);
 
     if (!bowfin_out_init(&rendered, rendered_output)) {
-        free(heap_ret);
         fprintf(stderr, "error: configured tool limit exhausted: rendered output\n");
         return 1;
     }
@@ -746,7 +872,6 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
         } else if (exit_code == 0) {
             if (fprintf(stdout, "%s\n", final_text) < 0 || fflush(stdout) != 0) {
                 bowfin_out_free(&rendered);
-                free(heap_ret);
                 return 2;
             }
         } else {
@@ -757,7 +882,6 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
     }
 
     bowfin_out_free(&rendered);
-    free(heap_ret);
     return exit_code;
 }
 
