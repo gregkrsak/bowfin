@@ -5,18 +5,22 @@
  * 1. Versioned bowfin_rt_v2_* accounting, depth, call-trace unwind, return
  *    export-site tracking, and 128-bit range-trap primitives called by Direct
  *    LLVM and Restricted C17.
- * 2. Fixed-capacity Stage N2B-2a retained native custody (BowfinCustodySessionV2
+ * 2. Fixed-capacity Stage N2B-2 retained native custody (BowfinCustodySessionV2
  *    and stack-allocated BowfinCleanupFrameV2) plus deterministic sensor-demo
- *    open, read, finish, and cleanup-only release bindings with zero dynamic
- *    custody allocation.
- * 3. Root invocation harness (bowfin_rt_v2_invoke_root) matching
+ *    open, read, finish, cleanup-only release bindings, explicit completion
+ *    and open-receipt phase tracking, and bounded physical-failure phase gates
+ *    with zero dynamic custody allocation inside the runtime.
+ * 3. Static read-only BowfinRuntimeHandshakeV2 layout descriptor for fail-closed
+ *    in-process dlopen ABI and size verification.
+ * 4. Root invocation harness (bowfin_rt_v2_invoke_root) matching
  *    Machine::start -> Machine::enter -> Machine::result_export and
  *    ExecutionSession custody retention.
- * 4. render.rs-identical bounded value and diagnostic rendering plus optional
+ * 5. render.rs-identical bounded value and diagnostic rendering plus optional
  *    --machine-receipt structured verification output.
  */
 #include "bowfin_rt_v2.h"
 
+#ifndef BOWFIN_RT_V2_SHARED_OBJECT
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -37,6 +41,18 @@ __extension__ typedef unsigned __int128 bowfin_rt_u128;
 #define BOWFIN_V2_MAX_EXPR_DEPTH 128u
 #define BOWFIN_V2_MAX_TRACE_DEPTH 64u
 #define BOWFIN_V2_MAX_RENDERED_OUTPUT ((size_t)1048576u)
+#endif
+
+const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {
+    BOWFIN_ABI_V2_VERSION,
+    (uint32_t)sizeof(BowfinExecCtx),
+    (uint32_t)_Alignof(BowfinExecCtx),
+    (uint32_t)sizeof(BowfinModuleMetaV2),
+    (uint32_t)sizeof(BowfinCustodySessionV2),
+    (uint32_t)_Alignof(BowfinCustodySessionV2),
+    BOWFIN_V2_MAX_CUSTODY_SLOTS,
+    BOWFIN_V2_MAX_AUDIT_EVENTS
+};
 
 int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx) {
     if (ctx == NULL) {
@@ -245,7 +261,8 @@ static const BowfinHostOpsV2 BOWFIN_SENSOR_DEMO_HOST_OPS = {
     bowfin_sensor_demo_open,
     bowfin_sensor_demo_read,
     bowfin_sensor_demo_finish,
-    bowfin_sensor_demo_release
+    bowfin_sensor_demo_release,
+    NULL
 };
 
 const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void) {
@@ -271,14 +288,18 @@ int bowfin_rt_v2_custody_session_init(
     session->entries_high_water = 0u;
     session->pending_finish_active = 0u;
     session->protected_finish_tag = 0u;
-    for (i = 0u; i < 7u; ++i) {
-        session->reserved_pad[i] = 0u;
-    }
+    session->pending_finish_phase = BOWFIN_FINISH_PHASE_NONE;
+    session->protected_finish_present = 0u;
+    session->pending_finish_prefix_units = 0u;
+    session->pending_finish_ordinal = BOWFIN_V2_NO_SITE_ID;
     session->protected_finish_val = INT64_C(0);
     session->next_invocation = UINT64_C(0);
     session->next_sensor = UINT64_C(0);
     session->current_cleanup_handle = BOWFIN_V2_RESOURCE_HANDLE_NULL;
     session->pending_finish_handle = BOWFIN_V2_RESOURCE_HANDLE_NULL;
+    session->pending_open_handle = BOWFIN_V2_RESOURCE_HANDLE_NULL;
+    session->pending_open_ordinal = BOWFIN_V2_NO_SITE_ID;
+    session->pending_open_active = 0u;
     session->audit_len = 0u;
     session->audit_truncated = 0u;
     for (i = 0u; i < BOWFIN_V2_MAX_CUSTODY_SLOTS; ++i) {
@@ -289,16 +310,27 @@ int bowfin_rt_v2_custody_session_init(
     return 1;
 }
 
+int bowfin_rt_v2_ctx_bind_host_ops(
+    BowfinExecCtx *ctx,
+    BowfinCustodySessionV2 *session,
+    const BowfinHostOpsV2 *host_ops
+) {
+    if (ctx == NULL || session == NULL || host_ops == NULL ||
+        host_ops->sensor_open == NULL || host_ops->sensor_read == NULL ||
+        host_ops->sensor_finish == NULL || host_ops->sensor_release == NULL ||
+        !bowfin_rt_v2_n2b_slots_are_zeroed(ctx)) {
+        return 0;
+    }
+    ctx->custody_table = (void *)session;
+    ctx->host_ops = (void *)(uintptr_t)host_ops;
+    return 1;
+}
+
 int bowfin_rt_v2_ctx_bind_sensor_demo(
     BowfinExecCtx *ctx,
     BowfinCustodySessionV2 *session
 ) {
-    if (ctx == NULL || session == NULL || !bowfin_rt_v2_n2b_slots_are_zeroed(ctx)) {
-        return 0;
-    }
-    ctx->custody_table = (void *)session;
-    ctx->host_ops = (void *)(uintptr_t)&BOWFIN_SENSOR_DEMO_HOST_OPS;
-    return 1;
+    return bowfin_rt_v2_ctx_bind_host_ops(ctx, session, &BOWFIN_SENSOR_DEMO_HOST_OPS);
 }
 
 static void bowfin_custody_push_audit(
@@ -322,6 +354,24 @@ static void bowfin_rt_v2_prepare_stop(BowfinExecCtx *ctx, uint32_t site_id) {
     ctx->stop_site_id = site_id;
     ctx->trace_len = 0u;
     ctx->trace_truncated = 0u;
+}
+
+static BowfinStatus bowfin_check_host_phase_gate(
+    BowfinExecCtx *ctx,
+    BowfinCustodySessionV2 *session,
+    const BowfinHostOpsV2 *ops,
+    uint32_t ordinal,
+    uint64_t invocation,
+    uint32_t phase,
+    uint32_t stop_site_id
+) {
+    if (ops->phase_gate != NULL &&
+        !ops->phase_gate(session, ordinal, invocation, phase)) {
+        bowfin_rt_v2_prepare_stop(ctx, stop_site_id);
+        ctx->reserved_flags = BOWFIN_STOP_SUBKIND_HOST_BOUNDARY_FAILURE;
+        return BOWFIN_STATUS_HOST_FAILURE;
+    }
+    return BOWFIN_STATUS_OK;
 }
 
 BowfinStatus bowfin_rt_v2_charge_fuel(BowfinExecCtx *ctx, uint32_t units, uint32_t site_id) {
@@ -667,12 +717,16 @@ BowfinStatus bowfin_rt_v2_trusted_open(
     BowfinStatus st;
     uint64_t invocation;
     uint64_t expected_sensor;
+    uint32_t slot_idx = 0u;
+    BowfinResourceHandleV2 fresh_handle = BOWFIN_V2_RESOURCE_HANDLE_NULL;
     uint8_t tag = 255u;
     int64_t err_code = INT64_C(0);
 
     if (out_tag == NULL || out_handle == NULL || out_err == NULL ||
         !bowfin_extract_session_and_ops(ctx, &session, &ops) ||
-        session->pending_finish_active != 0u || ops->sensor_open == NULL) {
+        session->pending_finish_active != 0u ||
+        session->pending_open_active != 0u ||
+        ops->sensor_open == NULL) {
         return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
     row = bowfin_lookup_trusted_invocation(
@@ -703,9 +757,59 @@ BowfinStatus bowfin_rt_v2_trusted_open(
         return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
 
+    /* Pre-locate and verify the receiving physical custody slot before dispatch
+     * so no fallible table check can create an ownership gap after open succeeds. */
+    while (slot_idx < session->entries_high_water &&
+           session->slots[slot_idx].occupied != 0u) {
+        slot_idx += 1u;
+    }
+    if (slot_idx >= BOWFIN_V2_MAX_CUSTODY_SLOTS ||
+        session->slots[slot_idx].generation == UINT32_MAX) {
+        return BOWFIN_STATUS_INTERNAL_INTEGRITY;
+    }
+
     invocation = session->next_invocation;
-    session->next_invocation = invocation + UINT64_C(1);
     expected_sensor = session->next_sensor;
+
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_BEFORE_HANDOFF,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
+
+    session->next_invocation = invocation + UINT64_C(1);
+
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_HANDOFF_ACCEPTED,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_BEFORE_ATTEMPT,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
 
     bowfin_custody_push_audit(
         session,
@@ -716,40 +820,53 @@ BowfinStatus bowfin_rt_v2_trusted_open(
     if (!ops->sensor_open(session, expected_sensor, &tag, &err_code)) {
         return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
-    bowfin_custody_push_audit(session, BOWFIN_AUDIT_RECEIVED, invocation, (uint32_t)tag);
 
     if (tag == 0u) {
-        uint32_t slot_idx = 0u;
-        BowfinSensorSlotV2 *slot;
-        while (slot_idx < session->entries_high_water &&
-               session->slots[slot_idx].occupied != 0u) {
-            slot_idx += 1u;
-        }
-        if (slot_idx >= BOWFIN_V2_MAX_CUSTODY_SLOTS) {
-            return BOWFIN_STATUS_INTERNAL_INTEGRITY;
-        }
+        BowfinSensorSlotV2 *slot = &session->slots[slot_idx];
         if (slot_idx == session->entries_high_water) {
             session->entries_high_water += 1u;
-        }
-        slot = &session->slots[slot_idx];
-        if (slot->generation == UINT32_MAX) {
-            return BOWFIN_STATUS_INTERNAL_INTEGRITY;
         }
         slot->generation += 1u;
         slot->occupied = 1u;
         slot->identity = expected_sensor;
         session->next_sensor = expected_sensor + UINT64_C(1);
         session->live_count += 1u;
-
-        *out_tag = 0u;
-        *out_handle = ((uint64_t)slot_idx) | (((uint64_t)slot->generation) << 32);
-        *out_err = INT64_C(1);
+        fresh_handle = ((uint64_t)slot_idx) | (((uint64_t)slot->generation) << 32);
+        session->pending_open_active = 1u;
+        session->pending_open_ordinal = ordinal;
+        session->pending_open_handle = fresh_handle;
+        bowfin_custody_push_audit(session, BOWFIN_AUDIT_RECEIVED, invocation, 0u);
     } else if (tag == 1u && (err_code == INT64_C(1) || err_code == INT64_C(3))) {
+        bowfin_custody_push_audit(session, BOWFIN_AUDIT_RECEIVED, invocation, 1u);
+    } else {
+        bowfin_custody_push_audit(session, BOWFIN_AUDIT_RECEIVED, invocation, (uint32_t)tag);
+        return BOWFIN_STATUS_INTERNAL_INTEGRITY;
+    }
+
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_BEFORE_DELIVERY,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
+
+    if (tag == 0u) {
+        *out_tag = 0u;
+        *out_handle = fresh_handle;
+        *out_err = INT64_C(1);
+        session->pending_open_active = 0u;
+        session->pending_open_ordinal = BOWFIN_V2_NO_SITE_ID;
+        session->pending_open_handle = BOWFIN_V2_RESOURCE_HANDLE_NULL;
+    } else {
         *out_tag = 1u;
         *out_handle = BOWFIN_V2_RESOURCE_HANDLE_NULL;
         *out_err = err_code;
-    } else {
-        return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
 
     bowfin_custody_push_audit(session, BOWFIN_AUDIT_PUBLISHED, invocation, (uint32_t)tag);
@@ -777,7 +894,9 @@ BowfinStatus bowfin_rt_v2_trusted_read(
 
     if (sensor_ref == NULL || out_tag == NULL || out_reading == NULL || out_err == NULL ||
         !bowfin_extract_session_and_ops(ctx, &session, &ops) ||
-        session->pending_finish_active != 0u || ops->sensor_read == NULL) {
+        session->pending_finish_active != 0u ||
+        session->pending_open_active != 0u ||
+        ops->sensor_read == NULL) {
         return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
     row = bowfin_lookup_trusted_invocation(
@@ -804,7 +923,45 @@ BowfinStatus bowfin_rt_v2_trusted_read(
     }
 
     invocation = session->next_invocation;
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_BEFORE_HANDOFF,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
+
     session->next_invocation = invocation + UINT64_C(1);
+
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_HANDOFF_ACCEPTED,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_BEFORE_ATTEMPT,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
 
     bowfin_custody_push_audit(
         session,
@@ -817,16 +974,32 @@ BowfinStatus bowfin_rt_v2_trusted_read(
     }
     bowfin_custody_push_audit(session, BOWFIN_AUDIT_RECEIVED, invocation, (uint32_t)tag);
 
-    if (tag == 0u && val >= INT64_C(0) && val <= INT64_C(4095)) {
+    if (!((tag == 0u && val >= INT64_C(0) && val <= INT64_C(4095)) ||
+          (tag == 1u && (val == INT64_C(2) || val == INT64_C(3))))) {
+        return BOWFIN_STATUS_INTERNAL_INTEGRITY;
+    }
+
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_BEFORE_DELIVERY,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
+
+    if (tag == 0u) {
         *out_tag = 0u;
         *out_reading = val;
         *out_err = INT64_C(1);
-    } else if (tag == 1u && (val == INT64_C(2) || val == INT64_C(3))) {
+    } else {
         *out_tag = 1u;
         *out_reading = INT64_C(0);
         *out_err = val;
-    } else {
-        return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
 
     bowfin_custody_push_audit(session, BOWFIN_AUDIT_PUBLISHED, invocation, (uint32_t)tag);
@@ -856,7 +1029,9 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
 
     if (out_tag == NULL || out_receipt == NULL || out_err == NULL ||
         !bowfin_extract_session_and_ops(ctx, &session, &ops) ||
-        session->pending_finish_active != 0u || ops->sensor_finish == NULL) {
+        session->pending_finish_active != 0u ||
+        session->pending_open_active != 0u ||
+        ops->sensor_finish == NULL) {
         return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
     row = bowfin_lookup_trusted_invocation(
@@ -886,17 +1061,52 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
         return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
     sensor_identity = slot->identity;
+    invocation = session->next_invocation;
 
     /*
-     * 2. completion_consume -> pop_to(Destination::TrustedArgument) ->
-     *    temporary_take charge (1 fuel unit) before taking completion custody.
+     * 2. completion_prepare -> CompletionPhase::Reserved, followed by
+     *    completion_consume -> BeforeHandoff gate -> temporary_take 1-fuel
+     *    charge -> atomic sole-holder transfer to CompletionPhase::Consumed.
      */
+    session->pending_finish_active = 1u;
+    session->pending_finish_phase = BOWFIN_FINISH_PHASE_RESERVED;
+    session->pending_finish_ordinal = ordinal;
+    session->pending_finish_handle = BOWFIN_V2_RESOURCE_HANDLE_NULL;
+    session->protected_finish_present = 0u;
+    session->pending_finish_prefix_units = 0u;
+
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_BEFORE_HANDOFF,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
+
     st = bowfin_rt_v2_charge_fuel(ctx, 1u, row->call_stop_site_id);
     if (st != BOWFIN_STATUS_OK) {
         return st;
     }
-    session->pending_finish_active = 1u;
     session->pending_finish_handle = sensor_handle;
+    session->pending_finish_phase = BOWFIN_FINISH_PHASE_CONSUMED;
+
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_HANDOFF_ACCEPTED,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
 
     /* 3. Action::CompletionAttempt charge (1 fuel unit) and finish binding. */
     st = bowfin_rt_v2_charge_fuel(ctx, 1u, row->call_stop_site_id);
@@ -904,8 +1114,21 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
         return st;
     }
 
-    invocation = session->next_invocation;
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_BEFORE_ATTEMPT,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
+
     session->next_invocation = invocation + UINT64_C(1);
+    session->pending_finish_phase = BOWFIN_FINISH_PHASE_ATTEMPTED;
 
     bowfin_custody_push_audit(
         session,
@@ -917,6 +1140,7 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
         return BOWFIN_STATUS_INTERNAL_INTEGRITY;
     }
     if (prefix_units != 0u) {
+        session->pending_finish_prefix_units = prefix_units;
         bowfin_custody_push_audit(
             session,
             BOWFIN_AUDIT_FINISH_PREFIX,
@@ -931,12 +1155,28 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
     }
     session->protected_finish_tag = tag;
     session->protected_finish_val = val;
+    session->protected_finish_present = 1u;
+    session->pending_finish_phase = BOWFIN_FINISH_PHASE_OUTCOME_PROTECTED;
     bowfin_custody_push_audit(
         session,
         BOWFIN_AUDIT_FINISH_PROTECTED,
         invocation,
         (uint32_t)tag
     );
+    session->pending_finish_phase = BOWFIN_FINISH_PHASE_RELEASE_PENDING;
+
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_AFTER_PROTECTION,
+        row->call_stop_site_id
+    );
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
 
     /*
      * 4. Action::CompletionRelease at cleanup_stop_site_id:
@@ -946,6 +1186,7 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
     if (st != BOWFIN_STATUS_OK) {
         return st;
     }
+    session->pending_finish_phase = BOWFIN_FINISH_PHASE_RELEASING;
     session->pending_finish_handle = BOWFIN_V2_RESOURCE_HANDLE_NULL;
     st = bowfin_release_live_sensor_handle(
         ctx,
@@ -957,12 +1198,26 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
     if (st != BOWFIN_STATUS_OK) {
         return st;
     }
+    session->pending_finish_phase = BOWFIN_FINISH_PHASE_RELEASED;
 
     /*
      * 5. Action::CompletionDeliver at deliver_stop_site_id:
      *    1 fuel unit before publishing the protected ordinary Result outcome.
      */
     st = bowfin_rt_v2_charge_fuel(ctx, 1u, row->deliver_stop_site_id);
+    if (st != BOWFIN_STATUS_OK) {
+        return st;
+    }
+
+    st = bowfin_check_host_phase_gate(
+        ctx,
+        session,
+        ops,
+        ordinal,
+        invocation,
+        BOWFIN_HOST_PHASE_BEFORE_DELIVERY,
+        row->deliver_stop_site_id
+    );
     if (st != BOWFIN_STATUS_OK) {
         return st;
     }
@@ -976,6 +1231,7 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
         *out_receipt = INT64_C(1);
         *out_err = session->protected_finish_val;
     }
+    session->pending_finish_phase = BOWFIN_FINISH_PHASE_DELIVERED;
     bowfin_custody_push_audit(
         session,
         BOWFIN_AUDIT_PUBLISHED,
@@ -983,6 +1239,12 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
         (uint32_t)session->protected_finish_tag
     );
     session->pending_finish_active = 0u;
+    session->pending_finish_phase = BOWFIN_FINISH_PHASE_NONE;
+    session->protected_finish_present = 0u;
+    session->pending_finish_prefix_units = 0u;
+    session->pending_finish_ordinal = BOWFIN_V2_NO_SITE_ID;
+    session->protected_finish_tag = 0u;
+    session->protected_finish_val = INT64_C(0);
     return BOWFIN_STATUS_OK;
 }
 
@@ -1060,7 +1322,11 @@ BowfinStatus bowfin_rt_v2_invoke_root(
             if (ctx->cleanup_frame_head != NULL || ctx->terminal_state_tag != 0u ||
                 ctx->reserved_flags != 0u || session == NULL ||
                 session->live_count != 0u || session->pending_finish_active != 0u ||
-                session->current_cleanup_handle != BOWFIN_V2_RESOURCE_HANDLE_NULL) {
+                session->pending_open_active != 0u ||
+                session->protected_finish_present != 0u ||
+                session->current_cleanup_handle != BOWFIN_V2_RESOURCE_HANDLE_NULL ||
+                session->pending_finish_handle != BOWFIN_V2_RESOURCE_HANDLE_NULL ||
+                session->pending_open_handle != BOWFIN_V2_RESOURCE_HANDLE_NULL) {
                 return BOWFIN_STATUS_INTERNAL_INTEGRITY;
             }
         }
@@ -1089,7 +1355,8 @@ BowfinStatus bowfin_rt_v2_invoke_root(
     return st;
 }
 
-/* --- Bounded render.rs-identical output buffer --- */
+#ifndef BOWFIN_RT_V2_SHARED_OBJECT
+/* --- Bounded render.rs-identical output buffer (standalone CLI host mode) --- */
 
 enum BowfinRenderFailKind {
     BOWFIN_RENDER_OK = 0,
@@ -1486,7 +1753,8 @@ static int bowfin_render_stop_error(
             }
             break;
         case BOWFIN_STATUS_HOST_FAILURE:
-            if (ctx->reserved_flags == BOWFIN_STOP_SUBKIND_HOST_RELEASE_FAILURE) {
+            if (ctx->reserved_flags == BOWFIN_STOP_SUBKIND_HOST_RELEASE_FAILURE ||
+                ctx->reserved_flags == BOWFIN_STOP_SUBKIND_HOST_BOUNDARY_FAILURE) {
                 (void)bowfin_out_push_cstr(
                     out,
                     "detected host/tool failure: modeled abstract Host"
@@ -1876,4 +2144,5 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
 int main(int argc, char **argv) {
     return bowfin_rt_v2_host_main(argc, argv, &bowfin_v2_module_meta);
 }
-#endif
+#endif /* !BOWFIN_RT_V2_NO_MAIN */
+#endif /* !BOWFIN_RT_V2_SHARED_OBJECT */

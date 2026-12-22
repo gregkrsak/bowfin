@@ -496,6 +496,462 @@ impl<'a> ExecutionSession<'a> {
             .ok_or_else(|| ExecutionError::integrity("session storage overflow"))?;
         crate::execution::audit::render(self.machine.executable, limits, retained)
     }
+
+    // Project a non-owning, read-only ActualCustodyView over the live retained
+    // interpreter session state, cross-verifying physical slot history, token
+    // realm ownership, sole-holder conservation across every machine container,
+    // and consuming-completion protocol invariants without mutating state.
+    pub(in crate::execution) fn project_actual_custody_view(
+        &'a self,
+    ) -> Result<
+        crate::execution::native_v2::custody_view::ActualCustodyView<'a>,
+        crate::execution::native_v2::custody_view::CustodyViewError,
+    > {
+        use crate::execution::native_v2::custody_view::{
+            ActualCustodyView, CustodyCompletionPhase, CustodyCompletionState,
+            CustodyEngineProvenance, CustodyHolder, CustodyLiveSensor, CustodyPrimaryState,
+            CustodyProtectedOutcome, CustodySlotSnapshot, CustodyViewError,
+        };
+        use crate::trusted::approval::CompletionPhase;
+
+        let Some(state) = self.machine.trusted.as_ref() else {
+            return Err(CustodyViewError::MissingTrustedSession);
+        };
+        let Some(approved) = self.machine.executable.trusted.as_ref() else {
+            return Err(CustodyViewError::MissingTrustedAuthority);
+        };
+
+        let primary = match &state.status {
+            Status::Pending => CustodyPrimaryState::Pending,
+            Status::Complete(res) => CustodyPrimaryState::Complete(res),
+            Status::Stopped(err) => {
+                if !self.machine.terminal {
+                    return Err(CustodyViewError::ConservationViolation(
+                        "stopped interpreter session lacks terminal machine flag",
+                    ));
+                }
+                CustodyPrimaryState::Stopped(err)
+            }
+        };
+
+        let open_op_id = approved
+            .catalog
+            .operations
+            .iter()
+            .find(|op| op.binding == Binding::SensorOpenV1)
+            .map(|op| op.id)
+            .ok_or(CustodyViewError::MissingTrustedAuthority)?;
+        let sensor_ty = approved.catalog.sensor;
+
+        // Reconstruct physical slot generations and occupancy deterministically
+        // from the session audit stream (lowest vacant slot reuse, high-water
+        // retention on release) and cross-check 1-to-1 against state.entries
+        // and any undelivered acquisition receipt in state.receipt.
+        let mut slots: Vec<CustodySlotSnapshot> = Vec::new();
+        let mut pending_open_inv: Option<u64> = None;
+        let mut minted_sensors: u64 = 0;
+
+        for ev in &state.events {
+            match *ev {
+                Event::Attempt(inv, op_id) if op_id == open_op_id => {
+                    pending_open_inv = Some(inv);
+                }
+                Event::Attempt(_, _) => {
+                    pending_open_inv = None;
+                }
+                Event::Received(inv, 0) if pending_open_inv == Some(inv) => {
+                    pending_open_inv = None;
+                    let sensor_id = minted_sensors;
+                    minted_sensors = minted_sensors.checked_add(1).ok_or(
+                        CustodyViewError::ConservationViolation("minted Sensor counter overflow"),
+                    )?;
+                    if let Some(vacant) = slots.iter_mut().find(|s| !s.occupied) {
+                        vacant.generation = vacant.generation.checked_add(1).ok_or(
+                            CustodyViewError::ConservationViolation("slot generation overflow"),
+                        )?;
+                        vacant.occupied = true;
+                        vacant.sensor_identity = Some(sensor_id);
+                    } else {
+                        let slot_index = u32::try_from(slots.len()).map_err(|_| {
+                            CustodyViewError::ConservationViolation("slot index overflow")
+                        })?;
+                        slots.push(CustodySlotSnapshot {
+                            slot_index,
+                            occupied: true,
+                            generation: 1,
+                            sensor_identity: Some(sensor_id),
+                        });
+                    }
+                }
+                Event::Received(inv, _) if pending_open_inv == Some(inv) => {
+                    pending_open_inv = None;
+                }
+                Event::ReleaseComplete(sensor_id) => {
+                    let Some(slot) = slots
+                        .iter_mut()
+                        .find(|s| s.occupied && s.sensor_identity == Some(sensor_id))
+                    else {
+                        return Err(CustodyViewError::ConservationViolation(
+                            "ReleaseComplete references unknown or already vacated Sensor slot",
+                        ));
+                    };
+                    slot.occupied = false;
+                    slot.sensor_identity = None;
+                }
+                _ => {}
+            }
+        }
+
+        if minted_sensors != state.next_sensor {
+            return Err(CustodyViewError::ConservationViolation(
+                "reconstructed minted Sensor count disagrees with state.next_sensor",
+            ));
+        }
+
+        let receipt_sensor = match &state.receipt {
+            Some(Receipt {
+                plan,
+                tag: 0,
+                payload: Some(Payload::Sensor(token)),
+                ..
+            }) => {
+                if token.realm != state.realm {
+                    return Err(CustodyViewError::ConservationViolation(
+                        "foreign Sensor realm in pending acquisition receipt",
+                    ));
+                }
+                let ord = u32::try_from(*plan).map_err(|_| {
+                    CustodyViewError::ConservationViolation("open receipt ordinal overflow")
+                })?;
+                Some((token.identity, ord))
+            }
+            Some(Receipt {
+                payload: Some(Payload::Sensor(_)),
+                ..
+            }) => {
+                return Err(CustodyViewError::ConservationViolation(
+                    "non-Ok receipt cannot hold a live Sensor payload",
+                ));
+            }
+            _ => None,
+        };
+
+        if state.entries.len() > slots.len() {
+            return Err(CustodyViewError::ConservationViolation(
+                "state.entries length exceeds reconstructed physical slot high-water mark",
+            ));
+        }
+        for (idx, entry) in state.entries.iter().enumerate() {
+            let reconstructed = &slots[idx];
+            match &entry.token {
+                Some(token) => {
+                    if token.realm != state.realm
+                        || !reconstructed.occupied
+                        || reconstructed.sensor_identity != Some(token.identity)
+                    {
+                        return Err(CustodyViewError::ConservationViolation(
+                            "physical entry token disagrees with reconstructed custody slot",
+                        ));
+                    }
+                }
+                None => {
+                    let held_in_receipt = receipt_sensor
+                        .is_some_and(|(id, _)| reconstructed.sensor_identity == Some(id));
+                    if reconstructed.occupied && !held_in_receipt {
+                        return Err(CustodyViewError::ConservationViolation(
+                            "occupied reconstructed slot missing from state.entries and state.receipt",
+                        ));
+                    }
+                }
+            }
+        }
+        if slots.len() > state.entries.len()
+            && (slots.len() != state.entries.len() + 1
+                || receipt_sensor.map(|(id, _)| id) != slots.last().and_then(|s| s.sensor_identity))
+        {
+            return Err(CustodyViewError::ConservationViolation(
+                "extra reconstructed physical slot is not backed by a pending open receipt",
+            ));
+        }
+
+        // Traverse every potential Value::Resource holder in Machine to verify
+        // strict 1-to-1 conservation and assign each live Sensor its sole holder.
+        fn visit_value_resources(
+            val: &Value,
+            expected_ty: hir::ResourceTypeId,
+            holder: CustodyHolder,
+            out: &mut Vec<(u64, CustodyHolder)>,
+        ) -> Result<(), CustodyViewError> {
+            match val {
+                Value::Resource { ty, identity } => {
+                    if *ty != expected_ty {
+                        return Err(CustodyViewError::ConservationViolation(
+                            "foreign ResourceTypeId encountered in session container",
+                        ));
+                    }
+                    out.push((*identity, holder));
+                }
+                Value::Aggregate { fields, .. } => {
+                    for (_, child) in fields {
+                        visit_value_resources(child, expected_ty, holder, out)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        let mut sightings: Vec<(u64, CustodyHolder)> = Vec::new();
+        if let Some((id, ordinal)) = receipt_sensor {
+            sightings.push((id, CustodyHolder::PendingOpenReceipt { ordinal }));
+        }
+        if let Some(pending) = &state.completion {
+            let ordinal = u32::try_from(pending.plan).map_err(|_| {
+                CustodyViewError::ConservationViolation("completion ordinal overflow")
+            })?;
+            if let Some(val) = &pending.value {
+                visit_value_resources(
+                    val,
+                    sensor_ty,
+                    CustodyHolder::PendingCompletion { ordinal },
+                    &mut sightings,
+                )?;
+            }
+        }
+        if let Some(resources) = &self.machine.resources {
+            let mut cursor_err = None;
+            resources.visit_releasing_cursor(|v| {
+                if cursor_err.is_none() {
+                    if let Err(e) = visit_value_resources(
+                        v,
+                        sensor_ty,
+                        CustodyHolder::ReleasingCursor,
+                        &mut sightings,
+                    ) {
+                        cursor_err = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = cursor_err {
+                return Err(e);
+            }
+            let mut active_err = None;
+            resources.visit_active_protected(|v| {
+                if active_err.is_none() {
+                    if let Err(e) = visit_value_resources(
+                        v,
+                        sensor_ty,
+                        CustodyHolder::ActiveExecution,
+                        &mut sightings,
+                    ) {
+                        active_err = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = active_err {
+                return Err(e);
+            }
+        }
+        for frame in &self.machine.frames {
+            for (_, slot) in &frame.slots {
+                if let Slot::Available(val) = slot {
+                    visit_value_resources(
+                        val,
+                        sensor_ty,
+                        CustodyHolder::ActiveExecution,
+                        &mut sightings,
+                    )?;
+                }
+            }
+        }
+        for val in &self.machine.values {
+            visit_value_resources(
+                val,
+                sensor_ty,
+                CustodyHolder::ActiveExecution,
+                &mut sightings,
+            )?;
+        }
+        if let Some(temporaries) = &self.machine.temporaries {
+            let mut temp_err = None;
+            temporaries.visit_values(|v| {
+                if temp_err.is_none() {
+                    if let Err(e) = visit_value_resources(
+                        v,
+                        sensor_ty,
+                        CustodyHolder::ActiveExecution,
+                        &mut sightings,
+                    ) {
+                        temp_err = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = temp_err {
+                return Err(e);
+            }
+        }
+        if let Some(results) = &self.machine.results {
+            for cell in &results.cells {
+                if let Some(val) = &cell.payload {
+                    visit_value_resources(
+                        val,
+                        sensor_ty,
+                        CustodyHolder::ActiveExecution,
+                        &mut sightings,
+                    )?;
+                }
+            }
+        }
+
+        if sightings.len() != state.live() {
+            return Err(CustodyViewError::ConservationViolation(
+                "live Sensor holder count disagrees with physical live Sensor count",
+            ));
+        }
+
+        let mut live_sensors = Vec::with_capacity(sightings.len());
+        for slot in slots.iter().filter(|s| s.occupied) {
+            let sensor_id = slot
+                .sensor_identity
+                .ok_or(CustodyViewError::ConservationViolation(
+                    "occupied slot missing Sensor identity",
+                ))?;
+            let mut matched_holder = None;
+            for &(seen_id, holder) in &sightings {
+                if seen_id == sensor_id {
+                    if matched_holder.is_some() {
+                        return Err(CustodyViewError::ConservationViolation(
+                            "duplicate live holders claim the same Sensor identity",
+                        ));
+                    }
+                    matched_holder = Some(holder);
+                }
+            }
+            let holder = matched_holder.ok_or(CustodyViewError::ConservationViolation(
+                "occupied physical Sensor slot has no live holder",
+            ))?;
+            live_sensors.push(CustodyLiveSensor {
+                sensor_identity: sensor_id,
+                slot_index: slot.slot_index,
+                generation: slot.generation,
+                holder,
+            });
+        }
+
+        let completion = if let Some(pending) = &state.completion {
+            let ordinal = u32::try_from(pending.plan).map_err(|_| {
+                CustodyViewError::ConservationViolation("completion ordinal overflow")
+            })?;
+            let phase = match pending.phase {
+                CompletionPhase::Reserved => CustodyCompletionPhase::Reserved,
+                CompletionPhase::Consumed => CustodyCompletionPhase::Consumed,
+                CompletionPhase::Attempted => CustodyCompletionPhase::Attempted,
+                CompletionPhase::OutcomeProtected => CustodyCompletionPhase::OutcomeProtected,
+                CompletionPhase::ReleasePending => CustodyCompletionPhase::ReleasePending,
+                CompletionPhase::Releasing => CustodyCompletionPhase::Releasing,
+                CompletionPhase::Released => CustodyCompletionPhase::Released,
+                CompletionPhase::Delivered => CustodyCompletionPhase::Delivered,
+            };
+            let prefix_units = state
+                .events
+                .iter()
+                .try_fold(0u8, |sum, ev| {
+                    if let Event::FinishPrefix(inv, units) = *ev {
+                        if inv == pending.invocation {
+                            return sum.checked_add(units);
+                        }
+                    }
+                    Some(sum)
+                })
+                .ok_or(CustodyViewError::ConservationViolation(
+                    "completion FinishPrefix unit sum overflow",
+                ))?;
+
+            let protected_outcome = if let Some(owner_id) = pending.protected {
+                let cell = self
+                    .machine
+                    .results
+                    .as_ref()
+                    .and_then(|r| r.cells.get(owner_id.0))
+                    .ok_or(CustodyViewError::ConservationViolation(
+                        "completion references missing protected Result cell",
+                    ))?;
+                if cell.phase != results::Phase::CompletionProtected {
+                    return Err(CustodyViewError::ConservationViolation(
+                        "protected completion Result cell is not in CompletionProtected phase",
+                    ));
+                }
+                let tag = match cell.tag {
+                    0 => hir::ResultTag::Ok,
+                    1 => hir::ResultTag::Error,
+                    _ => {
+                        return Err(CustodyViewError::ConservationViolation(
+                            "invalid tag in protected completion Result cell",
+                        ));
+                    }
+                };
+                let Some(Value::Public(RuntimeValue::Range(rv))) = &cell.payload else {
+                    return Err(CustodyViewError::ConservationViolation(
+                        "protected completion Result cell lacks public Range payload",
+                    ));
+                };
+                Some(CustodyProtectedOutcome {
+                    tag,
+                    ty: rv.ty,
+                    value: rv.value,
+                })
+            } else {
+                None
+            };
+
+            let held_sensor_identity = match &pending.value {
+                Some(Value::Resource { ty, identity }) => {
+                    if *ty != sensor_ty || *identity != pending.sensor {
+                        return Err(CustodyViewError::ConservationViolation(
+                            "completion held Sensor disagrees with pending.sensor",
+                        ));
+                    }
+                    Some(*identity)
+                }
+                None => None,
+                Some(_) => {
+                    return Err(CustodyViewError::ConservationViolation(
+                        "completion custody holds non-Resource value",
+                    ));
+                }
+            };
+
+            Some(CustodyCompletionState {
+                ordinal,
+                phase,
+                prefix_units,
+                protected_outcome,
+                held_sensor_identity,
+            })
+        } else {
+            None
+        };
+
+        let entries_high_water = u32::try_from(slots.len()).map_err(|_| {
+            CustodyViewError::ConservationViolation("entries_high_water u32 overflow")
+        })?;
+
+        ActualCustodyView::from_parts(
+            CustodyEngineProvenance::Interpreter {
+                realm: state.realm,
+                entry: state.entry,
+            },
+            self.machine.steps,
+            entries_high_water,
+            state.next_invocation,
+            state.next_sensor,
+            slots,
+            live_sensors,
+            completion,
+            &state.events,
+            primary,
+        )
+    }
 }
 
 impl<'a> Machine<'a> {

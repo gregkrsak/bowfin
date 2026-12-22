@@ -1192,6 +1192,8 @@ fn derive_default_build_output(
         execution::NativeOutputMode::EmitLlvmIr => PathBuf::from(format!("{stem}.ll")),
         execution::NativeOutputMode::EmitC17 => PathBuf::from(format!("{stem}.c")),
         execution::NativeOutputMode::Executable(_) => PathBuf::from(stem),
+        // Derive a conventional shared-object filename when shared-object mode is selected.
+        execution::NativeOutputMode::SharedObject(_) => PathBuf::from(format!("lib{stem}.so")),
     })
 }
 

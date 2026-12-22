@@ -25,10 +25,12 @@
 
 pub(in crate::execution) mod abi;
 pub(in crate::execution) mod admit;
+pub(in crate::execution) mod custody_view;
 pub(in crate::execution) mod driver;
 pub(in crate::execution) mod emit_c;
 pub(in crate::execution) mod emit_llvm;
 pub(in crate::execution) mod plan;
+pub(in crate::execution) mod session;
 pub(in crate::execution) mod validate;
 
 use std::fmt;
@@ -139,6 +141,8 @@ pub(in crate::execution) fn prepare_named_native_module_v2<'a>(
 
 #[cfg(test)]
 mod differential_tests;
+#[cfg(test)]
+mod stage_n2b2b_tests;
 
 #[cfg(test)]
 mod tests {

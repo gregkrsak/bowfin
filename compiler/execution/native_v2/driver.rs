@@ -55,6 +55,9 @@ pub enum NativeBackend {
 pub enum NativeOutputMode {
     /// Compile and link a standalone `x86_64-unknown-linux-gnu` native ELF binary.
     Executable(NativeBackend),
+    /// Compile and link a hardened position-independent shared object for in-process
+    /// session loading on x86_64-unknown-linux-gnu without an OS main entrypoint.
+    SharedObject(NativeBackend),
     /// Emit Direct LLVM IR (`.ll`) offline without requiring `llc-18` or `gcc`.
     EmitLlvmIr,
     /// Emit 5-section Restricted C17 (`.c`) offline without requiring `gcc` or `llc-18`.
@@ -153,6 +156,13 @@ impl<'a> NativeBuildSession<'a> {
             NativeOutputMode::Executable(backend) => {
                 compile_native_executable(&self.prepared, backend, request)
             }
+            NativeOutputMode::SharedObject(backend) => compile_prepared_shared_object(
+                &self.prepared,
+                backend,
+                &request.output_path,
+                request.llc_override.as_deref(),
+                request.gcc_override.as_deref(),
+            ),
         }
     }
 }
@@ -378,11 +388,132 @@ fn compile_native_executable(
     write_file_atomically(&request.output_path, &exe_bytes, true)
 }
 
+// Compile and link a hardened position-independent ELF shared object (.so)
+// omitting the standalone CLI main entrypoint and mutable static host buffer
+// so multiple in-process dlopen sessions never alias global custody memory.
+pub(in crate::execution) fn compile_prepared_shared_object(
+    prepared: &PreparedNativeModuleV2<'_>,
+    backend: NativeBackend,
+    output_path: &Path,
+    llc_override: Option<&Path>,
+    gcc_override: Option<&Path>,
+) -> Result<(), NativeBuildError> {
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        return Err(NativeBuildError::Toolchain(
+            "Stage N2B-2b shared-object linking requires an x86_64-unknown-linux-gnu host"
+                .to_owned(),
+        ));
+    }
+
+    let gcc = resolve_authentic_gcc(gcc_override).map_err(NativeBuildError::Toolchain)?;
+
+    let scratch = ScratchWorkspace::new(match backend {
+        NativeBackend::Llvm => "so-llvm",
+        NativeBackend::C => "so-c17",
+    })?;
+
+    let rt_h = scratch.dir.join("bowfin_rt_v2.h");
+    let rt_c = scratch.dir.join("bowfin_rt_v2.c");
+    let rt_obj = scratch.dir.join("bowfin_rt_v2.o");
+    fs::write(&rt_h, BOWFIN_RT_V2_H)
+        .map_err(|e| NativeBuildError::Toolchain(format!("failed to stage bowfin_rt_v2.h: {e}")))?;
+    fs::write(&rt_c, BOWFIN_RT_V2_C)
+        .map_err(|e| NativeBuildError::Toolchain(format!("failed to stage bowfin_rt_v2.c: {e}")))?;
+
+    let module_obj = scratch.dir.join("bowfin_module_v2.o");
+    match backend {
+        NativeBackend::Llvm => {
+            let llc = resolve_pinned_llc(llc_override).map_err(NativeBuildError::Toolchain)?;
+            let ir = prepared
+                .emit_llvm_ir()
+                .map_err(|e| NativeBuildError::Internal(e.to_string()))?;
+            let ll_path = scratch.dir.join("bowfin_module_v2.ll");
+            fs::write(&ll_path, ir.as_bytes()).map_err(|e| {
+                NativeBuildError::Toolchain(format!("failed to stage emitted LLVM IR: {e}"))
+            })?;
+
+            run_checked_tool(
+                Command::new(&llc)
+                    .args([
+                        "-O0",
+                        "-mtriple=x86_64-unknown-linux-gnu",
+                        "-mcpu=x86-64",
+                        "-relocation-model=pic",
+                        "-code-model=small",
+                        "-filetype=obj",
+                    ])
+                    .arg(&ll_path)
+                    .arg("-o")
+                    .arg(&module_obj),
+                "llc-18 Direct LLVM shared-object compilation",
+            )?;
+        }
+        NativeBackend::C => {
+            let c_src = prepared
+                .emit_c17()
+                .map_err(|e| NativeBuildError::Internal(e.to_string()))?;
+            let c_path = scratch.dir.join("bowfin_module_v2.c");
+            fs::write(&c_path, c_src.as_bytes()).map_err(|e| {
+                NativeBuildError::Toolchain(format!("failed to stage emitted Restricted C17: {e}"))
+            })?;
+
+            compile_c17_object(
+                &gcc,
+                &scratch.dir,
+                &c_path,
+                &module_obj,
+                "Restricted C17 shared-object module",
+            )?;
+        }
+    }
+
+    compile_c17_object_with_extra_args(
+        &gcc,
+        &scratch.dir,
+        &rt_c,
+        &rt_obj,
+        &["-DBOWFIN_RT_V2_SHARED_OBJECT", "-DBOWFIN_RT_V2_NO_MAIN"],
+        "bowfin_rt_v2 shared-object runtime adapter",
+    )?;
+
+    let staged_so = scratch.dir.join("libbowfin_module_v2.so");
+    run_checked_tool(
+        Command::new(&gcc)
+            .args([
+                "-m64",
+                "-shared",
+                "-fPIC",
+                "-Wl,-Bsymbolic,-z,relro,-z,now,-z,noexecstack",
+            ])
+            .arg(&module_obj)
+            .arg(&rt_obj)
+            .arg("-o")
+            .arg(&staged_so),
+        "hardened native shared-object link",
+    )?;
+
+    let so_bytes = fs::read(&staged_so).map_err(|e| {
+        NativeBuildError::Toolchain(format!("failed to read linked native shared object: {e}"))
+    })?;
+    write_file_atomically(output_path, &so_bytes, true)
+}
+
 fn compile_c17_object(
     gcc: &Path,
     include_dir: &Path,
     src_path: &Path,
     obj_path: &Path,
+    unit_label: &str,
+) -> Result<(), NativeBuildError> {
+    compile_c17_object_with_extra_args(gcc, include_dir, src_path, obj_path, &[], unit_label)
+}
+
+fn compile_c17_object_with_extra_args(
+    gcc: &Path,
+    include_dir: &Path,
+    src_path: &Path,
+    obj_path: &Path,
+    extra_args: &[&str],
     unit_label: &str,
 ) -> Result<(), NativeBuildError> {
     run_checked_tool(
@@ -396,6 +527,7 @@ fn compile_c17_object(
                 "-I",
             ])
             .arg(include_dir)
+            .args(extra_args)
             .args(["-Wall", "-Wextra", "-Werror", "-c"])
             .arg(src_path)
             .arg("-o")
