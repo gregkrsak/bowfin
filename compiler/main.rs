@@ -185,7 +185,8 @@ fn run() -> Result<(), i32> {
             "verified supported integer contracts"
         } else {
             "checked supported integer contracts"
-        };
+        }
+        .to_owned();
         println!("{status}: {path}");
         if ordinary > 0 {
             println!("  ordinary MIR control-flow lowering passed: {} functions (not executed or verified)", mir.functions().len());
@@ -368,7 +369,7 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
         let Some(value) = args.next() else {
             eprintln!("error: missing run option value");
             return Err(2);
-        };
+        }
         if lint_option(
             &flag,
             &value,
@@ -739,7 +740,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     }
     if !experimental_native {
         eprintln!(
-            "error: native compilation is experimental in Stage N2A; pass --experimental-native (or use `{COMMAND} run` for interpreter execution)"
+            "error: native compilation is experimental in Stage N2B-1; pass --experimental-native (or use `{COMMAND} run` for interpreter execution)"
         );
         return Err(2);
     }
@@ -812,7 +813,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     let allowance = admission.rendered_output;
     let report_rejection = |diag: &NativeRejectionDiagnostic| -> Result<(), i32> {
         let mut msg = format!(
-            "error: Stage N2A native admission rejected `{path}` (entry `{entry}`): {} at {}:{}",
+            "error: Stage N2B-1 native admission rejected `{path}` (entry `{entry}`): {} at {}:{}",
             diag.primary_reason, diag.primary_line, diag.primary_column
         );
         if msg.len() < allowance {
@@ -840,13 +841,16 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             msg.push_str("\n  [additional rejection sites truncated]");
         }
         if msg.len() < allowance {
+            // Direct Stage N2B-2 deferrals (effects, trusted profiles, Resource
+            // types, and resource-bearing cleanup) to the reference interpreter
+            // while accurately describing Stage N2B-1 native support.
             if diag.involves_stage_n2b {
                 msg.push_str(&format!(
-                    "\nhelp: Stage N2A (--experimental-native) compiles only resource-free functions with empty effects (EffectSet::EMPTY); use `{COMMAND} run {path} --function {entry}` to execute Stage N2B features in the reference interpreter"
+                    "\nhelp: Stage N2B-1 (--experimental-native) defers non-empty effects, trusted profiles, Resource types, and resource-bearing cleanup to Stage N2B-2; use `{COMMAND} run {path} --function {entry}` to execute Stage N2B-2 features in the reference interpreter"
                 ));
             } else {
                 msg.push_str(
-                    "\nhelp: Stage N2A (--experimental-native) compiles only resource-free ordinary functions with empty effects (EffectSet::EMPTY)",
+                    "\nhelp: Stage N2B-1 (--experimental-native) compiles only resource-free ordinary functions with empty effects (EffectSet::EMPTY)",
                 );
             }
         }

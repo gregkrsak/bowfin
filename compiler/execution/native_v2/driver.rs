@@ -110,7 +110,7 @@ impl fmt::Display for NativeBuildError {
             Self::Execution(err) => write!(f, "{err}"),
             Self::Rejected(diag) => write!(
                 f,
-                "Stage N2A native admission rejected at {}:{}: {}",
+                "Stage N2B-1 native admission rejected at {}:{}: {}",
                 diag.primary_line, diag.primary_column, diag.primary_reason
             ),
             Self::Internal(msg) => write!(f, "native codegen internal failure: {msg}"),
@@ -203,19 +203,15 @@ fn summarize_rejection(
         })
         .collect();
 
+    // Identify rejections deferred specifically to Stage N2B-2 so CLI reporting
+    // can direct callers to run resource-bearing or effectful programs in the
+    // reference interpreter.
     let stage_n2b_reasons = [
         RejectionReason::TrustedProfile,
         RejectionReason::NonEmptyEffects,
         RejectionReason::CleanupFlowPresent,
         RejectionReason::TemporariesFlowPresent,
-        RejectionReason::ResultType,
         RejectionReason::ResourceType,
-        RejectionReason::BindResult,
-        RejectionReason::ReplaceOwned,
-        RejectionReason::MatchTerminator,
-        RejectionReason::PropagateTerminator,
-        RejectionReason::ForwardErrorTerminator,
-        RejectionReason::ResultConstruct,
         RejectionReason::TrustedCall,
     ];
     let involves_stage_n2b = stage_n2b_reasons.iter().any(|r| report.has_reason(*r));
@@ -852,10 +848,12 @@ mod tests {
 
     #[test]
     fn rejection_summary_identifies_stage_n2b_and_function_coordinates() {
-        let source = include_str!("../../../examples/result_propagation.bow");
+        // Explicit non-empty effect declarations remain deferred to Stage N2B-2
+        // and must populate Stage N2B guidance and function-scoped site summaries.
+        let source = include_str!("../../../examples/explicit_effects.bow");
         let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
         let Err(NativeBuildError::Rejected(diag)) = admit_native_build(&exec, "demo") else {
-            panic!("result_propagation.bow must reject in Stage N2A");
+            panic!("explicit_effects.bow must reject in Stage N2B-1");
         };
         assert!(diag.involves_stage_n2b);
         assert!(!diag.truncated);
