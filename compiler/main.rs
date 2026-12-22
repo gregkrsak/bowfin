@@ -768,8 +768,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     } else {
         eprintln!("error: build requires --backend <llvm|c>, --emit-llvm, or --emit-c");
         return Err(2);
-    }
-    ;
+    };
 
     if inline_output.is_some() && explicit_output.is_some() {
         eprintln!("error: output path specified more than once");
