@@ -1,16 +1,16 @@
-//! BED-038 Stage N2B-1 production native lowering and codegen (native_v2).
+//! BED-038 Stage N2B-2a production native lowering and codegen (native_v2).
 //!
-//! - [abi]: Frozen Stage N2.0 and Stage N2B-1 BowfinAbiV2 (v3) status codes,
-//!   custody-ready BowfinExecCtx, static stop, call-site, and Result layout
-//!   descriptors, and opaque Stage N2B-2 BowfinResourceHandleV2.
-//! - [admit]: Transitive fail-closed Stage N2B-1 MIR admission over approved
-//!   [CheckedExecutable] closures (admitting resource-free Result, match, or
-//!   return propagation, BindResult, and ReplaceOwned while deferring
-//!   Resource, TrustedProfile, TrustedCall, and non-empty effects to N2B-2).
+//! - [abi]: Frozen Stage N2B-2a BowfinAbiV2 (v4) status codes, 352-byte
+//!   custody-active BowfinExecCtx, static stop, call-site, Result layout, and
+//!   trusted invocation descriptors, and generation-tagged BowfinResourceHandleV2.
+//! - [admit]: Transitive fail-closed Stage N2B-2a MIR admission over approved
+//!   [CheckedExecutable] closures (admitting explicit effects, sensor-demo
+//!   linear Sensor custody, TrustedCall, Result, match, or-return propagation,
+//!   BindResult, and resource-free ReplaceOwned).
 //! - [plan]: Concrete ANF [NativePlanV2] lowering with explicit written
 //!   evaluation order, short-circuit diamonds, tagged Result scrutinee slots,
-//!   resource-free temporary-region counters, inert cleanup scope charges,
-//!   whole-record replacement, and fuel/depth/range-trap sites.
+//!   temporary-region counters, LIFO lexical Sensor cleanup scopes, return
+//!   resource staging, and fuel/depth/range-trap sites.
 //! - [validate]: Two-pass SSA-dominance/type-soundness and 1-to-1 MIR cursor
 //!   correspondence validator minting [ValidatedNativePlanV2].
 //! - [emit_llvm]: Program-specific Direct LLVM IR (-O0) emitter over
@@ -42,12 +42,12 @@ use self::emit_llvm::{emit_llvm_ir, LlvmEmitErrorV2};
 use self::plan::{lower_plan, NativePlanV2};
 use self::validate::{validate_plan, PlanValidationError, ValidatedNativePlanV2};
 
-/// Embedded bowfin_rt_v2.h freestanding ABI header staged by the Stage N2B-1
+/// Embedded bowfin_rt_v2.h freestanding ABI header staged by the Stage N2B-2a
 /// native toolchain driver and 3-way differential verification harness.
 pub(in crate::execution) const BOWFIN_RT_V2_H: &str = include_str!("bowfin_rt_v2.h");
 
 /// Embedded bowfin_rt_v2.c replaceable host runtime adapter staged by the
-/// Stage N2B-1 native toolchain driver and 3-way differential verification harness.
+/// Stage N2B-2a native toolchain driver and 3-way differential verification harness.
 pub(in crate::execution) const BOWFIN_RT_V2_C: &str = include_str!("bowfin_rt_v2.c");
 
 #[derive(Debug)]
@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn abi_status_codes_and_roundtrip_match_frozen_n2_0_contract() {
-        assert_eq!(BOWFIN_ABI_V2_VERSION, 3);
+        assert_eq!(BOWFIN_ABI_V2_VERSION, 4);
         assert_eq!(MAX_ROOT_RET_BYTES, 4096);
         assert_eq!(size_of::<BowfinResultMetaV2>(), 32);
         assert_eq!(align_of::<BowfinResultMetaV2>(), 4);
@@ -424,6 +424,12 @@ mod tests {
             3,
         ),
         (
+            "explicit_effects.bow",
+            &["observe", "sample", "demo"],
+            "fn __n2a_driver() -> bool effects clock, io, unsafe { return demo(); }",
+            4,
+        ),
+        (
             "if_control_flow.bow",
             &[],
             "fn __n2a_driver() -> Percent { return update(true, 30, 60); }",
@@ -500,6 +506,24 @@ mod tests {
             &["demo", "failure_demo"],
             "fn __n2a_driver() -> Result<success: Reading, failure: ReadError> { let ok_reading = demo() or return; return failure_demo(); }",
             7,
+        ),
+        (
+            "sensor_finish.bow",
+            &["sample"],
+            "fn __n2a_driver() -> Result<success: Sample, failure: SensorError> effects io { return sample(); }",
+            2,
+        ),
+        (
+            "sentinel.bow",
+            &["monitor"],
+            "fn __n2a_driver() -> Result<success: Report, failure: Failure> effects io { return monitor(); }",
+            4,
+        ),
+        (
+            "trusted_sensor.bow",
+            &["sample"],
+            "fn __n2a_driver() -> Result<success: Reading, failure: SensorError> effects io { return sample(); }",
+            2,
         ),
         (
             "value_flow.bow",
@@ -587,31 +611,62 @@ mod tests {
         ),
     ];
 
+    // Prepare an example file with its required AdmissionLimits and optional
+    // sensor-demo Selection so both mod.rs and differential_tests.rs evaluate
+    // all 38 positive repository examples identically.
+    pub(super) fn prepare_example_executable(
+        file_name: &str,
+        source: &str,
+        roots: &[&str],
+    ) -> crate::execution::CheckedExecutable {
+        let limits = if file_name == "sentinel.bow" {
+            AdmissionLimits {
+                tokens: 2048,
+                frontend_work: 10_000_000_000_000_000,
+                working_storage: 1_073_741_824,
+                diagnostic_storage: 4_194_304,
+                ..AdmissionLimits::default()
+            }
+        } else {
+            AdmissionLimits::default()
+        };
+
+        if matches!(
+            file_name,
+            "sensor_finish.bow" | "sentinel.bow" | "trusted_sensor.bow"
+        ) {
+            let mut sel = Selection::sensor_demo(Scenario::Sample, Grants::ALL, roots)
+                .expect("sensor-demo Selection");
+            if file_name == "sentinel.bow" {
+                sel = sel.with_sensor_limit(1).expect("sentinel sensor_limit 1");
+            }
+            prepare_execution_with_profile(source, limits, &sel)
+                .unwrap_or_else(|e| panic!("prepare profile example {file_name}: {e}"))
+        } else {
+            prepare_execution(source, limits)
+                .unwrap_or_else(|e| panic!("prepare ordinary example {file_name}: {e}"))
+        }
+    }
+
     #[test]
-    fn all_34_eligible_examples_admit_lower_and_validate_with_complete_filesystem_census() {
+    fn all_38_eligible_examples_admit_lower_and_validate_with_complete_filesystem_census() {
         let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace root")
             .join("examples");
         let eligible_specs = ELIGIBLE_EXAMPLE_SPECS;
 
-        assert_eq!(eligible_specs.len(), 34);
+        assert_eq!(eligible_specs.len(), 38);
 
         // Verify exact filesystem partition of examples/*.bow so no eligible file can be missed.
         let known_verified_only: BTreeSet<&str> =
             ["battery.bow", "battery_ok.bow"].into_iter().collect();
-        let known_deferred_n2b2: BTreeSet<&str> = [
-            "effects.bow",
-            "explicit_effects.bow",
-            "sensor_finish.bow",
-            "sentinel.bow",
-            "trusted_sensor.bow",
-        ]
-        .into_iter()
-        .collect();
+        let known_future_syntax_sketch: BTreeSet<&str> = ["effects.bow"].into_iter().collect();
+        let known_deferred_n2b2: BTreeSet<&str> = BTreeSet::new();
+        assert!(known_deferred_n2b2.is_empty());
         let eligible_names: BTreeSet<&str> =
             eligible_specs.iter().map(|(name, ..)| *name).collect();
-        assert_eq!(eligible_names.len(), 34);
+        assert_eq!(eligible_names.len(), 38);
 
         let mut actual_eligible_on_disk = BTreeSet::new();
         for entry in fs::read_dir(&examples_dir).expect("read examples/") {
@@ -629,6 +684,7 @@ mod tests {
                 continue;
             }
             if known_verified_only.contains(file_name.as_str())
+                || known_future_syntax_sketch.contains(file_name.as_str())
                 || known_deferred_n2b2.contains(file_name.as_str())
             {
                 continue;
@@ -639,17 +695,16 @@ mod tests {
             eligible_names.iter().map(|s| (*s).to_owned()).collect();
         assert_eq!(
             actual_eligible_on_disk, expected_on_disk,
-            "examples/ directory partition drifted from the 34-file Stage N2B-1 census"
+            "examples/ directory partition drifted from the 38-file Stage N2B-2a census"
         );
 
-        // Execute full admission + ANF lowering + 1-to-1 validation on all 34 eligible files.
+        // Execute full admission + ANF lowering + 1-to-1 validation on all 38 eligible files.
         for &(file_name, direct_roots, driver_suffix, expected_closure_fns) in eligible_specs {
             let source = fs::read_to_string(examples_dir.join(file_name))
                 .unwrap_or_else(|e| panic!("read {file_name}: {e}"));
 
             if !direct_roots.is_empty() {
-                let executable = prepare_execution(&source, AdmissionLimits::default())
-                    .unwrap_or_else(|e| panic!("prepare direct {file_name}: {e}"));
+                let executable = prepare_example_executable(file_name, &source, direct_roots);
                 for &root_name in direct_roots {
                     let prepared = prepare_named_native_module_v2(&executable, root_name)
                         .unwrap_or_else(|e| {
@@ -662,10 +717,9 @@ mod tests {
             }
 
             let wrapped = format!("{source}\n{driver_suffix}\n");
-            let executable = prepare_execution(&wrapped, AdmissionLimits::default())
-                .unwrap_or_else(|e| panic!("prepare wrapped {file_name}: {e}"));
+            let executable = prepare_example_executable(file_name, &wrapped, &["__n2a_driver"]);
             let prepared = prepare_named_native_module_v2(&executable, "__n2a_driver")
-                .unwrap_or_else(|e| panic!("wrapped {file_name} failed N2B-1 pipeline: {e}"));
+                .unwrap_or_else(|e| panic!("wrapped {file_name} failed N2B-2a pipeline: {e}"));
             let validated = prepared.validated().expect("validated");
             assert_eq!(
                 validated.plan().functions.len(),
@@ -735,9 +789,13 @@ fn entry() -> bool {
     }
 
     #[test]
-    fn positive_result_examples_admit_lower_and_validate_while_resource_results_fail_closed() {
-        // Resource-free Result construction, exhaustive match, BindResult, and
-        // or-return propagation are admitted in Stage N2B-1.
+    fn positive_result_and_resource_result_examples_admit_lower_and_validate_while_root_resource_egress_fails_closed(
+    ) {
+        // Both resource-free and internal resource-bearing Result values (such
+        // as Result<Sensor, SensorError> inside trusted_sensor.bow) admit,
+        // lower, and validate cleanly in Stage N2B-2a, while root functions
+        // attempting to export a live Sensor across the root ABI boundary
+        // continue failing closed.
         let handling = include_str!("../../../examples/result_handling.bow");
         let exec_handling =
             prepare_execution(handling, AdmissionLimits::default()).expect("result_handling");
@@ -758,63 +816,67 @@ fn entry() -> bool {
             assert_eq!(validated.plan().results.len(), 2);
         }
 
-        // Result<Sensor, SensorError> wrapping a linear Resource remains fail-closed.
         let trusted_sensor = include_str!("../../../examples/trusted_sensor.bow");
         let sel_sample =
             Selection::sensor_demo(Scenario::Sample, Grants::ALL, &["sample"]).unwrap();
         let exec_sensor =
             prepare_execution_with_profile(trusted_sensor, AdmissionLimits::default(), &sel_sample)
                 .expect("trusted_sensor");
-        let Err(NativeAdmitError::Rejected(rep_sensor)) = admit_named_entry(&exec_sensor, "sample")
-        else {
-            panic!("Result wrapping Resource must reject in Stage N2B-1");
-        };
-        assert!(rep_sensor.has_reason(RejectionReason::ResourceType));
-        assert!(rep_sensor.has_reason(RejectionReason::TemporariesFlowPresent));
+        let prep_sensor = prepare_named_native_module_v2(&exec_sensor, "sample")
+            .expect("trusted_sensor::sample must admit in Stage N2B-2a");
+        let validated_sensor = prep_sensor.validated().expect("validate trusted_sensor");
+        assert!(validated_sensor.plan().trusted_profile.is_some());
+
+        // Root entry attempting to return Result<Sensor, SensorError> directly
+        // out of the module must fail closed.
+        let leak_src = "// Root exporting live Sensor inside Result must fail closed.\n                        fn leak() -> Result<success: Sensor, failure: SensorError> effects io {\n                            return sensor_open();\n                        }\n";
+        let sel_leak = Selection::sensor_demo(Scenario::Sample, Grants::ALL, &["leak"]).unwrap();
+        let exec_leak =
+            prepare_execution_with_profile(leak_src, AdmissionLimits::default(), &sel_leak)
+                .expect("prepare leak");
+        assert!(
+            admit_named_entry(&exec_leak, "leak").is_err(),
+            "root returning Result<Sensor, SensorError> must fail closed"
+        );
     }
 
     #[test]
-    fn negative_effectful_and_resource_sensor_examples_fail_closed() {
-        // 1. examples/explicit_effects.bow (pure effectful ordinary functions).
+    fn positive_effectful_and_sensor_demo_examples_admit_while_unapproved_resources_fail_closed() {
+        // 1. examples/explicit_effects.bow admits cleanly.
         let explicit_effects = include_str!("../../../examples/explicit_effects.bow");
         let exec_eff = prepare_execution(explicit_effects, AdmissionLimits::default())
             .expect("explicit_effects");
-        let Err(NativeAdmitError::Rejected(rep_eff)) = admit_named_entry(&exec_eff, "demo") else {
-            panic!("explicit_effects.bow must reject");
-        };
-        assert_eq!(rep_eff.primary().reason, RejectionReason::NonEmptyEffects);
+        for root in ["observe", "sample", "demo"] {
+            let prep = prepare_named_native_module_v2(&exec_eff, root)
+                .unwrap_or_else(|e| panic!("explicit_effects::{root}: {e}"));
+            prep.validated().expect("validate explicit_effects");
+        }
 
-        // 2. examples/trusted_sensor.bow (Resource Sensor + TrustedCall + effects io).
-        let trusted_sensor = include_str!("../../../examples/trusted_sensor.bow");
+        // 2. examples/trusted_sensor.bow and examples/sensor_finish.bow admit cleanly.
         let sel_sample =
             Selection::sensor_demo(Scenario::Sample, Grants::ALL, &["sample"]).unwrap();
-        let exec_sensor =
-            prepare_execution_with_profile(trusted_sensor, AdmissionLimits::default(), &sel_sample)
-                .expect("trusted_sensor");
-        let Err(NativeAdmitError::Rejected(rep_sensor)) = admit_named_entry(&exec_sensor, "sample")
-        else {
-            panic!("trusted_sensor.bow must reject");
-        };
-        assert!(rep_sensor.has_reason(RejectionReason::NonEmptyEffects));
-        assert!(rep_sensor.has_reason(RejectionReason::ResourceType));
-        assert!(rep_sensor.has_reason(RejectionReason::TrustedCall));
-        assert!(rep_sensor.has_reason(RejectionReason::TrustedProfile));
-        assert!(rep_sensor.has_reason(RejectionReason::CleanupFlowPresent));
-        assert!(rep_sensor.has_reason(RejectionReason::TemporariesFlowPresent));
+        for (label, src) in [
+            (
+                "trusted_sensor.bow",
+                include_str!("../../../examples/trusted_sensor.bow"),
+            ),
+            (
+                "sensor_finish.bow",
+                include_str!("../../../examples/sensor_finish.bow"),
+            ),
+        ] {
+            let exec = prepare_execution_with_profile(src, AdmissionLimits::default(), &sel_sample)
+                .expect(label);
+            let prep = prepare_named_native_module_v2(&exec, "sample").expect(label);
+            assert!(prep
+                .validated()
+                .expect("validate")
+                .plan()
+                .trusted_profile
+                .is_some());
+        }
 
-        // 3. examples/sensor_finish.bow.
-        let sensor_finish = include_str!("../../../examples/sensor_finish.bow");
-        let exec_finish =
-            prepare_execution_with_profile(sensor_finish, AdmissionLimits::default(), &sel_sample)
-                .expect("sensor_finish");
-        let Err(NativeAdmitError::Rejected(rep_finish)) = admit_named_entry(&exec_finish, "sample")
-        else {
-            panic!("sensor_finish.bow must reject");
-        };
-        assert!(rep_finish.has_reason(RejectionReason::ResourceType));
-        assert!(rep_finish.has_reason(RejectionReason::TrustedCall));
-
-        // 4. examples/sentinel.bow (full Sentinel 0 application).
+        // 3. examples/sentinel.bow admits cleanly across sensor_limit 1 and 2.
         let sentinel = include_str!("../../../examples/sentinel.bow");
         let sentinel_limits = AdmissionLimits {
             tokens: 2048,
@@ -823,23 +885,39 @@ fn entry() -> bool {
             diagnostic_storage: 4_194_304,
             ..AdmissionLimits::default()
         };
-        let sel_monitor = Selection::sensor_demo(Scenario::Warning, Grants::ALL, &["monitor"])
-            .unwrap()
-            .with_sensor_limit(2)
-            .unwrap();
-        let exec_sentinel = prepare_execution_with_profile(sentinel, sentinel_limits, &sel_monitor)
-            .expect("sentinel");
-        let Err(NativeAdmitError::Rejected(rep_sentinel)) =
-            admit_named_entry(&exec_sentinel, "monitor")
+        for limit in [1usize, 2usize] {
+            let sel_monitor = Selection::sensor_demo(Scenario::Warning, Grants::ALL, &["monitor"])
+                .unwrap()
+                .with_sensor_limit(limit)
+                .unwrap();
+            let exec_sentinel =
+                prepare_execution_with_profile(sentinel, sentinel_limits, &sel_monitor)
+                    .expect("sentinel");
+            let prep = prepare_named_native_module_v2(&exec_sentinel, "monitor")
+                .expect("sentinel::monitor must admit in Stage N2B-2a");
+            let val = prep.validated().expect("validate sentinel");
+            assert_eq!(val.plan().functions.len(), 3);
+            assert_eq!(
+                val.plan()
+                    .trusted_profile
+                    .as_ref()
+                    .unwrap()
+                    .default_sensor_limit,
+                limit as u32
+            );
+        }
+
+        // 4. Synthetic unapproved Domain::Primitive resource fixtures still fail closed.
+        let exec_unapproved = crate::execution::prepare_synthetic(
+            crate::hir::resources::fixture_with("fn demo(){let a=acquire();}"),
+            AdmissionLimits::default(),
+        )
+        .expect("synthetic unapproved resource fixture");
+        let Err(NativeAdmitError::Rejected(rep)) = admit_named_entry(&exec_unapproved, "demo")
         else {
-            panic!("sentinel.bow must reject");
+            panic!("synthetic unapproved resource fixture must fail closed");
         };
-        assert!(rep_sentinel.has_reason(RejectionReason::NonEmptyEffects));
-        assert!(rep_sentinel.has_reason(RejectionReason::ResourceType));
-        assert!(rep_sentinel.has_reason(RejectionReason::TrustedCall));
-        assert!(rep_sentinel.has_reason(RejectionReason::TrustedProfile));
-        assert!(rep_sentinel.has_reason(RejectionReason::CleanupFlowPresent));
-        assert!(rep_sentinel.has_reason(RejectionReason::TemporariesFlowPresent));
+        assert!(rep.has_reason(RejectionReason::ResourceType));
     }
 
     #[test]
@@ -1778,5 +1856,123 @@ fn root() -> Result<success: Val, failure: ErrA> {
                 .message,
             "ReturnValue stop site OOB"
         );
+    }
+    #[test]
+    fn stage_n2b2a_validator_rejects_adversarial_custody_trusted_call_and_cleanup_mutations() {
+        // Build a Stage N2B-2a sensor-demo fixture exercising sensor_open,
+        // sensor_read, sensor_finish, helper Sensor relay, resource-bearing
+        // BindResult, and lexical Sensor scope cleanup, then verify that two-pass
+        // validate_plan rejects adversarial mutations across every custody op.
+        let source = r#"
+// Stage N2B-2a adversarial custody validator fixture.
+fn relay(s: Sensor) -> Sensor effects io {
+    return s;
+}
+
+fn finish_after_read(s: Sensor) -> Result<success: Reading, failure: SensorError> effects io {
+    let forwarded = relay(s);
+    let r = sensor_read(&forwarded) or return;
+    let done = sensor_finish(forwarded) or return;
+    if done == 1 {
+        return Ok(r);
+    }
+    return Ok(r);
+}
+
+fn demo() -> Result<success: Reading, failure: SensorError> effects io {
+    let s1 = sensor_open() or return;
+    let s2 = sensor_open() or return;
+    let first = sensor_read(&s1) or return;
+    if first <= 4095 {
+        return finish_after_read(s2);
+    }
+    return finish_after_read(s2);
+}
+"#;
+        let sel = Selection::sensor_demo(Scenario::Sample, Grants::ALL, &["demo"])
+            .unwrap()
+            .with_sensor_limit(4)
+            .unwrap();
+        let executable = prepare_execution_with_profile(source, AdmissionLimits::default(), &sel)
+            .expect("prepare N2B-2a validator fixture");
+        let admitted = admit_named_entry(&executable, "demo").expect("admit demo");
+        let clean_plan = lower_plan(&admitted).expect("lower demo");
+        assert!(validate_plan(&admitted, &clean_plan).is_ok());
+
+        // 1. Corrupting default_sensor_limit in plan.trusted_profile fails table validation.
+        let mut bad_tp = clean_plan.clone();
+        bad_tp
+            .trusted_profile
+            .as_mut()
+            .unwrap()
+            .default_sensor_limit = 999;
+        assert!(validate_plan(&admitted, &bad_tp).is_err());
+
+        // 2. Corrupting TrustedOpen ordinal fails Pass 1 / Pass 2 correspondence.
+        let mut bad_ordinal = clean_plan.clone();
+        let mut mutated_ord = false;
+        for f in &mut bad_ordinal.functions {
+            for b in &mut f.blocks {
+                for op in &mut b.ops {
+                    if let PlanOpV2::TrustedOpen { ordinal, .. } = op {
+                        *ordinal = 99;
+                        mutated_ord = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(mutated_ord);
+        assert!(validate_plan(&admitted, &bad_ordinal).is_err());
+
+        // 3. Removing MarkCleanupOwnerInit after resource-bearing BindResult fails Pass 2.
+        let mut missing_mark_init = clean_plan.clone();
+        let mut removed_mark = false;
+        for f in &mut missing_mark_init.functions {
+            for b in &mut f.blocks {
+                let prev = b.ops.len();
+                b.ops
+                    .retain(|op| !matches!(op, PlanOpV2::MarkCleanupOwnerInit { .. }));
+                if b.ops.len() < prev {
+                    removed_mark = true;
+                    break;
+                }
+            }
+            if removed_mark {
+                break;
+            }
+        }
+        assert!(removed_mark);
+        assert!(validate_plan(&admitted, &missing_mark_init).is_err());
+
+        // 4. Removing CleanupParamOwner in relay(s: Sensor) -> Sensor fails Pass 2.
+        let mut missing_param_cleanup = clean_plan.clone();
+        let relay_fn = missing_param_cleanup
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "relay")
+            .expect("relay function");
+        let before_len = relay_fn.blocks[0].ops.len();
+        relay_fn.blocks[0]
+            .ops
+            .retain(|op| !matches!(op, PlanOpV2::CleanupParamOwner { .. }));
+        assert!(relay_fn.blocks[0].ops.len() < before_len);
+        assert!(validate_plan(&admitted, &missing_param_cleanup).is_err());
+
+        // 5. Removing CleanupLocalOwner from demo fails Pass 2 MIR correspondence.
+        let mut missing_cleanup = clean_plan;
+        let demo_fn = &mut missing_cleanup.functions[0];
+        let mut removed_cleanup = false;
+        for b in &mut demo_fn.blocks {
+            let prev = b.ops.len();
+            b.ops
+                .retain(|op| !matches!(op, PlanOpV2::CleanupLocalOwner { .. }));
+            if b.ops.len() < prev {
+                removed_cleanup = true;
+                break;
+            }
+        }
+        assert!(removed_cleanup);
+        assert!(validate_plan(&admitted, &missing_cleanup).is_err());
     }
 }

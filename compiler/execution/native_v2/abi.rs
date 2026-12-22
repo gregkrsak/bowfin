@@ -1,18 +1,21 @@
-//! Frozen Stage N2 private native ABI (BowfinAbiV2, version 3).
-//!
-//! Every compiled Bowfin function in Direct LLVM (-O0) and Restricted C17
-//! (-O0) uses the uniform three-pointer entry signature:
-//!
-//!   BowfinStatus bowfin_fn_N(
-//!       BowfinExecCtx *ctx,
-//!       const BowfinArgs_N *args,   // NULL for 0-arg functions
-//!       BowfinRet_N *out_ret        // NULL for ReturnNoValue; write-on-OK only
-//!   );
-//!
-//! Recoverable Stage N2B-1 Result::Error values travel through *out_ret with
-//! BowfinStatus::Ok inside explicit two-payload tagged structs BowfinRes_N.
-//! Non-Ok status codes denote unrecoverable traps, configured execution-limit
-//! stops, host failures, or internal integrity stops.
+// Frozen Stage N2 private native ABI (BowfinAbiV2, version 4).
+//
+// Every compiled Bowfin function in Direct LLVM (-O0) and Restricted C17 (-O0)
+// uses the uniform three-pointer entry signature:
+//
+//   BowfinStatus bowfin_fn_N(
+//       BowfinExecCtx *ctx,
+//       const BowfinArgs_N *args,   // NULL for 0-arg functions
+//       BowfinRet_N *out_ret        // NULL for ReturnNoValue; write-on-OK only
+//   );
+//
+// Recoverable Result::Error values travel through *out_ret with BowfinStatus::Ok
+// inside explicit two-payload tagged structs BowfinRes_N. Linear Stage N2B-2a
+// Resource values travel as opaque 64-bit BowfinResourceHandleV2 tokens
+// (slot_index in the low 32 bits, non-zero generation in the high 32 bits)
+// backed by fixed-capacity session custody in BowfinExecCtx. Non-Ok status codes
+// denote unrecoverable traps, configured execution-limit stops, host failures,
+// or internal integrity stops.
 
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
@@ -20,11 +23,14 @@ use std::mem::{align_of, offset_of, size_of};
 use crate::execution::ExecutionLimits;
 use crate::hir::{FunctionId, RangeTypeId, ResultTypeId};
 use crate::lexer::Span;
+use crate::trusted::{Binding, Grants, Scenario};
 
-// Version 3 extends BowfinModuleMetaV2 with static BowfinResultMetaV2 tables
-// and BOWFIN_RET_KIND_RESULT while keeping BowfinExecCtx layout unchanged at
-// 352 bytes with all Stage N2B-2 custody tail slots zeroed.
-pub(in crate::execution) const BOWFIN_ABI_V2_VERSION: u32 = 3;
+// Version 4 activates the 32-byte Stage N2B-2 custody tail in BowfinExecCtx
+// (preserving its exact 352-byte size and field offsets), adds
+// BOWFIN_RET_KIND_RESOURCE (5), and extends BowfinModuleMetaV2 (112 -> 144 bytes
+// on 64-bit targets) with static trusted profile configuration and
+// BowfinTrustedInvocationMetaV2 tables.
+pub(in crate::execution) const BOWFIN_ABI_V2_VERSION: u32 = 4;
 pub(in crate::execution) const TARGET_TRIPLE_X86_64_LINUX_GNU: &str = "x86_64-unknown-linux-gnu";
 pub(in crate::execution) const LLVM_DATALAYOUT_X86_64_LINUX_GNU: &str =
     "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
@@ -34,17 +40,80 @@ pub(in crate::execution) const LLVM_DATALAYOUT_X86_64_LINUX_GNU: &str =
 // bowfin_rt_v2.h so admitted roots never exceed the fixed stack return buffer.
 pub(in crate::execution) const MAX_ROOT_RET_BYTES: u32 = 4096;
 
-/// Maximum call-trace frames retained in BowfinExecCtx, matching
-/// ExecutionLimits::MAX.trace_depth.
+// Maximum call-trace frames retained in BowfinExecCtx, matching
+// ExecutionLimits::MAX.trace_depth.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const TRACE_CALL_SITES_CAPACITY: usize = 64;
 
-/// Sentinel stored in BowfinExecCtx::stop_site_id before a trap or limit stop.
-#[cfg_attr(not(test), allow(dead_code))]
+// Sentinel stored in BowfinExecCtx::stop_site_id before a trap or limit stop,
+// and in BowfinTrustedInvocationMetaV2 phase stop-site fields when unused.
 pub(in crate::execution) const NO_SITE_ID: u32 = u32::MAX;
 
-/// Sentinel stored in BowfinStopSiteV2::range_id for non-range-trap sites.
+// Sentinel stored in BowfinStopSiteV2::range_id for non-range-trap sites.
 pub(in crate::execution) const NO_RANGE_ID: u32 = u32::MAX;
+
+// Stop subkind codes stored in BowfinExecCtx::reserved_flags to distinguish
+// specific configured-limit or host-failure stop reasons without altering the
+// frozen BowfinStatus 0..=8 enum encoding.
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
+pub(in crate::execution) const STOP_SUBKIND_NONE: u32 = 0;
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
+pub(in crate::execution) const STOP_SUBKIND_LIVE_SENSOR_COUNT: u32 = 1;
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
+pub(in crate::execution) const STOP_SUBKIND_HOST_RELEASE_FAILURE: u32 = 2;
+
+// Grant bitmask flags encoded into BowfinModuleMetaV2::default_grants_mask and
+// BowfinCustodySessionV2::grants_mask.
+pub(in crate::execution) const GRANT_BIT_OPEN: u32 = 1 << 0;
+pub(in crate::execution) const GRANT_BIT_READ: u32 = 1 << 1;
+pub(in crate::execution) const GRANT_BIT_RELEASE: u32 = 1 << 2;
+pub(in crate::execution) const GRANT_BIT_FINISH: u32 = 1 << 3;
+
+// Encode a compiler-selected sensor-demo Grants struct into the 4-bit ABI mask.
+pub(in crate::execution) const fn encode_grants_mask(grants: Grants) -> u32 {
+    let mut mask = 0u32;
+    if grants.open {
+        mask |= GRANT_BIT_OPEN;
+    }
+    if grants.read {
+        mask |= GRANT_BIT_READ;
+    }
+    if grants.release {
+        mask |= GRANT_BIT_RELEASE;
+    }
+    if grants.finish {
+        mask |= GRANT_BIT_FINISH;
+    }
+    mask
+}
+
+// Encode a compiler-selected sensor-demo Scenario into its deterministic ABI tag.
+pub(in crate::execution) const fn encode_sensor_scenario(scenario: Scenario) -> u32 {
+    match scenario {
+        Scenario::Sample => 0,
+        Scenario::NoSensor => 1,
+        Scenario::OpenIoFailure => 2,
+        Scenario::NoSample => 3,
+        Scenario::ReadIoFailure => 4,
+        Scenario::FinishIoFailure => 5,
+        Scenario::FinishPartialIoFailure => 6,
+        Scenario::Warning => 7,
+        Scenario::Critical => 8,
+    }
+}
+
+// Encode an approved trusted catalog Binding into its BowfinTrustedOpBindingV2 tag.
+pub(in crate::execution) const fn encode_trusted_binding(binding: Binding) -> u32 {
+    match binding {
+        Binding::SensorOpenV1 => 0,
+        Binding::SensorReadV1 => 1,
+        Binding::SensorFinishV1 => 2,
+        Binding::SensorReleaseV1 => 3,
+    }
+}
 
 pub(in crate::execution) fn function_symbol(id: FunctionId) -> String {
     format!("bowfin_fn_{}", id.0)
@@ -117,7 +186,7 @@ pub(in crate::execution) const fn compute_result_abi_layout(
     Some((byte_size, struct_align, ok_offset, err_offset))
 }
 
-/// Fixed 32-bit status tag returned by every generated bowfin_fn_N entry.
+// Fixed 32-bit status tag returned by every generated bowfin_fn_N entry.
 #[cfg_attr(not(test), allow(dead_code))]
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,10 +224,10 @@ impl BowfinStatus {
     }
 }
 
-/// Stage N2.0 pinned representation for Stage N2B-2 linear Resource values:
-/// an opaque 64-bit custody-table handle (slot_index in low 32 bits,
-/// generation in high 32 bits). Passing opaque handles keeps
-/// const BowfinArgs_N * invariant across Stage N2A and Stage N2B.
+// Pinned representation for Stage N2B-2 linear Resource values: an opaque
+// 64-bit custody-table handle (slot_index in low 32 bits, non-zero generation
+// in high 32 bits; 0 denotes moved/vacant custody). Passing opaque handles
+// keeps const BowfinArgs_N * invariant across Stage N2A and Stage N2B.
 #[cfg_attr(not(test), allow(dead_code))]
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,9 +254,9 @@ impl BowfinResourceHandleV2 {
     }
 }
 
-/// One row of the generated static rodata stop-site table indexed by
-/// BowfinExecCtx::stop_site_id. Captures the enclosing statement or terminator
-/// span, optional failing subexpression span, and optional RangeTypeId.
+// One row of the generated static rodata stop-site table indexed by
+// BowfinExecCtx::stop_site_id. Captures the enclosing statement or terminator
+// span, optional failing subexpression span, and optional RangeTypeId.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::execution) struct BowfinStopSiteV2 {
@@ -231,8 +300,8 @@ impl BowfinStopSiteV2 {
     }
 }
 
-/// One row of the generated static rodata call-site table indexed by entries
-/// in BowfinExecCtx::trace_call_sites.
+// One row of the generated static rodata call-site table indexed by entries
+// in BowfinExecCtx::trace_call_sites.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::execution) struct BowfinCallSiteV2 {
@@ -257,7 +326,9 @@ impl BowfinCallSiteV2 {
 
 // One row of the generated static rodata Result descriptor table consumed by
 // bowfin_rt_v2_render_ok to format arbitrarily nested Ok(...) and Error(...)
-// root values without dynamic allocation or C17 unions.
+// root values without dynamic allocation or C17 unions. Also records
+// BOWFIN_RET_KIND_RESOURCE payloads for internal Result layouts while rejecting
+// live Resource rendering at root egress.
 #[cfg_attr(not(test), allow(dead_code))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,8 +343,25 @@ pub(in crate::execution) struct BowfinResultMetaV2 {
     pub(in crate::execution) err_offset: u32,
 }
 
-/// Split a signed 128-bit mathematical trap witness into (lo, hi) 64-bit
-/// scalars without putting a 16-byte-aligned 128-bit integer field in BowfinExecCtx.
+// One row of the generated static rodata trusted-invocation descriptor table
+// indexed by approved Invocation::ordinal. Records the enclosing FunctionId,
+// exact BowfinTrustedOpBindingV2 code, produced ResultTypeId, and stop-site IDs
+// for call dispatch and consuming completion release/delivery phases.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::execution) struct BowfinTrustedInvocationMetaV2 {
+    pub(in crate::execution) ordinal: u32,
+    pub(in crate::execution) function_id: u32,
+    pub(in crate::execution) op_binding: u32,
+    pub(in crate::execution) result_id: u32,
+    pub(in crate::execution) call_stop_site_id: u32,
+    pub(in crate::execution) cleanup_stop_site_id: u32,
+    pub(in crate::execution) deliver_stop_site_id: u32,
+    pub(in crate::execution) reserved_pad: u32,
+}
+
+// Split a signed 128-bit mathematical trap witness into (lo, hi) 64-bit
+// scalars without putting a 16-byte-aligned 128-bit integer field in BowfinExecCtx.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const fn split_trap_value(computed: i128) -> (u64, i64) {
     let bits = computed as u128;
@@ -282,24 +370,27 @@ pub(in crate::execution) const fn split_trap_value(computed: i128) -> (u64, i64)
     (lo, hi)
 }
 
-/// Reconstruct the signed 128-bit mathematical trap witness from (lo, hi).
+// Reconstruct the signed 128-bit mathematical trap witness from (lo, hi).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const fn reconstruct_trap_value(lo: u64, hi: i64) -> i128 {
     let bits = (lo as u128) | (((hi as u64) as u128) << 64);
     bits as i128
 }
 
-/// Custody-ready Stage N2.0 execution context passed as the first pointer to
-/// every generated bowfin_fn_N.
-///
-/// Alignment is pinned to 8 bytes across both 32-bit and 64-bit targets by
-/// avoiding raw 128-bit fields and making every internal alignment boundary
-/// explicit.
+// Custody-capable Stage N2 execution context passed as the first pointer to
+// every generated bowfin_fn_N (352 bytes on 64-bit targets, 8-byte aligned).
+//
+// Resource-free modules (has_trusted_profile == 0) keep all five Stage N2B-2
+// tail fields zeroed/null throughout execution. Modules compiled with an
+// approved trusted profile bind custody_table and host_ops before root entry,
+// maintain an intrusive stack-allocated cleanup_frame_head chain during active
+// resource frames, record terminal non-Ok stops in terminal_state_tag without
+// releasing retained live resources, and encode stop subkinds in reserved_flags.
 #[cfg_attr(not(test), allow(dead_code))]
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::execution) struct BowfinExecCtx {
-    // --- Active Stage N2A and Stage N2B-1 accounting, trap, and call-trace fields ---
+    // Active accounting, trap witness, and call-trace fields (offsets 0..320).
     pub(in crate::execution) fuel_remaining: u64,
     pub(in crate::execution) fuel_spent: u64,
     pub(in crate::execution) call_depth: u32,
@@ -315,7 +406,7 @@ pub(in crate::execution) struct BowfinExecCtx {
     pub(in crate::execution) trace_align_pad: u32,
     pub(in crate::execution) trace_call_sites: [u32; TRACE_CALL_SITES_CAPACITY],
 
-    // --- Zeroed/inert Stage N2B-2 custody slots (activated in Stage N2B-2) ---
+    // Stage N2B-2 native custody and stop-subkind tail (offsets 320..352).
     pub(in crate::execution) cleanup_frame_head: *mut c_void,
     pub(in crate::execution) custody_table: *mut c_void,
     pub(in crate::execution) host_ops: *mut c_void,
@@ -349,8 +440,9 @@ impl BowfinExecCtx {
         }
     }
 
-    /// Initialize an execution context from validated ExecutionLimits,
-    /// keeping all Stage N2B-2 custody fields explicitly zeroed and null.
+    // Initialize an execution context from validated ExecutionLimits, keeping
+    // all Stage N2B-2 custody fields explicitly zeroed and null until bound to
+    // a trusted custody session.
     pub(in crate::execution) fn for_limits(limits: ExecutionLimits) -> Result<Self, &'static str> {
         limits
             .validate()
@@ -382,7 +474,8 @@ impl BowfinExecCtx {
     }
 }
 
-// Compile-time layout invariants for BowfinAbiV2.
+// Compile-time layout invariants for BowfinAbiV2 v4.
+const _: [(); 4] = [(); BOWFIN_ABI_V2_VERSION as usize];
 const _: () = {
     assert!(size_of::<BowfinStatus>() == 4);
     assert!(align_of::<BowfinStatus>() == 4);
@@ -394,6 +487,8 @@ const _: () = {
     assert!(align_of::<BowfinCallSiteV2>() == 4);
     assert!(size_of::<BowfinResultMetaV2>() == 32);
     assert!(align_of::<BowfinResultMetaV2>() == 4);
+    assert!(size_of::<BowfinTrustedInvocationMetaV2>() == 32);
+    assert!(align_of::<BowfinTrustedInvocationMetaV2>() == 4);
 
     assert!(align_of::<BowfinExecCtx>() == 8);
     assert!(offset_of!(BowfinExecCtx, fuel_remaining) == 0);
@@ -484,7 +579,8 @@ mod tests {
     }
 
     // Verify System V AMD64 layout computation across pure-Bool, mixed Bool/Range,
-    // multi-field Record, nested Result, and 4096-byte ceiling overflow cases.
+    // multi-field Record, Resource-bearing Result, nested Result, and 4096-byte
+    // ceiling overflow cases.
     #[test]
     fn result_abi_layout_matches_sysv_amd64_alignment_and_enforces_4096_byte_ceiling() {
         assert_eq!(result_type_symbol(ResultTypeId(3)), "BowfinRes_3");
@@ -498,6 +594,9 @@ mod tests {
         // Result<Range, Bool>: { u8 tag @ 0, [7B pad], i64 ok @ 8, u8 err @ 16, [7B pad] } -> size 24, align 8.
         assert_eq!(compute_result_abi_layout(8, 8, 1, 1), Some((24, 8, 8, 16)));
 
+        // Result<Sensor(8B), SensorError(8B)>: { u8 tag @ 0, [7B pad], u64 ok @ 8, i64 err @ 16 } -> size 24, align 8.
+        assert_eq!(compute_result_abi_layout(8, 8, 8, 8), Some((24, 8, 8, 16)));
+
         // Result<Record(16B), Range(8B)>: { u8 tag @ 0, [7B pad], 16B ok @ 8, 8B err @ 24 } -> size 32, align 8.
         assert_eq!(compute_result_abi_layout(16, 8, 8, 8), Some((32, 8, 8, 24)));
 
@@ -509,5 +608,56 @@ mod tests {
         assert_eq!(compute_result_abi_layout(2048, 8, 2048, 8), None);
         assert_eq!(compute_result_abi_layout(0, 8, 8, 8), None);
         assert_eq!(compute_result_abi_layout(8, 4, 8, 8), None);
+    }
+
+    // Verify BowfinAbiV2 v4 handle packing, grant bitmask encoding, and
+    // deterministic sensor-demo scenario and binding ordinals.
+    #[test]
+    fn abi_v4_handle_grants_scenario_and_binding_encodings_round_trip() {
+        assert_eq!(BOWFIN_ABI_V2_VERSION, 4);
+        assert_eq!(super::STOP_SUBKIND_NONE, 0);
+        assert_eq!(super::STOP_SUBKIND_LIVE_SENSOR_COUNT, 1);
+        assert_eq!(super::STOP_SUBKIND_HOST_RELEASE_FAILURE, 2);
+
+        let handle = BowfinResourceHandleV2::from_parts(7, 3);
+        assert_ne!(handle, BowfinResourceHandleV2::NULL);
+        assert_eq!(handle.slot(), 7);
+        assert_eq!(handle.generation(), 3);
+        assert_eq!(handle.raw(), 7u64 | (3u64 << 32));
+
+        assert_eq!(encode_grants_mask(Grants::NONE), 0);
+        assert_eq!(
+            encode_grants_mask(Grants::ALL),
+            GRANT_BIT_OPEN | GRANT_BIT_READ | GRANT_BIT_RELEASE | GRANT_BIT_FINISH
+        );
+        assert_eq!(
+            encode_grants_mask(Grants {
+                open: true,
+                read: false,
+                release: true,
+                finish: false,
+            }),
+            GRANT_BIT_OPEN | GRANT_BIT_RELEASE
+        );
+
+        let scenarios = [
+            (Scenario::Sample, 0),
+            (Scenario::NoSensor, 1),
+            (Scenario::OpenIoFailure, 2),
+            (Scenario::NoSample, 3),
+            (Scenario::ReadIoFailure, 4),
+            (Scenario::FinishIoFailure, 5),
+            (Scenario::FinishPartialIoFailure, 6),
+            (Scenario::Warning, 7),
+            (Scenario::Critical, 8),
+        ];
+        for (sc, expected) in scenarios {
+            assert_eq!(encode_sensor_scenario(sc), expected);
+        }
+
+        assert_eq!(encode_trusted_binding(Binding::SensorOpenV1), 0);
+        assert_eq!(encode_trusted_binding(Binding::SensorReadV1), 1);
+        assert_eq!(encode_trusted_binding(Binding::SensorFinishV1), 2);
+        assert_eq!(encode_trusted_binding(Binding::SensorReleaseV1), 3);
     }
 }

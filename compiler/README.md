@@ -177,7 +177,7 @@ bowfin build examples/ordinary_run.bow --function demo --experimental-native --e
 bowfin build examples/ordinary_run.bow --function demo --experimental-native --emit-llvm -o ordinary_demo.ll
 ```
 
-If you are on **64-bit Linux (`x86_64`)** and want to compile a **resource-free** Bowfin function all the way into a standalone executable program:
+If you are on **64-bit Linux (`x86_64`)** and want to compile an admitted ordinary or `--profile sensor-demo` Bowfin function all the way into a standalone executable program:
 
 1. **Install the optional native tools (Ubuntu / Debian):**
    ```sh
@@ -208,7 +208,7 @@ If you are on **64-bit Linux (`x86_64`)** and want to compile a **resource-free*
 | `bowfin check <file.bow>` | Checks syntax, types, ownership, borrowing, and effects (same current pass as `verify`) |
 | `bowfin run <file.bow> --function <name>` | Runs a function in the safe, cross-platform interpreter ([details](../docs/BOUNDED_EXECUTION.md)) |
 | `bowfin audit <file.bow> --function <name> --profile sensor-demo` | Audits resource handling and limits under the `sensor-demo` profile |
-| `bowfin build <file.bow> --function <name> --experimental-native (--backend <llvm\|c> \| --emit-llvm \| --emit-c) [-o <path>]` | Compiles a resource-free function to a Linux x86-64 binary or writes out LLVM IR / Restricted C17 |
+| `bowfin build <file.bow> --function <name> --experimental-native (--backend <llvm\|c> \| --emit-llvm \| --emit-c) [-o <path>] [--profile sensor-demo ...]` | Compiles an admitted ordinary or `sensor-demo` function to a Linux x86-64 binary or writes out LLVM IR / Restricted C17 |
 | `bowfin --version` / `-V` | Prints the installed Bowfin version |
 
 - **Exit codes:** `0` = success, `1` = code/proof/runtime/lint failure, `2` = command usage, missing toolchain, or file error.

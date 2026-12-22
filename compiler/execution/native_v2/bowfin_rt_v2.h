@@ -1,6 +1,6 @@
 /*
  * BED-038 Stage N2 Private Native ABI & Minimal Host Adapter Header
- * (bowfin_rt_v2.h, BowfinAbiV2 v3).
+ * (bowfin_rt_v2.h, BowfinAbiV2 v4).
  *
  * Includes only ISO C17 freestanding headers (<stddef.h> and <stdint.h>) so
  * generated Restricted C17 translation units see zero raw libc declarations.
@@ -15,12 +15,15 @@
 extern "C" {
 #endif
 
-#define BOWFIN_ABI_V2_VERSION UINT32_C(3)
+#define BOWFIN_ABI_V2_VERSION UINT32_C(4)
 #define BOWFIN_V2_TRACE_CAPACITY 64u
 #define BOWFIN_V2_MAX_ROOT_RET_BYTES 4096u
 #define BOWFIN_V2_MAX_RESULT_DEPTH 32u
+#define BOWFIN_V2_MAX_CUSTODY_SLOTS 1024u
+#define BOWFIN_V2_MAX_AUDIT_EVENTS 4096u
 #define BOWFIN_V2_NO_SITE_ID UINT32_MAX
 #define BOWFIN_V2_NO_RANGE_ID UINT32_MAX
+#define BOWFIN_V2_RESOURCE_HANDLE_NULL UINT64_C(0)
 
 typedef uint32_t BowfinStatus;
 
@@ -36,16 +39,155 @@ enum BowfinStatusCode {
     BOWFIN_STATUS_INTERNAL_INTEGRITY = 8u
 };
 
+/*
+ * Stop subkind flags stored in BowfinExecCtx::reserved_flags to refine
+ * configured-limit and host-failure diagnostics without changing BowfinStatus.
+ */
+enum BowfinStopSubkindV2 {
+    BOWFIN_STOP_SUBKIND_NONE = 0u,
+    BOWFIN_STOP_SUBKIND_LIVE_SENSOR_COUNT = 1u,
+    BOWFIN_STOP_SUBKIND_HOST_RELEASE_FAILURE = 2u
+};
+
 enum BowfinReturnKindV2 {
     BOWFIN_RET_KIND_VOID = 0u,
     BOWFIN_RET_KIND_BOOL = 1u,
     BOWFIN_RET_KIND_RANGE = 2u,
     BOWFIN_RET_KIND_RECORD = 3u,
-    BOWFIN_RET_KIND_RESULT = 4u
+    BOWFIN_RET_KIND_RESULT = 4u,
+    BOWFIN_RET_KIND_RESOURCE = 5u
 };
 
-/* Pinned Stage N2B-2 linear Resource ABI handle (slot_index | (generation << 32)). */
+enum BowfinTrustedOpBindingV2 {
+    BOWFIN_TRUSTED_OP_SENSOR_OPEN_V1 = 0u,
+    BOWFIN_TRUSTED_OP_SENSOR_READ_V1 = 1u,
+    BOWFIN_TRUSTED_OP_SENSOR_FINISH_V1 = 2u,
+    BOWFIN_TRUSTED_OP_SENSOR_RELEASE_V1 = 3u
+};
+
+enum BowfinSensorScenarioV2 {
+    BOWFIN_SCENARIO_SAMPLE = 0u,
+    BOWFIN_SCENARIO_NO_SENSOR = 1u,
+    BOWFIN_SCENARIO_OPEN_IO_FAILURE = 2u,
+    BOWFIN_SCENARIO_NO_SAMPLE = 3u,
+    BOWFIN_SCENARIO_READ_IO_FAILURE = 4u,
+    BOWFIN_SCENARIO_FINISH_IO_FAILURE = 5u,
+    BOWFIN_SCENARIO_FINISH_PARTIAL_IO_FAILURE = 6u,
+    BOWFIN_SCENARIO_WARNING = 7u,
+    BOWFIN_SCENARIO_CRITICAL = 8u
+};
+
+enum BowfinGrantBitsV2 {
+    BOWFIN_GRANT_OPEN = 1u,
+    BOWFIN_GRANT_READ = 2u,
+    BOWFIN_GRANT_RELEASE = 4u,
+    BOWFIN_GRANT_FINISH = 8u,
+    BOWFIN_GRANTS_ALL = 15u
+};
+
+enum BowfinAuditEventKindV2 {
+    BOWFIN_AUDIT_ATTEMPT = 0u,
+    BOWFIN_AUDIT_RECEIVED = 1u,
+    BOWFIN_AUDIT_PUBLISHED = 2u,
+    BOWFIN_AUDIT_RELEASE_ATTEMPT = 3u,
+    BOWFIN_AUDIT_RELEASE_COMPLETE = 4u,
+    BOWFIN_AUDIT_RELEASE_FAILURE = 5u,
+    BOWFIN_AUDIT_FINISH_PREFIX = 6u,
+    BOWFIN_AUDIT_FINISH_PROTECTED = 7u
+};
+
+/*
+ * Pinned Stage N2B-2 linear Resource ABI handle:
+ * low 32 bits = physical custody slot index, high 32 bits = non-zero generation.
+ * Zero (BOWFIN_V2_RESOURCE_HANDLE_NULL) represents a moved or vacant slot.
+ */
 typedef uint64_t BowfinResourceHandleV2;
+
+/*
+ * Stack-allocated intrusive cleanup frame node linked through
+ * BowfinExecCtx::cleanup_frame_head across active resource-bearing frames.
+ */
+typedef struct BowfinCleanupFrameV2 {
+    struct BowfinCleanupFrameV2 *prev;
+    uint32_t function_id;
+    uint32_t reserved_pad;
+} BowfinCleanupFrameV2;
+
+/*
+ * Fixed-capacity physical Sensor token slot inside BowfinCustodySessionV2.
+ */
+typedef struct BowfinSensorSlotV2 {
+    uint32_t occupied;
+    uint32_t generation;
+    uint64_t identity;
+} BowfinSensorSlotV2;
+
+/*
+ * Fixed-capacity audit record mirroring machine::trusted::Event in logical order.
+ */
+typedef struct BowfinAuditEventV2 {
+    uint32_t kind;
+    uint32_t aux;
+    uint64_t subject_id;
+} BowfinAuditEventV2;
+
+struct BowfinCustodySessionV2;
+
+/*
+ * Pluggable deterministic host binding dispatch table stored in
+ * BowfinExecCtx::host_ops when has_trusted_profile == 1.
+ */
+typedef struct BowfinHostOpsV2 {
+    int (*sensor_open)(
+        struct BowfinCustodySessionV2 *session,
+        uint64_t expected_sensor,
+        uint8_t *out_tag,
+        int64_t *out_err
+    );
+    int (*sensor_read)(
+        struct BowfinCustodySessionV2 *session,
+        uint64_t observed_identity,
+        uint8_t *out_tag,
+        int64_t *out_val
+    );
+    int (*sensor_finish)(
+        struct BowfinCustodySessionV2 *session,
+        uint64_t sensor_identity,
+        uint8_t *out_tag,
+        int64_t *out_val,
+        uint8_t *out_prefix_units
+    );
+    int (*sensor_release)(
+        struct BowfinCustodySessionV2 *session,
+        uint64_t sensor_identity
+    );
+} BowfinHostOpsV2;
+
+/*
+ * Fixed-capacity session custody state stored in BowfinExecCtx::custody_table
+ * without heap allocation. entries_high_water tracks the historical peak table
+ * length (never shrinking on release, reusing vacated slots first) so native
+ * scan fuel matches Machine::trusted::State::entries.len() 1-to-1.
+ */
+typedef struct BowfinCustodySessionV2 {
+    uint32_t scenario;
+    uint32_t grants_mask;
+    uint32_t sensor_limit;
+    uint32_t live_count;
+    uint32_t entries_high_water;
+    uint32_t pending_finish_active;
+    uint8_t protected_finish_tag;
+    uint8_t reserved_pad[7];
+    int64_t protected_finish_val;
+    uint64_t next_invocation;
+    uint64_t next_sensor;
+    BowfinResourceHandleV2 current_cleanup_handle;
+    BowfinResourceHandleV2 pending_finish_handle;
+    uint32_t audit_len;
+    uint32_t audit_truncated;
+    BowfinSensorSlotV2 slots[BOWFIN_V2_MAX_CUSTODY_SLOTS];
+    BowfinAuditEventV2 audit_events[BOWFIN_V2_MAX_AUDIT_EVENTS];
+} BowfinCustodySessionV2;
 
 typedef struct BowfinStopSiteV2 {
     uint32_t op_line;
@@ -78,7 +220,7 @@ typedef struct BowfinExecCtx {
     uint32_t trace_align_pad;
     uint32_t trace_call_sites[BOWFIN_V2_TRACE_CAPACITY];
 
-    /* Zeroed/inert Stage N2B-2 custody slots (activated in Stage N2B-2). */
+    /* Stage N2B-2 native custody and stop-subkind tail (offsets 320..352). */
     void *cleanup_frame_head;
     void *custody_table;
     void *host_ops;
@@ -127,6 +269,21 @@ typedef struct BowfinResultMetaV2 {
     uint32_t err_offset;
 } BowfinResultMetaV2;
 
+/*
+ * Static descriptor for one approved trusted operation call site indexed by
+ * Invocation::ordinal.
+ */
+typedef struct BowfinTrustedInvocationMetaV2 {
+    uint32_t ordinal;
+    uint32_t function_id;
+    uint32_t op_binding;
+    uint32_t result_id;
+    uint32_t call_stop_site_id;
+    uint32_t cleanup_stop_site_id;
+    uint32_t deliver_stop_site_id;
+    uint32_t reserved_pad;
+} BowfinTrustedInvocationMetaV2;
+
 typedef struct BowfinFunctionMetaV2 {
     uint32_t function_id;
     uint32_t name_len;
@@ -153,6 +310,12 @@ typedef struct BowfinModuleMetaV2 {
     uint32_t call_site_count;
     uint32_t function_count;
     uint32_t result_count;
+    uint32_t has_trusted_profile;
+    uint32_t default_scenario;
+    uint32_t default_grants_mask;
+    uint32_t default_sensor_limit;
+    uint32_t program_trusted_invocation_count;
+    uint32_t trusted_invocation_count;
     BowfinRootThunkV2 root_thunk;
     const BowfinRangeMetaV2 *ranges;
     const BowfinRecordMetaV2 *records;
@@ -160,19 +323,26 @@ typedef struct BowfinModuleMetaV2 {
     const BowfinCallSiteV2 *call_sites;
     const BowfinFunctionMetaV2 *functions;
     const BowfinResultMetaV2 *results;
+    const BowfinTrustedInvocationMetaV2 *trusted_invocations;
 } BowfinModuleMetaV2;
 
-/* Compile-time BowfinAbiV2 layout & offset assertions matching abi.rs. */
+/* Compile-time BowfinAbiV2 v4 layout & offset assertions matching abi.rs. */
 _Static_assert(sizeof(BowfinStatus) == 4u, "BowfinStatus size");
 _Static_assert(_Alignof(BowfinStatus) == 4u, "BowfinStatus align");
 _Static_assert(sizeof(BowfinResourceHandleV2) == 8u, "BowfinResourceHandleV2 size");
 _Static_assert(_Alignof(BowfinResourceHandleV2) == 8u, "BowfinResourceHandleV2 align");
+_Static_assert(sizeof(BowfinSensorSlotV2) == 16u, "BowfinSensorSlotV2 size");
+_Static_assert(_Alignof(BowfinSensorSlotV2) == 8u, "BowfinSensorSlotV2 align");
+_Static_assert(sizeof(BowfinAuditEventV2) == 16u, "BowfinAuditEventV2 size");
+_Static_assert(_Alignof(BowfinAuditEventV2) == 8u, "BowfinAuditEventV2 align");
 _Static_assert(sizeof(BowfinStopSiteV2) == 24u, "BowfinStopSiteV2 size");
 _Static_assert(_Alignof(BowfinStopSiteV2) == 4u, "BowfinStopSiteV2 align");
 _Static_assert(sizeof(BowfinCallSiteV2) == 12u, "BowfinCallSiteV2 size");
 _Static_assert(_Alignof(BowfinCallSiteV2) == 4u, "BowfinCallSiteV2 align");
 _Static_assert(sizeof(BowfinResultMetaV2) == 32u, "BowfinResultMetaV2 size");
 _Static_assert(_Alignof(BowfinResultMetaV2) == 4u, "BowfinResultMetaV2 align");
+_Static_assert(sizeof(BowfinTrustedInvocationMetaV2) == 32u, "BowfinTrustedInvocationMetaV2 size");
+_Static_assert(_Alignof(BowfinTrustedInvocationMetaV2) == 4u, "BowfinTrustedInvocationMetaV2 align");
 
 _Static_assert(_Alignof(BowfinExecCtx) == 8u, "BowfinExecCtx align");
 _Static_assert(offsetof(BowfinExecCtx, fuel_remaining) == 0u, "offset fuel_remaining");
@@ -198,11 +368,13 @@ _Static_assert(offsetof(BowfinExecCtx, terminal_state_tag) == 344u, "offset term
 _Static_assert(offsetof(BowfinExecCtx, reserved_flags) == 348u, "offset reserved_flags");
 _Static_assert(sizeof(BowfinExecCtx) == 352u, "BowfinExecCtx 64-bit size");
 
+_Static_assert(sizeof(BowfinCleanupFrameV2) == 16u, "BowfinCleanupFrameV2 64-bit size");
 _Static_assert(sizeof(BowfinRangeMetaV2) == 32u, "BowfinRangeMetaV2 64-bit size");
 _Static_assert(sizeof(BowfinFieldMetaV2) == 24u, "BowfinFieldMetaV2 64-bit size");
 _Static_assert(sizeof(BowfinRecordMetaV2) == 32u, "BowfinRecordMetaV2 64-bit size");
 _Static_assert(sizeof(BowfinFunctionMetaV2) == 16u, "BowfinFunctionMetaV2 64-bit size");
-_Static_assert(sizeof(BowfinModuleMetaV2) == 112u, "BowfinModuleMetaV2 64-bit size");
+_Static_assert(offsetof(BowfinModuleMetaV2, root_thunk) == 80u, "offset root_thunk");
+_Static_assert(sizeof(BowfinModuleMetaV2) == 144u, "BowfinModuleMetaV2 64-bit size");
 #endif
 
 /* Versioned runtime primitive boundary invoked by Direct LLVM and Restricted C17. */
@@ -220,6 +392,56 @@ BowfinStatus bowfin_rt_v2_trap_range(
     int64_t trap_hi
 );
 
+/* Stage N2B-2a stack cleanup frame, lexical owner release, and trusted bindings. */
+BowfinStatus bowfin_rt_v2_push_cleanup_frame(
+    BowfinExecCtx *ctx,
+    BowfinCleanupFrameV2 *frame,
+    uint32_t function_id
+);
+BowfinStatus bowfin_rt_v2_pop_cleanup_frame(
+    BowfinExecCtx *ctx,
+    BowfinCleanupFrameV2 *frame
+);
+BowfinStatus bowfin_rt_v2_cleanup_sensor_slot(
+    BowfinExecCtx *ctx,
+    BowfinResourceHandleV2 *slot_handle,
+    uint32_t site_id
+);
+BowfinStatus bowfin_rt_v2_cleanup_transferred_result_slot(
+    BowfinExecCtx *ctx,
+    uint8_t is_transferred,
+    uint32_t site_id
+);
+BowfinStatus bowfin_rt_v2_trusted_open(
+    BowfinExecCtx *ctx,
+    const BowfinModuleMetaV2 *meta,
+    uint32_t ordinal,
+    uint32_t cur_fn_id,
+    uint8_t *out_tag,
+    BowfinResourceHandleV2 *out_handle,
+    int64_t *out_err
+);
+BowfinStatus bowfin_rt_v2_trusted_read(
+    BowfinExecCtx *ctx,
+    const BowfinModuleMetaV2 *meta,
+    uint32_t ordinal,
+    uint32_t cur_fn_id,
+    const BowfinResourceHandleV2 *sensor_ref,
+    uint8_t *out_tag,
+    int64_t *out_reading,
+    int64_t *out_err
+);
+BowfinStatus bowfin_rt_v2_trusted_finish(
+    BowfinExecCtx *ctx,
+    const BowfinModuleMetaV2 *meta,
+    uint32_t ordinal,
+    uint32_t cur_fn_id,
+    BowfinResourceHandleV2 sensor_handle,
+    uint8_t *out_tag,
+    int64_t *out_receipt,
+    int64_t *out_err
+);
+
 /* Host adapter entrypoints (implemented in bowfin_rt_v2.c). */
 void bowfin_rt_v2_ctx_init(
     BowfinExecCtx *ctx,
@@ -228,6 +450,17 @@ void bowfin_rt_v2_ctx_init(
     uint32_t expr_depth_limit,
     uint32_t trace_limit
 );
+int bowfin_rt_v2_custody_session_init(
+    BowfinCustodySessionV2 *session,
+    uint32_t scenario,
+    uint32_t grants_mask,
+    uint32_t sensor_limit
+);
+int bowfin_rt_v2_ctx_bind_sensor_demo(
+    BowfinExecCtx *ctx,
+    BowfinCustodySessionV2 *session
+);
+const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void);
 int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx);
 BowfinStatus bowfin_rt_v2_invoke_root(
     BowfinExecCtx *ctx,
