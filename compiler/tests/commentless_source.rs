@@ -47,7 +47,9 @@ fn stderr(output: &Output) -> &str {
 
 #[test]
 fn default_and_explicit_levels_cover_static_and_ordinary_commands() {
-    let input = Input::new(ORDINARY, "generated.vendor.klx");
+    // Multi-dot .bow filenames are accepted on the CLI while exercising default
+    // and explicit commentless-source policy levels.
+    let input = Input::new(ORDINARY, "generated.vendor.bow");
     for binary in BINARIES {
         for command in ["check", "verify", "run"] {
             let entry = if command == "run" {

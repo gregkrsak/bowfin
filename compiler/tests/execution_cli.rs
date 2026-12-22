@@ -53,13 +53,20 @@ fn cli_invalid_limits_and_entry_selection() {
         Some(1)
     );
 }
+// Verify that a missing .bow input path passes CLI extension validation and is
+// classified as an exit-code-2 host source-input failure when opening fails.
 #[test]
 fn cli_detected_input_failure_is_host_failure() {
-    assert_eq!(
-        run(&["run", "/a/nonexistent/bowfin-input", "--function", "demo"])
-            .status
-            .code(),
-        Some(2)
+    let out = run(&[
+        "run",
+        "/a/nonexistent/bowfin-input.bow",
+        "--function",
+        "demo",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("detected host/tool failure: source input")
     );
 }
 #[test]
