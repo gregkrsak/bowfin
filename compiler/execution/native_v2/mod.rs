@@ -1,21 +1,26 @@
-//! BED-038 Stage N2A production native lowering and codegen (`native_v2`).
+//! BED-038 Stage N2B-1 production native lowering and codegen (native_v2).
 //!
-//! - [`abi`]: Frozen Stage N2.0 `BowfinAbiV2` status codes, custody-ready
-//!   `BowfinExecCtx`, static stop/call-site descriptors, and opaque Stage N2B
-//!   `BowfinResourceHandleV2`.
-//! - [`admit`]: Transitive fail-closed Stage N2A MIR admission over approved
-//!   [`CheckedExecutable`] closures.
-//! - [`plan`]: Concrete ANF [`NativePlanV2`] lowering with explicit written
-//!   evaluation order, short-circuit diamonds, and fuel/depth/range-trap sites.
-//! - [`validate`]: Two-pass SSA-dominance/type-soundness and 1-to-1 MIR cursor
-//!   correspondence validator minting [`ValidatedNativePlanV2`].
-//! - [`emit_llvm`]: Program-specific Direct LLVM IR (`-O0`) emitter over
-//!   [`ValidatedNativePlanV2`] (`x86_64-unknown-linux-gnu`, `.note.GNU-stack`,
-//!   zero raw `libc` symbols).
-//! - [`emit_c`]: Program-specific Restricted C17 (`-O0`) emitter over
-//!   [`ValidatedNativePlanV2`] (authentic `gcc`, zero raw `libc` symbols).
+//! - [abi]: Frozen Stage N2.0 and Stage N2B-1 BowfinAbiV2 (v3) status codes,
+//!   custody-ready BowfinExecCtx, static stop, call-site, and Result layout
+//!   descriptors, and opaque Stage N2B-2 BowfinResourceHandleV2.
+//! - [admit]: Transitive fail-closed Stage N2B-1 MIR admission over approved
+//!   [CheckedExecutable] closures (admitting resource-free Result, match, or
+//!   return propagation, BindResult, and ReplaceOwned while deferring
+//!   Resource, TrustedProfile, TrustedCall, and non-empty effects to N2B-2).
+//! - [plan]: Concrete ANF [NativePlanV2] lowering with explicit written
+//!   evaluation order, short-circuit diamonds, tagged Result scrutinee slots,
+//!   resource-free temporary-region counters, inert cleanup scope charges,
+//!   whole-record replacement, and fuel/depth/range-trap sites.
+//! - [validate]: Two-pass SSA-dominance/type-soundness and 1-to-1 MIR cursor
+//!   correspondence validator minting [ValidatedNativePlanV2].
+//! - [emit_llvm]: Program-specific Direct LLVM IR (-O0) emitter over
+//!   [ValidatedNativePlanV2] (x86_64-unknown-linux-gnu, .note.GNU-stack,
+//!   recursive scalar aggregate transfers, zero raw libc symbols).
+//! - [emit_c]: Program-specific Restricted C17 (-O0) emitter over
+//!   [ValidatedNativePlanV2] (authentic gcc, explicit two-payload Result
+//!   structs without unions, zero raw libc symbols).
 //!
-//! Stage N1 (`compiler/execution/native/`) remains untouched alongside this
+//! Stage N1 (compiler/execution/native/) remains untouched alongside this
 //! module tree as an immutable regression witness.
 
 pub(in crate::execution) mod abi;
@@ -37,12 +42,12 @@ use self::emit_llvm::{emit_llvm_ir, LlvmEmitErrorV2};
 use self::plan::{lower_plan, NativePlanV2};
 use self::validate::{validate_plan, PlanValidationError, ValidatedNativePlanV2};
 
-/// Embedded `bowfin_rt_v2.h` freestanding ABI header staged by the Stage N2A
+/// Embedded bowfin_rt_v2.h freestanding ABI header staged by the Stage N2B-1
 /// native toolchain driver and 3-way differential verification harness.
 pub(in crate::execution) const BOWFIN_RT_V2_H: &str = include_str!("bowfin_rt_v2.h");
 
-/// Embedded `bowfin_rt_v2.c` replaceable host runtime adapter staged by the
-/// Stage N2A native toolchain driver and 3-way differential verification harness.
+/// Embedded bowfin_rt_v2.c replaceable host runtime adapter staged by the
+/// Stage N2B-1 native toolchain driver and 3-way differential verification harness.
 pub(in crate::execution) const BOWFIN_RT_V2_C: &str = include_str!("bowfin_rt_v2.c");
 
 #[derive(Debug)]
@@ -79,8 +84,8 @@ impl fmt::Display for NativeEmitErrorV2 {
     }
 }
 
-/// Owned bundle pairing an `AdmittedProgramV2` and its lowered `NativePlanV2`
-/// after passing 1-to-1 MIR validation. Consumed by `driver` and CLI `bowfin build`.
+/// Owned bundle pairing an AdmittedProgramV2 and its lowered NativePlanV2
+/// after passing 1-to-1 MIR validation. Consumed by driver and CLI bowfin build.
 pub(in crate::execution) struct PreparedNativeModuleV2<'a> {
     admitted: AdmittedProgramV2<'a>,
     plan: NativePlanV2,
@@ -145,25 +150,36 @@ mod tests {
     use crate::execution::{
         prepare_execution, prepare_execution_with_profile, AdmissionLimits, ExecutionLimits,
     };
-    use crate::hir::RangeTypeId;
+    use crate::hir::{RangeTypeId, ResultTypeId, ValueType};
     use crate::trusted::{Grants, Scenario, Selection};
 
     use super::abi::{
-        args_type_symbol, function_symbol, reconstruct_trap_value, ret_type_symbol,
-        split_trap_value, BowfinCallSiteV2, BowfinExecCtx, BowfinResourceHandleV2, BowfinStatus,
-        BowfinStopSiteV2, BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU, NO_RANGE_ID,
+        args_type_symbol, compute_result_abi_layout, function_symbol, reconstruct_trap_value,
+        result_type_symbol, ret_type_symbol, split_trap_value, BowfinCallSiteV2, BowfinExecCtx,
+        BowfinResourceHandleV2, BowfinResultMetaV2, BowfinStatus, BowfinStopSiteV2,
+        BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU, MAX_ROOT_RET_BYTES, NO_RANGE_ID,
         NO_SITE_ID, TARGET_TRIPLE_X86_64_LINUX_GNU, TRACE_CALL_SITES_CAPACITY,
     };
     use super::admit::{admit_named_entry, NativeAdmitError, RejectionReason};
-    use super::plan::{lower_plan, PlanBlockV2, PlanOpV2, PlanTerminatorV2, StopSiteId, TempId};
+    use super::plan::{
+        lower_plan, PlanBlockV2, PlanOpV2, PlanTerminatorV2, PlanTypeV2, ResultScrutineeSlotId,
+        StopSiteId, TempId, TempRegionCounterId,
+    };
     use super::validate::validate_plan;
-    use super::{prepare_named_native_module_v2, prepare_native_module_v2, NativePrepareErrorV2};
+    use super::{prepare_named_native_module_v2, prepare_native_module_v2};
 
     const STAGE_N1_FIXTURE: &str = include_str!("../../tests/bed_038_n1_data/computational.bow");
 
     #[test]
     fn abi_status_codes_and_roundtrip_match_frozen_n2_0_contract() {
-        assert_eq!(BOWFIN_ABI_V2_VERSION, 2);
+        assert_eq!(BOWFIN_ABI_V2_VERSION, 3);
+        assert_eq!(MAX_ROOT_RET_BYTES, 4096);
+        assert_eq!(size_of::<BowfinResultMetaV2>(), 32);
+        assert_eq!(align_of::<BowfinResultMetaV2>(), 4);
+        assert_eq!(result_type_symbol(ResultTypeId(5)), "BowfinRes_5");
+        assert_eq!(compute_result_abi_layout(1, 1, 8, 8), Some((16, 8, 1, 8)));
+        assert_eq!(compute_result_abi_layout(8, 8, 1, 1), Some((24, 8, 8, 16)));
+        assert_eq!(compute_result_abi_layout(1, 1, 1, 1), Some((3, 1, 1, 2)));
         assert_eq!(TARGET_TRIPLE_X86_64_LINUX_GNU, "x86_64-unknown-linux-gnu");
         assert!(LLVM_DATALAYOUT_X86_64_LINUX_GNU.ends_with("-S128"));
         assert_eq!(size_of::<BowfinStatus>(), 4);
@@ -294,9 +310,9 @@ mod tests {
         for (root_name, expected_closure_len) in cases {
             let entry_id = executable.entry(root_name).expect("entry id");
             let by_id = prepare_native_module_v2(&executable, entry_id)
-                .unwrap_or_else(|e| panic!("prepare_native_module_v2 `{root_name}`: {e}"));
+                .unwrap_or_else(|e| panic!("prepare_native_module_v2 {root_name}: {e}"));
             let prepared = prepare_named_native_module_v2(&executable, root_name)
-                .unwrap_or_else(|e| panic!("failed on Stage N1 root `{root_name}`: {e}"));
+                .unwrap_or_else(|e| panic!("failed on Stage N1 root {root_name}: {e}"));
             assert_eq!(by_id.admitted().entry(), entry_id);
             assert_eq!(by_id.plan(), prepared.plan());
             let validated = prepared.validated().expect("re-validation must pass");
@@ -309,7 +325,7 @@ mod tests {
             assert_eq!(plan.functions[0].name, root_name);
 
             if root_name == "compute" {
-                // `seed()` constructs `State { left: 64, x: 10 }` while `State` declares `{ x, left }`.
+                // seed() constructs State { left: 64, x: 10 } while State declares { x, left }.
                 let seed_fn = plan
                     .functions
                     .iter()
@@ -326,7 +342,7 @@ mod tests {
                 assert_eq!(
                     const_vals,
                     vec![64, 10],
-                    "written initializer order must evaluate `left: 64` before `x: 10`"
+                    "written initializer order must evaluate left: 64 before x: 10"
                 );
                 let construct = ops
                     .iter()
@@ -339,12 +355,12 @@ mod tests {
                     })
                     .expect("ConstructRecord in seed");
                 assert_eq!(construct.len(), 2);
-                // Declaration order puts `x` (second evaluated temp) before `left` (first evaluated temp).
+                // Declaration order puts x (second evaluated temp) before left (first evaluated temp).
                 assert!(construct[0].1 .0 > construct[1].1 .0);
             }
 
             if root_name == "short" {
-                // `short()` lowers `false && (step(999) == 0)` into a 4-block short-circuit diamond
+                // short() lowers false && (step(999) == 0) into a 4-block short-circuit diamond
                 // whose skipped-RHS arm charges zero fuel.
                 let short_fn = &plan.functions[0];
                 assert_eq!(short_fn.blocks.len(), 4);
@@ -363,215 +379,230 @@ mod tests {
 
     pub(super) const STAGE_N1_FIXTURE_SOURCE: &str = STAGE_N1_FIXTURE;
 
-    // (filename, direct_zero_arg_roots, driver_exercising_all_ordinary_fns, expected_total_ordinary_fns)
+    // Tuple layout: (filename, direct_zero_arg_roots, driver_exercising_all_ordinary_fns, expected_total_ordinary_fns)
     pub(super) const ELIGIBLE_EXAMPLE_SPECS: &[(&str, &[&str], &str, usize)] = &[
-            (
-                "borrow_values.bow",
-                &[],
-                "fn __n2a_driver() -> Ticket { let mut t = Ticket { value: 10 }; let a = inspect(&t); let b = exclusive(&mut t); if a && b { return borrow_values(t); } return borrow_values(t); }",
-                4,
-            ),
-            (
-                "conditional_value.bow",
-                &[],
-                "fn __n2a_driver() -> Ticket { let p = choose_copy(true, false, 10, 20); return choose(true, Ticket { value: p }, Ticket { value: 30 }); }",
-                3,
-            ),
-            (
-                "contextual_range_literals.bow",
-                &["full"],
-                "fn __n2a_driver() -> Battery { let mut p = identity(50); accept(p); let q = revise(&mut p); let b = full(); if q == b.charge { return b; } return b; }",
-                5,
-            ),
-            (
-                "copy_field_assignment.bow",
-                &[],
-                "fn __n2a_driver() -> Battery { return refresh(Battery { charge: 10, voltage: 3700, health: 80 }); }",
-                2,
-            ),
-            (
-                "deref_mutation.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { let mut p = recover(40, 50); let r1 = shared_read(&p); return update(&mut p, r1); }",
-                4,
-            ),
-            (
-                "early_return.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { return choose(true, 25); }",
-                2,
-            ),
-            (
-                "early_return_move.bow",
-                &[],
-                "fn __n2a_driver() -> Ticket { let t = take(Ticket { value: 15 }); return forward(false, t); }",
-                3,
-            ),
-            (
-                "if_control_flow.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { return update(true, 30, 60); }",
-                2,
-            ),
-            (
-                "local_reassignment.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { let p = next(10); return update(true, p, 20); }",
-                3,
-            ),
-            (
-                "move_values.bow",
-                &[],
-                "fn __n2a_driver() -> bool { let t1 = identity(Ticket { value: 1 }); let t2 = forward(t1); let t3 = through_call(t2); let t4 = direct(t3); let t5 = nested(t4); let p = repeat(10); let b = both(p == 10); return b && ignore(t5); }",
-                9,
-            ),
-            (
-                "multiple_field_records.bow",
-                &[],
-                "fn __n2a_driver() -> Battery { return forward(80, 4100); }",
-                2,
-            ),
-            (
-                "no_value_functions.bow",
-                &[],
-                "fn __n2a_driver() -> bool { let mut f = true; reset(&mut f); reset_if_needed(&mut f, false); process(true, false); return prepare(&mut f); }",
-                5,
-            ),
-            (
-                "ordinary_records.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { let b1 = make_battery(70); let b2 = inspect_and_forward(b1); inspect_percent(50); let p = observe_until(b2, 40); consume(make_battery(p)); prepare(true, p); return p; }",
-                7,
-            ),
-            (
-                "ordinary_run.bow",
-                &["demo", "loop_demo", "trap_demo"],
-                "fn __n2a_driver() -> Pair { let a = loop_demo(); let b = trap_demo(); if a <= b { return demo(); } return demo(); }",
-                6,
-            ),
-            (
-                "path_sensitive_borrowing.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { return update(true, 20, 40); }",
-                2,
-            ),
-            (
-                "reference_field_assignment.bow",
-                &[],
-                "fn __n2a_driver() -> Battery { let mut b = repair(Battery { charge: 10, health: 90 }); set_charge(&mut b, 50); maintain(false, &mut b, 80); return b; }",
-                4,
-            ),
-            (
-                "reference_field_reads.bow",
-                &[],
-                "fn __n2a_driver() -> Battery { let mut b = Battery { charge: 55, health: 95 }; let a = inspect(&b); let c = inspect_exclusive(&mut b); if a == c { return refresh(b); } return refresh(b); }",
-                4,
-            ),
-            (
-                "value_flow.bow",
-                &["enabled"],
-                "fn __n2a_driver() -> bool { let a = remaining(90, 20); let b = wrapped(a, 10); let c = first(b); let d = second(c); return enabled() && can_use(d, 5); }",
-                7,
-            ),
-            (
-                "while_break.bow",
-                &[],
-                "fn __n2a_driver() -> bool { return update(true, true); }",
-                2,
-            ),
-            (
-                "while_break_nested.bow",
-                &[],
-                "fn __n2a_driver() -> bool { return update(true, true); }",
-                2,
-            ),
-            (
-                "while_carried_mutable.bow",
-                &[],
-                "fn __n2a_driver() -> bool { return update(false, true); }",
-                2,
-            ),
-            (
-                "while_carried_nested.bow",
-                &[],
-                "fn __n2a_driver() -> bool { return observe(false, true); }",
-                2,
-            ),
-            (
-                "while_carried_shared.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { return observe(false, 42); }",
-                2,
-            ),
-            (
-                "while_continue.bow",
-                &[],
-                "fn __n2a_driver() -> bool { return update(false, true); }",
-                2,
-            ),
-            (
-                "while_continue_nested.bow",
-                &[],
-                "fn __n2a_driver() -> bool { return nested(false, true); }",
-                2,
-            ),
-            (
-                "while_copy.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { return update(false, 10, 20); }",
-                2,
-            ),
-            (
-                "while_iteration_borrow.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { return observe(false, 33); }",
-                2,
-            ),
-            (
-                "while_iteration_move.bow",
-                &["make_ticket"],
-                "fn __n2a_driver() -> bool { let t = make_ticket(); return consume(t) && run(false); }",
-                4,
-            ),
-            (
-                "while_iteration_move_borrow.bow",
-                &["fresh_ticket"],
-                "fn __n2a_driver() -> bool { let t = fresh_ticket(); let flag = inspect(&t); return flag && consume(t) && run(false); }",
-                5,
-            ),
-            (
-                "while_iteration_mut_borrow.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { return update(false, 15, 25); }",
-                2,
-            ),
-            (
-                "while_nested.bow",
-                &[],
-                "fn __n2a_driver() -> Percent { return update(false, 10, 20); }",
-                2,
-            ),
-        ];
+        (
+            "borrow_values.bow",
+            &[],
+            "fn __n2a_driver() -> Ticket { let mut t = Ticket { value: 10 }; let a = inspect(&t); let b = exclusive(&mut t); if a && b { return borrow_values(t); } return borrow_values(t); }",
+            4,
+        ),
+        (
+            "conditional_value.bow",
+            &[],
+            "fn __n2a_driver() -> Ticket { let p = choose_copy(true, false, 10, 20); return choose(true, Ticket { value: p }, Ticket { value: 30 }); }",
+            3,
+        ),
+        (
+            "contextual_range_literals.bow",
+            &["full"],
+            "fn __n2a_driver() -> Battery { let mut p = identity(50); accept(p); let q = revise(&mut p); let b = full(); if q == b.charge { return b; } return b; }",
+            5,
+        ),
+        (
+            "copy_field_assignment.bow",
+            &[],
+            "fn __n2a_driver() -> Battery { return refresh(Battery { charge: 10, voltage: 3700, health: 80 }); }",
+            2,
+        ),
+        (
+            "deref_mutation.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { let mut p = recover(40, 50); let r1 = shared_read(&p); return update(&mut p, r1); }",
+            4,
+        ),
+        (
+            "early_return.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { return choose(true, 25); }",
+            2,
+        ),
+        (
+            "early_return_move.bow",
+            &[],
+            "fn __n2a_driver() -> Ticket { let t = take(Ticket { value: 15 }); return forward(false, t); }",
+            3,
+        ),
+        (
+            "if_control_flow.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { return update(true, 30, 60); }",
+            2,
+        ),
+        (
+            "local_reassignment.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { let p = next(10); return update(true, p, 20); }",
+            3,
+        ),
+        (
+            "move_values.bow",
+            &[],
+            "fn __n2a_driver() -> bool { let t1 = identity(Ticket { value: 1 }); let t2 = forward(t1); let t3 = through_call(t2); let t4 = direct(t3); let t5 = nested(t4); let p = repeat(10); let b = both(p == 10); return b && ignore(t5); }",
+            9,
+        ),
+        (
+            "multiple_field_records.bow",
+            &[],
+            "fn __n2a_driver() -> Battery { return forward(80, 4100); }",
+            2,
+        ),
+        (
+            "no_value_functions.bow",
+            &[],
+            "fn __n2a_driver() -> bool { let mut f = true; reset(&mut f); reset_if_needed(&mut f, false); process(true, false); return prepare(&mut f); }",
+            5,
+        ),
+        (
+            "ordinary_records.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { let b1 = make_battery(70); let b2 = inspect_and_forward(b1); inspect_percent(50); let p = observe_until(b2, 40); consume(make_battery(p)); prepare(true, p); return p; }",
+            7,
+        ),
+        (
+            "ordinary_run.bow",
+            &["demo", "loop_demo", "trap_demo"],
+            "fn __n2a_driver() -> Pair { let a = loop_demo(); let b = trap_demo(); if a <= b { return demo(); } return demo(); }",
+            6,
+        ),
+        (
+            "owned_replacement.bow",
+            &["demo"],
+            "fn __n2a_driver() -> Reading { let r = demo(); return rebuild(&r); }",
+            3,
+        ),
+        (
+            "path_sensitive_borrowing.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { return update(true, 20, 40); }",
+            2,
+        ),
+        (
+            "reference_field_assignment.bow",
+            &[],
+            "fn __n2a_driver() -> Battery { let mut b = repair(Battery { charge: 10, health: 90 }); set_charge(&mut b, 50); maintain(false, &mut b, 80); return b; }",
+            4,
+        ),
+        (
+            "reference_field_reads.bow",
+            &[],
+            "fn __n2a_driver() -> Battery { let mut b = Battery { charge: 55, health: 95 }; let a = inspect(&b); let c = inspect_exclusive(&mut b); if a == c { return refresh(b); } return refresh(b); }",
+            4,
+        ),
+        (
+            "result_handling.bow",
+            &["demo", "success_demo"],
+            "fn __n2a_driver() -> Reading { match demo() { Ok(v) => { return v; } Error(e) => { return success_demo(); } } }",
+            7,
+        ),
+        (
+            "result_propagation.bow",
+            &["demo", "failure_demo"],
+            "fn __n2a_driver() -> Result<success: Reading, failure: ReadError> { let ok_reading = demo() or return; return failure_demo(); }",
+            7,
+        ),
+        (
+            "value_flow.bow",
+            &["enabled"],
+            "fn __n2a_driver() -> bool { let a = remaining(90, 20); let b = wrapped(a, 10); let c = first(b); let d = second(c); return enabled() && can_use(d, 5); }",
+            7,
+        ),
+        (
+            "while_break.bow",
+            &[],
+            "fn __n2a_driver() -> bool { return update(true, true); }",
+            2,
+        ),
+        (
+            "while_break_nested.bow",
+            &[],
+            "fn __n2a_driver() -> bool { return update(true, true); }",
+            2,
+        ),
+        (
+            "while_carried_mutable.bow",
+            &[],
+            "fn __n2a_driver() -> bool { return update(false, true); }",
+            2,
+        ),
+        (
+            "while_carried_nested.bow",
+            &[],
+            "fn __n2a_driver() -> bool { return observe(false, true); }",
+            2,
+        ),
+        (
+            "while_carried_shared.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { return observe(false, 42); }",
+            2,
+        ),
+        (
+            "while_continue.bow",
+            &[],
+            "fn __n2a_driver() -> bool { return update(false, true); }",
+            2,
+        ),
+        (
+            "while_continue_nested.bow",
+            &[],
+            "fn __n2a_driver() -> bool { return nested(false, true); }",
+            2,
+        ),
+        (
+            "while_copy.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { return update(false, 10, 20); }",
+            2,
+        ),
+        (
+            "while_iteration_borrow.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { return observe(false, 33); }",
+            2,
+        ),
+        (
+            "while_iteration_move.bow",
+            &["make_ticket"],
+            "fn __n2a_driver() -> bool { let t = make_ticket(); return consume(t) && run(false); }",
+            4,
+        ),
+        (
+            "while_iteration_move_borrow.bow",
+            &["fresh_ticket"],
+            "fn __n2a_driver() -> bool { let t = fresh_ticket(); let flag = inspect(&t); return flag && consume(t) && run(false); }",
+            5,
+        ),
+        (
+            "while_iteration_mut_borrow.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { return update(false, 15, 25); }",
+            2,
+        ),
+        (
+            "while_nested.bow",
+            &[],
+            "fn __n2a_driver() -> Percent { return update(false, 10, 20); }",
+            2,
+        ),
+    ];
 
     #[test]
-    fn all_31_eligible_examples_admit_lower_and_validate_with_complete_filesystem_census() {
+    fn all_34_eligible_examples_admit_lower_and_validate_with_complete_filesystem_census() {
         let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace root")
             .join("examples");
         let eligible_specs = ELIGIBLE_EXAMPLE_SPECS;
 
-        assert_eq!(eligible_specs.len(), 31);
+        assert_eq!(eligible_specs.len(), 34);
 
-        // Verify exact filesystem partition of `examples/*.bow` so no eligible file can be missed.
+        // Verify exact filesystem partition of examples/*.bow so no eligible file can be missed.
         let known_verified_only: BTreeSet<&str> =
             ["battery.bow", "battery_ok.bow"].into_iter().collect();
-        let known_deferred_n2b: BTreeSet<&str> = [
+        let known_deferred_n2b2: BTreeSet<&str> = [
             "effects.bow",
             "explicit_effects.bow",
-            "owned_replacement.bow",
-            "result_handling.bow",
-            "result_propagation.bow",
             "sensor_finish.bow",
             "sentinel.bow",
             "trusted_sensor.bow",
@@ -580,7 +611,7 @@ mod tests {
         .collect();
         let eligible_names: BTreeSet<&str> =
             eligible_specs.iter().map(|(name, ..)| *name).collect();
-        assert_eq!(eligible_names.len(), 31);
+        assert_eq!(eligible_names.len(), 34);
 
         let mut actual_eligible_on_disk = BTreeSet::new();
         for entry in fs::read_dir(&examples_dir).expect("read examples/") {
@@ -598,7 +629,7 @@ mod tests {
                 continue;
             }
             if known_verified_only.contains(file_name.as_str())
-                || known_deferred_n2b.contains(file_name.as_str())
+                || known_deferred_n2b2.contains(file_name.as_str())
             {
                 continue;
             }
@@ -608,10 +639,10 @@ mod tests {
             eligible_names.iter().map(|s| (*s).to_owned()).collect();
         assert_eq!(
             actual_eligible_on_disk, expected_on_disk,
-            "examples/ directory partition drifted from the 31-file Stage N2A census"
+            "examples/ directory partition drifted from the 34-file Stage N2B-1 census"
         );
 
-        // Execute full admission + ANF lowering + 1-to-1 validation on all 31 eligible files.
+        // Execute full admission + ANF lowering + 1-to-1 validation on all 34 eligible files.
         for &(file_name, direct_roots, driver_suffix, expected_closure_fns) in eligible_specs {
             let source = fs::read_to_string(examples_dir.join(file_name))
                 .unwrap_or_else(|e| panic!("read {file_name}: {e}"));
@@ -622,7 +653,7 @@ mod tests {
                 for &root_name in direct_roots {
                     let prepared = prepare_named_native_module_v2(&executable, root_name)
                         .unwrap_or_else(|e| {
-                            panic!("direct root `{root_name}` in {file_name} failed: {e}")
+                            panic!("direct root {root_name} in {file_name} failed: {e}")
                         });
                     prepared
                         .validated()
@@ -634,12 +665,12 @@ mod tests {
             let executable = prepare_execution(&wrapped, AdmissionLimits::default())
                 .unwrap_or_else(|e| panic!("prepare wrapped {file_name}: {e}"));
             let prepared = prepare_named_native_module_v2(&executable, "__n2a_driver")
-                .unwrap_or_else(|e| panic!("wrapped `{file_name}` failed N2A-1 pipeline: {e}"));
+                .unwrap_or_else(|e| panic!("wrapped {file_name} failed N2B-1 pipeline: {e}"));
             let validated = prepared.validated().expect("validated");
             assert_eq!(
                 validated.plan().functions.len(),
                 expected_closure_fns,
-                "wrapped `{file_name}` closure must cover every ordinary function in the file"
+                "wrapped {file_name} closure must cover every ordinary function in the file"
             );
         }
     }
@@ -667,59 +698,84 @@ fn entry() -> bool {
         let executable =
             prepare_execution(source, AdmissionLimits::default()).expect("compile source");
         let prepared =
-            prepare_named_native_module_v2(&executable, "entry").expect("N2A-1 pipeline");
+            prepare_named_native_module_v2(&executable, "entry").expect("N2B-1 pipeline");
         let validated = prepared.validated().expect("1-to-1 validation");
         assert_eq!(validated.plan().functions.len(), 4);
     }
 
     #[test]
-    fn negative_owned_replacement_example_fails_closed_with_replace_owned() {
+    fn positive_owned_replacement_example_admits_lowers_and_validates_while_resource_replacement_fails_closed(
+    ) {
+        // Resource-free owned record replacement (with inert cleanup scopes) is
+        // admitted in Stage N2B-1 and passes full ANF lowering and 1-to-1 MIR validation.
         let source = include_str!("../../../examples/owned_replacement.bow");
         let executable =
             prepare_execution(source, AdmissionLimits::default()).expect("owned_replacement HIR");
-        let Err(NativePrepareErrorV2::Admit(NativeAdmitError::Rejected(report))) =
-            prepare_named_native_module_v2(&executable, "demo")
-        else {
-            panic!("examples/owned_replacement.bow must fail closed in Stage N2A");
+        let prepared = prepare_named_native_module_v2(&executable, "demo")
+            .expect("examples/owned_replacement.bow must admit in Stage N2B-1");
+        let validated = prepared.validated().expect("1-to-1 validation");
+        assert_eq!(validated.plan().functions.len(), 2);
+        assert!(validated.plan().functions[0]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, PlanOpV2::ReplaceOwnedRecord { .. })));
+
+        // A resource-bearing ReplaceOwned (carrying a non-empty cleanup_plan) must
+        // continue failing closed for Stage N2B-2.
+        let exec_res = crate::execution::prepare_synthetic(
+            crate::hir::resources::fixture_with("fn demo(){let mut a=acquire();a=acquire();}"),
+            AdmissionLimits::default(),
+        )
+        .expect("resource-bearing ReplaceOwned fixture");
+        let Err(NativeAdmitError::Rejected(rep)) = admit_named_entry(&exec_res, "demo") else {
+            panic!("resource-bearing ReplaceOwned must fail closed in Stage N2B-1");
         };
-        assert_eq!(report.primary().reason, RejectionReason::ReplaceOwned);
-        assert!(!report.sites().is_empty());
-        assert!(!report.truncated());
-        assert!(report.has_reason(RejectionReason::ReplaceOwned));
-        assert!(report.has_reason(RejectionReason::CleanupFlowPresent));
+        assert!(rep.has_reason(RejectionReason::CleanupFlowPresent));
     }
 
     #[test]
-    fn negative_result_examples_fail_closed_with_result_reasons() {
+    fn positive_result_examples_admit_lower_and_validate_while_resource_results_fail_closed() {
+        // Resource-free Result construction, exhaustive match, BindResult, and
+        // or-return propagation are admitted in Stage N2B-1.
         let handling = include_str!("../../../examples/result_handling.bow");
         let exec_handling =
             prepare_execution(handling, AdmissionLimits::default()).expect("result_handling");
-        let Err(NativeAdmitError::Rejected(rep_handling)) =
-            admit_named_entry(&exec_handling, "demo")
-        else {
-            panic!("result_handling.bow must reject");
-        };
-        assert!(rep_handling.has_reason(RejectionReason::ResultType));
-        assert!(rep_handling.has_reason(RejectionReason::ResultConstruct));
-        assert!(rep_handling.has_reason(RejectionReason::MatchTerminator));
-        assert!(rep_handling.has_reason(RejectionReason::BindResult));
+        for root in ["demo", "success_demo"] {
+            let prep = prepare_named_native_module_v2(&exec_handling, root)
+                .unwrap_or_else(|e| panic!("result_handling::{root} must admit: {e}"));
+            let validated = prep.validated().expect("validate result_handling");
+            assert_eq!(validated.plan().results.len(), 1);
+        }
 
         let propagation = include_str!("../../../examples/result_propagation.bow");
         let exec_prop =
             prepare_execution(propagation, AdmissionLimits::default()).expect("result_propagation");
-        let Err(NativeAdmitError::Rejected(rep_prop)) = admit_named_entry(&exec_prop, "demo")
+        for root in ["demo", "failure_demo"] {
+            let prep = prepare_named_native_module_v2(&exec_prop, root)
+                .unwrap_or_else(|e| panic!("result_propagation::{root} must admit: {e}"));
+            let validated = prep.validated().expect("validate result_propagation");
+            assert_eq!(validated.plan().results.len(), 2);
+        }
+
+        // Result<Sensor, SensorError> wrapping a linear Resource remains fail-closed.
+        let trusted_sensor = include_str!("../../../examples/trusted_sensor.bow");
+        let sel_sample =
+            Selection::sensor_demo(Scenario::Sample, Grants::ALL, &["sample"]).unwrap();
+        let exec_sensor =
+            prepare_execution_with_profile(trusted_sensor, AdmissionLimits::default(), &sel_sample)
+                .expect("trusted_sensor");
+        let Err(NativeAdmitError::Rejected(rep_sensor)) = admit_named_entry(&exec_sensor, "sample")
         else {
-            panic!("result_propagation.bow must reject");
+            panic!("Result wrapping Resource must reject in Stage N2B-1");
         };
-        assert!(rep_prop.has_reason(RejectionReason::ResultType));
-        assert!(rep_prop.has_reason(RejectionReason::ResultConstruct));
-        assert!(rep_prop.has_reason(RejectionReason::PropagateTerminator));
-        assert!(rep_prop.has_reason(RejectionReason::ForwardErrorTerminator));
+        assert!(rep_sensor.has_reason(RejectionReason::ResourceType));
+        assert!(rep_sensor.has_reason(RejectionReason::TemporariesFlowPresent));
     }
 
     #[test]
     fn negative_effectful_and_resource_sensor_examples_fail_closed() {
-        // 1. `examples/explicit_effects.bow` (pure effectful ordinary functions).
+        // 1. examples/explicit_effects.bow (pure effectful ordinary functions).
         let explicit_effects = include_str!("../../../examples/explicit_effects.bow");
         let exec_eff = prepare_execution(explicit_effects, AdmissionLimits::default())
             .expect("explicit_effects");
@@ -728,7 +784,7 @@ fn entry() -> bool {
         };
         assert_eq!(rep_eff.primary().reason, RejectionReason::NonEmptyEffects);
 
-        // 2. `examples/trusted_sensor.bow` (Resource `Sensor` + `TrustedCall` + `Result` + `effects io`).
+        // 2. examples/trusted_sensor.bow (Resource Sensor + TrustedCall + effects io).
         let trusted_sensor = include_str!("../../../examples/trusted_sensor.bow");
         let sel_sample =
             Selection::sensor_demo(Scenario::Sample, Grants::ALL, &["sample"]).unwrap();
@@ -741,14 +797,12 @@ fn entry() -> bool {
         };
         assert!(rep_sensor.has_reason(RejectionReason::NonEmptyEffects));
         assert!(rep_sensor.has_reason(RejectionReason::ResourceType));
-        assert!(rep_sensor.has_reason(RejectionReason::ResultType));
         assert!(rep_sensor.has_reason(RejectionReason::TrustedCall));
-        assert!(rep_sensor.has_reason(RejectionReason::PropagateTerminator));
         assert!(rep_sensor.has_reason(RejectionReason::TrustedProfile));
         assert!(rep_sensor.has_reason(RejectionReason::CleanupFlowPresent));
         assert!(rep_sensor.has_reason(RejectionReason::TemporariesFlowPresent));
 
-        // 3. `examples/sensor_finish.bow`.
+        // 3. examples/sensor_finish.bow.
         let sensor_finish = include_str!("../../../examples/sensor_finish.bow");
         let exec_finish =
             prepare_execution_with_profile(sensor_finish, AdmissionLimits::default(), &sel_sample)
@@ -760,7 +814,7 @@ fn entry() -> bool {
         assert!(rep_finish.has_reason(RejectionReason::ResourceType));
         assert!(rep_finish.has_reason(RejectionReason::TrustedCall));
 
-        // 4. `examples/sentinel.bow` (full Sentinel 0 application).
+        // 4. examples/sentinel.bow (full Sentinel 0 application).
         let sentinel = include_str!("../../../examples/sentinel.bow");
         let sentinel_limits = AdmissionLimits {
             tokens: 2048,
@@ -782,41 +836,184 @@ fn entry() -> bool {
         };
         assert!(rep_sentinel.has_reason(RejectionReason::NonEmptyEffects));
         assert!(rep_sentinel.has_reason(RejectionReason::ResourceType));
-        assert!(rep_sentinel.has_reason(RejectionReason::ResultType));
         assert!(rep_sentinel.has_reason(RejectionReason::TrustedCall));
-        assert!(rep_sentinel.has_reason(RejectionReason::MatchTerminator));
-        assert!(rep_sentinel.has_reason(RejectionReason::BindResult));
         assert!(rep_sentinel.has_reason(RejectionReason::TrustedProfile));
+        assert!(rep_sentinel.has_reason(RejectionReason::CleanupFlowPresent));
+        assert!(rep_sentinel.has_reason(RejectionReason::TemporariesFlowPresent));
     }
 
     #[test]
     fn negative_unreached_dead_branch_callee_still_fails_closed() {
-        // Dead branch calling a function that performs `ReplaceOwned` must reject
-        // even though the callee is dynamically unreachable at runtime.
-        let dead_replace = r#"
+        // Dead branch calling a Stage N2B-2 effectful function must still reject
+        // transitively even though the callee is dynamically unreachable at runtime,
+        // provided the caller also declares an outer effect or calls an unreached
+        // effectful helper. Here root itself is pure except through a dead call when
+        // effects are declared on both, or we forge an unreached effectful callee in HIR.
+        let dead_replace_src = r#"
+// Unreached dead-branch ReplaceOwned callee now admits cleanly in Stage N2B-1.
 type Percent = range 0..100;
 record Boxed { v: Percent }
-fn dead_callee() -> Boxed {
+fn dead_replace() -> Boxed {
     let mut b = Boxed { v: 1 };
     b = Boxed { v: 2 };
     return b;
 }
 fn root() -> bool {
     if false {
-        let unused = dead_callee();
+        let unused = dead_replace();
         return unused.v == 2;
     }
     return true;
 }
 "#;
-        let exec = prepare_execution(dead_replace, AdmissionLimits::default()).unwrap();
-        let Err(NativeAdmitError::Rejected(rep)) = admit_named_entry(&exec, "root") else {
-            panic!("unreached ReplaceOwned callee must still fail closed");
-        };
-        assert!(rep.has_reason(RejectionReason::ReplaceOwned));
-        assert!(rep.has_reason(RejectionReason::CleanupFlowPresent));
+        let exec_ok = prepare_execution(dead_replace_src, AdmissionLimits::default()).unwrap();
+        assert!(admit_named_entry(&exec_ok, "root").is_ok());
 
-        // Verified root or parameterized root fails closed at `Entry`.
+        // Dynamically unreachable dead-branch callee returning a 4216-byte nested
+        // Result (> MAX_ROOT_RET_BYTES) must still fail closed transitively even
+        // though root() itself returns bool and never executes the dead branch.
+        let dead_oversized_src = r#"
+// Unreached dead-branch 4344-byte Result callee must fail closed under 2048-token cap.
+type Small = range 0..10;
+record Row16 {
+    f0: Small, f1: Small, f2: Small, f3: Small,
+    f4: Small, f5: Small, f6: Small, f7: Small,
+    f8: Small, f9: Small, f10: Small, f11: Small,
+    f12: Small, f13: Small, f14: Small, f15: Small
+}
+fn mk_row() -> Row16 {
+    return Row16 {
+        f0: 1, f1: 1, f2: 1, f3: 1,
+        f4: 1, f5: 1, f6: 1, f7: 1,
+        f8: 1, f9: 1, f10: 1, f11: 1,
+        f12: 1, f13: 1, f14: 1, f15: 1
+    };
+}
+fn drop_l1(x: Result<success: Row16, failure: Row16>) -> bool {
+    match x { Ok(a) => { return a.f0 == 1; } Error(b) => { return b.f0 == 1; } }
+}
+fn drop_l2(x: Result<
+    success: Result<success: Row16, failure: Row16>,
+    failure: Result<success: Row16, failure: Row16>
+>) -> bool {
+    match x { Ok(a) => { return drop_l1(a); } Error(b) => { return drop_l1(b); } }
+}
+fn drop_l3(x: Result<
+    success: Result<
+        success: Result<success: Row16, failure: Row16>,
+        failure: Result<success: Row16, failure: Row16>
+    >,
+    failure: Result<
+        success: Result<success: Row16, failure: Row16>,
+        failure: Result<success: Row16, failure: Row16>
+    >
+>) -> bool {
+    match x { Ok(a) => { return drop_l2(a); } Error(b) => { return drop_l2(b); } }
+}
+fn drop_l4(x: Result<
+    success: Result<
+        success: Result<
+            success: Result<success: Row16, failure: Row16>,
+            failure: Result<success: Row16, failure: Row16>
+        >,
+        failure: Result<
+            success: Result<success: Row16, failure: Row16>,
+            failure: Result<success: Row16, failure: Row16>
+        >
+    >,
+    failure: Result<
+        success: Result<
+            success: Result<success: Row16, failure: Row16>,
+            failure: Result<success: Row16, failure: Row16>
+        >,
+        failure: Result<
+            success: Result<success: Row16, failure: Row16>,
+            failure: Result<success: Row16, failure: Row16>
+        >
+    >
+>) -> bool {
+    match x { Ok(a) => { return drop_l3(a); } Error(b) => { return drop_l3(b); } }
+}
+fn dead_oversized() -> Result<
+    success: Result<
+        success: Result<
+            success: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >,
+            failure: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >
+        >,
+        failure: Result<
+            success: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >,
+            failure: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >
+        >
+    >,
+    failure: Result<
+        success: Result<
+            success: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >,
+            failure: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >
+        >,
+        failure: Result<
+            success: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >,
+            failure: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >
+        >
+    >
+> {
+    return Ok(Ok(Ok(Ok(Ok(mk_row())))));
+}
+fn root() -> bool {
+    if false {
+        match dead_oversized() {
+            Ok(a) => { return drop_l4(a); }
+            Error(b) => { return drop_l4(b); }
+        }
+    }
+    return true;
+}
+"#;
+        let wide_limits = AdmissionLimits {
+            tokens: 2048,
+            frontend_work: 10_000_000_000_000_000,
+            working_storage: 1_073_741_824,
+            diagnostic_storage: 4_194_304,
+            ..AdmissionLimits::default()
+        };
+        let exec_dead = prepare_execution(dead_oversized_src, wide_limits).expect("dead HIR");
+        let dead_fn_id = exec_dead
+            .program
+            .functions()
+            .iter()
+            .find(|f| f.name() == "dead_oversized")
+            .unwrap()
+            .id();
+        let Err(NativeAdmitError::Rejected(rep)) = admit_named_entry(&exec_dead, "root") else {
+            panic!("unreached oversized-Result callee must still fail closed");
+        };
+        assert!(rep.has_reason(RejectionReason::InvalidResultLayout));
+        assert!(rep.sites().iter().any(|s| s.function == Some(dead_fn_id)));
+
+        // Verified root or parameterized root fails closed at Entry.
         let battery_ok = include_str!("../../../examples/battery_ok.bow");
         let exec_ver = prepare_execution(battery_ok, AdmissionLimits::default()).unwrap();
         assert!(matches!(
@@ -841,7 +1038,7 @@ fn root() -> bool {
 
         // 1. ABI version mismatch.
         let mut bad_abi = clean_plan.clone();
-        bad_abi.abi_version = 1;
+        bad_abi.abi_version = 2;
         assert!(validate_plan(&admitted, &bad_abi).is_err());
 
         // 2. Target triple mismatch.
@@ -849,7 +1046,7 @@ fn root() -> bool {
         bad_triple.target_triple = "x86_64-pc-linux-gnu".to_owned();
         assert!(validate_plan(&admitted, &bad_triple).is_err());
 
-        // 3. Altered fuel charge units (`1 -> 2`).
+        // 3. Altered fuel charge units (1 -> 2).
         let mut bad_fuel_units = clean_plan.clone();
         let first_fuel = bad_fuel_units.functions[0].blocks[0]
             .ops
@@ -867,7 +1064,7 @@ fn root() -> bool {
         missing_fuel.functions[0].blocks[0].ops.remove(0);
         assert!(validate_plan(&admitted, &missing_fuel).is_err());
 
-        // 5. Altered expression depth (`depth + 1`).
+        // 5. Altered expression depth (depth + 1).
         let mut bad_depth = clean_plan.clone();
         let first_depth = bad_depth.functions[0].blocks[0]
             .ops
@@ -880,7 +1077,7 @@ fn root() -> bool {
         *first_depth += 1;
         assert!(validate_plan(&admitted, &bad_depth).is_err());
 
-        // 6. Swapped `CheckedSub` operands in `step`.
+        // 6. Swapped CheckedSub operands in step.
         let mut swapped_sub = clean_plan.clone();
         let step_fn = swapped_sub
             .functions
@@ -894,7 +1091,7 @@ fn root() -> bool {
         }
         assert!(validate_plan(&admitted, &swapped_sub).is_err());
 
-        // 7. Swapped `ConstructRecord` field values in `seed`.
+        // 7. Swapped ConstructRecord field values in seed.
         let mut swapped_rec = clean_plan.clone();
         let seed_fn = swapped_rec
             .functions
@@ -933,14 +1130,17 @@ fn root() -> bool {
             mir_block: crate::mir::BasicBlockId(0),
             is_mir_entry: false,
             ops: Vec::new(),
-            terminator: PlanTerminatorV2::ReturnValue { value: TempId(0) },
+            terminator: PlanTerminatorV2::ReturnValue {
+                value: TempId(0),
+                site: StopSiteId(0),
+            },
         });
         let dead_err = validate_plan(&admitted, &injected_block)
             .err()
             .expect("Pass 1 must reject unreachable PlanBlockV2");
         assert_eq!(dead_err.message, "unreachable PlanBlockV2 in function CFG");
 
-        // 10. Unreferenced extra row in `stop_sites` and corrupted coordinate in `stop_sites`.
+        // 10. Unreferenced extra row in stop_sites and corrupted coordinate in stop_sites.
         let mut extra_site = clean_plan.clone();
         extra_site.stop_sites.push(BowfinStopSiteV2 {
             op_line: 9999,
@@ -992,14 +1192,14 @@ fn root() -> bool {
         let clean_plan = lower_plan(&admitted).expect("lower root");
         assert!(validate_plan(&admitted, &clean_plan).is_ok());
 
-        // 1. N2A1-M02 Pass 1: mutating a mutable Record local's initializer WriteLocal to
-        // `is_init: false` must be rejected in Pass 1 because Stage N2A allows non-init
-        // WriteLocal reassignment strictly on `Bool | Range(_)`.
+        // 1. N2A1-M02 Pass 1: mutating a mutable Record local initializer WriteLocal to
+        // is_init: false must be rejected in Pass 1 because WriteLocal reassignment stays
+        // restricted to Bool | Range(_); whole-record replacement uses ReplaceOwnedRecord.
         let mut bad_record_reassign = clean_plan.clone();
         let rec_local_id = bad_record_reassign.functions[0]
             .locals
             .iter()
-            .find(|l| matches!(l.ty, super::plan::PlanTypeV2::Record(_)))
+            .find(|l| matches!(l.ty, PlanTypeV2::Record(_)))
             .expect("mutable Record local")
             .id;
         let mut flipped = false;
@@ -1019,10 +1219,10 @@ fn root() -> bool {
             .expect("non-scalar WriteLocal reassignment must fail");
         assert_eq!(
             rec_err.message,
-            "WriteLocal reassignment requires Bool or Range local in Stage N2A"
+            "WriteLocal reassignment requires Bool or Range local"
         );
 
-        // 2. N2A1-M03 `call_sites` bounds and table integrity mutations.
+        // 2. N2A1-M03 call_sites bounds and table integrity mutations.
         let oob_cs = super::plan::CallSiteId(u32::try_from(clean_plan.call_sites.len()).unwrap());
         let mut bad_call_value_cs = clean_plan.clone();
         let mut mutated_cv = false;
@@ -1106,7 +1306,6 @@ fn root() -> bool {
             })
             .expect("short-circuit bypass arm block");
 
-        // 3a. Injecting fuel charge into short-circuit bypass arm must fail Pass 2.
         let mut sc_injected_fuel = clean_plan.clone();
         sc_injected_fuel.functions[0].blocks[sc_arm_idx].ops.insert(
             0,
@@ -1123,7 +1322,6 @@ fn root() -> bool {
             "short-circuit arm ConstBool mismatch"
         );
 
-        // 3b. Out-of-bounds ShortCircuitSlotId in WriteShortCircuitSlot must fail Pass 1.
         let mut sc_oob_slot = clean_plan.clone();
         if let PlanOpV2::WriteShortCircuitSlot { slot, .. } =
             &mut sc_oob_slot.functions[0].blocks[sc_arm_idx].ops[1]
@@ -1138,7 +1336,6 @@ fn root() -> bool {
             "WriteShortCircuitSlot OOB"
         );
 
-        // 3c. Omitting WriteShortCircuitSlot on one arm of the diamond breaks must-def at join.
         let mut sc_missing_arm_write = clean_plan.clone();
         sc_missing_arm_write.functions[0].blocks[sc_arm_idx]
             .ops
@@ -1151,8 +1348,6 @@ fn root() -> bool {
             "ReadShortCircuitSlot OOB or not written on all incoming paths"
         );
 
-        // 3d. Writing the wrong ShortCircuitSlotId on the RHS arm while keeping the bypass arm's
-        // slot id breaks both join dominance and Pass 2 diamond correspondence.
         assert!(clean_plan.functions[0].short_circuit_slots.len() >= 2);
         let mut sc_mismatched_slot = clean_plan.clone();
         if let PlanOpV2::WriteShortCircuitSlot { slot, .. } =
@@ -1163,8 +1358,6 @@ fn root() -> bool {
         assert!(validate_plan(&admitted, &sc_mismatched_slot).is_err());
 
         // 4. N2A1-M03 intra-loop TempId use-before-def and back-edge non-dominance.
-        // Locate the `c = bump(c)` block inside the while-loop latch (`CallValue` to `bump`
-        // followed by `WriteLocal` to `c` and `Goto` back to the while header).
         let bump_id = clean_plan
             .functions
             .iter()
@@ -1197,8 +1390,6 @@ fn root() -> bool {
             .expect("while-loop latch block with back-edge Goto");
         assert_ne!(arg_temp, call_dst_temp);
 
-        // 4a. Same-block lexical use-before-def inside the loop latch: pass `call_dst_temp`
-        // as an argument to `CallValue` before `CallValue` defines `call_dst_temp`.
         let mut loop_same_block_ubd = clean_plan.clone();
         for op in &mut loop_same_block_ubd.functions[0].blocks[latch_b_idx].ops {
             if let PlanOpV2::CallValue { callee, args, .. } = op {
@@ -1216,8 +1407,6 @@ fn root() -> bool {
             "use of undefined or non-dominating TempId"
         );
 
-        // 4b. Loop-carried back-edge use-before-def: make a CompareNumeric in the loop header
-        // read `call_dst_temp` (defined only in the loop latch across the back-edge).
         let mut loop_backedge_ubd = clean_plan.clone();
         let mut rewrote_header = false;
         for op in &mut loop_backedge_ubd.functions[0].blocks[header_b_idx].ops {
@@ -1234,6 +1423,360 @@ fn root() -> bool {
                 .unwrap()
                 .message,
             "use of undefined or non-dominating TempId"
+        );
+    }
+
+    #[test]
+    fn stage_n2b1_admission_enforces_result_depth_and_4096_byte_abi_layout_ceilings() {
+        // 1. A 16-field record occupies 128 bytes. Five symmetric Result nesting
+        // levels grow as: L1=264B, L2=536B, L3=1080B, L4=2168B (<= 4096B, admitted),
+        // L5=4344B (> 4096B MAX_ROOT_RET_BYTES, rejected fail-closed at admission).
+        let src = r#"
+// ABI v3 4096-byte Result layout ceiling check.
+type Small = range 0..10;
+record Row16 {
+    f0: Small, f1: Small, f2: Small, f3: Small,
+    f4: Small, f5: Small, f6: Small, f7: Small,
+    f8: Small, f9: Small, f10: Small, f11: Small,
+    f12: Small, f13: Small, f14: Small, f15: Small
+}
+fn make_big() -> Row16 {
+    return Row16 {
+        f0: 1, f1: 1, f2: 1, f3: 1,
+        f4: 1, f5: 1, f6: 1, f7: 1,
+        f8: 1, f9: 1, f10: 1, f11: 1,
+        f12: 1, f13: 1, f14: 1, f15: 1
+    };
+}
+fn fits_2168_bytes() -> Result<
+    success: Result<
+        success: Result<
+            success: Result<success: Row16, failure: Row16>,
+            failure: Result<success: Row16, failure: Row16>
+        >,
+        failure: Result<
+            success: Result<success: Row16, failure: Row16>,
+            failure: Result<success: Row16, failure: Row16>
+        >
+    >,
+    failure: Result<
+        success: Result<
+            success: Result<success: Row16, failure: Row16>,
+            failure: Result<success: Row16, failure: Row16>
+        >,
+        failure: Result<
+            success: Result<success: Row16, failure: Row16>,
+            failure: Result<success: Row16, failure: Row16>
+        >
+    >
+> {
+    return Ok(Ok(Ok(Ok(make_big()))));
+}
+fn too_wide_result() -> Result<
+    success: Result<
+        success: Result<
+            success: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >,
+            failure: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >
+        >,
+        failure: Result<
+            success: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >,
+            failure: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >
+        >
+    >,
+    failure: Result<
+        success: Result<
+            success: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >,
+            failure: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >
+        >,
+        failure: Result<
+            success: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >,
+            failure: Result<
+                success: Result<success: Row16, failure: Row16>,
+                failure: Result<success: Row16, failure: Row16>
+            >
+        >
+    >
+> {
+    return Ok(fits_2168_bytes());
+}
+"#;
+        let wide_limits = AdmissionLimits {
+            tokens: 2048,
+            frontend_work: 10_000_000_000_000_000,
+            working_storage: 1_073_741_824,
+            diagnostic_storage: 4_194_304,
+            ..AdmissionLimits::default()
+        };
+        let mut exec = prepare_execution(src, wide_limits).expect("Row16 HIR");
+
+        // 2168-byte nested Result root admits, lowers, and validates cleanly.
+        let prep_fits = prepare_named_native_module_v2(&exec, "fits_2168_bytes")
+            .expect("2168-byte nested Result root must admit");
+        assert_eq!(prep_fits.plan().results.last().unwrap().byte_size, 2168);
+
+        // 4112-byte Result<Big512, Small> root fails closed with MalformedMirCoordinate.
+        let Err(NativeAdmitError::Rejected(rep_wide)) = admit_named_entry(&exec, "too_wide_result")
+        else {
+            panic!("4112-byte Result exceeding MAX_ROOT_RET_BYTES must reject");
+        };
+        assert!(rep_wide.has_reason(RejectionReason::InvalidResultLayout));
+
+        // 2. Forging a Record field to carry a Result payload must fail closed
+        // (rejected either by Contract::extract integrity or by native_v2 admission).
+        exec.program.fields[0].ty = ValueType::Result(ResultTypeId(0));
+        assert!(
+            admit_named_entry(&exec, "make_big").is_err(),
+            "Record containing Result field must fail closed"
+        );
+
+        // 3. Forging a cyclic Result table entry (violating topological order / MAX_RESULT_DEPTH)
+        // must fail closed at admission without recursing indefinitely.
+        let simple_res_src = r#"
+// Cyclic Result table fail-closed guard.
+type Code = range 0..5;
+fn mk_code() -> Code { return 1; }
+fn root() -> Result<success: Code, failure: Code> {
+    return Ok(mk_code());
+}
+"#;
+        let mut exec_cycle =
+            prepare_execution(simple_res_src, AdmissionLimits::default()).expect("simple_res");
+        exec_cycle.program.results[0].success = ValueType::Result(ResultTypeId(0));
+        assert!(
+            admit_named_entry(&exec_cycle, "root").is_err(),
+            "cyclic ResultTypeId must fail closed"
+        );
+    }
+
+    #[test]
+    fn stage_n2b1_validator_rejects_adversarial_result_cleanup_temp_region_and_replace_owned_mutations(
+    ) {
+        let source = r#"
+// Combined Stage N2B-1 adversarial validation fixture.
+type Val = range 0..100;
+type ErrCode = range 1..5;
+record Boxed { v: Val }
+
+fn take_res(input: Result<success: Val, failure: ErrCode>) -> Result<success: bool, failure: ErrCode> {
+    match input {
+        Ok(n) => { return Ok(n <= 50); }
+        Error(e) => { return Error(e); }
+    }
+}
+
+fn mk_err(c: ErrCode) -> ErrCode { return c; }
+fn root() -> Result<success: Val, failure: ErrCode> {
+    let mut b = Boxed { v: 20 };
+    b = Boxed { v: b.v + 5 };
+    let flag = take_res(Ok(b.v)) or return;
+    if flag {
+        return Ok(b.v);
+    }
+    return Error(mk_err(2));
+}
+"#;
+        let executable = prepare_execution(source, AdmissionLimits::default()).expect("compile");
+        let admitted = admit_named_entry(&executable, "root").expect("admit root");
+        let clean_plan = lower_plan(&admitted).expect("lower root");
+        assert!(validate_plan(&admitted, &clean_plan).is_ok());
+
+        // 1. Corrupting plan.results byte_size metadata fails structural table validation.
+        let mut bad_res_meta = clean_plan.clone();
+        bad_res_meta.results[0].byte_size += 8;
+        assert!(validate_plan(&admitted, &bad_res_meta).is_err());
+
+        // 2. Out-of-bounds ResultScrutineeSlotId on BranchResult fails Pass 1.
+        let mut bad_branch_slot = clean_plan.clone();
+        let mut mutated_br = false;
+        for block in &mut bad_branch_slot.functions[0].blocks {
+            if let PlanTerminatorV2::BranchResult { slot, .. } = &mut block.terminator {
+                *slot = ResultScrutineeSlotId(99);
+                mutated_br = true;
+                break;
+            }
+        }
+        assert!(mutated_br);
+        assert_eq!(
+            validate_plan(&admitted, &bad_branch_slot)
+                .err()
+                .unwrap()
+                .message,
+            "BranchResult slot OOB"
+        );
+
+        // 3. Removing WriteResultScrutineeSlot before BranchResult breaks Pass 1 must-def dominance.
+        let mut missing_scrutinee_write = clean_plan.clone();
+        for block in &mut missing_scrutinee_write.functions[0].blocks {
+            if matches!(block.terminator, PlanTerminatorV2::BranchResult { .. }) {
+                block
+                    .ops
+                    .retain(|op| !matches!(op, PlanOpV2::WriteResultScrutineeSlot { .. }));
+                break;
+            }
+        }
+        assert_eq!(
+            validate_plan(&admitted, &missing_scrutinee_write)
+                .err()
+                .unwrap()
+                .message,
+            "BranchResult slot type mismatch or not written before dispatch"
+        );
+
+        // 4. Forging ForwardResultError to use an outer ResultTypeId with a different failure
+        // type must fail Pass 1 type soundness.
+        let mismatch_src = r#"
+// Distinct failure types in plan.results for ForwardResultError tampering check.
+type Val = range 0..100;
+type ErrA = range 1..3;
+type ErrB = range 1..3;
+fn val(v: Val) -> Val { return v; }
+fn err_a(e: ErrA) -> ErrA { return e; }
+fn err_b(e: ErrB) -> ErrB { return e; }
+fn mk_b() -> Result<success: Val, failure: ErrB> { return Error(err_b(1)); }
+fn mk_a(flag: bool) -> Result<success: bool, failure: ErrA> {
+    if flag { return Ok(true); }
+    return Error(err_a(2));
+}
+fn root() -> Result<success: Val, failure: ErrA> {
+    let other = mk_b();
+    match other {
+        Ok(v) => {
+            let ok_flag = mk_a(v == 1) or return;
+            if ok_flag { return Ok(v); }
+            return Error(err_a(1));
+        }
+        Error(eb) => { return Ok(val(10)); }
+    }
+}
+"#;
+        let exec_mm = prepare_execution(mismatch_src, AdmissionLimits::default()).unwrap();
+        let adm_mm = admit_named_entry(&exec_mm, "root").unwrap();
+        let plan_mm = lower_plan(&adm_mm).unwrap();
+        assert!(validate_plan(&adm_mm, &plan_mm).is_ok());
+
+        let err_b_res = plan_mm
+            .results
+            .iter()
+            .find(|r| {
+                exec_mm.program.result_type(r.id).unwrap().failure
+                    != exec_mm
+                        .program
+                        .result_type(ResultTypeId(1))
+                        .unwrap()
+                        .failure
+                    || r.id == ResultTypeId(0)
+            })
+            .unwrap()
+            .id;
+        let mut bad_forward = plan_mm.clone();
+        let mut mutated_fwd = false;
+        for block in &mut bad_forward.functions[0].blocks {
+            for op in &mut block.ops {
+                if let PlanOpV2::ForwardResultError { inner, outer, .. } = op {
+                    // Point outer at ResultTypeId(0) (ErrB) while inner has ErrA.
+                    if *outer != err_b_res {
+                        *outer = err_b_res;
+                    } else {
+                        *inner = ResultTypeId(1);
+                    }
+                    mutated_fwd = true;
+                    break;
+                }
+            }
+        }
+        assert!(mutated_fwd);
+        let fwd_err = validate_plan(&adm_mm, &bad_forward).err().unwrap();
+        assert_eq!(
+            fwd_err.message,
+            "ForwardResultError inner/outer failure type or return_type mismatch"
+        );
+
+        // 5. Out-of-bounds TempRegionCounterId on BumpTempRegion fails Pass 1.
+        let mut bad_counter = clean_plan.clone();
+        let mut mutated_ctr = false;
+        for block in &mut bad_counter.functions[0].blocks {
+            for op in &mut block.ops {
+                if let PlanOpV2::IncrementTempRegionCounter { counter } = op {
+                    *counter = TempRegionCounterId(99);
+                    mutated_ctr = true;
+                    break;
+                }
+            }
+            if mutated_ctr {
+                break;
+            }
+        }
+        assert!(mutated_ctr);
+        assert_eq!(
+            validate_plan(&admitted, &bad_counter)
+                .err()
+                .unwrap()
+                .message,
+            "IncrementTempRegionCounter OOB or not reset on all incoming paths"
+        );
+
+        // 6. Removing one of the 5 ReplaceOwned commit fuel charges fails Pass 2 MIR replay.
+        let mut missing_replace_commit = clean_plan.clone();
+        let rep_pos = missing_replace_commit.functions[0].blocks[0]
+            .ops
+            .iter()
+            .position(|op| matches!(op, PlanOpV2::ReplaceOwnedRecord { .. }))
+            .expect("ReplaceOwnedRecord in root bb0");
+        // Immediately preceding ReplaceOwnedRecord are the Rhs/Protected/Prepared/Detached fuel charges.
+        assert!(matches!(
+            missing_replace_commit.functions[0].blocks[0].ops[rep_pos - 1],
+            PlanOpV2::ChargeFuel { .. }
+        ));
+        missing_replace_commit.functions[0].blocks[0]
+            .ops
+            .remove(rep_pos - 1);
+        assert!(validate_plan(&admitted, &missing_replace_commit).is_err());
+
+        // 7. Removing callee Result-parameter temporary_take fuel charge in take_res fails Pass 2.
+        let mut missing_param_take = clean_plan.clone();
+        let take_fn = missing_param_take
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "take_res")
+            .expect("take_res fn");
+        take_fn.blocks[0].ops.remove(0);
+        assert!(validate_plan(&admitted, &missing_param_take).is_err());
+
+        // 8. Corrupting ReturnValue stop site on a Result-returning root fails Pass 2 MIR replay.
+        let mut bad_return_site = clean_plan;
+        for block in &mut bad_return_site.functions[0].blocks {
+            if let PlanTerminatorV2::ReturnValue { site, .. } = &mut block.terminator {
+                *site = StopSiteId(9999);
+                break;
+            }
+        }
+        assert_eq!(
+            validate_plan(&admitted, &bad_return_site)
+                .err()
+                .unwrap()
+                .message,
+            "ReturnValue stop site OOB"
         );
     }
 }
