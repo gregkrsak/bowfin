@@ -99,10 +99,10 @@ fn rejected_programs_return_one_and_no_success_message() {
 #[test]
 fn usage_and_io_errors_return_two() {
     for args in [
-        vec![],
         vec!["build"],
         vec!["verify"],
         vec!["--version", "extra"],
+        vec!["--help", "extra"],
         vec!["verify", "one.bow", "two.bow"],
         vec!["verify", "file-that-does-not-exist.bow"],
     ] {
@@ -110,6 +110,8 @@ fn usage_and_io_errors_return_two() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty());
     }
+    assert!(run(&[]).status.success());
+    assert!(run(&["--help"]).status.success());
     assert!(run(&["--version"]).status.success());
 }
 
@@ -1236,4 +1238,78 @@ verified function unsafe_pull_mirror_a(array: &mut Array, amount: Pull)
     let _ = fs::remove_file(&ok_path);
     let _ = fs::remove_file(&bad_path);
     let _ = fs::remove_dir(&dir);
+}
+
+// Verify that trailing arguments after `--help` / `-h` / `help`, help flags
+// mixed alongside positional paths or other subcommand flags, and unknown
+// top-level command typos all fail closed on stderr with exit code 2, empty
+// stdout, and zero welcome-banner chatter.
+#[test]
+fn issue_207_subcommand_help_trailing_arguments_and_unknown_commands_fail_closed() {
+    let sample_path = example("battery_ok.bow");
+
+    // Trailing arguments after top-level or subcommand help fail closed with
+    // `error: too many arguments` on stderr and exit code 2.
+    for args in [
+        vec!["--help", "extra"],
+        vec!["-h", "extra"],
+        vec!["help", "extra"],
+        vec!["help", "check"],
+        vec!["check", "--help", "extra"],
+        vec!["verify", "-h", "extra"],
+        vec!["run", "--help", &sample_path],
+        vec!["build", "-h", "--experimental-native"],
+        vec!["audit", "--help", "extra"],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(out.stderr, b"error: too many arguments\n", "{args:?}");
+    }
+
+    // Help flags mixed after positional source paths or other subcommand flags
+    // fail closed on stderr with exit code 2 rather than silently executing or
+    // printing help mid-invocation.
+    for (args, expected_flag) in [
+        (vec!["check", &sample_path, "--help"], "--help"),
+        (vec!["verify", "--require-proof", "-h"], "-h"),
+        (vec!["run", &sample_path, "--help"], "--help"),
+        (vec!["run", &sample_path, "--function", "main", "-h"], "-h"),
+        (vec!["audit", &sample_path, "-h"], "-h"),
+        (vec!["build", &sample_path, "--help"], "--help"),
+        (
+            vec![
+                "build",
+                &sample_path,
+                "--experimental-native",
+                "--emit-c",
+                "-h",
+            ],
+            "-h",
+        ),
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            stderr,
+            format!("error: unexpected arguments alongside {expected_flag}\n"),
+            "{args:?}"
+        );
+    }
+
+    // Unknown top-level commands report a crisp error and `--help` hint on
+    // stderr with exit code 2 and never print the welcome banner.
+    for unknown in ["foo", "--bogus", "-x"] {
+        let out = run(&[unknown]);
+        assert_eq!(out.status.code(), Some(2), "{unknown}");
+        assert!(out.stdout.is_empty(), "{unknown}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            stderr,
+            format!("error: unknown command `{unknown}`\nrun 'bowfin --help' for usage\n")
+        );
+        assert!(!stderr.contains("Welcome!"));
+    }
 }

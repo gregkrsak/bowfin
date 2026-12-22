@@ -21,29 +21,25 @@ fn example(name: &str) -> String {
 
 #[test]
 fn m2_version_and_usage_identify_canonical_bowfin_command() {
-    let version = "bowfin 0.0.1 (vertical-slice prototype)\n";
+    let version = format!("Bowfin v{} (Goldfish)\n", env!("CARGO_PKG_VERSION"));
     for flag in ["--version", "-V"] {
         let output = invoke(&[flag]);
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(output.stdout, version.as_bytes());
         assert!(output.stderr.is_empty());
     }
-    // The canonical binary prints exact usage synopses without any legacy compatibility-role line.
+    // Subcommands invoked without their required .bow path or with an unknown
+    // top-level command name fail closed on stderr with exit code 2.
     for (args, prefix, usage) in [
-        (
-            vec![],
-            "",
-            "usage: bowfin <check|verify [--require-proof]> <file.bow>\n",
-        ),
         (
             vec!["verify"],
             "error: missing .bow input path\n",
             "usage: bowfin <check|verify [--require-proof]> <file.bow>\n",
         ),
         (
-            vec!["--help"],
-            "error: unknown command `--help`\n",
-            "usage: bowfin <check|verify [--require-proof]> <file.bow>\n",
+            vec!["foo"],
+            "error: unknown command `foo`\n",
+            "run 'bowfin --help' for usage\n",
         ),
         (
             vec!["run"],
@@ -61,9 +57,12 @@ fn m2_version_and_usage_identify_canonical_bowfin_command() {
         assert!(output.stdout.is_empty());
         assert_eq!(output.stderr, format!("{prefix}{usage}").as_bytes());
     }
-    // Extra arguments passed alongside --version fail closed with exit code 2.
-    let output = invoke_expecting(&["--version", "extra"], 2);
-    assert_eq!(output.stderr, b"error: too many arguments\n");
+    // Extra arguments passed alongside --version or -V fail closed with exit code 2.
+    for flag in ["--version", "-V"] {
+        let output = invoke_expecting(&[flag, "extra"], 2);
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, b"error: too many arguments\n");
+    }
 }
 
 #[test]
@@ -300,4 +299,163 @@ fn m2_cargo_metadata_selects_sole_canonical_bowfin_binary() {
     // No legacy Cargo package, library crate, or binary alias facade is declared.
     assert!(!manifest.contains("name = \"klyxr-compiler\""));
     assert!(!manifest.contains("name = \"klyxr_compiler\""));
+}
+
+// Verify that invoking `bowfin` with zero arguments exits 0 with empty stderr
+// and prints the exact Goldfish welcome banner derived dynamically from
+// CARGO_PKG_VERSION, matching the `--version` / `-V` identity header.
+#[test]
+fn issue_207_no_args_welcome_banner_and_version_codename_are_exact() {
+    let pkg_version = env!("CARGO_PKG_VERSION");
+    let expected_welcome = format!(
+        "\
+Bowfin v{pkg_version} (Goldfish)
+Copyright (c) 2026 Greg M. Krsak
+Licensed under Apache-2.0 WITH LLVM-exception
+https://bowfin-lang.com/
+
+Welcome! Systems programming you can reason about.
+
+Usage: bowfin <command> [options] <file.bow>
+
+Commands:
+  check    Type-check, ownership-check, and effect-check a .bow file
+  verify   Verify contracts (use --require-proof to require >= 1 proof)
+  run      Execute a .bow program in the reference interpreter
+  build    Compile a .bow program (--experimental-native)
+  audit    Inspect execution trace and custody audit output
+
+Run `bowfin --help` for all commands, options, and exit codes.\n"
+    );
+
+    let output = invoke_expecting(&[], 0);
+    assert!(output.stderr.is_empty());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected_welcome);
+
+    let version_out = invoke_expecting(&["--version"], 0);
+    assert!(version_out.stderr.is_empty());
+    let version_str = String::from_utf8(version_out.stdout).unwrap();
+    assert_eq!(version_str, format!("Bowfin v{pkg_version} (Goldfish)\n"));
+    assert!(expected_welcome.starts_with(version_str.trim_end()));
+    assert!(!expected_welcome.contains("Sturgeon"));
+    assert!(!expected_welcome.contains("vertical-slice prototype"));
+}
+
+// Verify that `--help`, `-h`, `help`, and `<command> --help` / `-h` across all
+// five primary subcommands exit 0 on stdout with identical reference text that
+// documents every CLI flag, subcommand, profile selector, budget ceiling, and
+// exit code implemented in `compiler/main.rs`.
+#[test]
+fn issue_207_help_reference_covers_every_main_flag_command_and_exit_code() {
+    let canonical = invoke_expecting(&["--help"], 0);
+    assert!(canonical.stderr.is_empty());
+    let help_text = String::from_utf8(canonical.stdout).unwrap();
+
+    // Header and core sections must be present and anchored to CARGO_PKG_VERSION.
+    let expected_header = format!("Bowfin v{} (Goldfish)\n", env!("CARGO_PKG_VERSION"));
+    assert!(help_text.starts_with(&expected_header), "{help_text}");
+    for required_fragment in [
+        "Copyright (c) 2026 Greg M. Krsak",
+        "Licensed under Apache-2.0 WITH LLVM-exception",
+        "https://bowfin-lang.com/",
+        "Global Options:",
+        "check & verify Options:",
+        "run & audit Options:",
+        "build Options:",
+        "Exit Codes:",
+        "commentless-source",
+        "sensor-demo",
+        "no-sensor",
+        "open-io-failure",
+        "no-sample",
+        "read-io-failure",
+        "finish-io-failure",
+        "finish-partial-io-failure",
+        "warning",
+        "critical",
+        "finish-release",
+        "open-finish-release",
+        "open-release",
+        "read-release",
+        "BOWFIN_LLC",
+        "BOWFIN_GCC",
+    ] {
+        assert!(
+            help_text.contains(required_fragment),
+            "missing `{required_fragment}` in `--help` output"
+        );
+    }
+
+    // Extract every `--<name>` CLI option literal directly from compiler/main.rs
+    // so any future flag added to main.rs cannot silently drift out of `--help`.
+    let main_src = include_str!("../main.rs");
+    let mut discovered_long_flags = std::collections::BTreeSet::new();
+    let bytes = main_src.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'"'
+            && bytes[i + 1] == b'-'
+            && bytes[i + 2] == b'-'
+            && bytes[i + 3].is_ascii_lowercase()
+        {
+            let start = i + 1;
+            let mut end = i + 4;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_lowercase()
+                    || bytes[end].is_ascii_digit()
+                    || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b'"' {
+                discovered_long_flags.insert(&main_src[start..end]);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    assert!(
+        discovered_long_flags.len() >= 27,
+        "expected full CLI flag set from compiler/main.rs, found {discovered_long_flags:?}"
+    );
+    for flag in discovered_long_flags {
+        assert!(
+            help_text.contains(flag),
+            "CLI flag `{flag}` from compiler/main.rs is missing from `bowfin --help`"
+        );
+    }
+    for short_flag in ["-h,", "-V,", "-o,"] {
+        assert!(
+            help_text.contains(short_flag),
+            "short flag `{short_flag}` missing from `bowfin --help`"
+        );
+    }
+    for exit_line in ["  0    ", "  1    ", "  2    "] {
+        assert!(
+            help_text.contains(exit_line),
+            "exit code row `{exit_line}` missing from `bowfin --help`"
+        );
+    }
+
+    // Top-level aliases (`-h`, `help`) and `<command> --help` / `-h` for every
+    // shipped subcommand must emit the exact same reference text on stdout.
+    for alias in [
+        &["-h"][..],
+        &["help"][..],
+        &["check", "--help"][..],
+        &["check", "-h"][..],
+        &["verify", "--help"][..],
+        &["verify", "-h"][..],
+        &["run", "--help"][..],
+        &["run", "-h"][..],
+        &["build", "--help"][..],
+        &["build", "-h"][..],
+        &["audit", "--help"][..],
+        &["audit", "-h"][..],
+    ] {
+        let out = invoke_expecting(alias, 0);
+        assert!(out.stderr.is_empty(), "{alias:?}");
+        assert_eq!(out.stdout, help_text.as_bytes(), "{alias:?}");
+    }
 }

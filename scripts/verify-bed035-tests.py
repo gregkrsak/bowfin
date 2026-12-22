@@ -274,6 +274,23 @@ STAGE_N2B2A_LIVE_IGNORED_COUNT = 9
 STAGE_N2B2A_LIVE_IGNORED_SHA256 = "ec2de878094e5a53ac071eca3a6e3ad60f0eb9abcf4a4fc10919e865298cf9e3"
 STAGE_N2B2A_COMPLETE_COUNT = 2850
 STAGE_N2B2A_COMPLETE_SHA256 = "097570e2e9c88a290c541371c2790d00106cdc78483d6b8a6a97435d1f9022ef"
+
+# Classified post-Stage-N2B-2a regression controls for Issue #207 (friendly
+# no-arguments welcome screen, Goldfish --version / -V header, complete
+# --help / -h / help and subcommand --help / -h CLI reference synchronized
+# against compiler/main.rs flags, and fail-closed trailing-argument and
+# unknown-command diagnostics). Peeled prior to Stage N2B-2a projection so all
+# predecessor manifests and SHA-256 digests remain byte-identical while
+# hash-pinning the complete live workspace test inventory.
+ISSUE_207_ADDITIONS = {
+    "tests/cli.rs::issue_207_subcommand_help_trailing_arguments_and_unknown_commands_fail_closed": "cli_subcommand_help_and_fail_closed_boundaries",
+    "tests/toolchain_identity.rs::issue_207_help_reference_covers_every_main_flag_command_and_exit_code": "cli_full_help_reference_and_flag_sync",
+    "tests/toolchain_identity.rs::issue_207_no_args_welcome_banner_and_version_codename_are_exact": "cli_welcome_banner_and_goldfish_version",
+}
+ISSUE_207_ADDITIONS_COUNT = 3
+ISSUE_207_ADDITIONS_SHA256 = "99deee8e69d81a1c4b39c4ad62e4fceaa8d85797272fea74ddf69af7eb352997"
+ISSUE_207_COMPLETE_COUNT = 2853
+ISSUE_207_COMPLETE_SHA256 = "67fca0c95e3559f7db7cbf4a2be11865a13abe9478b7151e707f09f97caefc4e"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -391,7 +408,28 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Stage-N2B-2a active and ignored test
+# First verify and hash-pin the live post-Issue-#207 active test inventory
+# across all 39 Cargo targets before projecting out the three classified CLI
+# welcome/help regression controls to recover the exact Stage N2B-2a inventory.
+issue_207_complete_actual = dict(actual)
+assert len(ISSUE_207_ADDITIONS) == ISSUE_207_ADDITIONS_COUNT, "unexpected Issue #207 addition definition count"
+assert inventory_digest(ISSUE_207_ADDITIONS) == ISSUE_207_ADDITIONS_SHA256, "changed Issue #207 addition inventory"
+assert all(issue_207_complete_actual.get(identity) == "ok" for identity in ISSUE_207_ADDITIONS), "missing or failing Issue #207 active control"
+assert not (set(ISSUE_207_ADDITIONS) & (stage_n1_ignored | stage_n2a_ignored)), "Issue #207 active and ignored inventories overlap"
+assert len(issue_207_complete_actual) == STAGE_N2B2A_COMPLETE_COUNT + ISSUE_207_ADDITIONS_COUNT == ISSUE_207_COMPLETE_COUNT, "unexpected Issue #207 complete test count"
+assert inventory_digest(issue_207_complete_actual) == ISSUE_207_COMPLETE_SHA256, "changed Issue #207 complete test inventory"
+actual = {
+    identity: outcome
+    for identity, outcome in issue_207_complete_actual.items()
+    if identity not in ISSUE_207_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_207_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+summaries = [len(group) for group in groups]
+
+# Verify and hash-pin the projected post-Stage-N2B-2a active and ignored test
 # inventories across all 39 Cargo targets before projecting back to Stage N2B-1.
 stage_n2b2a_complete_actual = dict(actual)
 stage_n2b2a_live_ignored = set(stage_n2a_ignored)
@@ -1034,3 +1072,15 @@ for identity, classification in sorted(STAGE_N2B2A_IGNORED_ADDITIONS.items()):
 print(f"BED-038 Stage N2B-2a additions SHA-256: {inventory_digest(STAGE_N2B2A_ADDITIONS)}")
 print(f"BED-038 Stage N2B-2a live ignored controls SHA-256: {inventory_digest(stage_n2b2a_live_ignored)}")
 print(f"BED-038 Stage N2B-2a live complete inventory SHA-256: {inventory_digest(stage_n2b2a_complete_actual)}")
+
+assert not (set(stage_n2b2a_complete_actual) & set(ISSUE_207_ADDITIONS)), "Issue #207 addition substitutes a Stage N2B-2a identity"
+assert set(issue_207_complete_actual) == set(stage_n2b2a_complete_actual) | set(ISSUE_207_ADDITIONS), "unexpected or missing Issue #207 complete-profile identity"
+print(
+    f"Issue #207 complete-profile reconciliation: {STAGE_N2B2A_COMPLETE_COUNT} exact Stage N2B-2a predecessors + "
+    f"{ISSUE_207_ADDITIONS_COUNT} classified CLI welcome/help additions = "
+    f"{ISSUE_207_COMPLETE_COUNT} passed across {ISSUE_198_EXPECTED_TARGETS} distinct Cargo targets"
+)
+for identity, classification in sorted(ISSUE_207_ADDITIONS.items()):
+    print(f"Issue #207 control: {identity}; class={classification}")
+print(f"Issue #207 additions SHA-256: {inventory_digest(ISSUE_207_ADDITIONS)}")
+print(f"Issue #207 live complete inventory SHA-256: {inventory_digest(issue_207_complete_actual)}")
