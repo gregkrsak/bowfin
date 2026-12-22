@@ -107,6 +107,7 @@ fn run() -> Result<(), i32> {
         print_usage();
         return Err(2);
     };
+    require_bow_source_path(&path)?;
 
     let source = match fs::read_to_string(&path) {
         Ok(source) => source,
@@ -222,6 +223,29 @@ fn run() -> Result<(), i32> {
 // binary, documenting the optional strict proof flag supported by verify.
 fn print_usage() {
     eprintln!("usage: {COMMAND} <check|verify [--require-proof]> <file.bow>");
+}
+
+// Enforce that every CLI source input path carries an exact lowercase .bow
+// extension with a non-empty filename stem and no trailing directory separator
+// before touching the filesystem. Legacy .klx paths, uppercase .BOW suffixes,
+// compound extensions such as .bow.txt, bare .bow dotfiles, and extensionless
+// paths fail closed with exit code 2 and a plain-English diagnostic on stderr.
+fn require_bow_source_path(path: &str) -> Result<(), i32> {
+    let candidate = Path::new(path);
+    let has_trailing_separator = path.ends_with('/') || path.ends_with(std::path::MAIN_SEPARATOR);
+    let has_bow_extension = candidate.extension().and_then(|ext| ext.to_str()) == Some("bow");
+    let has_nonempty_stem = candidate
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .is_some();
+    if has_trailing_separator || !has_bow_extension || !has_nonempty_stem {
+        eprintln!(
+            "error: unsupported source file extension for `{path}`; Bowfin source files must use the .bow extension"
+        );
+        return Err(2);
+    }
+    Ok(())
 }
 
 fn parse_profile_selection(
@@ -431,6 +455,7 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
     }
     let selection =
         parse_profile_selection(profile, scenario, grants, sensor_limit, &entry, audit)?;
+    require_bow_source_path(&path)?;
     let file = match fs::File::open(&path) {
         Ok(f) => f,
         Err(_) => {
@@ -749,6 +774,13 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         eprintln!("error: output path specified more than once");
         return Err(2);
     }
+    if admission.validate().is_err() {
+        eprintln!("error: configured build limit is zero or exceeds supported maximum");
+        return Err(2);
+    }
+    let selection =
+        parse_profile_selection(profile, scenario, grants, sensor_limit, &entry, false)?;
+    require_bow_source_path(&path)?;
     let output_path = match inline_output.or(explicit_output) {
         Some(p) => p,
         None => derive_default_build_output(&path, mode)?,
@@ -757,13 +789,6 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         eprintln!("error: output path collides with input source path");
         return Err(2);
     }
-    if admission.validate().is_err() {
-        eprintln!("error: configured build limit is zero or exceeds supported maximum");
-        return Err(2);
-    }
-
-    let selection =
-        parse_profile_selection(profile, scenario, grants, sensor_limit, &entry, false)?;
     let file = match fs::File::open(&path) {
         Ok(f) => f,
         Err(_) => {

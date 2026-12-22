@@ -183,8 +183,15 @@ fn m2_failures_and_option_validation_preserve_results() {
             2,
             "profile options and audit require --profile sensor-demo",
         ),
+        // A missing .bow path passes CLI extension validation and exercises
+        // host source-input open failure classification.
         (
-            vec!["run", "/a/nonexistent/bowfin-input", "--function", "demo"],
+            vec![
+                "run",
+                "/a/nonexistent/bowfin-input.bow",
+                "--function",
+                "demo",
+            ],
             2,
             "detected host/tool failure: source input",
         ),

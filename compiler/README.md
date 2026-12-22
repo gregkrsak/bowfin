@@ -213,7 +213,7 @@ If you are on **64-bit Linux (`x86_64`)** and want to compile a **resource-free*
 
 - **Exit codes:** `0` = success, `1` = code/proof/runtime/lint failure, `2` = command usage, missing toolchain, or file error.
 - **Comment reminder:** By default, Bowfin prints a gentle warning if a nonempty `.bow` file has no `//` comments. Override with `--allow commentless-source`, `--warn commentless-source`, or `--deny commentless-source`.
-- **Opening `.bow` files:** Another app called VirtualBow also uses `.bow`. Run `bowfin` from your terminal or open `.bow` files directly from your text editor rather than double-clicking them. (`bowfin` is the sole CLI binary; the legacy `klyxr` compatibility command alias has been retired, while explicit `.klx` source paths remain accepted.)
+- **Opening `.bow` files:** Another app called VirtualBow also uses `.bow`. Run `bowfin` from your terminal or open `.bow` files directly from your text editor rather than double-clicking them. (`bowfin` is the sole CLI binary and `.bow` is the sole accepted source file extension; legacy `.klx` and other non-`.bow` paths are rejected with exit code `2`.)
 
 ---
 
