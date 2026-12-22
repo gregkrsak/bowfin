@@ -379,12 +379,21 @@ fn issue_207_help_reference_covers_every_main_flag_command_and_exit_code() {
         "read-release",
         "BOWFIN_LLC",
         "BOWFIN_GCC",
+        "--sensor-limit <count>             `sensor-demo` Sensor handle ceiling\n                                     (default: 16, max: 1024)",
     ] {
         assert!(
             help_text.contains(required_fragment),
             "missing `{required_fragment}` in `--help` output"
         );
     }
+    // Both the reference interpreter (`Selection::with_sensor_limit`) and Stage
+    // N2B-2a native compilation (`BOWFIN_V2_MAX_CUSTODY_SLOTS = 1024`) support
+    // the full `1..=1024` Sensor handle range; `64` is the `--max-trace-depth`
+    // ceiling and must never be claimed as a native `--sensor-limit` cap.
+    assert!(
+        !help_text.contains("native build max: 64"),
+        "`bowfin --help` must not claim a 64-handle native build cap for `--sensor-limit`"
+    );
 
     // Extract every `--<name>` CLI option literal directly from compiler/main.rs
     // so any future flag added to main.rs cannot silently drift out of `--help`.

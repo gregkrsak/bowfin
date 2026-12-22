@@ -362,7 +362,7 @@ run & audit Options:
                                      `all`, `none`, `finish-release`, `open-finish-release`,
                                      `open-release`, `read-release`, `release`
   --sensor-limit <count>             `sensor-demo` Sensor handle ceiling
-                                     (default: 16, max: 1024; native build max: 64)
+                                     (default: 16, max: 1024)
   --max-steps <steps>                Interpreter execution step fuel
                                      (default: {}, max: {})
   --max-call-depth <frames>          Interpreter call-stack frame ceiling
