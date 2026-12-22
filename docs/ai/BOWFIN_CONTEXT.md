@@ -8,7 +8,7 @@
 
 Adopted primary domain: `bowfin-lang.com` (external cutover deferred)
 Operational legacy public sites: `klyxr.com`, `klyxr.online` (retained endpoints)
-Primary source extension: `.bow` on migration staging; explicit `.klx` input retained<br>
+Primary source extension: `.bow` (sole CLI source extension; legacy `.klx` and non-`.bow` paths rejected)<br>
 CLI executable: `bowfin` (sole CLI binary; legacy `klyxr` compatibility alias retired)
 
 Primary public line:
@@ -436,7 +436,7 @@ Current locked brand direction:
 - canonical CLI casing: `bowfin` (sole CLI binary; legacy `klyxr` compatibility alias retired)
 - adopted repository destination: `gregkrsak/bowfin`; operational repository: `gregkrsak/bowfin` after authorized cutover
 - desktop and mobile derived layouts may adapt placement, scale and composition while preserving the supplied fish design and proportions
-- source extension: `.bow` on migration staging; explicit `.klx` input retained
+- source extension: `.bow` (sole CLI source extension; legacy `.klx` and non-`.bow` paths rejected)
 - visual mode: dark-first
 - primary aesthetic: premium developer tooling, precise, modern, non-hype
 - palette direction: dark/obsidian with cyan, blue, violet and the canonical fish's amber-gold accents
