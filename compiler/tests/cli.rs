@@ -575,7 +575,7 @@ fn exclusive_reference_field_write_cli_preserves_proof_scope_and_final_gate_diag
     }
 }
 
-// Verify strict --require-proof enforcement on bowfin verify and klyxr verify:
+// Verify strict --require-proof enforcement on bowfin verify:
 // 1. Default verify without --require-proof remains backwards-compatible (exits 0
 //    while printing function bodies proven: 0) on ordinary-only programs,
 //    including an ordinary function that traps with range underflow under run.
@@ -656,7 +656,7 @@ function helper() -> Percent {{
 
     // Strict --require-proof fails closed (exit 1, empty stdout) in both flag
     // positions and alongside lint options on ordinary-only and declarations-only files.
-    for binary in [env!("CARGO_BIN_EXE_bowfin"), env!("CARGO_BIN_EXE_klyxr")] {
+    for binary in [env!("CARGO_BIN_EXE_bowfin")] {
         for args in [
             vec!["verify", "--require-proof", underflow_str],
             vec!["verify", underflow_str, "--require-proof"],

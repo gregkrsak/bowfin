@@ -35,17 +35,10 @@ fn run() -> Result<(), i32> {
             eprintln!("error: too many arguments");
             return Err(2);
         }
-        if COMMAND == "klyxr" {
-            println!(
-                "klyxr {} (Bowfin compatibility command; vertical-slice prototype)",
-                env!("CARGO_PKG_VERSION")
-            );
-        } else {
-            println!(
-                "bowfin {} (vertical-slice prototype)",
-                env!("CARGO_PKG_VERSION")
-            );
-        }
+        println!(
+            "bowfin {} (vertical-slice prototype)",
+            env!("CARGO_PKG_VERSION")
+        );
         return Ok(());
     }
 
@@ -225,18 +218,10 @@ fn run() -> Result<(), i32> {
     Err(1)
 }
 
-// Print the top-level CLI synopsis for check and verify, documenting the
-// optional strict proof flag supported by verify and emitting the legacy alias
-// role line when invoked through the compatibility binary.
+// Print the top-level CLI synopsis for check and verify on the canonical bowfin
+// binary, documenting the optional strict proof flag supported by verify.
 fn print_usage() {
     eprintln!("usage: {COMMAND} <check|verify [--require-proof]> <file.bow>");
-    print_compatibility_role();
-}
-
-fn print_compatibility_role() {
-    if COMMAND == "klyxr" {
-        eprintln!("klyxr is the compatibility command for bowfin");
-    }
 }
 
 fn parse_profile_selection(
@@ -335,7 +320,6 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
     use execution::{AdmissionLimits, ExecutionLimits};
     let Some(path) = args.next() else {
         eprintln!("usage: {COMMAND} run <file.bow> --function <name> [limit overrides]");
-        print_compatibility_role();
         return Err(2);
     };
     let mut admission = AdmissionLimits::default();
@@ -556,7 +540,6 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         eprintln!(
             "usage: {COMMAND} build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm | --emit-c) [-o <output>]"
         );
-        print_compatibility_role();
         return Err(2);
     };
 

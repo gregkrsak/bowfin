@@ -15,6 +15,3 @@ path = "lib.rs"
 name = "bowfin"
 path = "main.rs"
 
-[[bin]]
-name = "klyxr"
-path = "compat_main.rs"

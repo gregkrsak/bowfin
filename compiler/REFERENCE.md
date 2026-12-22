@@ -1880,9 +1880,10 @@ satisfies it, including bare, inline, trailing, EOF, `///` and `//!` comments.
 After the explicit input path, `check`, `verify`, `run` and `audit` accept one of
 `--allow commentless-source`, `--warn commentless-source` or
 `--deny commentless-source`. Repeated or conflicting levels are usage errors.
-There is no path-based exemption, source directive or manifest discovery. The
-`klyxr` compatibility executable uses the same policy. Library parsing and
-compilation remain nonprinting and do not enforce CLI lint policy.
+There is no path-based exemption, source directive or manifest discovery. `bowfin`
+is the sole CLI binary (the legacy `klyxr` compatibility executable alias was
+retired under Issue #198). Library parsing and compilation remain nonprinting
+and do not enforce CLI lint policy.
 
 Lint reporting has an independent 65,536-byte default and 1,048,576-byte maximum
 ceiling, selected with `--max-lint-report-bytes N`. The ceiling includes escaped

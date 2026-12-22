@@ -9,7 +9,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const COMMANDS: [&str; 2] = [env!("CARGO_BIN_EXE_bowfin"), env!("CARGO_BIN_EXE_klyxr")];
+const COMMANDS: [&str; 1] = [env!("CARGO_BIN_EXE_bowfin")];
 const UNSELECTED_ACCEPTED: [&str; 37] = [
     "battery",
     "battery_ok",
@@ -951,7 +951,7 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
 }
 
 #[test]
-fn m3_legacy_and_canonical_paths_preserve_both_commands() {
+fn m3_legacy_and_canonical_paths_preserve_command_outcomes() {
     let scratch = Scratch::new("identical");
     for (name, root, expected, profile) in [
         ("ordinary_run", "loop_demo", "Percent(0)\n", false),

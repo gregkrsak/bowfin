@@ -152,10 +152,7 @@ fn propagation_cli_nominal_failure_mismatch_is_frontend_class_one() {
     assert!(output.stdout.is_empty());
 }
 
-const N2A_COMMANDS: [(&str, &str); 2] = [
-    (env!("CARGO_BIN_EXE_bowfin"), "bowfin"),
-    (env!("CARGO_BIN_EXE_klyxr"), "klyxr"),
-];
+const N2A_COMMANDS: [(&str, &str); 1] = [(env!("CARGO_BIN_EXE_bowfin"), "bowfin")];
 
 struct CliScratchDir(std::path::PathBuf);
 
@@ -181,7 +178,7 @@ fn example_path(name: &str) -> String {
 }
 
 #[test]
-fn stage_n2a_cli_build_emit_llvm_and_emit_c_offline_and_klyxr_parity() {
+fn stage_n2a_cli_build_emit_llvm_and_emit_c_offline() {
     let scratch = CliScratchDir::new("emit-offline");
     let ordinary = example_path("ordinary_run.bow");
     let missing_llc = scratch.0.join("no-such-llc-18");
@@ -327,14 +324,12 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
     let ordinary = example_path("ordinary_run.bow");
 
     for (bin, cmd_name) in N2A_COMMANDS {
-        // `build` with no args prints build usage (+ compatibility role on `klyxr`) and exits 2.
+        // Invoking build with no arguments prints the canonical build usage line and exits with code 2.
         let bare_build = Command::new(bin).arg("build").output().unwrap();
         assert_eq!(bare_build.status.code(), Some(2));
         let bare_err = String::from_utf8_lossy(&bare_build.stderr);
         assert!(bare_err.starts_with(&format!("usage: {cmd_name} build <file.bow>")));
-        if cmd_name == "klyxr" {
-            assert!(bare_err.contains("klyxr is the compatibility command for bowfin"));
-        }
+        assert!(!bare_err.contains("compatibility command"));
 
         // Missing `--experimental-native` fails closed with exit code 2.
         let no_exp = Command::new(bin)

@@ -110,6 +110,72 @@ ISSUE_193_ADDITIONS_COUNT = 1
 ISSUE_193_ADDITIONS_SHA256 = "11f89f19f451d61970720ecca2db2bbd15880390ca309b907296cca987c59786"
 ISSUE_193_COMPLETE_COUNT = 2865
 ISSUE_193_COMPLETE_SHA256 = "3e9a7eedba33cd7dcc609501cb6eecca657b752a2004679ccedffee5c29bf2fa"
+
+# Classified post-Issue-#193 test inventory reconciliation for Issue #198
+# (retirement of the legacy klyxr compatibility binary target and compiler
+# compat_main.rs entrypoint, making bowfin the sole shipped CLI executable).
+# Retiring compat_main.rs removes only the 25 target-duplicated instances of
+# lint_reporting::tests::* previously compiled a third time into compat_main.rs
+# via include!("main.rs") (all 25 unit tests remain active in both lib.rs and
+# main.rs), reduces the Cargo target count from 40 to 39, and renames 8 CLI
+# integration tests one-to-one so no active test name falsely claims a second
+# executable or retained compatibility alias. The live 39-target profile is
+# strictly hash-pinned before reconstructing the exact historical projection so
+# every predecessor SHA-256 digest and immutable historical manifest stays
+# byte-identical.
+ISSUE_198_RETIRED_TARGET = "compat_main.rs"
+ISSUE_198_RETIRED_COMPAT_IDENTITIES = frozenset({
+    "compat_main.rs::lint_reporting::tests::allocator_accepting_only_exact_demand_succeeds_under_large_ceiling",
+    "compat_main.rs::lint_reporting::tests::allow_leaves_every_reporter_fault_and_writer_unused",
+    "compat_main.rs::lint_reporting::tests::decimal_expansion_handles_usize_boundary_without_format_allocation",
+    "compat_main.rs::lint_reporting::tests::denial_is_policy_error_and_never_a_verification_diagnostic",
+    "compat_main.rs::lint_reporting::tests::denial_of_commented_source_has_no_finding",
+    "compat_main.rs::lint_reporting::tests::emergency_success_cannot_turn_limit_failure_into_warning",
+    "compat_main.rs::lint_reporting::tests::emergency_writer_failure_is_a_distinct_host_reporting_failure",
+    "compat_main.rs::lint_reporting::tests::empty_and_commented_units_leave_reporter_and_writer_unused",
+    "compat_main.rs::lint_reporting::tests::error_after_partial_prefix_never_completes_a_warning",
+    "compat_main.rs::lint_reporting::tests::exact_sufficient_record_ceiling_succeeds",
+    "compat_main.rs::lint_reporting::tests::failure_at_final_lf_is_not_complete_delivery",
+    "compat_main.rs::lint_reporting::tests::fixed_layout_and_emergency_reserves_are_explicit",
+    "compat_main.rs::lint_reporting::tests::flush_failure_after_full_record_still_blocks_continuation",
+    "compat_main.rs::lint_reporting::tests::increasing_ceiling_never_increases_the_requested_payload",
+    "compat_main.rs::lint_reporting::tests::interrupted_error_is_not_retried_indefinitely",
+    "compat_main.rs::lint_reporting::tests::one_byte_insufficient_ceiling_fails_before_allocation",
+    "compat_main.rs::lint_reporting::tests::overlong_path_sizing_stops_before_remaining_path_and_allocation",
+    "compat_main.rs::lint_reporting::tests::path_escaping_and_utf8_are_exact_and_accounted",
+    "compat_main.rs::lint_reporting::tests::positive_short_writes_complete_all_bytes_and_one_flush",
+    "compat_main.rs::lint_reporting::tests::real_record_allocation_failure_is_host_reporting_failure",
+    "compat_main.rs::lint_reporting::tests::rendering_failure_is_not_successful_warning_delivery",
+    "compat_main.rs::lint_reporting::tests::sizing_rendering_mismatch_is_rejected_before_normal_output",
+    "compat_main.rs::lint_reporting::tests::structured_exit_statuses_retain_host_and_limit_distinction",
+    "compat_main.rs::lint_reporting::tests::warning_record_matches_independent_bytes_and_location",
+    "compat_main.rs::lint_reporting::tests::zero_write_fails_normal_and_single_emergency_without_retry",
+})
+ISSUE_198_RETIRED_COUNT = 25
+ISSUE_198_RETIRED_SHA256 = "3c79beac7a1f23cc10ece8f92fbf17671bf43a0c45fd6daa5640d86a2f5ac0a5"
+ISSUE_198_IDENTITY_MIGRATIONS = {
+    "tests/commentless_source.rs::default_and_explicit_levels_cover_both_executables_and_static_ordinary_commands":
+    "tests/commentless_source.rs::default_and_explicit_levels_cover_static_and_ordinary_commands",
+    "tests/commentless_source.rs::selected_run_and_audit_enforce_levels_on_both_executables":
+    "tests/commentless_source.rs::selected_run_and_audit_enforce_levels_on_canonical_executable",
+    "tests/execution_cli.rs::stage_n2a_cli_build_emit_llvm_and_emit_c_offline_and_klyxr_parity":
+    "tests/execution_cli.rs::stage_n2a_cli_build_emit_llvm_and_emit_c_offline",
+    "tests/source_extension.rs::m3_legacy_and_canonical_paths_preserve_both_commands":
+    "tests/source_extension.rs::m3_legacy_and_canonical_paths_preserve_command_outcomes",
+    "tests/toolchain_identity.rs::m2_actual_output_byte_neighbors_are_command_independent":
+    "tests/toolchain_identity.rs::m2_actual_output_byte_neighbors_are_exact",
+    "tests/toolchain_identity.rs::m2_cargo_metadata_selects_canonical_and_retains_alias":
+    "tests/toolchain_identity.rs::m2_cargo_metadata_selects_sole_canonical_bowfin_binary",
+    "tests/toolchain_identity.rs::m2_normal_check_verify_and_run_streams_are_identical":
+    "tests/toolchain_identity.rs::m2_normal_check_verify_and_run_streams_are_exact",
+    "tests/toolchain_identity.rs::m2_version_and_usage_identify_canonical_and_compatibility_commands":
+    "tests/toolchain_identity.rs::m2_version_and_usage_identify_canonical_bowfin_command",
+}
+ISSUE_198_MIGRATIONS_COUNT = 8
+ISSUE_198_MIGRATIONS_SHA256 = "bd3642ed9873cea956bde885f7f5914ef952a02badd6bfd7dd1b00f37b0326e3"
+ISSUE_198_EXPECTED_TARGETS = 39
+ISSUE_198_COMPLETE_COUNT = 2840
+ISSUE_198_COMPLETE_SHA256 = "f4d16e319ea74ec20cc24ec00dce337fd06806598df25951add51a3acd9077e0"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -226,10 +292,57 @@ assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ign
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 assert len(stage_n2a_ignored) == STAGE_N2A_IGNORED_COUNT, "unexpected Stage N2A ignored control count"
 assert inventory_digest(stage_n2a_ignored) == STAGE_N2A_IGNORED_SHA256, "changed Stage N2A ignored control inventory"
-# Capture the full observed test inventory before projecting out the classified
-# Issue #193 regression control, followed by Issue #179, Issue #177, Issue #178,
-# and Issues #175/#176 controls, to recover the exact Stage N2A baseline
-# inventory without altering historical digests.
+# First verify the live post-Issue-#198 workspace observation directly across
+# all 39 remaining Cargo targets, confirming compat_main.rs is absent, all 25
+# lint_reporting unit tests still run in both lib.rs and main.rs, all 8 renamed
+# single-binary CLI tests pass under their canonical names, and the complete
+# live inventory matches its pinned SHA-256 digest.
+issue_198_complete_actual = dict(actual)
+issue_198_targets = list(targets)
+assert ISSUE_198_RETIRED_TARGET not in issue_198_targets, "retired compat_main.rs target still compiled"
+assert len(issue_198_targets) == len(set(issue_198_targets)) == ISSUE_198_EXPECTED_TARGETS, "unexpected live post-Issue-#198 Cargo target count"
+assert not any(identity.startswith(ISSUE_198_RETIRED_TARGET + "::") for identity in issue_198_complete_actual), "retired compat_main.rs test identity present"
+assert len(ISSUE_198_RETIRED_COMPAT_IDENTITIES) == ISSUE_198_RETIRED_COUNT, "unexpected Issue #198 retired identity count"
+assert inventory_digest(ISSUE_198_RETIRED_COMPAT_IDENTITIES) == ISSUE_198_RETIRED_SHA256, "changed Issue #198 retired identity inventory"
+assert not (set(issue_198_complete_actual) & ISSUE_198_RETIRED_COMPAT_IDENTITIES), "active and retired Issue #198 inventories overlap"
+for retired_id in sorted(ISSUE_198_RETIRED_COMPAT_IDENTITIES):
+    retired_prefix, retired_suffix = retired_id.split("::", 1)
+    assert retired_prefix == ISSUE_198_RETIRED_TARGET and retired_suffix.startswith("lint_reporting::tests::"), retired_id
+    assert issue_198_complete_actual.get("lib.rs::" + retired_suffix) == "ok", "missing lib.rs counterpart for " + retired_id
+    assert issue_198_complete_actual.get("main.rs::" + retired_suffix) == "ok", "missing main.rs counterpart for " + retired_id
+issue_198_inverse = {current: legacy for legacy, current in ISSUE_198_IDENTITY_MIGRATIONS.items()}
+assert len(issue_198_inverse) == len(ISSUE_198_IDENTITY_MIGRATIONS) == ISSUE_198_MIGRATIONS_COUNT, "non-injective Issue #198 identity migration map"
+assert inventory_digest(f"{k} -> {v}" for k, v in ISSUE_198_IDENTITY_MIGRATIONS.items()) == ISSUE_198_MIGRATIONS_SHA256, "changed Issue #198 migration map"
+for legacy_id, current_id in ISSUE_198_IDENTITY_MIGRATIONS.items():
+    assert legacy_id.split("::", 1)[0] == current_id.split("::", 1)[0], "cross-target Issue #198 rename is forbidden"
+    assert legacy_id not in issue_198_complete_actual, "legacy pre-Issue-#198 identity still present: " + legacy_id
+    assert issue_198_complete_actual.get(current_id) == "ok", "missing or failing Issue #198 renamed control: " + current_id
+    assert current_id not in (stage_n1_ignored | stage_n2a_ignored), "Issue #198 renamed control overlaps ignored set"
+assert len(issue_198_complete_actual) == ISSUE_193_COMPLETE_COUNT - ISSUE_198_RETIRED_COUNT == ISSUE_198_COMPLETE_COUNT, "unexpected Issue #198 complete test count"
+assert inventory_digest(issue_198_complete_actual) == ISSUE_198_COMPLETE_SHA256, "changed Issue #198 complete test inventory"
+
+# Reconstruct the exact pre-Issue-#198 historical projection solely through the
+# verified 8 one-to-one renames and 25 retired compat_main.rs duplicates so all
+# predecessor digests (Issue #193 back through BED-032) remain byte-identical.
+actual = {issue_198_inverse.get(identity, identity): outcome for identity, outcome in issue_198_complete_actual.items()}
+for retired_id in sorted(ISSUE_198_RETIRED_COMPAT_IDENTITIES):
+    actual[retired_id] = "ok"
+groups = [
+    [
+        (issue_198_inverse.get(target + "::" + name, target + "::" + name).split("::", 1)[1], outcome)
+        for name, outcome in group
+    ]
+    for target, group in zip(targets, groups)
+]
+targets = list(targets) + [ISSUE_198_RETIRED_TARGET]
+groups = groups + [[(retired_id.split("::", 1)[1], "ok") for retired_id in sorted(ISSUE_198_RETIRED_COMPAT_IDENTITIES)]]
+ignored_groups = list(ignored_groups) + [[]]
+summaries = [len(group) for group in groups]
+
+# Capture the reconstructed pre-Issue-#198 test inventory before projecting out
+# the classified Issue #193 regression control, followed by Issue #179,
+# Issue #177, Issue #178, and Issues #175/#176 controls, to recover the exact
+# Stage N2A baseline inventory without altering historical digests.
 issue_193_complete_actual = actual
 assert len(ISSUE_193_ADDITIONS) == ISSUE_193_ADDITIONS_COUNT, "unexpected Issue #193 addition definition count"
 assert inventory_digest(ISSUE_193_ADDITIONS) == ISSUE_193_ADDITIONS_SHA256, "changed Issue #193 addition inventory"
@@ -646,3 +759,13 @@ for identity, classification in sorted(ISSUE_193_ADDITIONS.items()):
     print(f"Issue #193 control: {identity}; class={classification}")
 print(f"Issue #193 additions SHA-256: {inventory_digest(ISSUE_193_ADDITIONS)}")
 print(f"Issue #193 complete inventory SHA-256: {inventory_digest(issue_193_complete_actual)}")
+
+print(
+    f"Issue #198 complete-profile reconciliation: {ISSUE_193_COMPLETE_COUNT} predecessors - "
+    f"{ISSUE_198_RETIRED_COUNT} retired {ISSUE_198_RETIRED_TARGET} target-duplicate controls "
+    f"({ISSUE_198_MIGRATIONS_COUNT} one-to-one single-binary test renames) = "
+    f"{ISSUE_198_COMPLETE_COUNT} passed across {ISSUE_198_EXPECTED_TARGETS} distinct Cargo targets"
+)
+print(f"Issue #198 retired {ISSUE_198_RETIRED_TARGET} inventory SHA-256: {inventory_digest(ISSUE_198_RETIRED_COMPAT_IDENTITIES)}")
+print(f"Issue #198 one-to-one rename map SHA-256: {ISSUE_198_MIGRATIONS_SHA256}")
+print(f"Issue #198 live complete inventory SHA-256: {inventory_digest(issue_198_complete_actual)}")
