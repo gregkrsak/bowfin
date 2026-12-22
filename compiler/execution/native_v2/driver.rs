@@ -110,7 +110,7 @@ impl fmt::Display for NativeBuildError {
             Self::Execution(err) => write!(f, "{err}"),
             Self::Rejected(diag) => write!(
                 f,
-                "Stage N2B-1 native admission rejected at {}:{}: {}",
+                "Stage N2B-2a native admission rejected at {}:{}: {}",
                 diag.primary_line, diag.primary_column, diag.primary_reason
             ),
             Self::Internal(msg) => write!(f, "native codegen internal failure: {msg}"),
@@ -203,12 +203,12 @@ fn summarize_rejection(
         })
         .collect();
 
-    // Identify rejections deferred specifically to Stage N2B-2 so CLI reporting
-    // can direct callers to run resource-bearing or effectful programs in the
-    // reference interpreter.
+    // Identify rejections involving unapproved trusted profiles, synthetic
+    // record-resource cleanup or temporaries, or unsupported resource
+    // constructs so CLI reporting can direct callers to run in the reference
+    // interpreter.
     let stage_n2b_reasons = [
         RejectionReason::TrustedProfile,
-        RejectionReason::NonEmptyEffects,
         RejectionReason::CleanupFlowPresent,
         RejectionReason::TemporariesFlowPresent,
         RejectionReason::ResourceType,
@@ -848,12 +848,39 @@ mod tests {
 
     #[test]
     fn rejection_summary_identifies_stage_n2b_and_function_coordinates() {
-        // Explicit non-empty effect declarations remain deferred to Stage N2B-2
-        // and must populate Stage N2B guidance and function-scoped site summaries.
-        let source = include_str!("../../../examples/explicit_effects.bow");
-        let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
-        let Err(NativeBuildError::Rejected(diag)) = admit_native_build(&exec, "demo") else {
-            panic!("explicit_effects.bow must reject in Stage N2B-1");
+        // Stage N2B-2a admits explicit_effects.bow and sensor-demo programs while
+        // populating Stage N2B guidance and function-scoped site summaries when
+        // trusted profile metadata or ABI value ceilings are violated.
+        let effects_source = include_str!("../../../examples/explicit_effects.bow");
+        let effects_exec =
+            prepare_execution(effects_source, AdmissionLimits::default()).expect("prepare effects");
+        assert!(admit_native_build(&effects_exec, "demo").is_ok());
+
+        let sensor_source = include_str!("../../../examples/trusted_sensor.bow");
+        let sel = crate::trusted::Selection::sensor_demo(
+            crate::trusted::Scenario::Sample,
+            crate::trusted::Grants::ALL,
+            &["sample"],
+        )
+        .expect("Selection::sensor_demo");
+        let sensor_exec = crate::execution::prepare_execution_with_profile(
+            sensor_source,
+            AdmissionLimits::default(),
+            &sel,
+        )
+        .expect("prepare trusted_sensor");
+        assert!(admit_native_build(&sensor_exec, "sample").is_ok());
+
+        // Synthetic unapproved resource fixture passes Contract::extract and
+        // produces fail-closed Stage N2B resource rejections with coordinates.
+        let unapproved_exec = crate::execution::prepare_synthetic(
+            crate::hir::resources::fixture_with("fn sample(){let a=acquire();}"),
+            AdmissionLimits::default(),
+        )
+        .expect("prepare synthetic resource fixture");
+        let Err(NativeBuildError::Rejected(diag)) = admit_native_build(&unapproved_exec, "sample")
+        else {
+            panic!("unapproved resource fixture must reject in Stage N2B-2a");
         };
         assert!(diag.involves_stage_n2b);
         assert!(!diag.truncated);
@@ -861,7 +888,36 @@ mod tests {
         assert!(diag
             .sites
             .iter()
-            .any(|s| s.function_name.as_deref() == Some("demo")));
+            .any(|s| s.function_name.as_deref() == Some("sample")));
+
+        // An oversized 4344-byte nested Result in the call closure fails closed
+        // with function coordinates and involves_stage_n2b == false.
+        let l1 = "Result<success: Row16, failure: Row16>";
+        let l2 = format!("Result<success: {l1}, failure: {l1}>");
+        let l3 = format!("Result<success: {l2}, failure: {l2}>");
+        let l4 = format!("Result<success: {l3}, failure: {l3}>");
+        let l5 = format!("Result<success: {l4}, failure: {l4}>");
+        let oversized_src = format!(
+            "// Oversized 4344-byte Result fixture exceeding 4096 bytes.\n             type Small = range 0..10;\n             record Row16 {{ f0: Small, f1: Small, f2: Small, f3: Small, f4: Small, f5: Small, f6: Small, f7: Small, f8: Small, f9: Small, f10: Small, f11: Small, f12: Small, f13: Small, f14: Small, f15: Small }}\n             fn mk() -> Row16 {{ return Row16 {{ f0: 1, f1: 1, f2: 1, f3: 1, f4: 1, f5: 1, f6: 1, f7: 1, f8: 1, f9: 1, f10: 1, f11: 1, f12: 1, f13: 1, f14: 1, f15: 1 }}; }}\n             fn drop_l1(x: {l1}) -> bool {{ match x {{ Ok(a) => {{ return a.f0 == 1; }} Error(b) => {{ return b.f0 == 1; }} }} }}\n             fn drop_l2(x: {l2}) -> bool {{ match x {{ Ok(a) => {{ return drop_l1(a); }} Error(b) => {{ return drop_l1(b); }} }} }}\n             fn drop_l3(x: {l3}) -> bool {{ match x {{ Ok(a) => {{ return drop_l2(a); }} Error(b) => {{ return drop_l2(b); }} }} }}\n             fn drop_l4(x: {l4}) -> bool {{ match x {{ Ok(a) => {{ return drop_l3(a); }} Error(b) => {{ return drop_l3(b); }} }} }}\n             fn wide() -> {l5} {{ return Ok(Ok(Ok(Ok(Ok(mk()))))); }}\n             fn demo() -> bool {{ if false {{ match wide() {{ Ok(a) => {{ return drop_l4(a); }} Error(b) => {{ return drop_l4(b); }} }} }} return true; }}\n"
+        );
+        let wide_limits = AdmissionLimits {
+            tokens: 2048,
+            frontend_work: 10_000_000_000_000_000,
+            working_storage: 1_073_741_824,
+            diagnostic_storage: 4_194_304,
+            ..AdmissionLimits::default()
+        };
+        let oversized_exec =
+            prepare_execution(&oversized_src, wide_limits).expect("prepare oversized");
+        let Err(NativeBuildError::Rejected(abi_diag)) = admit_native_build(&oversized_exec, "demo")
+        else {
+            panic!("oversized Result must reject at BowfinAbiV2 ceiling");
+        };
+        assert!(!abi_diag.involves_stage_n2b);
+        assert!(abi_diag
+            .sites
+            .iter()
+            .any(|s| s.function_name.as_deref() == Some("wide")));
     }
 
     #[test]

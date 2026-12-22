@@ -1,32 +1,36 @@
-//! Concrete A-Normal Form (NativePlanV2) lowering from admitted approved MIR.
-//!
-//! NativePlanV2 makes written evaluation order, short-circuit control flow,
-//! tagged two-payload Result construction and dispatch, or return error
-//! propagation, whole-record ReplaceOwned replacement, inert lexical cleanup
-//! accounting, resource-free temporary region accounting, logical-fuel debits,
-//! call and expression depth checks, 128-bit range checks, and static rodata
-//! metadata tables completely explicit so Direct LLVM and Restricted C17
-//! emitters perform zero semantic inference.
-//!
-//! Per TC-001 (scripts/verify-rustc-164250.py), all NativePlanV2 structs and
-//! enums are concrete types with zero generic bounds.
+// Concrete A-Normal Form (NativePlanV2) lowering from admitted approved MIR.
+//
+// NativePlanV2 makes written evaluation order, short-circuit control flow,
+// tagged two-payload Result construction and dispatch, or return error
+// propagation, whole-record ReplaceOwned replacement, Stage N2B-2a linear
+// Sensor Resource moves, lexical and parameter cleanup::Flow release schedules,
+// temporary region accounting, sensor-demo TrustedCall operations, logical-fuel
+// debits, call and expression depth checks, 128-bit range checks, and static
+// rodata metadata tables completely explicit so Direct LLVM and Restricted C17
+// emitters perform zero semantic inference.
+//
+// Per TC-001 (scripts/verify-rustc-164250.py), all NativePlanV2 structs and
+// enums are concrete types with zero generic bounds.
 
 use std::collections::BTreeSet;
 
 use crate::execution::{CheckedExecutable, ExecutionError};
 use crate::hir::{
     self, BinaryOp, BorrowKind, ExprKind, ExprType, FieldId, FunctionId, LocalId, ParameterId,
-    ParameterType, Place, RangeTypeId, RecordId, ReferentType, ResultTag, ResultTypeId, TypedExpr,
-    UnaryOp, ValueType,
+    ParameterType, Place, RangeTypeId, RecordId, ReferentType, ResourceTypeId, ResultTag,
+    ResultTypeId, TypedExpr, UnaryOp, ValueType,
 };
 use crate::lexer::Span;
 use crate::mir::temporaries::{Destination as TempDestination, Flow as TempFlow, Point, SiteId};
 use crate::mir::{BasicBlockId, MirFunction, Statement, Terminator};
+use crate::trusted::Binding;
 
 use super::abi::{
-    args_type_symbol, compute_result_abi_layout, function_symbol, result_type_symbol,
-    ret_type_symbol, BowfinCallSiteV2, BowfinStopSiteV2, BOWFIN_ABI_V2_VERSION,
-    LLVM_DATALAYOUT_X86_64_LINUX_GNU, MAX_ROOT_RET_BYTES, TARGET_TRIPLE_X86_64_LINUX_GNU,
+    args_type_symbol, compute_result_abi_layout, encode_grants_mask, encode_sensor_scenario,
+    encode_trusted_binding, function_symbol, result_type_symbol, ret_type_symbol, BowfinCallSiteV2,
+    BowfinStopSiteV2, BowfinTrustedInvocationMetaV2, BOWFIN_ABI_V2_VERSION,
+    LLVM_DATALAYOUT_X86_64_LINUX_GNU, MAX_ROOT_RET_BYTES, NO_SITE_ID,
+    TARGET_TRIPLE_X86_64_LINUX_GNU,
 };
 use super::admit::{compute_owned_value_abi_layout, AdmittedProgramV2};
 
@@ -39,14 +43,14 @@ pub(in crate::execution) struct TempId(pub(in crate::execution) u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::execution) struct ShortCircuitSlotId(pub(in crate::execution) u32);
 
-/// Function-local stack slot holding an evaluated Result scrutinee across a
-/// Match or Propagate BranchResult edge into BindResult or ForwardError.
+// Function-local stack slot holding an evaluated Result scrutinee across a
+// Match or Propagate BranchResult edge into BindResult or ForwardError.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::execution) struct ResultScrutineeSlotId(pub(in crate::execution) u32);
 
-/// Function-local 32-bit counter tracking dynamically registered Result
-/// temporaries inside one resource-free MIR temporary RegionId so retirement
-/// charges match Machine::temporary_retire across short-circuit branches.
+// Function-local 32-bit counter tracking dynamically registered Result or
+// Resource temporaries inside one MIR temporary RegionId so retirement charges
+// match Machine::temporary_retire across short-circuit branches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::execution) struct TempRegionCounterId(pub(in crate::execution) u32);
 
@@ -63,6 +67,7 @@ pub(in crate::execution) enum PlanTypeV2 {
     Range(RangeTypeId),
     Record(RecordId),
     Result(ResultTypeId),
+    Resource(ResourceTypeId),
     SharedRef(ReferentType),
     MutableRef(ReferentType),
 }
@@ -74,19 +79,14 @@ impl PlanTypeV2 {
             ValueType::Range(id) => Ok(Self::Range(id)),
             ValueType::Record(id) => Ok(Self::Record(id)),
             ValueType::Result(id) => Ok(Self::Result(id)),
-            ValueType::SharedRef(r) => {
-                if matches!(r, ReferentType::Resource(_)) {
-                    return Err("Stage N2B-1 excludes Resource referents");
-                }
-                Ok(Self::SharedRef(r))
-            }
+            ValueType::Resource(id) => Ok(Self::Resource(id)),
+            ValueType::SharedRef(r) => Ok(Self::SharedRef(r)),
             ValueType::MutableRef(r) => {
                 if matches!(r, ReferentType::Resource(_)) {
-                    return Err("Stage N2B-1 excludes Resource referents");
+                    return Err("Stage N2B-2a forbids mutable Resource references");
                 }
                 Ok(Self::MutableRef(r))
             }
-            ValueType::Resource(_) => Err("Stage N2B-1 excludes Resource value types"),
         }
     }
 
@@ -97,20 +97,32 @@ impl PlanTypeV2 {
             ExprType::Range(id) => Ok(Self::Range(id)),
             ExprType::Record(id) => Ok(Self::Record(id)),
             ExprType::Result(id) => Ok(Self::Result(id)),
-            ExprType::SharedRef(r) => {
-                if matches!(r, ReferentType::Resource(_)) {
-                    return Err("Stage N2B-1 excludes Resource referents");
-                }
-                Ok(Self::SharedRef(r))
-            }
+            ExprType::Resource(id) => Ok(Self::Resource(id)),
+            ExprType::SharedRef(r) => Ok(Self::SharedRef(r)),
             ExprType::MutableRef(r) => {
                 if matches!(r, ReferentType::Resource(_)) {
-                    return Err("Stage N2B-1 excludes Resource referents");
+                    return Err("Stage N2B-2a forbids mutable Resource references");
                 }
                 Ok(Self::MutableRef(r))
             }
-            ExprType::Resource(_) => Err("Stage N2B-1 excludes Resource expression types"),
         }
+    }
+}
+
+// Check whether ty participates in Stage N2B-2a linear resource custody and
+// lexical/parameter cleanup::Flow (either a direct Sensor handle or a Result
+// wrapping a Sensor handle).
+pub(in crate::execution) fn plan_type_is_resource_bearing(
+    executable: &CheckedExecutable,
+    ty: PlanTypeV2,
+) -> bool {
+    match ty {
+        PlanTypeV2::Resource(_) => true,
+        PlanTypeV2::Result(res_id) => executable
+            .result_plans
+            .get(res_id.0)
+            .is_some_and(hir::results::VariantPlan::bearing),
+        _ => false,
     }
 }
 
@@ -143,9 +155,9 @@ pub(in crate::execution) struct PlanRecordDeclV2 {
     pub(in crate::execution) fields: Vec<PlanFieldDeclV2>,
 }
 
-/// Canonical two-payload tagged Result struct descriptor emitted in strict
-/// topological ResultTypeId order so nested payload types are always declared
-/// before outer Result containers.
+// Canonical two-payload tagged Result struct descriptor emitted in strict
+// topological ResultTypeId order so nested payload types are always declared
+// before outer Result containers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::execution) struct PlanResultDeclV2 {
     pub(in crate::execution) id: ResultTypeId,
@@ -156,6 +168,26 @@ pub(in crate::execution) struct PlanResultDeclV2 {
     pub(in crate::execution) align: u32,
     pub(in crate::execution) ok_offset: u32,
     pub(in crate::execution) err_offset: u32,
+}
+
+// Static trusted profile and invocation table metadata emitted into
+// BowfinModuleMetaV2 when executable carries an approved sensor-demo profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::execution) struct PlanTrustedProfileV2 {
+    pub(in crate::execution) sensor_type: ResourceTypeId,
+    pub(in crate::execution) default_scenario: u32,
+    pub(in crate::execution) default_grants_mask: u32,
+    pub(in crate::execution) default_sensor_limit: u32,
+    pub(in crate::execution) program_trusted_invocation_count: u32,
+    pub(in crate::execution) invocations: Vec<BowfinTrustedInvocationMetaV2>,
+}
+
+// Lexical cleanup scope descriptor recording the resource-bearing LocalIds in
+// reverse initialization (LIFO cleanup) order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::execution) struct PlanCleanupScopeDeclV2 {
+    pub(in crate::execution) scope_id: u32,
+    pub(in crate::execution) owners_lifo: Vec<LocalId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,6 +263,13 @@ pub(in crate::execution) enum PlanOpV2 {
         dst: TempId,
         place: Place,
     },
+    // Move ownership out of a resource-bearing local or parameter slot,
+    // zeroing Sensor handle slots (0) or marking resource-bearing Result slots
+    // transferred (1) so lexical and parameter cleanup sees Slot::Transferred.
+    MovePlace {
+        dst: TempId,
+        place: Place,
+    },
     BorrowPlace {
         dst: TempId,
         kind: BorrowKind,
@@ -258,7 +297,6 @@ pub(in crate::execution) enum PlanOpV2 {
         dst: TempId,
         operand: TempId,
     },
-    // Checked 128-bit addition trapping when the sum exits the nominal range.
     CheckedAdd {
         dst: TempId,
         left: TempId,
@@ -284,15 +322,11 @@ pub(in crate::execution) enum PlanOpV2 {
         left: TempId,
         right: TempId,
     },
-    /// Assemble a record value in canonical field declaration order from
-    /// temporaries already evaluated in written source initializer order.
     ConstructRecord {
         dst: TempId,
         record: RecordId,
         fields_in_decl_order: Vec<(FieldId, TempId)>,
     },
-    /// Assemble a two-payload tagged Result struct with tag 0 (Ok) or 1 (Error),
-    /// zero-initializing the inactive payload field by recursive scalar writes.
     ConstructResult {
         dst: TempId,
         result: ResultTypeId,
@@ -312,13 +346,36 @@ pub(in crate::execution) enum PlanOpV2 {
         call_site: CallSiteId,
         invoke_site: StopSiteId,
     },
+    // Approved sensor-demo SensorOpenV1 acquisition call.
+    TrustedOpen {
+        dst: TempId,
+        ordinal: u32,
+        result: ResultTypeId,
+        call_site: StopSiteId,
+    },
+    // Approved sensor-demo SensorReadV1 shared-reference observation call.
+    TrustedRead {
+        dst: TempId,
+        ordinal: u32,
+        result: ResultTypeId,
+        sensor_ref: TempId,
+        call_site: StopSiteId,
+    },
+    // Approved sensor-demo SensorFinishV1 consuming completion call.
+    TrustedFinish {
+        dst: TempId,
+        ordinal: u32,
+        result: ResultTypeId,
+        sensor: TempId,
+        call_site: StopSiteId,
+        cleanup_site: StopSiteId,
+        deliver_site: StopSiteId,
+    },
     WriteLocal {
         local: LocalId,
         src: TempId,
         is_init: bool,
     },
-    /// Whole-record owned replacement on a mutable Record local, kept distinct
-    /// from WriteLocal so mutable scalar assignment invariants remain intact.
     ReplaceOwnedRecord {
         local: LocalId,
         record: RecordId,
@@ -365,6 +422,28 @@ pub(in crate::execution) enum PlanOpV2 {
         slot: ResultScrutineeSlotId,
         inner: ResultTypeId,
         outer: ResultTypeId,
+    },
+    // Clear per-local initialization flags upon entering a resource-owning
+    // lexical scope activation (including re-entrant loop-body scopes).
+    EnterCleanupScope {
+        scope_id: u32,
+    },
+    // Mark a resource-bearing local initialized in its lexical cleanup scope
+    // after Machine::cleanup_initialized charges its 1-unit registration debit.
+    MarkCleanupOwnerInit {
+        local: LocalId,
+    },
+    // Run Machine::cleanup_owner on a lexical local if it was initialized in
+    // the exiting scope activation.
+    CleanupLocalOwner {
+        local: LocalId,
+        site: StopSiteId,
+    },
+    // Run Machine::cleanup_owner on a resource-bearing function parameter in
+    // exact cleanup::Flow::parameters order during return completion.
+    CleanupParamOwner {
+        param: ParameterId,
+        site: StopSiteId,
     },
     ResetTempRegionCounter {
         counter: TempRegionCounterId,
@@ -421,6 +500,9 @@ pub(in crate::execution) struct PlanFunctionV2 {
     pub(in crate::execution) parameters: Vec<PlanParamV2>,
     pub(in crate::execution) locals: Vec<PlanLocalV2>,
     pub(in crate::execution) return_type: Option<PlanTypeV2>,
+    pub(in crate::execution) has_resource_custody_frame: bool,
+    pub(in crate::execution) cleanup_scopes: Vec<PlanCleanupScopeDeclV2>,
+    pub(in crate::execution) cleanup_params_lifo: Vec<ParameterId>,
     pub(in crate::execution) temps: Vec<PlanTempDeclV2>,
     pub(in crate::execution) short_circuit_slots: Vec<ShortCircuitSlotDeclV2>,
     pub(in crate::execution) result_scrutinee_slots: Vec<ResultScrutineeSlotDeclV2>,
@@ -430,7 +512,7 @@ pub(in crate::execution) struct PlanFunctionV2 {
     pub(in crate::execution) blocks: Vec<PlanBlockV2>,
 }
 
-/// Root invocation preflight matching Machine::start(entry) -> enter(entry, 0).
+// Root invocation preflight matching Machine::start(entry) -> enter(entry, 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::execution) struct RootEntryPlanV2 {
     pub(in crate::execution) entry: FunctionId,
@@ -445,6 +527,7 @@ pub(in crate::execution) struct NativePlanV2 {
     pub(in crate::execution) target_triple: String,
     pub(in crate::execution) llvm_datalayout: String,
     pub(in crate::execution) root: RootEntryPlanV2,
+    pub(in crate::execution) trusted_profile: Option<PlanTrustedProfileV2>,
     pub(in crate::execution) ranges: Vec<PlanRangeDeclV2>,
     pub(in crate::execution) records: Vec<PlanRecordDeclV2>,
     pub(in crate::execution) results: Vec<PlanResultDeclV2>,
@@ -489,7 +572,38 @@ impl ModuleTables {
             PlanTypeV2::Result(res_id) => {
                 self.note_result(executable, res_id, 0)?;
             }
-            PlanTypeV2::SharedRef(r) | PlanTypeV2::MutableRef(r) => match r {
+            PlanTypeV2::Resource(res_ty) => {
+                let valid = executable
+                    .trusted
+                    .as_ref()
+                    .is_some_and(|approved| approved.catalog.sensor == res_ty);
+                if !valid {
+                    return Err(ExecutionError::integrity(
+                        "Stage N2B-2a plan encountered unapproved ResourceTypeId",
+                    ));
+                }
+            }
+            PlanTypeV2::SharedRef(r) => match r {
+                ReferentType::Bool => {}
+                ReferentType::Range(rid) => {
+                    self.range_ids.insert(rid.0);
+                }
+                ReferentType::Record(rec_id) => {
+                    self.note_record(program, rec_id)?;
+                }
+                ReferentType::Resource(res_ty) => {
+                    let valid = executable
+                        .trusted
+                        .as_ref()
+                        .is_some_and(|approved| approved.catalog.sensor == res_ty);
+                    if !valid {
+                        return Err(ExecutionError::integrity(
+                            "Stage N2B-2a plan encountered unapproved &Resource referent",
+                        ));
+                    }
+                }
+            },
+            PlanTypeV2::MutableRef(r) => match r {
                 ReferentType::Bool => {}
                 ReferentType::Range(rid) => {
                     self.range_ids.insert(rid.0);
@@ -499,7 +613,7 @@ impl ModuleTables {
                 }
                 ReferentType::Resource(_) => {
                     return Err(ExecutionError::integrity(
-                        "Stage N2B-1 plan encountered Resource referent",
+                        "Stage N2B-2a forbids mutable Resource references",
                     ));
                 }
             },
@@ -517,16 +631,16 @@ impl ModuleTables {
             .records()
             .get(rec_id.0)
             .filter(|r| r.id == rec_id)
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 unknown RecordId"))?;
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a unknown RecordId"))?;
         let byte_size = rec
             .fields
             .len()
             .checked_mul(8)
             .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 record byte size overflow"))?;
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a record byte size overflow"))?;
         if byte_size == 0 || byte_size > MAX_ROOT_RET_BYTES {
             return Err(ExecutionError::integrity(
-                "Stage N2B-1 record exceeds 4096-byte native ABI ceiling",
+                "Stage N2B-2a record exceeds 4096-byte native ABI ceiling",
             ));
         }
         for &fid in &rec.fields {
@@ -534,10 +648,10 @@ impl ModuleTables {
                 .fields()
                 .get(fid.0)
                 .filter(|f| f.id == fid && f.record == rec_id)
-                .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 unknown FieldId"))?;
+                .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a unknown FieldId"))?;
             let ValueType::Range(rid) = field.ty else {
                 return Err(ExecutionError::integrity(
-                    "Stage N2B-1 non-range record field in plan",
+                    "Stage N2B-2a non-range record field in plan",
                 ));
             };
             self.range_ids.insert(rid.0);
@@ -553,18 +667,18 @@ impl ModuleTables {
     ) -> Result<(), ExecutionError> {
         if depth >= hir::results::MAX_RESULT_DEPTH {
             return Err(ExecutionError::integrity(
-                "Stage N2B-1 Result nesting exceeds MAX_RESULT_DEPTH",
+                "Stage N2B-2a Result nesting exceeds MAX_RESULT_DEPTH",
             ));
         }
         let program = &executable.program;
         let res_decl = program
             .result_type(res_id)
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 unknown ResultTypeId"))?;
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a unknown ResultTypeId"))?;
         for payload in [res_decl.success, res_decl.failure] {
             if let ValueType::Result(child) = payload {
                 if child.0 >= res_id.0 {
                     return Err(ExecutionError::integrity(
-                        "Stage N2B-1 non-topological ResultTypeId cycle",
+                        "Stage N2B-2a non-topological ResultTypeId cycle",
                     ));
                 }
                 self.note_result(executable, child, depth + 1)?;
@@ -581,11 +695,11 @@ impl ModuleTables {
     fn intern_stop_site(&mut self, row: BowfinStopSiteV2) -> Result<StopSiteId, ExecutionError> {
         if let Some(pos) = self.stop_sites.iter().position(|existing| *existing == row) {
             let id = u32::try_from(pos)
-                .map_err(|_| ExecutionError::integrity("Stage N2B-1 stop_sites overflow"))?;
+                .map_err(|_| ExecutionError::integrity("Stage N2B-2a stop_sites overflow"))?;
             return Ok(StopSiteId(id));
         }
         let id = u32::try_from(self.stop_sites.len())
-            .map_err(|_| ExecutionError::integrity("Stage N2B-1 stop_sites overflow"))?;
+            .map_err(|_| ExecutionError::integrity("Stage N2B-2a stop_sites overflow"))?;
         self.stop_sites.push(row);
         Ok(StopSiteId(id))
     }
@@ -593,11 +707,11 @@ impl ModuleTables {
     fn intern_call_site(&mut self, row: BowfinCallSiteV2) -> Result<CallSiteId, ExecutionError> {
         if let Some(pos) = self.call_sites.iter().position(|existing| *existing == row) {
             let id = u32::try_from(pos)
-                .map_err(|_| ExecutionError::integrity("Stage N2B-1 call_sites overflow"))?;
+                .map_err(|_| ExecutionError::integrity("Stage N2B-2a call_sites overflow"))?;
             return Ok(CallSiteId(id));
         }
         let id = u32::try_from(self.call_sites.len())
-            .map_err(|_| ExecutionError::integrity("Stage N2B-1 call_sites overflow"))?;
+            .map_err(|_| ExecutionError::integrity("Stage N2B-2a call_sites overflow"))?;
         self.call_sites.push(row);
         Ok(CallSiteId(id))
     }
@@ -615,6 +729,8 @@ struct FunctionBuilder<'a, 'm> {
     executable: &'a CheckedExecutable,
     program: &'a hir::Program,
     tables: &'m mut ModuleTables,
+    cleanup_scopes: Vec<PlanCleanupScopeDeclV2>,
+    cleanup_params_lifo: Vec<ParameterId>,
     temps: Vec<PlanTempDeclV2>,
     short_circuit_slots: Vec<ShortCircuitSlotDeclV2>,
     result_scrutinee_slots: Vec<ResultScrutineeSlotDeclV2>,
@@ -629,7 +745,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
         is_mir_entry: bool,
     ) -> Result<PlanBlockId, ExecutionError> {
         let raw = u32::try_from(self.blocks.len())
-            .map_err(|_| ExecutionError::integrity("Stage N2B-1 plan block overflow"))?;
+            .map_err(|_| ExecutionError::integrity("Stage N2B-2a plan block overflow"))?;
         let id = PlanBlockId(raw);
         self.blocks.push(BlockBuilder {
             id,
@@ -644,7 +760,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
     fn alloc_temp(&mut self, ty: PlanTypeV2, span: Span) -> Result<TempId, ExecutionError> {
         self.tables.note_type(self.executable, ty)?;
         let raw = u32::try_from(self.temps.len())
-            .map_err(|_| ExecutionError::integrity("Stage N2B-1 plan temp overflow"))?;
+            .map_err(|_| ExecutionError::integrity("Stage N2B-2a plan temp overflow"))?;
         let id = TempId(raw);
         self.temps.push(PlanTempDeclV2 { id, ty, span });
         Ok(id)
@@ -652,7 +768,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
 
     fn alloc_sc_slot(&mut self, span: Span) -> Result<ShortCircuitSlotId, ExecutionError> {
         let raw = u32::try_from(self.short_circuit_slots.len())
-            .map_err(|_| ExecutionError::integrity("Stage N2B-1 short-circuit slot overflow"))?;
+            .map_err(|_| ExecutionError::integrity("Stage N2B-2a short-circuit slot overflow"))?;
         let id = ShortCircuitSlotId(raw);
         self.short_circuit_slots
             .push(ShortCircuitSlotDeclV2 { id, span });
@@ -666,8 +782,9 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
     ) -> Result<ResultScrutineeSlotId, ExecutionError> {
         self.tables
             .note_type(self.executable, PlanTypeV2::Result(result))?;
-        let raw = u32::try_from(self.result_scrutinee_slots.len())
-            .map_err(|_| ExecutionError::integrity("Stage N2B-1 Result scrutinee slot overflow"))?;
+        let raw = u32::try_from(self.result_scrutinee_slots.len()).map_err(|_| {
+            ExecutionError::integrity("Stage N2B-2a Result scrutinee slot overflow")
+        })?;
         let id = ResultScrutineeSlotId(raw);
         self.result_scrutinee_slots
             .push(ResultScrutineeSlotDeclV2 { id, result, span });
@@ -686,7 +803,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
         let slot = &mut self.blocks[block.0 as usize].terminator;
         if slot.is_some() {
             return Err(ExecutionError::integrity(
-                "Stage N2B-1 plan block terminated twice",
+                "Stage N2B-2a plan block terminated twice",
             ));
         }
         *slot = Some(terminator);
@@ -720,7 +837,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                     .locals()
                     .get(lid.0)
                     .filter(|l| l.id == lid && l.function == fn_id)
-                    .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 invalid local place"))?
+                    .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a invalid local place"))?
                     .ty
             }
             Place::Parameter(pid) => {
@@ -730,13 +847,13 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                     .get(pid.0)
                     .filter(|p| p.id == pid && p.function == fn_id)
                     .ok_or_else(|| {
-                        ExecutionError::integrity("Stage N2B-1 invalid parameter place")
+                        ExecutionError::integrity("Stage N2B-2a invalid parameter place")
                     })?;
                 match param.ty {
                     ParameterType::Value(vt) => vt,
                     ParameterType::MutableRecord(_) | ParameterType::Range(_) => {
                         return Err(ExecutionError::integrity(
-                            "Stage N2B-1 verified parameter in ordinary MIR",
+                            "Stage N2B-2a verified parameter in ordinary MIR",
                         ));
                     }
                 }
@@ -745,18 +862,84 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
         match vt {
             ValueType::SharedRef(r) | ValueType::MutableRef(r) => Ok(r),
             _ => Err(ExecutionError::integrity(
-                "Stage N2B-1 expected reference place",
+                "Stage N2B-2a expected reference place",
             )),
         }
     }
 
-    // Emit the 1-unit fuel charges for lexical scope cleanup exits on a MIR
-    // block transition, matching Machine::cleanup_exit when cleanup::Flow is
-    // present on mir_fn.
-    fn emit_cleanup_exit_charges(
+    // Emit the 1-unit fuel charges and per-owner LIFO cleanup operations for
+    // lexical scope exits on a MIR block transition, matching
+    // Machine::cleanup_exit when cleanup::Flow is present on mir_fn.
+    fn emit_cleanup_exit(
         &mut self,
         mir_fn: &MirFunction,
         bb_id: BasicBlockId,
+        cur_block: PlanBlockId,
+    ) -> Result<Option<StopSiteId>, ExecutionError> {
+        let Some(flow) = &mir_fn.cleanup else {
+            return Ok(None);
+        };
+        let block_flow = flow
+            .blocks
+            .get(bb_id.0)
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a missing cleanup block row"))?;
+        if block_flow.exit.is_empty() {
+            return Ok(None);
+        }
+        let exit_span = block_flow
+            .exit_origin
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a missing cleanup exit_origin"))?
+            .span;
+        let site = self.op_stop_site(exit_span)?;
+        for scope_id in &block_flow.exit {
+            self.push_op(cur_block, PlanOpV2::ChargeFuel { units: 1, site });
+            let owners_lifo = self
+                .cleanup_scopes
+                .get(scope_id.0)
+                .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a cleanup ScopeId OOB"))?
+                .owners_lifo
+                .clone();
+            for local in owners_lifo {
+                self.push_op(cur_block, PlanOpV2::CleanupLocalOwner { local, site });
+            }
+        }
+        Ok(Some(site))
+    }
+
+    // Emit lexical scope exit cleanup followed by parameter cleanup in exact
+    // cleanup::Flow::parameters order on a returning terminator, returning the
+    // active post-exit StopSiteId matching Machine::cleanup_return_protected.
+    fn emit_return_cleanup(
+        &mut self,
+        mir_fn: &MirFunction,
+        bb_id: BasicBlockId,
+        default_term_site: StopSiteId,
+        cur_block: PlanBlockId,
+    ) -> Result<StopSiteId, ExecutionError> {
+        let active_site = self
+            .emit_cleanup_exit(mir_fn, bb_id, cur_block)?
+            .unwrap_or(default_term_site);
+        let params = self.cleanup_params_lifo.clone();
+        for param in params {
+            self.push_op(
+                cur_block,
+                PlanOpV2::CleanupParamOwner {
+                    param,
+                    site: active_site,
+                },
+            );
+        }
+        Ok(active_site)
+    }
+
+    // Emit Machine::cleanup_initialized (1-unit fuel charge + initialization
+    // flag update) when (bb_id, stmt_idx) initializes a resource-bearing owner.
+    fn emit_cleanup_owner_init_if_any(
+        &mut self,
+        mir_fn: &MirFunction,
+        bb_id: BasicBlockId,
+        stmt_idx: usize,
+        expected_local: LocalId,
         cur_block: PlanBlockId,
     ) -> Result<(), ExecutionError> {
         let Some(flow) = &mir_fn.cleanup else {
@@ -765,18 +948,33 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
         let block_flow = flow
             .blocks
             .get(bb_id.0)
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 missing cleanup block row"))?;
-        if block_flow.exit.is_empty() {
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a missing cleanup block row"))?;
+        let Some(init) = block_flow
+            .initialize
+            .iter()
+            .find(|i| i.statement == stmt_idx)
+        else {
             return Ok(());
+        };
+        if init.local != expected_local {
+            return Err(ExecutionError::integrity(
+                "Stage N2B-2a cleanup Initialization local mismatch",
+            ));
         }
-        let exit_span = block_flow
-            .exit_origin
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 missing cleanup exit_origin"))?
-            .span;
-        let site = self.op_stop_site(exit_span)?;
-        for _ in &block_flow.exit {
-            self.push_op(cur_block, PlanOpV2::ChargeFuel { units: 1, site });
-        }
+        let init_site = self.op_stop_site(init.origin.span)?;
+        self.push_op(
+            cur_block,
+            PlanOpV2::ChargeFuel {
+                units: 1,
+                site: init_site,
+            },
+        );
+        self.push_op(
+            cur_block,
+            PlanOpV2::MarkCleanupOwnerInit {
+                local: expected_local,
+            },
+        );
         Ok(())
     }
 
@@ -787,7 +985,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
         temp_flow: &TempFlow,
         point: &Point,
         push_op_span: Span,
-        root_is_result_temp: bool,
+        root_is_registered_temp: bool,
         cur_block: PlanBlockId,
     ) -> Result<(), ExecutionError> {
         if !point.complete {
@@ -796,10 +994,10 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
         let reg = temp_flow
             .regions
             .get(point.region.0)
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 temporary region OOB"))?;
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a temporary region OOB"))?;
         let counter = TempRegionCounterId(
             u32::try_from(reg.id.0)
-                .map_err(|_| ExecutionError::integrity("Stage N2B-1 region counter overflow"))?,
+                .map_err(|_| ExecutionError::integrity("Stage N2B-2a region counter overflow"))?,
         );
         let push_site = self.op_stop_site(push_op_span)?;
         let retire_site = self.op_stop_site(reg.retirement.span)?;
@@ -813,8 +1011,8 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
             },
         );
         // 2. Machine::pop_to -> temporary_take charge when the region produces a
-        //    value and the root expression registered a Result temporary.
-        if !matches!(reg.destination, TempDestination::NoValue(_)) && root_is_result_temp {
+        //    value and the root expression registered a Result or Resource temporary.
+        if !matches!(reg.destination, TempDestination::NoValue(_)) && root_is_registered_temp {
             self.push_op(
                 cur_block,
                 PlanOpV2::ChargeFuel {
@@ -831,7 +1029,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 site: push_site,
             },
         );
-        // 4. Dynamic loop retiring each registered Result temporary in this region.
+        // 4. Dynamic loop retiring each registered temporary in this region.
         self.push_op(
             cur_block,
             PlanOpV2::RetireTempRegionOwners {
@@ -868,10 +1066,10 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
             let reg = tf
                 .regions
                 .get(p.region.0)
-                .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 temporary region OOB"))?;
+                .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a temporary region OOB"))?;
             let counter =
                 TempRegionCounterId(u32::try_from(reg.id.0).map_err(|_| {
-                    ExecutionError::integrity("Stage N2B-1 region counter overflow")
+                    ExecutionError::integrity("Stage N2B-2a region counter overflow")
                 })?);
             if p.begin {
                 // Machine::temporary_begin charges at the caller's current origin
@@ -892,7 +1090,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 base_op_span
             });
             let site_id = p.site.ok_or_else(|| {
-                ExecutionError::integrity("Stage N2B-1 missing temporary root SiteId")
+                ExecutionError::integrity("Stage N2B-2a missing temporary root SiteId")
             })?;
             let val = self.lower_expr_at_site(
                 fn_id,
@@ -904,13 +1102,13 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 tf,
                 site_id,
             )?;
-            let root_is_result_temp = tf
+            let site_meta = tf
                 .sites
                 .get(site_id.0)
-                .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 temporary site OOB"))?
-                .result_plan
-                .is_some();
-            self.emit_finish_temporary(tf, p, push_op_span, root_is_result_temp, *cur_block)?;
+                .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a temporary site OOB"))?;
+            let root_is_registered_temp =
+                site_meta.result_plan.is_some() || site_meta.plan.is_some();
+            self.emit_finish_temporary(tf, p, push_op_span, root_is_registered_temp, *cur_block)?;
             Ok(val)
         } else {
             let op_span = override_push_span.unwrap_or(base_op_span);
@@ -934,7 +1132,8 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
     }
 
     // Lower an expression under Action::SiteEval (shifting active op_span to the
-    // site origin and appending Action::RegisterTemporary when result_plan is set).
+    // site origin and appending Action::RegisterTemporary when result_plan or
+    // plan is set).
     #[allow(clippy::too_many_arguments)]
     fn lower_expr_at_site(
         &mut self,
@@ -950,7 +1149,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
         let site_meta = temp_flow
             .sites
             .get(site_id.0)
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 temporary site OOB"))?;
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a temporary site OOB"))?;
         let active_op_span = site_meta.origin.span;
         let dst = self.lower_expr_core(
             fn_id,
@@ -962,14 +1161,14 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
             Some(temp_flow),
             Some(site_id),
         )?;
-        if site_meta.result_plan.is_some() {
+        if site_meta.result_plan.is_some() || site_meta.plan.is_some() {
             // Action::RegisterTemporary was pushed before Action::SiteEval, so it
             // charges at (parent_op_span, Some(expr.span)) and increments the
             // owning temporary region counter.
             let reg_site = self.expr_stop_site(parent_op_span, expr.span, None)?;
             let counter =
                 TempRegionCounterId(u32::try_from(site_meta.region.0).map_err(|_| {
-                    ExecutionError::integrity("Stage N2B-1 region counter overflow")
+                    ExecutionError::integrity("Stage N2B-2a region counter overflow")
                 })?);
             self.push_op(
                 *cur_block,
@@ -1002,7 +1201,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 .get(ps.0)
                 .and_then(|s| s.children.get(child_idx))
                 .copied()
-                .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 missing child SiteId"))?;
+                .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a missing child SiteId"))?;
             self.lower_expr_at_site(
                 fn_id,
                 mir_block,
@@ -1044,7 +1243,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
 
         let next_depth = depth
             .checked_add(1)
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 expression depth overflow"))?;
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a expression depth overflow"))?;
 
         match &expr.kind {
             ExprKind::BoolLiteral(v) => {
@@ -1060,7 +1259,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
             ExprKind::FormedRangeLiteral(v) => {
                 let ExprType::Range(range) = expr.ty else {
                     return Err(ExecutionError::integrity(
-                        "Stage N2B-1 FormedRangeLiteral lacks Range type",
+                        "Stage N2B-2a FormedRangeLiteral lacks Range type",
                     ));
                 };
                 let trap_site = self.expr_stop_site(op_span, expr.span, Some(range))?;
@@ -1078,24 +1277,34 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
             }
             ExprKind::Parameter(pid) => {
                 let dst = self.alloc_temp(expr_ty, expr.span)?;
-                self.push_op(
-                    *cur_block,
+                let op = if plan_type_is_resource_bearing(self.executable, expr_ty) {
+                    PlanOpV2::MovePlace {
+                        dst,
+                        place: Place::Parameter(*pid),
+                    }
+                } else {
                     PlanOpV2::ReadPlace {
                         dst,
                         place: Place::Parameter(*pid),
-                    },
-                );
+                    }
+                };
+                self.push_op(*cur_block, op);
                 Ok(dst)
             }
             ExprKind::Local(lid) => {
                 let dst = self.alloc_temp(expr_ty, expr.span)?;
-                self.push_op(
-                    *cur_block,
+                let op = if plan_type_is_resource_bearing(self.executable, expr_ty) {
+                    PlanOpV2::MovePlace {
+                        dst,
+                        place: Place::Local(*lid),
+                    }
+                } else {
                     PlanOpV2::ReadPlace {
                         dst,
                         place: Place::Local(*lid),
-                    },
-                );
+                    }
+                };
+                self.push_op(*cur_block, op);
                 Ok(dst)
             }
             ExprKind::Borrow { kind, place } => {
@@ -1103,7 +1312,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                     ExprType::SharedRef(r) | ExprType::MutableRef(r) => r,
                     _ => {
                         return Err(ExecutionError::integrity(
-                            "Stage N2B-1 Borrow lacks reference type",
+                            "Stage N2B-2a Borrow lacks reference type",
                         ));
                     }
                 };
@@ -1172,19 +1381,15 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 self.tables.note_record(self.program, *record)?;
                 let mut evaluated_written = Vec::with_capacity(fields.len());
                 if let (Some(tf), Some(ps)) = (temp_flow, site_id) {
-                    // When evaluated under a temporary SiteId in a program with
-                    // Result types, Machine::expression enters result_record_start
-                    // -> ResultRecordNext -> child temporary region per field ->
-                    // ResultRecordField -> final ResultRecordNext.
                     if self.program.result_types().is_empty() {
                         return Err(ExecutionError::integrity(
-                            "Stage N2B-1 unexpected temporary site without Result types",
+                            "Stage N2B-2a unexpected temporary site without Result types",
                         ));
                     }
                     let parent_meta = tf
                         .sites
                         .get(ps.0)
-                        .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 parent site OOB"))?;
+                        .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a parent site OOB"))?;
                     for (f_idx, init) in fields.iter().enumerate() {
                         let step_site = if f_idx == 0 {
                             self.expr_stop_site(op_span, expr.span, None)?
@@ -1193,16 +1398,17 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                         };
                         let child_site = *parent_meta.children.get(f_idx).ok_or_else(|| {
                             ExecutionError::integrity(
-                                "Stage N2B-1 missing RecordConstruct child SiteId",
+                                "Stage N2B-2a missing RecordConstruct child SiteId",
                             )
                         })?;
                         let child_meta = tf.sites.get(child_site.0).ok_or_else(|| {
-                            ExecutionError::integrity("Stage N2B-1 child site OOB")
+                            ExecutionError::integrity("Stage N2B-2a child site OOB")
                         })?;
-                        let child_counter =
-                            TempRegionCounterId(u32::try_from(child_meta.region.0).map_err(
-                                |_| ExecutionError::integrity("Stage N2B-1 child counter overflow"),
-                            )?);
+                        let child_counter = TempRegionCounterId(
+                            u32::try_from(child_meta.region.0).map_err(|_| {
+                                ExecutionError::integrity("Stage N2B-2a child counter overflow")
+                            })?,
+                        );
                         // 1. Action::ResultRecordNext charge.
                         self.push_op(
                             *cur_block,
@@ -1293,7 +1499,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                         .find(|&&(fid, _)| fid == decl_field)
                         .ok_or_else(|| {
                             ExecutionError::integrity(
-                                "Stage N2B-1 missing record field initializer",
+                                "Stage N2B-2a missing record field initializer",
                             )
                         })?;
                     fields_in_decl_order.push((decl_field, temp));
@@ -1317,7 +1523,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
             } => {
                 if temp_flow.is_none() || site_id.is_none() {
                     return Err(ExecutionError::integrity(
-                        "Stage N2B-1 ResultConstruct requires approved temporary site",
+                        "Stage N2B-2a ResultConstruct requires approved temporary site",
                     ));
                 }
                 let payload_t = self.lower_child_expr(
@@ -1326,9 +1532,9 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 )?;
                 // Action::ResultComplete charges 1 fuel unit before detaching
                 // payload, plus 1 fuel unit in pop_to -> temporary_take when the
-                // payload itself is a nested Result temporary.
+                // payload itself is a nested Result or linear Resource temporary.
                 self.push_op(*cur_block, PlanOpV2::ChargeFuel { units: 1, site });
-                if matches!(payload.ty, ExprType::Result(_)) {
+                if matches!(payload.ty, ExprType::Result(_) | ExprType::Resource(_)) {
                     self.push_op(*cur_block, PlanOpV2::ChargeFuel { units: 1, site });
                 }
                 let dst = self.alloc_temp(PlanTypeV2::Result(*result), expr.span)?;
@@ -1341,6 +1547,135 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                         payload: payload_t,
                     },
                 );
+                Ok(dst)
+            }
+            ExprKind::TrustedCall {
+                operation,
+                arguments,
+            } => {
+                let Some(active_site) = site_id else {
+                    return Err(ExecutionError::integrity(
+                        "Stage N2B-2a TrustedCall requires explicit temporary SiteId",
+                    ));
+                };
+                let approved = self.executable.trusted.as_ref().ok_or_else(|| {
+                    ExecutionError::integrity(
+                        "Stage N2B-2a TrustedCall requires approved trusted profile",
+                    )
+                })?;
+                // Machine::expression charges whole-program approved.invocations.len()
+                // scan steps before evaluating TrustedCall arguments.
+                for _ in 0..approved.invocations.len() {
+                    self.push_op(*cur_block, PlanOpV2::ChargeFuel { units: 1, site });
+                }
+
+                let inv = approved
+                    .invocations
+                    .iter()
+                    .find(|p| {
+                        p.function == fn_id
+                            && p.site == active_site
+                            && p.operation == *operation
+                            && p.source == expr.span
+                    })
+                    .ok_or_else(|| {
+                        ExecutionError::integrity(
+                            "Stage N2B-2a TrustedCall missing matching approved Invocation",
+                        )
+                    })?;
+                let op_desc = approved.catalog.operation(*operation).ok_or_else(|| {
+                    ExecutionError::integrity(
+                        "Stage N2B-2a TrustedCall references unknown TrustedOperationId",
+                    )
+                })?;
+                let ordinal = u32::try_from(inv.ordinal).map_err(|_| {
+                    ExecutionError::integrity("Stage N2B-2a trusted ordinal overflow")
+                })?;
+                let result = inv.result;
+                if expr_ty != PlanTypeV2::Result(result) {
+                    return Err(ExecutionError::integrity(
+                        "Stage N2B-2a TrustedCall result type mismatch",
+                    ));
+                }
+
+                let mut arg_temps = Vec::with_capacity(arguments.len());
+                for (a_idx, arg) in arguments.iter().enumerate() {
+                    let temp = self.lower_child_expr(
+                        fn_id, mir_block, cur_block, arg, next_depth, op_span, temp_flow, site_id,
+                        a_idx,
+                    )?;
+                    arg_temps.push(temp);
+                }
+
+                let dst = self.alloc_temp(PlanTypeV2::Result(result), expr.span)?;
+                match op_desc.binding {
+                    Binding::SensorOpenV1 => {
+                        if !arg_temps.is_empty() {
+                            return Err(ExecutionError::integrity(
+                                "Stage N2B-2a SensorOpenV1 expects zero arguments",
+                            ));
+                        }
+                        self.push_op(
+                            *cur_block,
+                            PlanOpV2::TrustedOpen {
+                                dst,
+                                ordinal,
+                                result,
+                                call_site: site,
+                            },
+                        );
+                    }
+                    Binding::SensorReadV1 => {
+                        if arg_temps.len() != 1 {
+                            return Err(ExecutionError::integrity(
+                                "Stage N2B-2a SensorReadV1 expects one &Sensor argument",
+                            ));
+                        }
+                        self.push_op(
+                            *cur_block,
+                            PlanOpV2::TrustedRead {
+                                dst,
+                                ordinal,
+                                result,
+                                sensor_ref: arg_temps[0],
+                                call_site: site,
+                            },
+                        );
+                    }
+                    Binding::SensorFinishV1 => {
+                        if arg_temps.len() != 1 {
+                            return Err(ExecutionError::integrity(
+                                "Stage N2B-2a SensorFinishV1 expects one Sensor argument",
+                            ));
+                        }
+                        let comp = inv.completion.as_ref().ok_or_else(|| {
+                            ExecutionError::integrity(
+                                "Stage N2B-2a SensorFinishV1 lacks CompletionPlan",
+                            )
+                        })?;
+                        let cleanup_site =
+                            self.expr_stop_site(comp.cleanup.span, inv.source, None)?;
+                        let deliver_site =
+                            self.expr_stop_site(comp.delivery.span, inv.source, None)?;
+                        self.push_op(
+                            *cur_block,
+                            PlanOpV2::TrustedFinish {
+                                dst,
+                                ordinal,
+                                result,
+                                sensor: arg_temps[0],
+                                call_site: site,
+                                cleanup_site,
+                                deliver_site,
+                            },
+                        );
+                    }
+                    Binding::SensorReleaseV1 => {
+                        return Err(ExecutionError::integrity(
+                            "Stage N2B-2a cleanup-only SensorReleaseV1 cannot appear as TrustedCall",
+                        ));
+                    }
+                }
                 Ok(dst)
             }
             ExprKind::Call {
@@ -1468,8 +1803,6 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 left,
                 right,
             } => {
-                // Evaluate left and right operands in source order before checking
-                // the 128-bit sum against the destination nominal range bounds.
                 let left_t = self.lower_child_expr(
                     fn_id, mir_block, cur_block, left, next_depth, op_span, temp_flow, site_id, 0,
                 )?;
@@ -1478,7 +1811,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 )?;
                 let ExprType::Range(range) = expr.ty else {
                     return Err(ExecutionError::integrity(
-                        "Stage N2B-1 Add lacks Range result type",
+                        "Stage N2B-2a Add lacks Range result type",
                     ));
                 };
                 let trap_site = self.expr_stop_site(op_span, expr.span, Some(range))?;
@@ -1508,7 +1841,7 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 )?;
                 let ExprType::Range(range) = expr.ty else {
                     return Err(ExecutionError::integrity(
-                        "Stage N2B-1 Subtract lacks Range result type",
+                        "Stage N2B-2a Subtract lacks Range result type",
                     ));
                 };
                 let trap_site = self.expr_stop_site(op_span, expr.span, Some(range))?;
@@ -1564,12 +1897,11 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
                 }
                 Ok(dst)
             }
-            ExprKind::IfValue { .. }
-            | ExprKind::TrustedCall { .. }
-            | ExprKind::FieldAccess(_)
-            | ExprKind::OldField(_) => Err(ExecutionError::integrity(
-                "Stage N2B-1 inadmissible expression reached plan::lower_plan",
-            )),
+            ExprKind::IfValue { .. } | ExprKind::FieldAccess(_) | ExprKind::OldField(_) => {
+                Err(ExecutionError::integrity(
+                    "Stage N2B-2a inadmissible expression reached plan::lower_plan",
+                ))
+            }
         }
     }
 }
@@ -1582,22 +1914,27 @@ pub(in crate::execution) fn lower_plan(
     let contract = admitted.contract();
     let entry = admitted.entry();
 
-    // Fail closed at plan time if the root entry return value exceeds the
-    // 4096-byte fixed stack return buffer in bowfin_rt_v2_host_main.
+    // Fail closed at plan time if the root entry return value is a live
+    // Resource or exceeds the 4096-byte fixed stack return buffer.
     if let Some(root_ret_ty) = program
         .function(entry)
         .as_ordinary()
         .and_then(|f| f.return_type)
     {
+        if matches!(root_ret_ty, ValueType::Resource(_)) {
+            return Err(ExecutionError::integrity(
+                "Stage N2B-2a root entry cannot return a live Resource",
+            ));
+        }
         let Some((ret_bytes, _)) = compute_owned_value_abi_layout(executable, root_ret_ty, 0)
         else {
             return Err(ExecutionError::integrity(
-                "Stage N2B-1 root return type exceeds 4096-byte native ABI ceiling",
+                "Stage N2B-2a root return type exceeds 4096-byte native ABI ceiling",
             ));
         };
         if ret_bytes == 0 || ret_bytes > MAX_ROOT_RET_BYTES {
             return Err(ExecutionError::integrity(
-                "Stage N2B-1 root return byte width outside 1..=4096 bounds",
+                "Stage N2B-2a root return byte width outside 1..=4096 bounds",
             ));
         }
     }
@@ -1619,10 +1956,100 @@ pub(in crate::execution) fn lower_plan(
         call_site: root_call_site,
     };
 
-    let mut functions = Vec::with_capacity(contract.functions().len());
-    for &fn_id in contract.functions() {
+    let closure = contract.functions();
+    let mut functions = Vec::with_capacity(closure.len());
+    for &fn_id in closure {
         functions.push(lower_function(executable, fn_id, &mut tables)?);
     }
+
+    let trusted_profile = if let Some(approved) = &executable.trusted {
+        let default_scenario = encode_sensor_scenario(approved.catalog.selection.scenario());
+        let default_grants_mask = encode_grants_mask(approved.catalog.selection.grants());
+        let default_sensor_limit = u32::try_from(approved.catalog.selection.sensor_limit())
+            .map_err(|_| ExecutionError::integrity("Stage N2B-2a sensor_limit overflow"))?;
+        let program_trusted_invocation_count =
+            u32::try_from(approved.invocations.len()).map_err(|_| {
+                ExecutionError::integrity("Stage N2B-2a trusted invocation count overflow")
+            })?;
+
+        let mut invocations = Vec::with_capacity(approved.invocations.len());
+        for inv in &approved.invocations {
+            let ordinal = u32::try_from(inv.ordinal).map_err(|_| {
+                ExecutionError::integrity("Stage N2B-2a invocation ordinal overflow")
+            })?;
+            let function_id = u32::try_from(inv.function.0).map_err(|_| {
+                ExecutionError::integrity("Stage N2B-2a invocation function_id overflow")
+            })?;
+            let op_desc = approved.catalog.operation(inv.operation).ok_or_else(|| {
+                ExecutionError::integrity("Stage N2B-2a missing invocation catalog operation")
+            })?;
+            let op_binding = encode_trusted_binding(op_desc.binding);
+            let result_id = u32::try_from(inv.result.0).map_err(|_| {
+                ExecutionError::integrity("Stage N2B-2a invocation result_id overflow")
+            })?;
+
+            let (call_stop_site_id, cleanup_stop_site_id, deliver_stop_site_id) =
+                if closure.contains(&inv.function) {
+                    tables.note_result(executable, inv.result, 0)?;
+                    let mir_fn = executable.function(inv.function)?;
+                    let tf = mir_fn.temporaries.as_ref().ok_or_else(|| {
+                        ExecutionError::integrity(
+                            "Stage N2B-2a closure function with TrustedCall lacks temporaries",
+                        )
+                    })?;
+                    let site_meta = tf.sites.get(inv.site.0).ok_or_else(|| {
+                        ExecutionError::integrity("Stage N2B-2a invocation SiteId OOB")
+                    })?;
+                    let call_row =
+                        BowfinStopSiteV2::expression(site_meta.origin.span, inv.source, None)
+                            .map_err(ExecutionError::integrity)?;
+                    let call_id = tables.intern_stop_site(call_row)?.0;
+                    if let Some(comp) = &inv.completion {
+                        let clean_row =
+                            BowfinStopSiteV2::expression(comp.cleanup.span, inv.source, None)
+                                .map_err(ExecutionError::integrity)?;
+                        let deliv_row =
+                            BowfinStopSiteV2::expression(comp.delivery.span, inv.source, None)
+                                .map_err(ExecutionError::integrity)?;
+                        (
+                            call_id,
+                            tables.intern_stop_site(clean_row)?.0,
+                            tables.intern_stop_site(deliv_row)?.0,
+                        )
+                    } else {
+                        (call_id, NO_SITE_ID, NO_SITE_ID)
+                    }
+                } else {
+                    // Invocations in functions unreachable from the admitted
+                    // Contract closure retain their direct ordinal slot with
+                    // NO_SITE_ID sentinels so plan.stop_sites contains zero
+                    // unreferenced rows.
+                    (NO_SITE_ID, NO_SITE_ID, NO_SITE_ID)
+                };
+
+            invocations.push(BowfinTrustedInvocationMetaV2 {
+                ordinal,
+                function_id,
+                op_binding,
+                result_id,
+                call_stop_site_id,
+                cleanup_stop_site_id,
+                deliver_stop_site_id,
+                reserved_pad: 0,
+            });
+        }
+
+        Some(PlanTrustedProfileV2 {
+            sensor_type: approved.catalog.sensor,
+            default_scenario,
+            default_grants_mask,
+            default_sensor_limit,
+            program_trusted_invocation_count,
+            invocations,
+        })
+    } else {
+        None
+    };
 
     let mut ranges = Vec::with_capacity(tables.range_ids.len());
     for raw_id in &tables.range_ids {
@@ -1630,7 +2057,7 @@ pub(in crate::execution) fn lower_plan(
             .ranges()
             .get(*raw_id)
             .filter(|r| r.id == RangeTypeId(*raw_id))
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 missing RangeType"))?;
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a missing RangeType"))?;
         ranges.push(PlanRangeDeclV2 {
             id: range.id,
             name: range.name.clone(),
@@ -1645,21 +2072,21 @@ pub(in crate::execution) fn lower_plan(
             .records()
             .get(*raw_id)
             .filter(|r| r.id == RecordId(*raw_id))
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 missing Record"))?;
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a missing Record"))?;
         let mut fields = Vec::with_capacity(rec.fields.len());
         for (idx, &fid) in rec.fields.iter().enumerate() {
             let field = program
                 .fields()
                 .get(fid.0)
                 .filter(|f| f.id == fid && f.record == rec.id)
-                .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 missing Field"))?;
+                .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a missing Field"))?;
             let ValueType::Range(range) = field.ty else {
                 return Err(ExecutionError::integrity(
-                    "Stage N2B-1 non-range field in record table",
+                    "Stage N2B-2a non-range field in record table",
                 ));
             };
             let decl_index = u32::try_from(idx)
-                .map_err(|_| ExecutionError::integrity("Stage N2B-1 field index overflow"))?;
+                .map_err(|_| ExecutionError::integrity("Stage N2B-2a field index overflow"))?;
             fields.push(PlanFieldDeclV2 {
                 id: field.id,
                 decl_index,
@@ -1680,23 +2107,23 @@ pub(in crate::execution) fn lower_plan(
         let res_id = ResultTypeId(*raw_id);
         let res_decl = program
             .result_type(res_id)
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 missing ResultType"))?;
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a missing ResultType"))?;
         let ok_ty =
             PlanTypeV2::from_value_type(res_decl.success).map_err(ExecutionError::integrity)?;
         let err_ty =
             PlanTypeV2::from_value_type(res_decl.failure).map_err(ExecutionError::integrity)?;
         let (ok_size, ok_align) = compute_owned_value_abi_layout(executable, res_decl.success, 0)
             .ok_or_else(|| {
-            ExecutionError::integrity("Stage N2B-1 invalid Result success layout")
+            ExecutionError::integrity("Stage N2B-2a invalid Result success layout")
         })?;
         let (err_size, err_align) = compute_owned_value_abi_layout(executable, res_decl.failure, 0)
             .ok_or_else(|| {
-                ExecutionError::integrity("Stage N2B-1 invalid Result failure layout")
+                ExecutionError::integrity("Stage N2B-2a invalid Result failure layout")
             })?;
         let (byte_size, align, ok_offset, err_offset) =
             compute_result_abi_layout(ok_size, ok_align, err_size, err_align).ok_or_else(|| {
                 ExecutionError::integrity(
-                    "Stage N2B-1 Result layout exceeds 4096-byte native ABI ceiling",
+                    "Stage N2B-2a Result layout exceeds 4096-byte native ABI ceiling",
                 )
             })?;
         results.push(PlanResultDeclV2 {
@@ -1716,6 +2143,7 @@ pub(in crate::execution) fn lower_plan(
         target_triple: TARGET_TRIPLE_X86_64_LINUX_GNU.to_owned(),
         llvm_datalayout: LLVM_DATALAYOUT_X86_64_LINUX_GNU.to_owned(),
         root,
+        trusted_profile,
         ranges,
         records,
         results,
@@ -1746,7 +2174,7 @@ fn lower_function(
     let ordinary = program
         .function(fn_id)
         .as_ordinary()
-        .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 expected ordinary function"))?;
+        .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a expected ordinary function"))?;
     let mir_fn = executable.function(fn_id)?;
 
     let mut parameters = Vec::with_capacity(ordinary.parameters.len());
@@ -1754,13 +2182,13 @@ fn lower_function(
         let param = program.parameter(pid);
         let ParameterType::Value(vt) = param.ty else {
             return Err(ExecutionError::integrity(
-                "Stage N2B-1 verified parameter in lower_function",
+                "Stage N2B-2a verified parameter in lower_function",
             ));
         };
         let ty = PlanTypeV2::from_value_type(vt).map_err(ExecutionError::integrity)?;
         tables.note_type(executable, ty)?;
         let index = u32::try_from(idx)
-            .map_err(|_| ExecutionError::integrity("Stage N2B-1 parameter index overflow"))?;
+            .map_err(|_| ExecutionError::integrity("Stage N2B-2a parameter index overflow"))?;
         parameters.push(PlanParamV2 {
             id: pid,
             index,
@@ -1790,13 +2218,51 @@ fn lower_function(
         None => None,
     };
 
+    let mut cleanup_scopes = Vec::new();
+    let mut cleanup_params_lifo = Vec::new();
+    let mut has_resource_custody_frame = false;
+    if let Some(flow) = &mir_fn.cleanup {
+        cleanup_scopes.reserve(flow.scopes.len());
+        for (s_idx, scope) in flow.scopes.iter().enumerate() {
+            let scope_id = u32::try_from(s_idx)
+                .map_err(|_| ExecutionError::integrity("Stage N2B-2a cleanup ScopeId overflow"))?;
+            let mut owners_lifo = Vec::new();
+            for &owner_lid in scope.owners.iter().rev() {
+                let Some(loc_decl) = locals.iter().find(|l| l.id == owner_lid) else {
+                    return Err(ExecutionError::integrity(
+                        "Stage N2B-2a cleanup scope owner missing from function locals",
+                    ));
+                };
+                if plan_type_is_resource_bearing(executable, loc_decl.ty) {
+                    owners_lifo.push(owner_lid);
+                }
+            }
+            if !owners_lifo.is_empty() {
+                has_resource_custody_frame = true;
+            }
+            cleanup_scopes.push(PlanCleanupScopeDeclV2 {
+                scope_id,
+                owners_lifo,
+            });
+        }
+        cleanup_params_lifo.clone_from(&flow.parameters);
+        if !cleanup_params_lifo.is_empty() || flow.protected_return {
+            has_resource_custody_frame = true;
+        }
+        if has_resource_custody_frame && executable.trusted.is_none() {
+            return Err(ExecutionError::integrity(
+                "Stage N2B-2a resource custody frame without approved trusted profile",
+            ));
+        }
+    }
+
     let mut temp_region_counters = Vec::new();
     if let Some(tf) = &mir_fn.temporaries {
         temp_region_counters.reserve(tf.regions.len());
         for (r_idx, reg) in tf.regions.iter().enumerate() {
             let id =
                 TempRegionCounterId(u32::try_from(r_idx).map_err(|_| {
-                    ExecutionError::integrity("Stage N2B-1 region counter overflow")
+                    ExecutionError::integrity("Stage N2B-2a region counter overflow")
                 })?);
             temp_region_counters.push(TempRegionCounterDeclV2 {
                 id,
@@ -1809,6 +2275,8 @@ fn lower_function(
         executable,
         program,
         tables,
+        cleanup_scopes: cleanup_scopes.clone(),
+        cleanup_params_lifo: cleanup_params_lifo.clone(),
         temps: Vec::new(),
         short_circuit_slots: Vec::new(),
         result_scrutinee_slots: Vec::new(),
@@ -1823,9 +2291,6 @@ fn lower_function(
     }
     let entry_block = mir_block_entries[mir_fn.entry().0];
 
-    // Pre-allocate typed ResultScrutineeSlotId slots for every Match and
-    // Propagate dispatch terminator and bind each ok_target and error_target
-    // uniquely to its incoming scrutinee slot.
     let mut dispatch_slots: Vec<Option<ResultScrutineeSlotId>> = vec![None; mir_block_count];
     let mut incoming_scrutinee_slots: Vec<Option<ResultScrutineeSlotId>> =
         vec![None; mir_block_count];
@@ -1845,7 +2310,7 @@ fn lower_function(
                         || incoming_scrutinee_slots[target.0].replace(slot).is_some()
                     {
                         return Err(ExecutionError::integrity(
-                            "Stage N2B-1 invalid or shared Match target block",
+                            "Stage N2B-2a invalid or shared Match target block",
                         ));
                     }
                 }
@@ -1864,7 +2329,7 @@ fn lower_function(
                         || incoming_scrutinee_slots[target.0].replace(slot).is_some()
                     {
                         return Err(ExecutionError::integrity(
-                            "Stage N2B-1 invalid or shared Propagate target block",
+                            "Stage N2B-2a invalid or shared Propagate target block",
                         ));
                     }
                 }
@@ -1882,9 +2347,9 @@ fn lower_function(
         // or the block terminator.
         if let Some(cleanup_flow) = &mir_fn.cleanup {
             let block_cleanup = cleanup_flow.blocks.get(bb_id.0).ok_or_else(|| {
-                ExecutionError::integrity("Stage N2B-1 missing cleanup block entry")
+                ExecutionError::integrity("Stage N2B-2a missing cleanup block entry")
             })?;
-            if let Some((_scope, enter_origin)) = block_cleanup.enter {
+            if let Some((scope, enter_origin)) = block_cleanup.enter {
                 let enter_site = builder.op_stop_site(enter_origin.span)?;
                 builder.push_op(
                     cur_block,
@@ -1893,6 +2358,16 @@ fn lower_function(
                         site: enter_site,
                     },
                 );
+                let has_owners = builder
+                    .cleanup_scopes
+                    .get(scope.0)
+                    .is_some_and(|s| !s.owners_lifo.is_empty());
+                if has_owners {
+                    let scope_id = u32::try_from(scope.0).map_err(|_| {
+                        ExecutionError::integrity("Stage N2B-2a cleanup ScopeId overflow")
+                    })?;
+                    builder.push_op(cur_block, PlanOpV2::EnterCleanupScope { scope_id });
+                }
             }
         }
 
@@ -1925,6 +2400,9 @@ fn lower_function(
                             is_init: true,
                         },
                     );
+                    builder.emit_cleanup_owner_init_if_any(
+                        mir_fn, bb_id, stmt_idx, *local, cur_block,
+                    )?;
                 }
                 Statement::Assign { local, value, span } => {
                     let site = builder.op_stop_site(*span)?;
@@ -1959,7 +2437,6 @@ fn lower_function(
                     builder.tables.note_record(program, *record)?;
                     let stmt_site = builder.op_stop_site(*span)?;
                     let repl_site = builder.op_stop_site(origin.span)?;
-                    // 1. Statement drive() charge at *span.
                     builder.push_op(
                         cur_block,
                         PlanOpV2::ChargeFuel {
@@ -1967,16 +2444,13 @@ fn lower_function(
                             site: stmt_site,
                         },
                     );
-                    // 2. Note: in Machine::drive, temporary_point runs BEFORE
-                    //    replacement_start! So if point.begin is true, its
-                    //    1-unit temporary_begin charge precedes replacement_start.
                     let src = if let (Some(tf), Some(p)) = (temp_flow, point) {
                         let reg = tf.regions.get(p.region.0).ok_or_else(|| {
-                            ExecutionError::integrity("Stage N2B-1 ReplaceOwned region OOB")
+                            ExecutionError::integrity("Stage N2B-2a ReplaceOwned region OOB")
                         })?;
                         let counter =
                             TempRegionCounterId(u32::try_from(reg.id.0).map_err(|_| {
-                                ExecutionError::integrity("Stage N2B-1 counter overflow")
+                                ExecutionError::integrity("Stage N2B-2a counter overflow")
                             })?);
                         if p.begin {
                             builder.push_op(
@@ -1989,7 +2463,6 @@ fn lower_function(
                             builder
                                 .push_op(cur_block, PlanOpV2::ResetTempRegionCounter { counter });
                         }
-                        // Machine::replacement_start charges 1 unit at origin.span.
                         builder.push_op(
                             cur_block,
                             PlanOpV2::ChargeFuel {
@@ -1998,7 +2471,7 @@ fn lower_function(
                             },
                         );
                         let site_id = p.site.ok_or_else(|| {
-                            ExecutionError::integrity("Stage N2B-1 ReplaceOwned missing SiteId")
+                            ExecutionError::integrity("Stage N2B-2a ReplaceOwned missing SiteId")
                         })?;
                         let v = builder.lower_expr_at_site(
                             fn_id,
@@ -2010,22 +2483,21 @@ fn lower_function(
                             tf,
                             site_id,
                         )?;
-                        let root_is_res = tf
+                        let site_meta = tf
                             .sites
                             .get(site_id.0)
-                            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 site OOB"))?
-                            .result_plan
-                            .is_some();
+                            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a site OOB"))?;
+                        let root_is_reg =
+                            site_meta.result_plan.is_some() || site_meta.plan.is_some();
                         builder.emit_finish_temporary(
                             tf,
                             p,
                             origin.span,
-                            root_is_res,
+                            root_is_reg,
                             cur_block,
                         )?;
                         v
                     } else {
-                        // Machine::replacement_start charges 1 unit at origin.span.
                         builder.push_op(
                             cur_block,
                             PlanOpV2::ChargeFuel {
@@ -2042,9 +2514,6 @@ fn lower_function(
                             origin.span,
                         )?
                     };
-                    // 3. Machine::replacement_commit charges 5 separate 1-unit
-                    //    phase transitions (Rhs, Protected, Prepared, Detached,
-                    //    Discharged) before publishing the new record value.
                     for _ in 0..5 {
                         builder.push_op(
                             cur_block,
@@ -2162,11 +2631,11 @@ fn lower_function(
                     let mut arg_temps = Vec::with_capacity(arguments.len());
                     if let (Some(tf), Some(p)) = (temp_flow, point) {
                         let reg = tf.regions.get(p.region.0).ok_or_else(|| {
-                            ExecutionError::integrity("Stage N2B-1 CallNoValue region OOB")
+                            ExecutionError::integrity("Stage N2B-2a CallNoValue region OOB")
                         })?;
                         let counter =
                             TempRegionCounterId(u32::try_from(reg.id.0).map_err(|_| {
-                                ExecutionError::integrity("Stage N2B-1 counter overflow")
+                                ExecutionError::integrity("Stage N2B-2a counter overflow")
                             })?);
                         if p.begin {
                             builder.push_op(cur_block, PlanOpV2::ChargeFuel { units: 1, site });
@@ -2177,7 +2646,7 @@ fn lower_function(
                         let invoke_site = builder.op_stop_site(invoke_op_span)?;
                         if reg.roots.len() != arguments.len() {
                             return Err(ExecutionError::integrity(
-                                "Stage N2B-1 CallNoValue temporary root arity mismatch",
+                                "Stage N2B-2a CallNoValue temporary root arity mismatch",
                             ));
                         }
                         for (pos, arg) in arguments.iter().enumerate() {
@@ -2252,7 +2721,7 @@ fn lower_function(
                 } => {
                     let slot = incoming_scrutinee_slots[bb_id.0].ok_or_else(|| {
                         ExecutionError::integrity(
-                            "Stage N2B-1 BindResult lacks incoming ResultScrutineeSlotId",
+                            "Stage N2B-2a BindResult lacks incoming ResultScrutineeSlotId",
                         )
                     })?;
                     let pat_site = builder.op_stop_site(*pattern_origin)?;
@@ -2280,7 +2749,12 @@ fn lower_function(
                             tag: *tag,
                         },
                     );
-                    // 3. Arm-entry charge after binding initialization completes.
+                    // 3. Optional cleanup_initialized charge + owner-init flag
+                    //    (4th total unit on resource-bearing BindResult).
+                    builder.emit_cleanup_owner_init_if_any(
+                        mir_fn, bb_id, stmt_idx, *local, cur_block,
+                    )?;
+                    // 4. Arm-entry charge after binding initialization completes.
                     builder.push_op(
                         cur_block,
                         PlanOpV2::ChargeFuel {
@@ -2305,7 +2779,7 @@ fn lower_function(
 
         match mir_block.terminator() {
             Terminator::Goto { target } => {
-                builder.emit_cleanup_exit_charges(mir_fn, bb_id, cur_block)?;
+                builder.emit_cleanup_exit(mir_fn, bb_id, cur_block)?;
                 let plan_target = mir_block_entries[target.0];
                 builder.finish_block(
                     cur_block,
@@ -2329,7 +2803,7 @@ fn lower_function(
                     term_point,
                     None,
                 )?;
-                builder.emit_cleanup_exit_charges(mir_fn, bb_id, cur_block)?;
+                builder.emit_cleanup_exit(mir_fn, bb_id, cur_block)?;
                 builder.finish_block(
                     cur_block,
                     PlanTerminatorV2::Branch {
@@ -2346,7 +2820,7 @@ fn lower_function(
                 error_target,
             } => {
                 let slot = dispatch_slots[bb_id.0].ok_or_else(|| {
-                    ExecutionError::integrity("Stage N2B-1 missing Match scrutinee slot")
+                    ExecutionError::integrity("Stage N2B-2a missing Match scrutinee slot")
                 })?;
                 let scrut_val = builder.lower_point_expr(
                     fn_id,
@@ -2358,9 +2832,6 @@ fn lower_function(
                     term_point,
                     None,
                 )?;
-                // Action::ResultSelect charges 1 fuel unit at term_span, stores
-                // the match-protected scrutinee, and runs cleanup_exit before
-                // dispatching to ok_target or error_target.
                 builder.push_op(
                     cur_block,
                     PlanOpV2::ChargeFuel {
@@ -2376,7 +2847,7 @@ fn lower_function(
                         src: scrut_val,
                     },
                 );
-                builder.emit_cleanup_exit_charges(mir_fn, bb_id, cur_block)?;
+                builder.emit_cleanup_exit(mir_fn, bb_id, cur_block)?;
                 builder.finish_block(
                     cur_block,
                     PlanTerminatorV2::BranchResult {
@@ -2395,7 +2866,7 @@ fn lower_function(
                 ..
             } => {
                 let slot = dispatch_slots[bb_id.0].ok_or_else(|| {
-                    ExecutionError::integrity("Stage N2B-1 missing Propagate scrutinee slot")
+                    ExecutionError::integrity("Stage N2B-2a missing Propagate scrutinee slot")
                 })?;
                 let init_val = builder.lower_point_expr(
                     fn_id,
@@ -2422,7 +2893,7 @@ fn lower_function(
                         src: init_val,
                     },
                 );
-                builder.emit_cleanup_exit_charges(mir_fn, bb_id, cur_block)?;
+                builder.emit_cleanup_exit(mir_fn, bb_id, cur_block)?;
                 builder.finish_block(
                     cur_block,
                     PlanTerminatorV2::BranchResult {
@@ -2436,12 +2907,9 @@ fn lower_function(
             Terminator::ForwardError { operation } => {
                 let slot = incoming_scrutinee_slots[bb_id.0].ok_or_else(|| {
                     ExecutionError::integrity(
-                        "Stage N2B-1 ForwardError lacks incoming ResultScrutineeSlotId",
+                        "Stage N2B-2a ForwardError lacks incoming ResultScrutineeSlotId",
                     )
                 })?;
-                // Machine::result_forward_error charges two 1-unit steps after
-                // the block terminator drive() charge before finish_return runs
-                // cleanup_exit and returns the outer Error wrapper.
                 builder.push_op(
                     cur_block,
                     PlanOpV2::ChargeFuel {
@@ -2466,12 +2934,12 @@ fn lower_function(
                         outer: operation.outer,
                     },
                 );
-                builder.emit_cleanup_exit_charges(mir_fn, bb_id, cur_block)?;
+                let ret_site = builder.emit_return_cleanup(mir_fn, bb_id, term_site, cur_block)?;
                 builder.finish_block(
                     cur_block,
                     PlanTerminatorV2::ReturnValue {
                         value: dst,
-                        site: term_site,
+                        site: ret_site,
                     },
                 )?;
             }
@@ -2486,17 +2954,17 @@ fn lower_function(
                     term_point,
                     None,
                 )?;
-                builder.emit_cleanup_exit_charges(mir_fn, bb_id, cur_block)?;
+                let ret_site = builder.emit_return_cleanup(mir_fn, bb_id, term_site, cur_block)?;
                 builder.finish_block(
                     cur_block,
                     PlanTerminatorV2::ReturnValue {
                         value: val,
-                        site: term_site,
+                        site: ret_site,
                     },
                 )?;
             }
             Terminator::ReturnNoValue => {
-                builder.emit_cleanup_exit_charges(mir_fn, bb_id, cur_block)?;
+                builder.emit_return_cleanup(mir_fn, bb_id, term_site, cur_block)?;
                 builder.finish_block(cur_block, PlanTerminatorV2::ReturnVoid)?;
             }
         }
@@ -2506,7 +2974,7 @@ fn lower_function(
     for b in builder.blocks {
         let terminator = b
             .terminator
-            .ok_or_else(|| ExecutionError::integrity("Stage N2B-1 unfinished plan block"))?;
+            .ok_or_else(|| ExecutionError::integrity("Stage N2B-2a unfinished plan block"))?;
         blocks.push(PlanBlockV2 {
             id: b.id,
             mir_block: b.mir_block,
@@ -2526,6 +2994,9 @@ fn lower_function(
         parameters,
         locals,
         return_type,
+        has_resource_custody_frame,
+        cleanup_scopes,
+        cleanup_params_lifo,
         temps: builder.temps,
         short_circuit_slots: builder.short_circuit_slots,
         result_scrutinee_slots: builder.result_scrutinee_slots,

@@ -105,7 +105,7 @@ The goal is engineering clarity—making visible what the compiler knows, what t
 
 ## Try Bowfin today
 
-With the `bowfin` binary installed, you can verify contracts, compile a resource-free program to a standalone native Linux x86-64 binary, inspect emitted LLVM IR or C17 offline, or execute ordinary MIR through the reference interpreter:
+With the `bowfin` binary installed, you can verify contracts, compile an ordinary or `sensor-demo` program to a standalone native Linux x86-64 binary, inspect emitted LLVM IR or C17 offline, or execute ordinary MIR through the reference interpreter:
 
 ```sh
 # Check preconditions and postconditions in examples/battery_ok.bow
@@ -131,11 +131,11 @@ bowfin run examples/ordinary_run.bow --function demo
 *Building `bowfin` from source? See [compiler/README.md](compiler/README.md) for one-time source build instructions (requires a Rust toolchain to compile the prototype binary; no Rust knowledge is needed to write Bowfin).*
 
 > [!CAUTION]
-> **Honest experimental boundary (Stage N2B-1 — not production-ready)**
+> **Honest experimental boundary (Stage N2B-2a — not production-ready)**
 >
-> Native executable linking currently targets `x86_64-unknown-linux-gnu` at `-O0` for **resource-free (`EffectSet::EMPTY`)** functions (including resource-free `Result`, `match`, `or return` propagation, and owned Move record replacement), pairing Direct LLVM (pinned `llc-18`, no Clang frontend) and Restricted C17 (authentic GNU `gcc`) under 3-way differential parity against the reference interpreter.
+> Native executable linking currently targets `x86_64-unknown-linux-gnu` at `-O0` for ordinary functions, explicit `effects` clauses, `Result` / `match` / `or return` propagation, resource-free owned Move record replacement, and retained linear `Sensor` custody under `--profile sensor-demo`, pairing Direct LLVM (pinned `llc-18`, no Clang frontend) and Restricted C17 (authentic GNU `gcc`) under 3-way differential parity against the reference interpreter.
 >
-> Programs using linear `Resource` values (including `Result` values wrapping a `Resource`), non-empty `effects`, or trusted execution profiles such as [Sentinel 0](docs/SENTINEL.md) fail closed at compile time with guidance to execute via `bowfin run`.
+> In-process `dlopen` custody inspection and Native [Sentinel 0](docs/SENTINEL.md) fault-cut certification remain open for Stage N2B-2b; external non-`sensor-demo` host profiles, mutable `&mutable Resource` borrows, and resource-bearing record replacement fail closed at compile time with guidance to execute via `bowfin run`.
 
 ---
 
@@ -218,9 +218,9 @@ Bowfin is an early-stage language project. CI workflows report regression and do
 
 | Live on `prod` today | Next on the roadmap |
 |---|---|
-| ✅ Executable frontend, ownership/borrowing, and deterministic cleanup | 🔜 Stage N2B-2 native codegen for linear resources, host profiles, and effects |
+| ✅ Executable frontend, ownership/borrowing, and deterministic cleanup | 🔜 Stage N2B-2b in-process `dlopen` custody inspection, Native Sentinel 0 fault-cut certification, and external host profiles |
 | ✅ Contract verification (`bowfin verify`) and bounded MIR interpreter (`bowfin run`) | 🔜 Optimization passes beyond `-O0` and broader verifier integration |
-| ✅ Experimental Stage N2B-1 native compiler (Direct LLVM 18 + Restricted C17, hardened PIE Linux x86-64) | 🔜 Additional native platforms in the [Native Target Roadmap](docs/TARGET_ROADMAP.md) (including embedded ARM Cortex-M4F) |
+| ✅ Experimental Stage N2B-2a native compiler (`BowfinAbiV2` v4, Direct LLVM 18 + Restricted C17, retained `sensor-demo` custody, hardened PIE Linux x86-64) | 🔜 Additional native platforms in the [Native Target Roadmap](docs/TARGET_ROADMAP.md) (including embedded ARM Cortex-M4F) |
 | ✅ 75 canonical explicit examples (`examples/*.bow`) and [Sentinel 0](docs/SENTINEL.md) sensor-monitoring reference app | 🔜 Standard library, package ecosystem, and self-hosting |
 
 ### Go deeper in `docs/`

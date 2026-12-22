@@ -4,10 +4,13 @@
 //! NativePlanV2) and emits self-contained textual LLVM IR targeting
 //! x86_64-unknown-linux-gnu (llc-18, zero Clang frontend dependency) with:
 //! - explicit .note.GNU-stack non-executable stack section directive,
-//! - uniform BowfinAbiV2 three-pointer entry signatures,
-//! - recursive scalar-by-scalar transfers across records and two-payload
-//!   tagged Result structs so -O0 codegen never synthesizes implicit memcpy
-//!   or memset calls,
+//! - uniform BowfinAbiV2 v4 three-pointer entry signatures,
+//! - recursive scalar-by-scalar transfers across records, linear Sensor
+//!   resource handles, and two-payload tagged Result structs so -O0 codegen
+//!   never synthesizes implicit memcpy or memset calls,
+//! - stack-allocated BowfinCleanupFrameV2 LIFO custody frames, lexical and
+//!   parameter cleanup::Flow release schedules, and sensor-demo trusted host
+//!   bindings,
 //! - zero raw libc symbols (only @bowfin_rt_v2_* runtime primitives and
 //!   @bowfin_v2_module_meta static rodata tables).
 //!
@@ -37,6 +40,7 @@ pub(in crate::execution) const BOWFIN_RET_KIND_BOOL: u32 = 1;
 pub(in crate::execution) const BOWFIN_RET_KIND_RANGE: u32 = 2;
 pub(in crate::execution) const BOWFIN_RET_KIND_RECORD: u32 = 3;
 pub(in crate::execution) const BOWFIN_RET_KIND_RESULT: u32 = 4;
+pub(in crate::execution) const BOWFIN_RET_KIND_RESOURCE: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::execution) struct LlvmEmitErrorV2 {
@@ -59,12 +63,12 @@ impl fmt::Display for LlvmEmitErrorV2 {
         match self.function {
             Some(fn_id) => write!(
                 f,
-                "Stage N2B-1 Direct LLVM emission failed in fn#{}: {}",
+                "Stage N2B-2a Direct LLVM emission failed in fn#{}: {}",
                 fn_id.0, self.message
             ),
             None => write!(
                 f,
-                "Stage N2B-1 Direct LLVM emission failed: {}",
+                "Stage N2B-2a Direct LLVM emission failed: {}",
                 self.message
             ),
         }
@@ -130,10 +134,18 @@ fn escape_llvm_bytes(bytes: &[u8]) -> String {
 fn llvm_storage_type(ty: PlanTypeV2) -> Result<String, &'static str> {
     match ty {
         PlanTypeV2::Bool => Ok("i8".to_owned()),
-        PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) => Ok("i64".to_owned()),
+        PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) | PlanTypeV2::Resource(_) => {
+            Ok("i64".to_owned())
+        }
         PlanTypeV2::Record(rid) => Ok(format!("%BowfinRec_{}", rid.0)),
         PlanTypeV2::Result(res_id) => Ok(format!("%BowfinRes_{}", res_id.0)),
-        PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => Ok("ptr".to_owned()),
+        PlanTypeV2::SharedRef(_) => Ok("ptr".to_owned()),
+        PlanTypeV2::MutableRef(r) => {
+            if matches!(r, ReferentType::Resource(_)) {
+                return Err("Stage N2B-2a forbids mutable Resource references");
+            }
+            Ok("ptr".to_owned())
+        }
     }
 }
 
@@ -147,10 +159,40 @@ fn llvm_type_align(
         PlanTypeV2::IntLiteral
         | PlanTypeV2::Range(_)
         | PlanTypeV2::Record(_)
+        | PlanTypeV2::Resource(_)
         | PlanTypeV2::SharedRef(_)
         | PlanTypeV2::MutableRef(_) => Ok(8),
         PlanTypeV2::Result(res_id) => Ok(find_result(plan, res_id, fn_id)?.align),
     }
+}
+
+pub(super) fn plan_type_contains_resource(
+    plan: &NativePlanV2,
+    ty: PlanTypeV2,
+) -> Result<bool, &'static str> {
+    match ty {
+        PlanTypeV2::Resource(_) => Ok(true),
+        PlanTypeV2::Result(res_id) => {
+            let res = plan
+                .results
+                .iter()
+                .find(|r| r.id == res_id)
+                .ok_or("unregistered ResultTypeId in plan")?;
+            Ok(plan_type_contains_resource(plan, res.ok_ty)?
+                || plan_type_contains_resource(plan, res.err_ty)?)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn is_cleanup_local_owner(func: &PlanFunctionV2, lid: LocalId) -> bool {
+    func.cleanup_scopes
+        .iter()
+        .any(|s| s.owners_lifo.contains(&lid))
+}
+
+fn is_cleanup_param_owner(func: &PlanFunctionV2, pid: ParameterId) -> bool {
+    func.cleanup_params_lifo.contains(&pid)
 }
 
 fn find_range(
@@ -280,8 +322,8 @@ impl SsaCounter {
     }
 }
 
-// Zero-initialize any scalar, pointer, record, or nested two-payload Result
-// stack slot leaf-by-leaf without emitting @llvm.memset intrinsics.
+// Zero-initialize any scalar, pointer, Resource handle, record, or nested
+// two-payload Result stack slot leaf-by-leaf without emitting @llvm.memset.
 fn emit_zero_init_slot(
     out: &mut String,
     plan: &NativePlanV2,
@@ -294,7 +336,7 @@ fn emit_zero_init_slot(
         PlanTypeV2::Bool => {
             let _ = writeln!(out, "  store i8 0, ptr {slot_ptr}, align 1");
         }
-        PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) => {
+        PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) | PlanTypeV2::Resource(_) => {
             let _ = writeln!(out, "  store i64 0, ptr {slot_ptr}, align 8");
         }
         PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => {
@@ -340,8 +382,8 @@ fn emit_zero_init_slot(
     Ok(())
 }
 
-// Copy any scalar, pointer, record, or nested two-payload Result value between
-// pointers leaf-by-leaf without emitting @llvm.memcpy intrinsics.
+// Copy any scalar, pointer, Resource handle, record, or nested two-payload
+// Result value between pointers leaf-by-leaf without emitting @llvm.memcpy.
 fn emit_copy_value_between_ptrs(
     out: &mut String,
     plan: &NativePlanV2,
@@ -357,7 +399,7 @@ fn emit_copy_value_between_ptrs(
             let _ = writeln!(out, "  {v} = load i8, ptr {src_ptr}, align 1");
             let _ = writeln!(out, "  store i8 {v}, ptr {dst_ptr}, align 1");
         }
-        PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) => {
+        PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) | PlanTypeV2::Resource(_) => {
             let v = ssa.reg("i");
             let _ = writeln!(out, "  {v} = load i64, ptr {src_ptr}, align 8");
             let _ = writeln!(out, "  store i64 {v}, ptr {dst_ptr}, align 8");
@@ -473,10 +515,10 @@ pub(in crate::execution) fn emit_llvm_ir(
         ));
     }
 
-    let mut out = String::with_capacity(16_384);
+    let mut out = String::with_capacity(20_480);
     let _ = writeln!(
         out,
-        "; BED-038 Stage N2B-1 Direct LLVM IR (BowfinAbiV2 v{})",
+        "; BED-038 Stage N2B-2a Direct LLVM IR (BowfinAbiV2 v{})",
         plan.abi_version
     );
     let _ = writeln!(out, "target datalayout = \"{}\"", plan.llvm_datalayout);
@@ -487,7 +529,8 @@ pub(in crate::execution) fn emit_llvm_ir(
     );
     let _ = writeln!(out, "module asm \".previous\"\n");
 
-    // Fixed ABI and metadata struct declarations.
+    // Fixed ABI v4 and metadata struct declarations.
+    let _ = writeln!(out, "%BowfinCleanupFrameV2 = type {{ ptr, i32, i32 }}");
     let _ = writeln!(
         out,
         "%BowfinStopSiteV2 = type {{ i32, i32, i32, i32, i32, i32 }}"
@@ -509,10 +552,14 @@ pub(in crate::execution) fn emit_llvm_ir(
         out,
         "%BowfinResultMetaV2 = type {{ i32, i32, i32, i32, i32, i32, i32, i32 }}"
     );
+    let _ = writeln!(
+        out,
+        "%BowfinTrustedInvocationMetaV2 = type {{ i32, i32, i32, i32, i32, i32, i32, i32 }}"
+    );
     let _ = writeln!(out, "%BowfinFunctionMetaV2 = type {{ i32, i32, ptr }}");
     let _ = writeln!(
         out,
-        "%BowfinModuleMetaV2 = type {{ i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr }}\n"
+        "%BowfinModuleMetaV2 = type {{ i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }}\n"
     );
 
     // Nominal record structs.
@@ -520,7 +567,7 @@ pub(in crate::execution) fn emit_llvm_ir(
         if rec.fields.is_empty() {
             return Err(LlvmEmitErrorV2::new(
                 None,
-                "empty record in Stage N2B-1 plan",
+                "empty record in Stage N2B-2a plan",
             ));
         }
         let fields_ir = vec!["i64"; rec.fields.len()].join(", ");
@@ -594,7 +641,35 @@ pub(in crate::execution) fn emit_llvm_ir(
     );
     let _ = writeln!(
         out,
-        "declare i32 @bowfin_rt_v2_trap_range(ptr, i32, i64, i64) nounwind\n"
+        "declare i32 @bowfin_rt_v2_trap_range(ptr, i32, i64, i64) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_push_cleanup_frame(ptr, ptr, i32) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_pop_cleanup_frame(ptr, ptr) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_cleanup_sensor_slot(ptr, ptr, i32) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_cleanup_transferred_result_slot(ptr, i8, i32) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_trusted_open(ptr, ptr, i32, i32, ptr, ptr, ptr) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_trusted_read(ptr, ptr, i32, i32, ptr, ptr, ptr, ptr) nounwind"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @bowfin_rt_v2_trusted_finish(ptr, ptr, i32, i32, i64, ptr, ptr, ptr) nounwind\n"
     );
 
     // Static rodata metadata tables.
@@ -805,6 +880,58 @@ fn emit_rodata_metadata(
         "@bowfin_v2_results".to_owned()
     };
 
+    let (
+        has_trusted_profile,
+        default_scenario,
+        default_grants_mask,
+        default_sensor_limit,
+        program_trusted_invocation_count,
+        trusted_invocation_count,
+        trusted_invocations_ptr,
+    ) = if let Some(tp) = &plan.trusted_profile {
+        let inv_count = u32::try_from(tp.invocations.len())
+            .map_err(|_| LlvmEmitErrorV2::new(None, "trusted_invocation_count overflow"))?;
+        let ptr_str = if tp.invocations.is_empty() {
+            "null".to_owned()
+        } else {
+            let rows: Vec<String> = tp
+                .invocations
+                .iter()
+                .map(|row| {
+                    format!(
+                        "%BowfinTrustedInvocationMetaV2 {{ i32 {}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {} }}",
+                        row.ordinal,
+                        row.function_id,
+                        row.op_binding,
+                        row.result_id,
+                        row.call_stop_site_id,
+                        row.cleanup_stop_site_id,
+                        row.deliver_stop_site_id,
+                        row.reserved_pad
+                    )
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "@bowfin_v2_trusted_invocations = private unnamed_addr constant [{} x %BowfinTrustedInvocationMetaV2] [{}], align 4",
+                rows.len(),
+                rows.join(", ")
+            );
+            "@bowfin_v2_trusted_invocations".to_owned()
+        };
+        (
+            1u32,
+            tp.default_scenario,
+            tp.default_grants_mask,
+            tp.default_sensor_limit,
+            tp.program_trusted_invocation_count,
+            inv_count,
+            ptr_str,
+        )
+    } else {
+        (0, 0, 0, 0, 0, 0, "null".to_owned())
+    };
+
     let (ret_kind, ret_type_id, ret_bytes) = root_return_metadata(plan, root_fn)?;
     let root_id = u32::try_from(plan.root.entry.0)
         .map_err(|_| LlvmEmitErrorV2::new(None, "root FunctionId overflow"))?;
@@ -828,8 +955,11 @@ fn emit_rodata_metadata(
          i32 {ret_kind}, i32 {ret_type_id}, i32 {ret_bytes}, \
          i32 {range_count}, i32 {record_count}, i32 {stop_site_count}, i32 {call_site_count}, \
          i32 {function_count}, i32 {result_count}, \
+         i32 {has_trusted_profile}, i32 {default_scenario}, i32 {default_grants_mask}, \
+         i32 {default_sensor_limit}, i32 {program_trusted_invocation_count}, i32 {trusted_invocation_count}, \
          ptr @bowfin_v2_root_thunk, ptr {ranges_ptr}, ptr {records_ptr}, \
-         ptr {stop_sites_ptr}, ptr {call_sites_ptr}, ptr {functions_ptr}, ptr {results_ptr} }}, align 8\n",
+         ptr {stop_sites_ptr}, ptr {call_sites_ptr}, ptr {functions_ptr}, ptr {results_ptr}, \
+         ptr {trusted_invocations_ptr} }}, align 8\n",
         plan.abi_version, plan.root.fuel_site.0, plan.root.call_depth_site.0, plan.root.call_site.0
     );
 
@@ -857,6 +987,11 @@ pub(in crate::execution) fn plan_type_meta_tag(
             let id = u32::try_from(res_id.0)
                 .map_err(|_| LlvmEmitErrorV2::new(None, "result_id overflow"))?;
             Ok((BOWFIN_RET_KIND_RESULT, id))
+        }
+        PlanTypeV2::Resource(res_ty) => {
+            let id = u32::try_from(res_ty.0)
+                .map_err(|_| LlvmEmitErrorV2::new(None, "resource_id overflow"))?;
+            Ok((BOWFIN_RET_KIND_RESOURCE, id))
         }
         PlanTypeV2::IntLiteral | PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => {
             Err(LlvmEmitErrorV2::new(None, "ineligible metadata value type"))
@@ -890,6 +1025,10 @@ pub(in crate::execution) fn root_return_metadata(
                 .map_err(|_| LlvmEmitErrorV2::new(Some(root_fn.id), "result_id overflow"))?;
             Ok((BOWFIN_RET_KIND_RESULT, id, res.byte_size))
         }
+        Some(PlanTypeV2::Resource(_)) => Err(LlvmEmitErrorV2::new(
+            Some(root_fn.id),
+            "root entry cannot return a live Resource",
+        )),
         Some(PlanTypeV2::IntLiteral | PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_)) => Err(
             LlvmEmitErrorV2::new(Some(root_fn.id), "ineligible root return type"),
         ),
@@ -902,6 +1041,8 @@ fn emit_function_ir(
     func: &PlanFunctionV2,
 ) -> Result<(), LlvmEmitErrorV2> {
     let mut ssa = SsaCounter::new();
+    let fn_id_u32 = u32::try_from(func.id.0)
+        .map_err(|_| LlvmEmitErrorV2::new(Some(func.id), "function_id overflow"))?;
     let _ = writeln!(out, "; Bowfin fn {} (FunctionId({}))", func.name, func.id.0);
     let _ = writeln!(
         out,
@@ -991,6 +1132,33 @@ fn emit_function_ir(
     for idx in 0..func.temp_region_counters.len() {
         let _ = writeln!(out, "  %treg_{idx} = alloca i32, align 4");
     }
+    if func.has_resource_custody_frame {
+        let _ = writeln!(
+            out,
+            "  %cleanup_frame = alloca %BowfinCleanupFrameV2, align 8"
+        );
+        for (idx, l) in func.locals.iter().enumerate() {
+            if is_cleanup_local_owner(func, l.id) {
+                let _ = writeln!(out, "  %cleanup_init_local_{idx} = alloca i8, align 1");
+                let is_res_result = matches!(l.ty, PlanTypeV2::Result(_))
+                    && plan_type_contains_resource(plan, l.ty)
+                        .map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
+                if is_res_result {
+                    let _ = writeln!(out, "  %cleanup_moved_local_{idx} = alloca i8, align 1");
+                }
+            }
+        }
+        for (idx, p) in func.parameters.iter().enumerate() {
+            if is_cleanup_param_owner(func, p.id) {
+                let is_res_result = matches!(p.ty, PlanTypeV2::Result(_))
+                    && plan_type_contains_resource(plan, p.ty)
+                        .map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
+                if is_res_result {
+                    let _ = writeln!(out, "  %cleanup_moved_param_{idx} = alloca i8, align 1");
+                }
+            }
+        }
+    }
     for slot in &call_slots {
         let callee_fn = find_function(plan, slot.callee, Some(func.id))?;
         if slot.has_args {
@@ -1029,7 +1197,7 @@ fn emit_function_ir(
     let _ = writeln!(out, "abi_ok:");
 
     // Deterministically zero-initialize locals, temps, merge slots, scrutinee
-    // slots, and region counters leaf-by-leaf.
+    // slots, region counters, and cleanup flags leaf-by-leaf.
     for (idx, l) in func.locals.iter().enumerate() {
         emit_zero_init_slot(out, plan, func.id, &format!("%local_{idx}"), l.ty, &mut ssa)?;
     }
@@ -1071,6 +1239,55 @@ fn emit_function_ir(
             &mut ssa,
         )?;
     }
+
+    if func.has_resource_custody_frame {
+        let cf_prev = ssa.reg("cf_prev");
+        let cf_fn = ssa.reg("cf_fn");
+        let cf_pad = ssa.reg("cf_pad");
+        let cf_st = ssa.reg("cf_st");
+        let _ = writeln!(
+            out,
+            "  {cf_prev} = getelementptr %BowfinCleanupFrameV2, ptr %cleanup_frame, i32 0, i32 0"
+        );
+        let _ = writeln!(out, "  store ptr null, ptr {cf_prev}, align 8");
+        let _ = writeln!(
+            out,
+            "  {cf_fn} = getelementptr %BowfinCleanupFrameV2, ptr %cleanup_frame, i32 0, i32 1"
+        );
+        let _ = writeln!(out, "  store i32 0, ptr {cf_fn}, align 4");
+        let _ = writeln!(
+            out,
+            "  {cf_pad} = getelementptr %BowfinCleanupFrameV2, ptr %cleanup_frame, i32 0, i32 2"
+        );
+        let _ = writeln!(out, "  store i32 0, ptr {cf_pad}, align 4");
+
+        for (idx, l) in func.locals.iter().enumerate() {
+            if is_cleanup_local_owner(func, l.id) {
+                let _ = writeln!(out, "  store i8 0, ptr %cleanup_init_local_{idx}, align 1");
+                if matches!(l.ty, PlanTypeV2::Result(_))
+                    && plan_type_contains_resource(plan, l.ty)
+                        .map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?
+                {
+                    let _ = writeln!(out, "  store i8 0, ptr %cleanup_moved_local_{idx}, align 1");
+                }
+            }
+        }
+        for (idx, p) in func.parameters.iter().enumerate() {
+            if is_cleanup_param_owner(func, p.id)
+                && matches!(p.ty, PlanTypeV2::Result(_))
+                && plan_type_contains_resource(plan, p.ty)
+                    .map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?
+            {
+                let _ = writeln!(out, "  store i8 0, ptr %cleanup_moved_param_{idx}, align 1");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "  {cf_st} = call i32 @bowfin_rt_v2_push_cleanup_frame(ptr %ctx, ptr %cleanup_frame, i32 {fn_id_u32})"
+        );
+        emit_status_guard(out, &cf_st, &mut ssa);
+    }
+
     let _ = writeln!(out, "  br label %plan_bb_{}", func.entry_block.0);
 
     let mut next_call_ord = 0usize;
@@ -1163,6 +1380,8 @@ fn emit_op_ir(
     next_call_ord: &mut usize,
     ssa: &mut SsaCounter,
 ) -> Result<(), LlvmEmitErrorV2> {
+    let fn_id_u32 = u32::try_from(func.id.0)
+        .map_err(|_| LlvmEmitErrorV2::new(Some(func.id), "function_id overflow"))?;
     match op {
         PlanOpV2::ChargeFuel { units, site } => {
             let st = ssa.reg("st");
@@ -1220,6 +1439,38 @@ fn emit_op_ir(
                 ssa,
             )?;
         }
+        PlanOpV2::MovePlace { dst, place } => {
+            let (slot_ptr, ty) = resolve_place_ptr(func, *place)?;
+            emit_copy_value_between_ptrs(
+                out,
+                plan,
+                func.id,
+                &slot_ptr,
+                &format!("%tmp_{}", dst.0),
+                ty,
+                ssa,
+            )?;
+            emit_zero_init_slot(out, plan, func.id, &slot_ptr, ty, ssa)?;
+            if func.has_resource_custody_frame
+                && matches!(ty, PlanTypeV2::Result(_))
+                && plan_type_contains_resource(plan, ty)
+                    .map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?
+            {
+                match *place {
+                    Place::Local(lid) if is_cleanup_local_owner(func, lid) => {
+                        let (idx, _) = find_local_slot(func, lid)?;
+                        let _ =
+                            writeln!(out, "  store i8 1, ptr %cleanup_moved_local_{idx}, align 1");
+                    }
+                    Place::Parameter(pid) if is_cleanup_param_owner(func, pid) => {
+                        let (idx, _) = find_param_slot(func, pid)?;
+                        let _ =
+                            writeln!(out, "  store i8 1, ptr %cleanup_moved_param_{idx}, align 1");
+                    }
+                    _ => {}
+                }
+            }
+        }
         PlanOpV2::BorrowPlace { dst, place, .. } => {
             let (slot_ptr, _) = resolve_place_ptr(func, *place)?;
             let _ = writeln!(out, "  store ptr {slot_ptr}, ptr %tmp_{}, align 8", dst.0);
@@ -1246,7 +1497,7 @@ fn emit_op_ir(
                 ReferentType::Record(_) | ReferentType::Resource(_) => {
                     return Err(LlvmEmitErrorV2::new(
                         Some(func.id),
-                        "non-scalar DerefRead in Stage N2B-1 plan",
+                        "non-scalar DerefRead in Stage N2B-2a plan",
                     ));
                 }
             }
@@ -1474,8 +1725,141 @@ fn emit_op_ir(
                 ssa,
             )?;
         }
-        PlanOpV2::WriteLocal { local, src, .. }
-        | PlanOpV2::ReplaceOwnedRecord { local, src, .. } => {
+        PlanOpV2::TrustedOpen {
+            dst,
+            ordinal,
+            result,
+            ..
+        } => {
+            let res = find_result(plan, *result, Some(func.id))?;
+            let dst_ptr = format!("%tmp_{}", dst.0);
+            let tag_ptr = ssa.reg("topen_tag");
+            let ok_ptr = ssa.reg("topen_ok");
+            let err_ptr = ssa.reg("topen_err");
+            let st = ssa.reg("topen_st");
+            let _ = writeln!(
+                out,
+                "  {tag_ptr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 0",
+                res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "  {ok_ptr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 1",
+                res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "  {err_ptr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 2",
+                res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "  {st} = call i32 @bowfin_rt_v2_trusted_open(ptr %ctx, ptr @bowfin_v2_module_meta, i32 {ordinal}, i32 {fn_id_u32}, ptr {tag_ptr}, ptr {ok_ptr}, ptr {err_ptr})"
+            );
+            emit_status_guard(out, &st, ssa);
+        }
+        PlanOpV2::TrustedRead {
+            dst,
+            ordinal,
+            result,
+            sensor_ref,
+            ..
+        } => {
+            let res = find_result(plan, *result, Some(func.id))?;
+            let dst_ptr = format!("%tmp_{}", dst.0);
+            let sref = ssa.reg("tread_ref");
+            let tag_ptr = ssa.reg("tread_tag");
+            let ok_ptr = ssa.reg("tread_ok");
+            let err_ptr = ssa.reg("tread_err");
+            let st = ssa.reg("tread_st");
+            let _ = writeln!(
+                out,
+                "  {sref} = load ptr, ptr %tmp_{}, align 8",
+                sensor_ref.0
+            );
+            let _ = writeln!(
+                out,
+                "  {tag_ptr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 0",
+                res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "  {ok_ptr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 1",
+                res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "  {err_ptr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 2",
+                res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "  {st} = call i32 @bowfin_rt_v2_trusted_read(ptr %ctx, ptr @bowfin_v2_module_meta, i32 {ordinal}, i32 {fn_id_u32}, ptr {sref}, ptr {tag_ptr}, ptr {ok_ptr}, ptr {err_ptr})"
+            );
+            emit_status_guard(out, &st, ssa);
+        }
+        PlanOpV2::TrustedFinish {
+            dst,
+            ordinal,
+            result,
+            sensor,
+            ..
+        } => {
+            let res = find_result(plan, *result, Some(func.id))?;
+            let dst_ptr = format!("%tmp_{}", dst.0);
+            let sh = ssa.reg("tfin_h");
+            let tag_ptr = ssa.reg("tfin_tag");
+            let ok_ptr = ssa.reg("tfin_ok");
+            let err_ptr = ssa.reg("tfin_err");
+            let st = ssa.reg("tfin_st");
+            let _ = writeln!(out, "  {sh} = load i64, ptr %tmp_{}, align 8", sensor.0);
+            let _ = writeln!(
+                out,
+                "  {tag_ptr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 0",
+                res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "  {ok_ptr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 1",
+                res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "  {err_ptr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 2",
+                res.symbol
+            );
+            let _ = writeln!(
+                out,
+                "  {st} = call i32 @bowfin_rt_v2_trusted_finish(ptr %ctx, ptr @bowfin_v2_module_meta, i32 {ordinal}, i32 {fn_id_u32}, i64 {sh}, ptr {tag_ptr}, ptr {ok_ptr}, ptr {err_ptr})"
+            );
+            emit_status_guard(out, &st, ssa);
+        }
+        PlanOpV2::WriteLocal {
+            local,
+            src,
+            is_init,
+        } => {
+            let (idx, ty) = find_local_slot(func, *local)?;
+            emit_copy_value_between_ptrs(
+                out,
+                plan,
+                func.id,
+                &format!("%tmp_{}", src.0),
+                &format!("%local_{idx}"),
+                ty,
+                ssa,
+            )?;
+            if *is_init
+                && func.has_resource_custody_frame
+                && is_cleanup_local_owner(func, *local)
+                && matches!(ty, PlanTypeV2::Result(_))
+                && plan_type_contains_resource(plan, ty)
+                    .map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?
+            {
+                let _ = writeln!(out, "  store i8 0, ptr %cleanup_moved_local_{idx}, align 1");
+            }
+        }
+        PlanOpV2::ReplaceOwnedRecord { local, src, .. } => {
             let (idx, ty) = find_local_slot(func, *local)?;
             emit_copy_value_between_ptrs(
                 out,
@@ -1547,7 +1931,7 @@ fn emit_op_ir(
                 ReferentType::Record(_) | ReferentType::Resource(_) => {
                     return Err(LlvmEmitErrorV2::new(
                         Some(func.id),
-                        "non-scalar DerefWrite in Stage N2B-1 plan",
+                        "non-scalar DerefWrite in Stage N2B-2a plan",
                     ));
                 }
             }
@@ -1600,6 +1984,17 @@ fn emit_op_ir(
                 local_ty,
                 ssa,
             )?;
+            if func.has_resource_custody_frame
+                && is_cleanup_local_owner(func, *local)
+                && matches!(local_ty, PlanTypeV2::Result(_))
+                && plan_type_contains_resource(plan, local_ty)
+                    .map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?
+            {
+                let _ = writeln!(
+                    out,
+                    "  store i8 0, ptr %cleanup_moved_local_{local_idx}, align 1"
+                );
+            }
         }
         PlanOpV2::ForwardResultError {
             dst,
@@ -1645,6 +2040,105 @@ fn emit_op_ir(
                 outer_res.err_ty,
                 ssa,
             )?;
+        }
+        PlanOpV2::EnterCleanupScope { scope_id } => {
+            let scope = func
+                .cleanup_scopes
+                .get(*scope_id as usize)
+                .ok_or_else(|| LlvmEmitErrorV2::new(Some(func.id), "EnterCleanupScope OOB"))?;
+            for &lid in &scope.owners_lifo {
+                let (idx, _) = find_local_slot(func, lid)?;
+                let _ = writeln!(out, "  store i8 0, ptr %cleanup_init_local_{idx}, align 1");
+            }
+        }
+        PlanOpV2::MarkCleanupOwnerInit { local } => {
+            let (idx, _) = find_local_slot(func, *local)?;
+            let _ = writeln!(out, "  store i8 1, ptr %cleanup_init_local_{idx}, align 1");
+        }
+        PlanOpV2::CleanupLocalOwner { local, site } => {
+            let (idx, lty) = find_local_slot(func, *local)?;
+            let flag = ssa.reg("cl_flag");
+            let is_init = ssa.reg("cl_init");
+            let run_lbl = ssa.label("cl_run");
+            let done_lbl = ssa.label("cl_done");
+            let _ = writeln!(
+                out,
+                "  {flag} = load i8, ptr %cleanup_init_local_{idx}, align 1"
+            );
+            let _ = writeln!(out, "  {is_init} = icmp ne i8 {flag}, 0");
+            let _ = writeln!(
+                out,
+                "  br i1 {is_init}, label %{run_lbl}, label %{done_lbl}"
+            );
+            let _ = writeln!(out, "{run_lbl}:");
+            match lty {
+                PlanTypeV2::Resource(_) => {
+                    let st = ssa.reg("cl_st");
+                    let _ = writeln!(
+                        out,
+                        "  {st} = call i32 @bowfin_rt_v2_cleanup_sensor_slot(ptr %ctx, ptr %local_{idx}, i32 {})",
+                        site.0
+                    );
+                    emit_status_guard(out, &st, ssa);
+                }
+                PlanTypeV2::Result(_) => {
+                    let moved = ssa.reg("cl_mvd");
+                    let st = ssa.reg("cl_st");
+                    let _ = writeln!(
+                        out,
+                        "  {moved} = load i8, ptr %cleanup_moved_local_{idx}, align 1"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {st} = call i32 @bowfin_rt_v2_cleanup_transferred_result_slot(ptr %ctx, i8 {moved}, i32 {})",
+                        site.0
+                    );
+                    emit_status_guard(out, &st, ssa);
+                }
+                _ => {
+                    return Err(LlvmEmitErrorV2::new(
+                        Some(func.id),
+                        "CleanupLocalOwner targets non-resource local",
+                    ));
+                }
+            }
+            let _ = writeln!(out, "  store i8 0, ptr %cleanup_init_local_{idx}, align 1");
+            let _ = writeln!(out, "  br label %{done_lbl}");
+            let _ = writeln!(out, "{done_lbl}:");
+        }
+        PlanOpV2::CleanupParamOwner { param, site } => {
+            let (idx, pty) = find_param_slot(func, *param)?;
+            match pty {
+                PlanTypeV2::Resource(_) => {
+                    let st = ssa.reg("cp_st");
+                    let _ = writeln!(
+                        out,
+                        "  {st} = call i32 @bowfin_rt_v2_cleanup_sensor_slot(ptr %ctx, ptr %param_{idx}, i32 {})",
+                        site.0
+                    );
+                    emit_status_guard(out, &st, ssa);
+                }
+                PlanTypeV2::Result(_) => {
+                    let moved = ssa.reg("cp_mvd");
+                    let st = ssa.reg("cp_st");
+                    let _ = writeln!(
+                        out,
+                        "  {moved} = load i8, ptr %cleanup_moved_param_{idx}, align 1"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {st} = call i32 @bowfin_rt_v2_cleanup_transferred_result_slot(ptr %ctx, i8 {moved}, i32 {})",
+                        site.0
+                    );
+                    emit_status_guard(out, &st, ssa);
+                }
+                _ => {
+                    return Err(LlvmEmitErrorV2::new(
+                        Some(func.id),
+                        "CleanupParamOwner targets non-resource parameter",
+                    ));
+                }
+            }
         }
         PlanOpV2::ResetTempRegionCounter { counter } => {
             let _ = writeln!(out, "  store i32 0, ptr %treg_{}, align 4", counter.0);
@@ -1701,10 +2195,10 @@ fn emit_call_ir(
     ssa: &mut SsaCounter,
 ) -> Result<(), LlvmEmitErrorV2> {
     let callee_fn = find_function(plan, callee, Some(func.id))?;
-    let result_param_count = callee_fn
+    let registered_temp_param_count = callee_fn
         .parameters
         .iter()
-        .filter(|p| matches!(p.ty, PlanTypeV2::Result(_)))
+        .filter(|p| matches!(p.ty, PlanTypeV2::Result(_) | PlanTypeV2::Resource(_)))
         .count();
     let args_ptr = if args.is_empty() {
         "null".to_owned()
@@ -1756,7 +2250,7 @@ fn emit_call_ir(
     );
     emit_status_guard(out, &st_enter, ssa);
 
-    for _ in 0..result_param_count {
+    for _ in 0..registered_temp_param_count {
         let st_ptake = ssa.reg("st_ptake");
         let pt_ok = ssa.reg("pt_ok");
         let pt_cont = ssa.label("pt_cont");
@@ -1868,6 +2362,14 @@ fn emit_terminator_ir(
             );
         }
         PlanTerminatorV2::ReturnValue { value, site } => {
+            if func.has_resource_custody_frame {
+                let pop_st = ssa.reg("cf_pop");
+                let _ = writeln!(
+                    out,
+                    "  {pop_st} = call i32 @bowfin_rt_v2_pop_cleanup_frame(ptr %ctx, ptr %cleanup_frame)"
+                );
+                emit_status_guard(out, &pop_st, ssa);
+            }
             let val_ty = resolve_temp_type(func, *value)?;
             let out_gep = ssa.reg("out_val");
             let _ = writeln!(
@@ -1892,6 +2394,14 @@ fn emit_terminator_ir(
             let _ = writeln!(out, "  ret i32 0");
         }
         PlanTerminatorV2::ReturnVoid => {
+            if func.has_resource_custody_frame {
+                let pop_st = ssa.reg("cf_pop");
+                let _ = writeln!(
+                    out,
+                    "  {pop_st} = call i32 @bowfin_rt_v2_pop_cleanup_frame(ptr %ctx, ptr %cleanup_frame)"
+                );
+                emit_status_guard(out, &pop_st, ssa);
+            }
             let _ = writeln!(out, "  ret i32 0");
         }
     }

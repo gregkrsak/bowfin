@@ -180,6 +180,23 @@ impl Drop for CliScratchDir {
     }
 }
 
+fn write_oversized_result_fixture(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    // Five symmetric Result nesting levels over a 128-byte Row16 record occupy
+    // 4344 bytes (> 4096-byte BowfinAbiV2 ceiling) so calling wide() inside
+    // demo() passes Contract::extract and triggers NativeBuildError::Rejected.
+    let l1 = "Result<success: Row16, failure: Row16>";
+    let l2 = format!("Result<success: {l1}, failure: {l1}>");
+    let l3 = format!("Result<success: {l2}, failure: {l2}>");
+    let l4 = format!("Result<success: {l3}, failure: {l3}>");
+    let l5 = format!("Result<success: {l4}, failure: {l4}>");
+    let src = format!(
+        "// Stage N2B-2a CLI 4344-byte oversized Result admission fixture.\n         type Small = range 0..10;\n         record Row16 {{ f0: Small, f1: Small, f2: Small, f3: Small, f4: Small, f5: Small, f6: Small, f7: Small, f8: Small, f9: Small, f10: Small, f11: Small, f12: Small, f13: Small, f14: Small, f15: Small }}\n         fn mk() -> Row16 {{ return Row16 {{ f0: 1, f1: 1, f2: 1, f3: 1, f4: 1, f5: 1, f6: 1, f7: 1, f8: 1, f9: 1, f10: 1, f11: 1, f12: 1, f13: 1, f14: 1, f15: 1 }}; }}\n         fn drop_l1(x: {l1}) -> bool {{ match x {{ Ok(a) => {{ return a.f0 == 1; }} Error(b) => {{ return b.f0 == 1; }} }} }}\n         fn drop_l2(x: {l2}) -> bool {{ match x {{ Ok(a) => {{ return drop_l1(a); }} Error(b) => {{ return drop_l1(b); }} }} }}\n         fn drop_l3(x: {l3}) -> bool {{ match x {{ Ok(a) => {{ return drop_l2(a); }} Error(b) => {{ return drop_l2(b); }} }} }}\n         fn drop_l4(x: {l4}) -> bool {{ match x {{ Ok(a) => {{ return drop_l3(a); }} Error(b) => {{ return drop_l3(b); }} }} }}\n         fn wide() -> {l5} {{ return Ok(Ok(Ok(Ok(Ok(mk()))))); }}\n         fn demo() -> bool {{ if false {{ match wide() {{ Ok(a) => {{ return drop_l4(a); }} Error(b) => {{ return drop_l4(b); }} }} }} return true; }}\n"
+    );
+    let path = dir.join(name);
+    fs::write(&path, src).expect("write oversized Result fixture");
+    path
+}
+
 fn example_path(name: &str) -> String {
     format!("{}/../examples/{name}", env!("CARGO_MANIFEST_DIR"))
 }
@@ -450,65 +467,74 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
         assert!(String::from_utf8_lossy(&deny_res.stderr).starts_with("error[commentless-source]"));
         assert!(!denied_out.exists());
 
-        // Stage N2B-2 programs (non-empty effects, linear resources, and trusted profiles)
-        // fail closed with exit code 1 and guidance to bowfin run.
-        let n2b_cases: &[(&str, &str, &[&str], &str)] = &[
-            (
-                "explicit_effects.bow",
-                "demo",
-                &[],
-                "non-empty effect set deferred to Stage N2B-2",
-            ),
-            (
-                "trusted_sensor.bow",
-                "sample",
-                &["--profile", "sensor-demo"],
-                "deferred to Stage N2B-2",
-            ),
-            (
-                "sensor_finish.bow",
-                "sample",
-                &["--profile", "sensor-demo"],
-                "deferred to Stage N2B-2",
-            ),
-        ];
-
-        for (file_name, entry_fn, extra_flags, expected_reason) in n2b_cases {
-            let src_path = example_path(file_name);
-            let never_out = scratch.0.join(format!("{cmd_name}_{file_name}.ll"));
-            let mut cmd = Command::new(bin);
-            cmd.args([
+        // Constructs outside the Stage N2B-2a native ABI contract (such as
+        // 4216-byte nested Results exceeding the 4096-byte BowfinAbiV2 ceiling)
+        // fail closed with exit code 1 and guidance to bowfin run, while
+        // profile-dependent programs missing --profile sensor-demo or denied
+        // required grants also fail closed with exit code 1.
+        let oversized_bow = write_oversized_result_fixture(&scratch.0, "oversized_result.bow");
+        let oversized_str = oversized_bow.to_str().unwrap();
+        let never_out = scratch.0.join(format!("{cmd_name}_oversized.ll"));
+        let res = Command::new(bin)
+            .args([
                 "build",
-                &src_path,
+                oversized_str,
                 "--function",
-                entry_fn,
+                "demo",
                 "--experimental-native",
                 "--emit-llvm",
                 "-o",
                 never_out.to_str().unwrap(),
+                "--max-tokens",
+                "2048",
+                "--max-frontend-work",
+                "10000000000000000",
+                "--max-admission-storage",
+                "1073741824",
+                "--max-diagnostic-storage",
+                "4194304",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(1));
+        assert!(res.stdout.is_empty());
+        assert!(!never_out.exists());
+        let err_text = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            err_text.contains("Stage N2B-2a native admission rejected"),
+            "missing Stage N2B-2a rejection header: {err_text}"
+        );
+        assert!(
+            err_text.contains("Result value layout exceeds 4096-byte native ABI ceiling"),
+            "missing oversized Result reason: {err_text}"
+        );
+        assert!(
+            err_text.contains(&format!("{cmd_name} run {oversized_str} --function demo")),
+            "missing `{cmd_name} run` guidance: {err_text}"
+        );
+
+        let trusted_sensor_path = example_path("trusted_sensor.bow");
+        for denied_flags in [
+            &[][..],
+            &["--profile", "sensor-demo", "--grants", "open-release"][..],
+        ] {
+            let denied_ll = scratch.0.join(format!("{cmd_name}_trusted_denied.ll"));
+            let mut denied_cmd = Command::new(bin);
+            denied_cmd.args([
+                "build",
+                &trusted_sensor_path,
+                "--function",
+                "sample",
+                "--experimental-native",
+                "--emit-llvm",
+                "-o",
+                denied_ll.to_str().unwrap(),
             ]);
-            cmd.args(*extra_flags);
-            let res = cmd.output().unwrap();
-            assert_eq!(
-                res.status.code(),
-                Some(1),
-                "{cmd_name} build {file_name} must exit 1"
-            );
-            assert!(res.stdout.is_empty());
-            assert!(!never_out.exists());
-            let err_text = String::from_utf8_lossy(&res.stderr);
-            assert!(
-                err_text.contains("Stage N2B-1 native admission rejected"),
-                "missing rejection header on {file_name}: {err_text}"
-            );
-            assert!(
-                err_text.contains(expected_reason),
-                "missing `{expected_reason}` on {file_name}: {err_text}"
-            );
-            assert!(
-                err_text.contains(&format!("{cmd_name} run {src_path} --function {entry_fn}")),
-                "missing `{cmd_name} run` guidance on {file_name}: {err_text}"
-            );
+            denied_cmd.args(denied_flags);
+            let denied_out_res = denied_cmd.output().unwrap();
+            assert_eq!(denied_out_res.status.code(), Some(1));
+            assert!(denied_out_res.stdout.is_empty());
+            assert!(!denied_ll.exists());
         }
     }
 }
@@ -516,7 +542,8 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
 #[test]
 fn stage_n2a_cli_build_honors_max_output_bytes_on_rejections_and_tool_failures() {
     let scratch = CliScratchDir::new("max-output-bytes");
-    let explicit_effects = example_path("explicit_effects.bow");
+    let oversized_path = write_oversized_result_fixture(&scratch.0, "bounded_oversized.bow");
+    let explicit_effects = oversized_path.to_str().unwrap().to_owned();
     let ordinary = example_path("ordinary_run.bow");
     let missing_llc = scratch
         .0
@@ -535,6 +562,14 @@ fn stage_n2a_cli_build_honors_max_output_bytes_on_rejections_and_tool_failures()
                 "--emit-llvm",
                 "-o",
                 never_ll.to_str().unwrap(),
+                "--max-tokens",
+                "2048",
+                "--max-frontend-work",
+                "10000000000000000",
+                "--max-admission-storage",
+                "1073741824",
+                "--max-diagnostic-storage",
+                "4194304",
                 "--max-output-bytes",
                 "64",
             ])
@@ -606,6 +641,14 @@ fn stage_n2a_cli_build_honors_max_output_bytes_on_rejections_and_tool_failures()
                 "--emit-llvm",
                 "-o",
                 never_ll.to_str().unwrap(),
+                "--max-tokens",
+                "2048",
+                "--max-frontend-work",
+                "10000000000000000",
+                "--max-admission-storage",
+                "1073741824",
+                "--max-diagnostic-storage",
+                "4194304",
                 "--max-output-bytes",
                 "16",
             ])
@@ -776,6 +819,99 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
             }
         }
     }
+
+    // Also verify standalone native executables for Stage N2B-2a explicit_effects,
+    // trusted_sensor, sensor_finish, and sentinel.bow with baked profile selections.
+    let explicit_eff = example_path("explicit_effects.bow");
+    let trusted_sen = example_path("trusted_sensor.bow");
+    let sen_finish = example_path("sensor_finish.bow");
+    let sentinel = example_path("sentinel.bow");
+
+    let profile_cases: &[(&str, &str, &[&str], &str)] = &[
+        (&explicit_eff, "demo", &[], "Bool(true)\n"),
+        (
+            &trusted_sen,
+            "sample",
+            &["--profile", "sensor-demo", "--scenario", "sample"],
+            "Ok(Reading(42))\n",
+        ),
+        (
+            &trusted_sen,
+            "sample",
+            &["--profile", "sensor-demo", "--scenario", "no-sample"],
+            "Error(SensorError(2))\n",
+        ),
+        (
+            &sen_finish,
+            "sample",
+            &["--profile", "sensor-demo", "--scenario", "sample"],
+            "Ok(Sample { reading: Reading(42), finished: FinishReceipt(1) })\n",
+        ),
+        (
+            &sentinel,
+            "monitor",
+            &[
+                "--profile",
+                "sensor-demo",
+                "--scenario",
+                "warning",
+                "--sensor-limit",
+                "1",
+                "--max-tokens",
+                "2048",
+                "--max-frontend-work",
+                "10000000000000000",
+                "--max-admission-storage",
+                "1073741824",
+                "--max-diagnostic-storage",
+                "4194304",
+            ],
+            "Ok(Report { observations: Count(2), warnings: Count(1), critical: Count(0), peak: Reading(60), disposition: Disposition(1), completed: Count(2) })\n",
+        ),
+    ];
+
+    for (p_idx, &(src_path, entry_fn, extra_args, expected_out)) in profile_cases.iter().enumerate()
+    {
+        let mut interp_cmd = Command::new(N2A_COMMANDS[0].0);
+        interp_cmd.args(["run", src_path, "--function", entry_fn]);
+        interp_cmd.args(extra_args);
+        let interp = interp_cmd.output().unwrap();
+        assert_eq!(interp.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&interp.stdout), expected_out);
+        assert!(interp.stderr.is_empty());
+
+        for &(cli_bin, cmd_name) in &N2A_COMMANDS {
+            for backend in ["llvm", "c"] {
+                let exe_path = scratch
+                    .0
+                    .join(format!("n2b2a_bin_{p_idx}_{cmd_name}_{entry_fn}_{backend}"));
+                let mut build_cmd = Command::new(cli_bin);
+                build_cmd.args([
+                    "build",
+                    src_path,
+                    "--function",
+                    entry_fn,
+                    "--experimental-native",
+                    "--backend",
+                    backend,
+                    "-o",
+                    exe_path.to_str().unwrap(),
+                ]);
+                build_cmd.args(extra_args);
+                let build_out = build_cmd.output().unwrap();
+                assert!(
+                    build_out.status.success(),
+                    "{cmd_name} build ({backend}) failed on Stage N2B-2a {entry_fn}:\n{}",
+                    String::from_utf8_lossy(&build_out.stderr)
+                );
+
+                let native_out = Command::new(&exe_path).output().unwrap();
+                assert_eq!(native_out.status.code(), Some(0));
+                assert_eq!(native_out.stdout, interp.stdout);
+                assert_eq!(native_out.stderr, interp.stderr);
+            }
+        }
+    }
 }
 
 // Verify tool-free offline Direct LLVM IR and 5-section Restricted C17 emission
@@ -867,6 +1003,142 @@ fn stage_n2b1_cli_build_emit_llvm_and_emit_c_for_results_and_owned_replacement()
                 }
                 if expects_result_struct {
                     assert!(c_text.contains("typedef struct BowfinRes_0 {"));
+                }
+            }
+        }
+    }
+}
+
+// Verify tool-free offline Direct LLVM IR and 5-section Restricted C17 emission
+// across all four newly promoted Stage N2B-2a examples (explicit_effects.bow,
+// trusted_sensor.bow, sensor_finish.bow, and sentinel.bow).
+#[test]
+fn stage_n2b2a_cli_build_emit_llvm_and_emit_c_for_effects_sensor_demo_and_sentinel() {
+    let scratch = CliScratchDir::new("n2b2a-offline-emit");
+    let missing_llc = scratch.0.join("missing-llc-18");
+    let missing_gcc = scratch.0.join("missing-gcc");
+
+    let targets: &[(&str, &[&str], &[&str], bool)] = &[
+        (
+            "explicit_effects.bow",
+            &["observe", "sample", "demo"],
+            &[],
+            false,
+        ),
+        (
+            "trusted_sensor.bow",
+            &["sample"],
+            &["--profile", "sensor-demo", "--scenario", "sample"],
+            true,
+        ),
+        (
+            "sensor_finish.bow",
+            &["sample"],
+            &["--profile", "sensor-demo", "--scenario", "warning"],
+            true,
+        ),
+        (
+            "sentinel.bow",
+            &["monitor"],
+            &[
+                "--profile",
+                "sensor-demo",
+                "--scenario",
+                "critical",
+                "--sensor-limit",
+                "1",
+                "--max-tokens",
+                "2048",
+                "--max-frontend-work",
+                "10000000000000000",
+                "--max-admission-storage",
+                "1073741824",
+                "--max-diagnostic-storage",
+                "4194304",
+            ],
+            true,
+        ),
+    ];
+
+    for (bin, cmd_name) in N2A_COMMANDS {
+        for &(file_name, roots, extra_flags, expects_trusted) in targets {
+            let src_path = example_path(file_name);
+            let stem = file_name.trim_end_matches(".bow");
+            for &root_fn in roots {
+                let ll_out = scratch.0.join(format!("{cmd_name}_{stem}_{root_fn}.ll"));
+                let c_out = scratch.0.join(format!("{cmd_name}_{stem}_{root_fn}.c"));
+
+                let mut cmd_ll = Command::new(bin);
+                cmd_ll
+                    .env("BOWFIN_LLC", &missing_llc)
+                    .env("BOWFIN_GCC", &missing_gcc)
+                    .args([
+                        "build",
+                        &src_path,
+                        "--function",
+                        root_fn,
+                        "--experimental-native",
+                        "--emit-llvm",
+                        "-o",
+                        ll_out.to_str().unwrap(),
+                    ])
+                    .args(extra_flags);
+                let res_ll = cmd_ll.output().unwrap();
+                assert!(
+                    res_ll.status.success(),
+                    "{cmd_name} --emit-llvm failed on {file_name}::{root_fn}: {}",
+                    String::from_utf8_lossy(&res_ll.stderr)
+                );
+                assert!(res_ll.stdout.is_empty());
+                assert!(res_ll.stderr.is_empty());
+                let ll_text = fs::read_to_string(&ll_out).unwrap();
+                assert!(ll_text.contains("target triple = \"x86_64-unknown-linux-gnu\""));
+                assert_eq!(
+                    ll_text.contains("@bowfin_v2_trusted_invocations"),
+                    expects_trusted
+                );
+
+                let mut cmd_c = Command::new(bin);
+                cmd_c
+                    .env("BOWFIN_LLC", &missing_llc)
+                    .env("BOWFIN_GCC", &missing_gcc)
+                    .args([
+                        "build",
+                        &src_path,
+                        "--function",
+                        root_fn,
+                        "--experimental-native",
+                        "--emit-c",
+                        "-o",
+                        c_out.to_str().unwrap(),
+                    ])
+                    .args(extra_flags);
+                let res_c = cmd_c.output().unwrap();
+                assert!(
+                    res_c.status.success(),
+                    "{cmd_name} --emit-c failed on {file_name}::{root_fn}: {}",
+                    String::from_utf8_lossy(&res_c.stderr)
+                );
+                assert!(res_c.stdout.is_empty());
+                assert!(res_c.stderr.is_empty());
+                let c_text = fs::read_to_string(&c_out).unwrap();
+                assert!(
+                    !c_text.contains('`'),
+                    "CLI --emit-c output for {file_name}::{root_fn} must contain zero backticks"
+                );
+                assert!(c_text.contains("ABI Version    : BowfinAbiV2 (v4)"));
+                assert_eq!(
+                    c_text.contains("bowfin_v2_trusted_invocations"),
+                    expects_trusted
+                );
+                for sec in [
+                    "Section 1: Runtime Include & 128-Bit Integer Typedefs",
+                    "Section 2: Nominal Record Struct Definitions",
+                    "Section 3: Function ABI Structs & BowfinAbiV2 Prototypes",
+                    "Section 4: Function Definitions",
+                    "Section 5: Root Invocation Thunk & Static Rodata Metadata Tables",
+                ] {
+                    assert!(c_text.contains(sec), "missing C17 section {sec}");
                 }
             }
         }

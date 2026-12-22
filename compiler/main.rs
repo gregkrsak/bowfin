@@ -739,7 +739,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     }
     if !experimental_native {
         eprintln!(
-            "error: native compilation is experimental in Stage N2B-1; pass --experimental-native (or use `{COMMAND} run` for interpreter execution)"
+            "error: native compilation is experimental in Stage N2B-2a; pass --experimental-native (or use `{COMMAND} run` for interpreter execution)"
         );
         return Err(2);
     }
@@ -812,7 +812,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     let allowance = admission.rendered_output;
     let report_rejection = |diag: &NativeRejectionDiagnostic| -> Result<(), i32> {
         let mut msg = format!(
-            "error: Stage N2B-1 native admission rejected `{path}` (entry `{entry}`): {} at {}:{}",
+            "error: Stage N2B-2a native admission rejected `{path}` (entry `{entry}`): {} at {}:{}",
             diag.primary_reason, diag.primary_line, diag.primary_column
         );
         if msg.len() < allowance {
@@ -840,17 +840,17 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             msg.push_str("\n  [additional rejection sites truncated]");
         }
         if msg.len() < allowance {
-            // Direct Stage N2B-2 deferrals (effects, trusted profiles, Resource
-            // types, and resource-bearing cleanup) to the reference interpreter
-            // while accurately describing Stage N2B-1 native support.
+            // Direct unsupported resource or profile constructs and BowfinAbiV2
+            // value-ceiling rejections to the reference interpreter while
+            // accurately describing Stage N2B-2a native compilation support.
             if diag.involves_stage_n2b {
                 msg.push_str(&format!(
-                    "\nhelp: Stage N2B-1 (--experimental-native) defers non-empty effects, trusted profiles, Resource types, and resource-bearing cleanup to Stage N2B-2; use `{COMMAND} run {path} --function {entry}` to execute Stage N2B-2 features in the reference interpreter"
+                    "\nhelp: Stage N2B-2a (--experimental-native) supports ordinary functions, explicit effects, and the sensor-demo linear Sensor profile; use `{COMMAND} run {path} --function {entry}` to execute unsupported resource or profile constructs in the reference interpreter"
                 ));
             } else {
-                msg.push_str(
-                    "\nhelp: Stage N2B-1 (--experimental-native) compiles only resource-free ordinary functions with empty effects (EffectSet::EMPTY)",
-                );
+                msg.push_str(&format!(
+                    "\nhelp: Stage N2B-2a (--experimental-native) compiles ordinary functions within the 4096-byte BowfinAbiV2 value ceiling; use `{COMMAND} run {path} --function {entry}` to execute in the reference interpreter"
+                ));
             }
         }
         write_bounded_build_diagnostic(
