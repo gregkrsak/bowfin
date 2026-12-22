@@ -30,7 +30,7 @@ Ada-style interface/implementation separation is attractive. Compilation-unit an
 
 ## OQ-005 — Manifest format
 
-`bowfin.toml` is the reserved current tooling preference; `klyxr.toml` is the legacy reservation. No configuration loader exists, and manifest behavior remains undecided.
+`bowfin.toml` is the reserved current tooling preference (`bowfin` is the sole CLI binary and the legacy `klyxr` compatibility command alias has been retired; `klyxr.toml` was the historical pre-cutover reservation). No configuration loader exists, and manifest behavior remains undecided.
 
 ## OQ-006 — Panic and exception model
 

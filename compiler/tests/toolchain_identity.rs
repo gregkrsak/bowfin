@@ -1,20 +1,18 @@
-//! M2 command compatibility: independent outcomes plus exact stream comparison.
+//! Canonical Bowfin CLI identity, stream, output-boundary, and manifest verification.
+//! Confirms bowfin is the sole shipped CLI executable and the legacy klyxr alias is retired.
+use std::path::Path;
 use std::process::{Command, Output};
 
-const COMMANDS: [&str; 2] = [env!("CARGO_BIN_EXE_bowfin"), env!("CARGO_BIN_EXE_klyxr")];
+const BOWFIN: &str = env!("CARGO_BIN_EXE_bowfin");
 
-fn invoke(binary: &str, args: &[&str]) -> Output {
-    Command::new(binary).args(args).output().unwrap()
+fn invoke(args: &[&str]) -> Output {
+    Command::new(BOWFIN).args(args).output().unwrap()
 }
 
-fn equivalent(args: &[&str], status: i32) -> Output {
-    let canonical = invoke(COMMANDS[0], args);
-    let compatibility = invoke(COMMANDS[1], args);
-    assert_eq!(canonical.status.code(), Some(status), "{args:?}");
-    assert_eq!(compatibility.status.code(), Some(status), "{args:?}");
-    assert_eq!(canonical.stdout, compatibility.stdout, "{args:?}");
-    assert_eq!(canonical.stderr, compatibility.stderr, "{args:?}");
-    canonical
+fn invoke_expecting(args: &[&str], status: i32) -> Output {
+    let output = invoke(args);
+    assert_eq!(output.status.code(), Some(status), "{args:?}");
+    output
 }
 
 fn example(name: &str) -> String {
@@ -22,72 +20,67 @@ fn example(name: &str) -> String {
 }
 
 #[test]
-fn m2_version_and_usage_identify_canonical_and_compatibility_commands() {
-    for (binary, name, version, role) in [
+fn m2_version_and_usage_identify_canonical_bowfin_command() {
+    let version = "bowfin 0.0.1 (vertical-slice prototype)\n";
+    for flag in ["--version", "-V"] {
+        let output = invoke(&[flag]);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout, version.as_bytes());
+        assert!(output.stderr.is_empty());
+    }
+    // The canonical binary prints exact usage synopses without any legacy compatibility-role line.
+    for (args, prefix, usage) in [
         (
-            COMMANDS[0],
-            "bowfin",
-            "bowfin 0.0.1 (vertical-slice prototype)\n",
+            vec![],
             "",
+            "usage: bowfin <check|verify [--require-proof]> <file.bow>\n",
         ),
         (
-            COMMANDS[1],
-            "klyxr",
-            "klyxr 0.0.1 (Bowfin compatibility command; vertical-slice prototype)\n",
-            "klyxr is the compatibility command for bowfin\n",
+            vec!["verify"],
+            "error: missing .bow input path\n",
+            "usage: bowfin <check|verify [--require-proof]> <file.bow>\n",
+        ),
+        (
+            vec!["--help"],
+            "error: unknown command `--help`\n",
+            "usage: bowfin <check|verify [--require-proof]> <file.bow>\n",
+        ),
+        (
+            vec!["run"],
+            "",
+            "usage: bowfin run <file.bow> --function <name> [limit overrides]\n",
+        ),
+        (
+            vec!["build"],
+            "",
+            "usage: bowfin build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm | --emit-c) [-o <output>]\n",
         ),
     ] {
-        for flag in ["--version", "-V"] {
-            let output = invoke(binary, &[flag]);
-            assert_eq!(output.status.code(), Some(0));
-            assert_eq!(output.stdout, version.as_bytes());
-            assert!(output.stderr.is_empty());
-        }
-        // Both canonical and compatibility binaries must print the updated
-        // top-level synopsis showing the optional strict proof flag on verify.
-        for (args, prefix, usage) in [
-            (
-                vec![],
-                "",
-                format!("usage: {name} <check|verify [--require-proof]> <file.bow>\n"),
-            ),
-            (
-                vec!["verify"],
-                "error: missing .bow input path\n",
-                format!("usage: {name} <check|verify [--require-proof]> <file.bow>\n"),
-            ),
-            (
-                vec!["--help"],
-                "error: unknown command `--help`\n",
-                format!("usage: {name} <check|verify [--require-proof]> <file.bow>\n"),
-            ),
-            (
-                vec!["run"],
-                "",
-                format!("usage: {name} run <file.bow> --function <name> [limit overrides]\n"),
-            ),
-        ] {
-            let output = invoke(binary, &args);
-            assert_eq!(output.status.code(), Some(2));
-            assert!(output.stdout.is_empty());
-            assert_eq!(output.stderr, format!("{prefix}{usage}{role}").as_bytes());
-        }
+        let output = invoke(&args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, format!("{prefix}{usage}").as_bytes());
     }
-    // Version argument rejection does not emit the compatibility-role banner.
-    let output = equivalent(&["--version", "extra"], 2);
+    // Extra arguments passed alongside --version fail closed with exit code 2.
+    let output = invoke_expecting(&["--version", "extra"], 2);
     assert_eq!(output.stderr, b"error: too many arguments\n");
 }
 
 #[test]
-fn m2_normal_check_verify_and_run_streams_are_identical() {
+fn m2_normal_check_verify_and_run_streams_are_exact() {
     let path = example("battery_ok.bow");
     for (command, verb) in [("check", "checked"), ("verify", "verified")] {
-        let output = equivalent(&[command, &path], 0);
+        let output = invoke_expecting(&[command, &path], 0);
         assert!(output.stderr.is_empty());
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{verb} supported integer contracts: {path}\n  function bodies proven: 1 (subtraction safety, field ranges, postconditions)\n  calls checked: 1 (argument ranges, mutable access, preconditions)\n  scope: ordinary control flow with loop-stable Copy state and iteration-local Move/borrowing plus stable carried references and specialized signed i64 contract prototype; general ownership, effects, and code generation are not implemented\n"));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "{verb} supported integer contracts: {path}\n  function bodies proven: 1 (subtraction safety, field ranges, postconditions)\n  calls checked: 1 (argument ranges, mutable access, preconditions)\n  scope: ordinary control flow with loop-stable Copy state and iteration-local Move/borrowing plus stable carried references and specialized signed i64 contract prototype; general ownership, effects, and code generation are not implemented\n"
+            )
+        );
     }
     let path = example("ordinary_run.bow");
-    let output = equivalent(&["run", &path, "--function", "loop_demo"], 0);
+    let output = invoke_expecting(&["run", &path, "--function", "loop_demo"], 0);
     assert_eq!(output.stdout, b"Percent(0)\n");
     assert!(output.stderr.is_empty());
 }
@@ -101,7 +94,7 @@ fn m2_selected_results_and_audit_preserve_m1_authority() {
         ("no-sample", "Error(SensorError(2))\n"),
         ("read-io-failure", "Error(SensorError(3))\n"),
     ] {
-        let output = equivalent(
+        let output = invoke_expecting(
             &[
                 "run",
                 &path,
@@ -117,7 +110,7 @@ fn m2_selected_results_and_audit_preserve_m1_authority() {
         assert_eq!(output.stdout, expected.as_bytes());
         assert!(output.stderr.is_empty());
     }
-    let output = equivalent(
+    let output = invoke_expecting(
         &[
             "audit",
             &path,
@@ -141,7 +134,7 @@ fn m2_selected_results_and_audit_preserve_m1_authority() {
     ] {
         let mut args = vec!["run", &path, "--function", "sample"];
         args.extend(extra);
-        let output = equivalent(&args, 1);
+        let output = invoke_expecting(&args, 1);
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
     }
@@ -190,18 +183,25 @@ fn m2_failures_and_option_validation_preserve_results() {
             2,
             "profile options and audit require --profile sensor-demo",
         ),
+        // A missing .bow path passes CLI extension validation and exercises
+        // host source-input open failure classification.
         (
-            vec!["run", "/a/nonexistent/bowfin-input", "--function", "demo"],
+            vec![
+                "run",
+                "/a/nonexistent/bowfin-input.bow",
+                "--function",
+                "demo",
+            ],
             2,
             "detected host/tool failure: source input",
         ),
     ] {
-        let output = equivalent(&args, status);
+        let output = invoke_expecting(&args, status);
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8(output.stderr).unwrap().contains(message));
     }
     let bad = example("battery_fail.bow");
-    let output = equivalent(&["verify", &bad], 1);
+    let output = invoke_expecting(&["verify", &bad], 1);
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8(output.stderr)
         .unwrap()
@@ -209,13 +209,13 @@ fn m2_failures_and_option_validation_preserve_results() {
 }
 
 #[test]
-fn m2_actual_output_byte_neighbors_are_command_independent() {
+fn m2_actual_output_byte_neighbors_are_exact() {
     let path = example("ordinary_run.bow");
     let expected = b"Percent(0)\n";
     // The existing allowance counts rendered text; write_output appends a newline.
     let sufficient = (expected.len() - 1).to_string();
     let insufficient = (expected.len() - 2).to_string();
-    let output = equivalent(
+    let output = invoke_expecting(
         &[
             "run",
             &path,
@@ -228,7 +228,7 @@ fn m2_actual_output_byte_neighbors_are_command_independent() {
     );
     assert_eq!(output.stdout, expected);
     assert!(output.stderr.is_empty());
-    let output = equivalent(
+    let output = invoke_expecting(
         &[
             "run",
             &path,
@@ -254,7 +254,7 @@ fn m2_actual_output_byte_neighbors_are_command_independent() {
         "--profile",
         "sensor-demo",
     ];
-    let complete = equivalent(&args, 0);
+    let complete = invoke_expecting(&args, 0);
     assert!(complete.stderr.is_empty());
     assert!(complete
         .stdout
@@ -263,11 +263,11 @@ fn m2_actual_output_byte_neighbors_are_command_independent() {
     let insufficient = (complete.stdout.len() - 2).to_string();
     let mut bounded = args.to_vec();
     bounded.extend(["--max-output-bytes", &sufficient]);
-    let exact = equivalent(&bounded, 0);
+    let exact = invoke_expecting(&bounded, 0);
     assert_eq!(exact.stdout, complete.stdout);
     assert!(exact.stderr.is_empty());
     *bounded.last_mut().unwrap() = &insufficient;
-    let short = equivalent(&bounded, 1);
+    let short = invoke_expecting(&bounded, 1);
     assert!(short.stdout.is_empty());
     assert!(String::from_utf8(short.stderr)
         .unwrap()
@@ -275,19 +275,29 @@ fn m2_actual_output_byte_neighbors_are_command_independent() {
 }
 
 #[test]
-fn m2_cargo_metadata_selects_canonical_and_retains_alias() {
+fn m2_cargo_metadata_selects_sole_canonical_bowfin_binary() {
     assert_eq!(env!("CARGO_PKG_NAME"), "bowfin-compiler");
     assert_eq!(env!("CARGO_CRATE_NAME"), "toolchain_identity");
     assert_eq!(env!("CARGO_PKG_VERSION"), "0.0.1");
-    assert_ne!(COMMANDS[0], COMMANDS[1]);
+    assert_eq!(option_env!("CARGO_BIN_EXE_klyxr"), None);
+    assert!(
+        !Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("compat_main.rs")
+            .exists(),
+        "retired compatibility entrypoint must not exist in compiler/"
+    );
     let manifest = include_str!("../Cargo.toml");
     assert!(manifest.contains("publish = false\ndefault-run = \"bowfin\""));
     assert!(manifest.contains("name = \"bowfin_compiler\"\npath = \"lib.rs\""));
     assert!(manifest.contains("name = \"bowfin\"\npath = \"main.rs\""));
-    assert!(manifest.contains("name = \"klyxr\"\npath = \"compat_main.rs\""));
-    assert_eq!(include_str!("../compat_main.rs"), "// The retained command compiles the same CLI, including reporting and dispatch.\ninclude!(\"main.rs\");\n");
-    // The verify workflow also invokes Cargo's actual unqualified selection.
-    // No old Cargo package or Rust-crate compatibility facade is promised.
+    assert_eq!(
+        manifest.matches("[[bin]]").count(),
+        1,
+        "bowfin must be the sole binary target in compiler/Cargo.toml"
+    );
+    assert!(!manifest.contains("klyxr"));
+    assert!(!manifest.contains("compat_main.rs"));
+    // No legacy Cargo package, library crate, or binary alias facade is declared.
     assert!(!manifest.contains("name = \"klyxr-compiler\""));
     assert!(!manifest.contains("name = \"klyxr_compiler\""));
 }

@@ -3,7 +3,7 @@
 ## 1. High-level pipeline
 
 ```text
-source (.bow; explicit .klx input retained)
+source (.bow)
    │
    ▼
 lexer

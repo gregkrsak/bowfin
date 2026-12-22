@@ -8,7 +8,7 @@ const ORDINARY: &str = "fn demo()->bool{return true;}";
 const SELECTED: &str = "fn demo()->Result<success:Reading,failure:SensorError>effects io{let sensor=sensor_open()or return;let reading=sensor_read(&sensor)or return;return Ok(reading);}";
 const VERIFIED_HARNESS_OK: &str = "type Percent = range 0..100;\nrecord Battery { charge: Percent }\nverified function consume(battery: &mutable Battery, amount: Percent)\n    requires amount <= battery.charge\n    ensures battery.charge == old(battery.charge) - amount\n{\n    battery.charge -= amount;\n}\nlet mutable battery = Battery { charge: 80 };\nconsume(&mutable battery, 50);\n";
 const VERIFIED_HARNESS_FAIL: &str = "type Percent = range 0..100;\nrecord Battery { charge: Percent }\nverified function consume(battery: &mutable Battery, amount: Percent)\n    requires amount <= battery.charge\n    ensures battery.charge == old(battery.charge) - amount\n{\n    battery.charge -= amount;\n}\nlet mutable battery = Battery { charge: 80 };\nconsume(&mutable battery, 90);\n";
-const BINARIES: [&str; 2] = [env!("CARGO_BIN_EXE_bowfin"), env!("CARGO_BIN_EXE_klyxr")];
+const BINARIES: [&str; 1] = [env!("CARGO_BIN_EXE_bowfin")];
 
 struct Input(PathBuf);
 impl Input {
@@ -46,8 +46,10 @@ fn stderr(output: &Output) -> &str {
 }
 
 #[test]
-fn default_and_explicit_levels_cover_both_executables_and_static_ordinary_commands() {
-    let input = Input::new(ORDINARY, "generated.vendor.klx");
+fn default_and_explicit_levels_cover_static_and_ordinary_commands() {
+    // Multi-dot .bow filenames are accepted on the CLI while exercising default
+    // and explicit commentless-source policy levels.
+    let input = Input::new(ORDINARY, "generated.vendor.bow");
     for binary in BINARIES {
         for command in ["check", "verify", "run"] {
             let entry = if command == "run" {
@@ -84,7 +86,7 @@ fn default_and_explicit_levels_cover_both_executables_and_static_ordinary_comman
 }
 
 #[test]
-fn selected_run_and_audit_enforce_levels_on_both_executables() {
+fn selected_run_and_audit_enforce_levels_on_canonical_executable() {
     let input = Input::new(SELECTED, "selected.bow");
     for binary in BINARIES {
         for command in ["run", "audit"] {

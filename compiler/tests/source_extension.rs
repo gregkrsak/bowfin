@@ -1,4 +1,4 @@
-//! Explicit M3 corpus expectations and source-path compatibility controls.
+//! Explicit M3 corpus expectations and canonical .bow CLI source-extension controls.
 //! Filenames and fences grant no language, profile, or execution authority.
 use bowfin_compiler::{compile_source, execution, mir, trusted, verify, FrontendError};
 use std::{
@@ -9,7 +9,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const COMMANDS: [&str; 2] = [env!("CARGO_BIN_EXE_bowfin"), env!("CARGO_BIN_EXE_klyxr")];
+const COMMANDS: [&str; 1] = [env!("CARGO_BIN_EXE_bowfin")];
 const UNSELECTED_ACCEPTED: [&str; 37] = [
     "battery",
     "battery_ok",
@@ -950,15 +950,43 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
     }
 }
 
+// Assert that a rejected non-.bow CLI invocation fails closed with exit code 2,
+// writes nothing to stdout, and emits the exact unsupported-extension diagnostic.
+fn assert_rejected_extension_str(output: &Output, raw_path: &str) {
+    assert_eq!(output.status.code(), Some(2), "{raw_path}: {output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "{raw_path}: expected empty stdout on extension rejection"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "error: unsupported source file extension for `{raw_path}`; Bowfin source files must use the .bow extension\n"
+        ),
+        "{raw_path}"
+    );
+}
+
+// Delegate Path-based CLI extension-rejection assertions to the string-path helper.
+fn assert_rejected_extension(output: &Output, path: &Path) {
+    assert_rejected_extension_str(output, path.to_str().unwrap());
+}
+
+// Verify across check, verify, build, run, and audit that canonical .bow paths
+// (including multi-dot and leading-dot stems) preserve all M3 command outcomes
+// while legacy .klx files containing identical valid Bowfin source bytes fail
+// closed with exit code 2 and empty stdout without creating build artifacts.
 #[test]
-fn m3_legacy_and_canonical_paths_preserve_both_commands() {
-    let scratch = Scratch::new("identical");
+fn m3_legacy_and_canonical_paths_preserve_command_outcomes() {
+    let scratch = Scratch::new("canonical-and-legacy");
     for (name, root, expected, profile) in [
         ("ordinary_run", "loop_demo", "Percent(0)\n", false),
         ("trusted_sensor", "sample", "Ok(Reading(42))\n", true),
     ] {
         let bytes = source(name).into_bytes();
         let canonical = scratch.write(&format!("{name}.bow"), &bytes);
+        let multi_dot = scratch.write(&format!("{name}.vendor.bow"), &bytes);
+        let hidden_stem = scratch.write(&format!(".{name}.bow"), &bytes);
         let legacy = scratch.write(&format!("{name}.klx"), &bytes);
         assert_eq!(fs::read(&canonical).unwrap(), fs::read(&legacy).unwrap());
         let options = if profile {
@@ -967,52 +995,113 @@ fn m3_legacy_and_canonical_paths_preserve_both_commands() {
             vec!["--function", root]
         };
         for binary in COMMANDS {
-            let current = invoke(binary, "run", &canonical, &options);
-            let old = invoke(binary, "run", &legacy, &options);
-            assert_result(&current, expected);
-            assert_result(&old, expected);
-            assert_eq!(current.stdout, old.stdout);
-            assert_eq!(current.stderr, old.stderr);
+            for accepted in [&canonical, &multi_dot, &hidden_stem] {
+                let current = invoke(binary, "run", accepted, &options);
+                assert_result(&current, expected);
+            }
+            let rejected_run = invoke(binary, "run", &legacy, &options);
+            assert_rejected_extension(&rejected_run, &legacy);
+
             if profile {
-                let current = invoke(binary, "audit", &canonical, &options);
-                let old = invoke(binary, "audit", &legacy, &options);
-                assert_eq!(current.status.code(), Some(0));
-                assert_eq!(old.status.code(), Some(0));
-                assert_eq!(current.stdout, old.stdout);
-                assert_eq!(current.stderr, old.stderr);
+                for accepted in [&canonical, &multi_dot, &hidden_stem] {
+                    let current = invoke(binary, "audit", accepted, &options);
+                    assert_eq!(current.status.code(), Some(0));
+                    assert!(current.stderr.is_empty());
+                    assert!(String::from_utf8_lossy(&current.stdout)
+                        .starts_with("authority account v1\n"));
+                }
+                let rejected_audit = invoke(binary, "audit", &legacy, &options);
+                assert_rejected_extension(&rejected_audit, &legacy);
+            } else {
+                let emitted_c = scratch.0.join(format!("{name}_accepted.c"));
+                let build_ok = invoke(
+                    binary,
+                    "build",
+                    &canonical,
+                    &[
+                        "--function",
+                        root,
+                        "--experimental-native",
+                        "--emit-c",
+                        "-o",
+                        emitted_c.to_str().unwrap(),
+                    ],
+                );
+                assert_eq!(build_ok.status.code(), Some(0), "{build_ok:?}");
+                assert!(build_ok.stdout.is_empty());
+                assert!(build_ok.stderr.is_empty());
+                assert!(emitted_c.is_file());
+
+                let never_c = scratch.0.join(format!("{name}_rejected.c"));
+                let rejected_build = invoke(
+                    binary,
+                    "build",
+                    &legacy,
+                    &[
+                        "--function",
+                        root,
+                        "--experimental-native",
+                        "--emit-c",
+                        "-o",
+                        never_c.to_str().unwrap(),
+                    ],
+                );
+                assert_rejected_extension(&rejected_build, &legacy);
+                assert!(!never_c.exists());
             }
         }
     }
+
     let bytes = source("battery_ok");
-    for suffix in ["bow", "klx"] {
-        let path = scratch.write(&format!("proof.{suffix}"), bytes.as_bytes());
-        for binary in COMMANDS {
-            for command in ["check", "verify"] {
-                let output = invoke(binary, command, &path, &[]);
+    let canonical_proof = scratch.write("proof.bow", bytes.as_bytes());
+    let multi_dot_proof = scratch.write("proof.generated.bow", bytes.as_bytes());
+    let legacy_proof = scratch.write("proof.klx", bytes.as_bytes());
+    for binary in COMMANDS {
+        for command in ["check", "verify"] {
+            for accepted in [&canonical_proof, &multi_dot_proof] {
+                let output = invoke(binary, command, accepted, &[]);
                 assert_eq!(output.status.code(), Some(0));
                 assert!(output.stderr.is_empty());
                 let text = String::from_utf8(output.stdout).unwrap();
-                assert!(text.contains(path.to_str().unwrap()));
+                assert!(text.contains(accepted.to_str().unwrap()));
                 assert!(text.contains("function bodies proven: 1"));
                 assert!(text.contains("calls checked: 1"));
             }
+            let rejected = invoke(binary, command, &legacy_proof, &[]);
+            assert_rejected_extension(&rejected, &legacy_proof);
         }
     }
 }
 
+// Verify that distinct explicit .bow files select their own actual bytes with no
+// implicit stem fallback, while non-.bow siblings (.klx, .source, .txt, uppercase
+// .BOW, mixed-case .Bow, compound .bow.txt, bare .bow dotfile, trailing-slash
+// path, and extensionless plain) fail closed with exit code 2 across all five
+// source-accepting CLI subcommands.
 #[test]
 fn m3_same_stem_and_other_explicit_paths_select_actual_bytes() {
     let scratch = Scratch::new("actual-path");
+    let sub = scratch.0.join("alt");
+    fs::create_dir(&sub).unwrap();
     let current = scratch.write("same.bow", b"fn demo()->bool{return true;}");
+    let multi_dot = scratch.write("same.vendor.bow", b"fn demo()->bool{return false;}");
+    let alt_same = sub.join("same.bow");
+    fs::write(&alt_same, b"fn demo()->bool{return false;}").unwrap();
+
     let legacy = scratch.write("same.klx", b"fn demo()->bool{return false;}");
     let other = scratch.write("same.source", b"fn demo()->bool{return false;}");
+    let txt = scratch.write("same.txt", b"fn demo()->bool{return false;}");
+    let upper = scratch.write("same.BOW", b"fn demo()->bool{return false;}");
+    let mixed = scratch.write("same.Bow", b"fn demo()->bool{return false;}");
+    let compound = scratch.write("same.bow.txt", b"fn demo()->bool{return false;}");
+    let bare_dotfile = scratch.write(".bow", b"fn demo()->bool{return false;}");
     let no_suffix = scratch.write("plain", b"fn demo()->bool{return true;}");
+
     for binary in COMMANDS {
         for (path, expected) in [
             (&current, "Bool(true)\n"),
-            (&legacy, "Bool(false)\n"),
-            (&other, "Bool(false)\n"),
-            (&no_suffix, "Bool(true)\n"),
+            (&multi_dot, "Bool(false)\n"),
+            (&alt_same, "Bool(false)\n"),
         ] {
             assert_result_with_warning(
                 &invoke(binary, "run", path, &["--function", "demo"]),
@@ -1020,10 +1109,63 @@ fn m3_same_stem_and_other_explicit_paths_select_actual_bytes() {
                 path,
             );
         }
+
+        for rejected_path in [
+            &legacy,
+            &other,
+            &txt,
+            &upper,
+            &mixed,
+            &compound,
+            &bare_dotfile,
+            &no_suffix,
+        ] {
+            for command in ["check", "verify"] {
+                let out = invoke(binary, command, rejected_path, &[]);
+                assert_rejected_extension(&out, rejected_path);
+            }
+            let out_run = invoke(binary, "run", rejected_path, &["--function", "demo"]);
+            assert_rejected_extension(&out_run, rejected_path);
+
+            let out_audit = invoke(
+                binary,
+                "audit",
+                rejected_path,
+                &["--function", "demo", "--profile", "sensor-demo"],
+            );
+            assert_rejected_extension(&out_audit, rejected_path);
+
+            // Also verify build without -o (including extensionless plain, which
+            // must fail on extension validation rather than default output collision).
+            let out_build = invoke(
+                binary,
+                "build",
+                rejected_path,
+                &[
+                    "--function",
+                    "demo",
+                    "--experimental-native",
+                    "--backend",
+                    "c",
+                ],
+            );
+            assert_rejected_extension(&out_build, rejected_path);
+        }
+
+        // A trailing directory separator after a .bow filename must also fail closed.
+        let trailing_sep = format!("{}/", current.display());
+        let trailing_out = Command::new(binary)
+            .args(["verify", &trailing_sep])
+            .output()
+            .unwrap();
+        assert_rejected_extension_str(&trailing_out, &trailing_sep);
     }
-    fs::remove_file(&legacy).unwrap();
+
+    // Removing same.bow and creating a missing .bow path confirms missing .bow
+    // reaches disk open and reports host source-input failure.
+    let missing_bow = scratch.0.join("removed.bow");
     for binary in COMMANDS {
-        let missing = invoke(binary, "run", &legacy, &["--function", "demo"]);
+        let missing = invoke(binary, "run", &missing_bow, &["--function", "demo"]);
         assert_eq!(missing.status.code(), Some(2));
         assert!(missing.stdout.is_empty());
         assert_eq!(
@@ -1033,18 +1175,21 @@ fn m3_same_stem_and_other_explicit_paths_select_actual_bytes() {
     }
 }
 
+// Verify that equal-length .bow paths preserve exact diagnostic spans, missing
+// .bow paths report honest filesystem read failures, and missing .klx or other
+// non-.bow paths fail closed on the CLI extension check before attempting I/O.
 #[test]
 fn m3_missing_paths_and_diagnostic_spans_remain_honest() {
     let scratch = Scratch::new("diagnostics");
     let invalid = b"fn bad() -> bool {\n    return missing;\n}\n";
-    let current = scratch.write("invalid.bow", invalid);
-    let legacy = scratch.write("invalid.klx", invalid);
-    assert_eq!(current.as_os_str().len(), legacy.as_os_str().len());
+    let first = scratch.write("invalid_a.bow", invalid);
+    let second = scratch.write("invalid_b.bow", invalid);
+    assert_eq!(first.as_os_str().len(), second.as_os_str().len());
     for binary in COMMANDS {
         for command in ["check", "verify"] {
-            let current_output = invoke(binary, command, &current, &[]);
-            let legacy_output = invoke(binary, command, &legacy, &[]);
-            for (path, output) in [(&current, &current_output), (&legacy, &legacy_output)] {
+            let first_output = invoke(binary, command, &first, &[]);
+            let second_output = invoke(binary, command, &second, &[]);
+            for (path, output) in [(&first, &first_output), (&second, &second_output)] {
                 assert_eq!(output.status.code(), Some(1));
                 assert!(output.stdout.is_empty());
                 let text = std::str::from_utf8(&output.stderr).unwrap();
@@ -1052,32 +1197,79 @@ fn m3_missing_paths_and_diagnostic_spans_remain_honest() {
                 assert!(text.contains(&format!("--> {}:2:12", path.display())));
                 assert!(text.contains("return missing;"));
             }
-            let text = String::from_utf8(current_output.stderr).unwrap();
-            let from = current.to_str().unwrap();
-            let to = legacy.to_str().unwrap();
+            let text = String::from_utf8(first_output.stderr).unwrap();
+            let from = first.to_str().unwrap();
+            let to = second.to_str().unwrap();
             assert_eq!(text.matches(from).count(), 1);
             // Only this exact supplied-path occurrence may differ. No diagnostic
             // cause, source position, failure or authority field is normalized.
-            assert_eq!(text.replacen(from, to, 1).as_bytes(), legacy_output.stderr);
+            assert_eq!(text.replacen(from, to, 1).as_bytes(), second_output.stderr);
         }
-        for suffix in ["bow", "klx"] {
-            let missing = scratch.0.join(format!("missing.{suffix}"));
-            let output = invoke(binary, "verify", &missing, &[]);
+
+        let missing_bow = scratch.0.join("missing.bow");
+        for command in ["check", "verify"] {
+            let output = invoke(binary, command, &missing_bow, &[]);
             assert_eq!(output.status.code(), Some(2));
             assert!(output.stdout.is_empty());
             let text = String::from_utf8(output.stderr).unwrap();
             assert!(text.contains("could not read"));
-            assert!(text.contains(missing.to_str().unwrap()));
+            assert!(text.contains(missing_bow.to_str().unwrap()));
+        }
+
+        for non_bow_name in [
+            "missing.klx",
+            "missing.source",
+            "missing.BOW",
+            "missing.bow.txt",
+            "missing",
+            ".bow",
+        ] {
+            let missing_non_bow = scratch.0.join(non_bow_name);
+            assert!(!missing_non_bow.exists());
+            for command in ["check", "verify"] {
+                let out = invoke(binary, command, &missing_non_bow, &[]);
+                assert_rejected_extension(&out, &missing_non_bow);
+            }
+            let out_run = invoke(binary, "run", &missing_non_bow, &["--function", "demo"]);
+            assert_rejected_extension(&out_run, &missing_non_bow);
+
+            let out_audit = invoke(
+                binary,
+                "audit",
+                &missing_non_bow,
+                &["--function", "demo", "--profile", "sensor-demo"],
+            );
+            assert_rejected_extension(&out_audit, &missing_non_bow);
+
+            let never_ll = scratch.0.join("never_emitted.ll");
+            let out_build = invoke(
+                binary,
+                "build",
+                &missing_non_bow,
+                &[
+                    "--function",
+                    "demo",
+                    "--experimental-native",
+                    "--emit-llvm",
+                    "-o",
+                    never_ll.to_str().unwrap(),
+                ],
+            );
+            assert_rejected_extension(&out_build, &missing_non_bow);
+            assert!(!never_ll.exists());
         }
     }
 }
 
+// Verify that equal-length canonical .bow filenames preserve exact output-byte
+// and source-byte neighbor boundaries while equal-length non-.bow filenames
+// (.klx, .txt, .BOW) fail closed with exit code 2 before source admission.
 #[test]
 fn m3_equal_length_suffixes_preserve_actual_byte_neighbors() {
     let scratch = Scratch::new("bytes");
     let bytes = source("ordinary_run").into_bytes();
-    for suffix in ["bow", "klx"] {
-        let path = scratch.write(&format!("result.{suffix}"), &bytes);
+    for accepted_name in ["result_a.bow", "result.1.bow"] {
+        let path = scratch.write(accepted_name, &bytes);
         for binary in COMMANDS {
             for (budget, status) in [("10", 0), ("9", 1)] {
                 let output = invoke(
@@ -1124,6 +1316,19 @@ fn m3_equal_length_suffixes_preserve_actual_byte_neighbors() {
             assert!(String::from_utf8(short.stderr)
                 .unwrap()
                 .contains("source bytes"));
+        }
+    }
+
+    for rejected_name in ["result_a.klx", "result_a.txt", "result_a.BOW"] {
+        let path = scratch.write(rejected_name, &bytes);
+        for binary in COMMANDS {
+            let rejected = invoke(
+                binary,
+                "run",
+                &path,
+                &["--function", "loop_demo", "--max-source-bytes", "1"],
+            );
+            assert_rejected_extension(&rejected, &path);
         }
     }
 }
