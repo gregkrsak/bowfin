@@ -59,7 +59,7 @@ fn run() -> Result<(), i32> {
         return print_full_help();
     }
 
-    // Support `bowfin <command> --help` and `bowfin <command> -h` across every
+    // Support bowfin <command> --help and bowfin <command> -h across every
     // shipped subcommand, printing the complete CLI reference on stdout with
     // exit code 0 and rejecting extra trailing arguments with exit code 2.
     if matches!(
@@ -84,9 +84,9 @@ fn run() -> Result<(), i32> {
     }
 
     // Unknown top-level commands fail closed on stderr with exit code 2 and a
-    // direct pointer to `bowfin --help` without printing the welcome banner.
+    // direct pointer to bowfin --help without printing the welcome banner.
     if command != "check" && command != "verify" {
-        eprintln!("error: unknown command `{command}`");
+        eprintln!("error: unknown command '{command}'");
         eprintln!("run '{COMMAND} --help' for usage");
         return Err(2);
     }
@@ -109,7 +109,7 @@ fn run() -> Result<(), i32> {
         }
         if arg == "--require-proof" {
             if command != "verify" {
-                eprintln!("error: --require-proof is supported only with `{COMMAND} verify`");
+                eprintln!("error: --require-proof is supported only with '{COMMAND} verify'");
                 return Err(2);
             }
             if require_proof {
@@ -135,7 +135,7 @@ fn run() -> Result<(), i32> {
             return Err(2);
         }
         if path.is_some() {
-            eprintln!("error: unexpected extra input path `{arg}`");
+            eprintln!("error: unexpected extra input path '{arg}'");
             print_usage();
             return Err(2);
         }
@@ -152,7 +152,7 @@ fn run() -> Result<(), i32> {
     let source = match fs::read_to_string(&path) {
         Ok(source) => source,
         Err(error) => {
-            eprintln!("error: could not read `{path}`: {error}");
+            eprintln!("error: could not read '{path}': {error}");
             return Err(2);
         }
     };
@@ -197,7 +197,7 @@ fn run() -> Result<(), i32> {
         // diagnostics branch below.
         if require_proof && report.functions_proven == 0 {
             eprintln!(
-                "error: --require-proof failed for `{path}`: no `verified` function bodies were proven (function bodies proven: 0; ordinary functions are type-checked only, not statically proven)"
+                "error: --require-proof failed for '{path}': no verified function bodies were proven (function bodies proven: 0; ordinary functions are type-checked only, not statically proven)"
             );
             return Err(1);
         }
@@ -283,7 +283,7 @@ https://bowfin-lang.com/
 
 Welcome! Systems programming you can reason about.
 
-Usage: {COMMAND} <command> [options] <file.bow>
+Usage: {COMMAND} <command> [arguments]
 
 Commands:
   check    Type-check, ownership-check, and effect-check a .bow file
@@ -292,7 +292,7 @@ Commands:
   build    Compile a .bow program (--experimental-native)
   audit    Inspect execution trace and custody audit output
 
-Run `{COMMAND} --help` for all commands, options, and exit codes.\n"
+Run '{COMMAND} --help' for all commands, options, and exit codes.\n"
     );
     write_stdout(&banner)
 }
@@ -344,7 +344,7 @@ Global Options:
   -V, --version                      Print the Bowfin version and release codename and exit 0
 
 check & verify Options:
-  --require-proof                    (verify only) Require >= 1 proven `verified` function body
+  --require-proof                    (verify only) Require >= 1 proven verified function body
   --allow commentless-source         Suppress warnings for nonempty .bow files with no // comments
   --warn commentless-source          Warn on nonempty .bow files with no // comments (default)
   --deny commentless-source          Reject nonempty .bow files with no // comments (exit code 1)
@@ -353,15 +353,15 @@ check & verify Options:
 
 run & audit Options:
   --function <name>                  Entry function identifier to execute or audit (required)
-  --profile <name>                   Trusted execution profile (`sensor-demo`; required for audit)
-  --scenario <name>                  `sensor-demo` fixture scenario (default: `sample`):
-                                     `sample`, `no-sensor`, `open-io-failure`, `no-sample`,
-                                     `read-io-failure`, `finish-io-failure`,
-                                     `finish-partial-io-failure`, `warning`, `critical`
-  --grants <set>                     `sensor-demo` capability grant set (default: `all`):
-                                     `all`, `none`, `finish-release`, `open-finish-release`,
-                                     `open-release`, `read-release`, `release`
-  --sensor-limit <count>             `sensor-demo` Sensor handle ceiling
+  --profile <name>                   Trusted execution profile (sensor-demo; required for audit)
+  --scenario <name>                  sensor-demo fixture scenario (default: sample):
+                                     sample, no-sensor, open-io-failure, no-sample,
+                                     read-io-failure, finish-io-failure,
+                                     finish-partial-io-failure, warning, critical
+  --grants <set>                     sensor-demo capability grant set (default: all):
+                                     all, none, finish-release, open-finish-release,
+                                     open-release, read-release, release
+  --sensor-limit <count>             sensor-demo Sensor handle ceiling
                                      (default: 16, max: 1024)
   --max-steps <steps>                Interpreter execution step fuel
                                      (default: {}, max: {})
@@ -393,17 +393,17 @@ run & audit Options:
                                      (default: {}, max: {})
   --max-diagnostic-storage <bytes>   Frontend diagnostic storage byte ceiling
                                      (default: {}, max: {})
-  (Also accepts --allow, --warn, --deny `commentless-source` and --max-lint-report-bytes.)
+  (Also accepts --allow, --warn, --deny commentless-source and --max-lint-report-bytes.)
 
 build Options:
   --function <name>                  Entry function identifier to compile (required)
   --experimental-native              Enable experimental Stage N2B-2a native compilation (required)
-  --backend <llvm|c>                 Compile a Linux x86-64 native binary via `llvm` or `c`
+  --backend <llvm|c>                 Compile a Linux x86-64 native binary via llvm or c
   --emit-llvm [<path>]               Emit textual LLVM IR (.ll) without running host native tools
   --emit-c [<path>]                  Emit Restricted C17 source (.c) without running host tools
   -o, --output <path>                Output path (defaults to <stem>, <stem>.ll, or <stem>.c)
-  --llc <path>                       Override LLVM `llc-18` binary path (or set BOWFIN_LLC)
-  --gcc <path>                       Override authentic GNU `gcc` binary path (or set BOWFIN_GCC)
+  --llc <path>                       Override LLVM llc-18 binary path (or set BOWFIN_LLC)
+  --gcc <path>                       Override authentic GNU gcc binary path (or set BOWFIN_GCC)
   (Also accepts --profile, --scenario, --grants, --sensor-limit, --max-source-bytes,
    --max-tokens, --max-identifier-bytes, --max-frontend-work, --max-traversal-depth,
    --max-alias-depth, --max-alias-work, --max-admission-storage, --max-diagnostic-storage,
@@ -469,7 +469,7 @@ fn require_bow_source_path(path: &str) -> Result<(), i32> {
         .is_some();
     if has_trailing_separator || !has_bow_extension || !has_nonempty_stem {
         eprintln!(
-            "error: unsupported source file extension for `{path}`; Bowfin source files must use the .bow extension"
+            "error: unsupported source file extension for '{path}'; Bowfin source files must use the .bow extension"
         );
         return Err(2);
     }
@@ -909,7 +909,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
                     "llvm" => Some(NativeBackend::Llvm),
                     "c" => Some(NativeBackend::C),
                     _ => {
-                        eprintln!("error: unknown native backend (expected `llvm` or `c`)");
+                        eprintln!("error: unknown native backend (expected llvm or c)");
                         return Err(2);
                     }
                 };
@@ -980,7 +980,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     }
     if !experimental_native {
         eprintln!(
-            "error: native compilation is experimental in Stage N2B-2a; pass --experimental-native (or use `{COMMAND} run` for interpreter execution)"
+            "error: native compilation is experimental in Stage N2B-2a; pass --experimental-native (or use '{COMMAND} run' for interpreter execution)"
         );
         return Err(2);
     }
@@ -1053,7 +1053,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     let allowance = admission.rendered_output;
     let report_rejection = |diag: &NativeRejectionDiagnostic| -> Result<(), i32> {
         let mut msg = format!(
-            "error: Stage N2B-2a native admission rejected `{path}` (entry `{entry}`): {} at {}:{}",
+            "error: Stage N2B-2a native admission rejected '{path}' (entry '{entry}'): {} at {}:{}",
             diag.primary_reason, diag.primary_line, diag.primary_column
         );
         if msg.len() < allowance {
@@ -1064,7 +1064,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
                 match &site.function_name {
                     Some(fn_name) => {
                         msg.push_str(&format!(
-                            "\n  site: fn `{fn_name}` at {}:{}: {}",
+                            "\n  site: fn '{fn_name}' at {}:{}: {}",
                             site.line, site.column, site.reason
                         ));
                     }
@@ -1086,11 +1086,11 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             // accurately describing Stage N2B-2a native compilation support.
             if diag.involves_stage_n2b {
                 msg.push_str(&format!(
-                    "\nhelp: Stage N2B-2a (--experimental-native) supports ordinary functions, explicit effects, and the sensor-demo linear Sensor profile; use `{COMMAND} run {path} --function {entry}` to execute unsupported resource or profile constructs in the reference interpreter"
+                    "\nhelp: Stage N2B-2a (--experimental-native) supports ordinary functions, explicit effects, and the sensor-demo linear Sensor profile; use '{COMMAND} run {path} --function {entry}' to execute unsupported resource or profile constructs in the reference interpreter"
                 ));
             } else {
                 msg.push_str(&format!(
-                    "\nhelp: Stage N2B-2a (--experimental-native) compiles ordinary functions within the 4096-byte BowfinAbiV2 value ceiling; use `{COMMAND} run {path} --function {entry}` to execute in the reference interpreter"
+                    "\nhelp: Stage N2B-2a (--experimental-native) compiles ordinary functions within the 4096-byte BowfinAbiV2 value ceiling; use '{COMMAND} run {path} --function {entry}' to execute in the reference interpreter"
                 ));
             }
         }
