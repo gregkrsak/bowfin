@@ -343,6 +343,34 @@ impl State {
             visit(value);
         }
     }
+    // Visit every live Value currently detached into the fixed cleanup release cursor
+    // (current, detached, and queued work stack) without mutating state.
+    pub(super) fn visit_releasing_cursor(&self, mut visit: impl FnMut(&Value)) {
+        for value in [&self.current, &self.detached]
+            .into_iter()
+            .flatten()
+            .chain(self.work.iter())
+        {
+            visit(value);
+        }
+    }
+    // Visit every live Value staged in protected return, pending record construction,
+    // or replacement custody outside the active release cursor without mutating state.
+    pub(super) fn visit_active_protected(&self, mut visit: impl FnMut(&Value)) {
+        if let Some(value) = &self.protected {
+            visit(value);
+        }
+        for pending in &self.pending {
+            for (_, value) in &pending.initialized {
+                visit(value);
+            }
+        }
+        for rep in &self.replacements {
+            for value in [&rep.protected, &rep.displaced].into_iter().flatten() {
+                visit(value);
+            }
+        }
+    }
     pub(super) fn work_is_full(&self) -> bool {
         self.work.len() == self.work.capacity()
     }

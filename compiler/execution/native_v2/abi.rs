@@ -10,14 +10,14 @@
 //   );
 //
 // Recoverable Result::Error values travel through *out_ret with BowfinStatus::Ok
-// inside explicit two-payload tagged structs BowfinRes_N. Linear Stage N2B-2a
+// inside explicit two-payload tagged structs BowfinRes_N. Linear Stage N2B-2
 // Resource values travel as opaque 64-bit BowfinResourceHandleV2 tokens
 // (slot_index in the low 32 bits, non-zero generation in the high 32 bits)
 // backed by fixed-capacity session custody in BowfinExecCtx. Non-Ok status codes
 // denote unrecoverable traps, configured execution-limit stops, host failures,
 // or internal integrity stops.
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_int, c_void};
 use std::mem::{align_of, offset_of, size_of};
 
 use crate::execution::ExecutionLimits;
@@ -45,6 +45,12 @@ pub(in crate::execution) const MAX_ROOT_RET_BYTES: u32 = 4096;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) const TRACE_CALL_SITES_CAPACITY: usize = 64;
 
+// Fixed physical Sensor token slot capacity in BowfinCustodySessionV2.
+pub(in crate::execution) const MAX_CUSTODY_SLOTS: usize = 1024;
+
+// Fixed trusted audit event ring/array capacity in BowfinCustodySessionV2.
+pub(in crate::execution) const MAX_AUDIT_EVENTS: usize = 4096;
+
 // Sentinel stored in BowfinExecCtx::stop_site_id before a trap or limit stop,
 // and in BowfinTrustedInvocationMetaV2 phase stop-site fields when unused.
 pub(in crate::execution) const NO_SITE_ID: u32 = u32::MAX;
@@ -56,14 +62,53 @@ pub(in crate::execution) const NO_RANGE_ID: u32 = u32::MAX;
 // specific configured-limit or host-failure stop reasons without altering the
 // frozen BowfinStatus 0..=8 enum encoding.
 #[cfg_attr(not(test), allow(dead_code))]
-#[cfg(test)]
 pub(in crate::execution) const STOP_SUBKIND_NONE: u32 = 0;
-#[cfg_attr(not(test), allow(dead_code))]
-#[cfg(test)]
 pub(in crate::execution) const STOP_SUBKIND_LIVE_SENSOR_COUNT: u32 = 1;
-#[cfg_attr(not(test), allow(dead_code))]
-#[cfg(test)]
 pub(in crate::execution) const STOP_SUBKIND_HOST_RELEASE_FAILURE: u32 = 2;
+pub(in crate::execution) const STOP_SUBKIND_HOST_BOUNDARY_FAILURE: u32 = 3;
+
+// Return kind discriminants stored in BowfinModuleMetaV2::root_ret_kind and
+// BowfinResultMetaV2 ok_kind and err_kind fields.
+pub(in crate::execution) const RET_KIND_VOID: u32 = 0;
+#[allow(dead_code)]
+pub(in crate::execution) const RET_KIND_BOOL: u32 = 1;
+#[allow(dead_code)]
+pub(in crate::execution) const RET_KIND_RANGE: u32 = 2;
+#[allow(dead_code)]
+pub(in crate::execution) const RET_KIND_RECORD: u32 = 3;
+#[allow(dead_code)]
+pub(in crate::execution) const RET_KIND_RESULT: u32 = 4;
+#[allow(dead_code)]
+pub(in crate::execution) const RET_KIND_RESOURCE: u32 = 5;
+
+// Audit event discriminants stored in BowfinAuditEventV2::kind.
+pub(in crate::execution) const AUDIT_KIND_ATTEMPT: u32 = 0;
+pub(in crate::execution) const AUDIT_KIND_RECEIVED: u32 = 1;
+pub(in crate::execution) const AUDIT_KIND_PUBLISHED: u32 = 2;
+pub(in crate::execution) const AUDIT_KIND_RELEASE_ATTEMPT: u32 = 3;
+pub(in crate::execution) const AUDIT_KIND_RELEASE_COMPLETE: u32 = 4;
+pub(in crate::execution) const AUDIT_KIND_RELEASE_FAILURE: u32 = 5;
+pub(in crate::execution) const AUDIT_KIND_FINISH_PREFIX: u32 = 6;
+pub(in crate::execution) const AUDIT_KIND_FINISH_PROTECTED: u32 = 7;
+
+// Explicit completion-custody phase codes stored in
+// BowfinCustodySessionV2::pending_finish_phase.
+pub(in crate::execution) const FINISH_PHASE_NONE: u8 = 0;
+pub(in crate::execution) const FINISH_PHASE_RESERVED: u8 = 1;
+pub(in crate::execution) const FINISH_PHASE_CONSUMED: u8 = 2;
+pub(in crate::execution) const FINISH_PHASE_ATTEMPTED: u8 = 3;
+pub(in crate::execution) const FINISH_PHASE_OUTCOME_PROTECTED: u8 = 4;
+pub(in crate::execution) const FINISH_PHASE_RELEASE_PENDING: u8 = 5;
+pub(in crate::execution) const FINISH_PHASE_RELEASING: u8 = 6;
+pub(in crate::execution) const FINISH_PHASE_RELEASED: u8 = 7;
+pub(in crate::execution) const FINISH_PHASE_DELIVERED: u8 = 8;
+
+// Bounded physical-failure seam phase codes passed to BowfinHostOpsV2::phase_gate.
+pub(in crate::execution) const HOST_PHASE_BEFORE_HANDOFF: u32 = 0;
+pub(in crate::execution) const HOST_PHASE_HANDOFF_ACCEPTED: u32 = 1;
+pub(in crate::execution) const HOST_PHASE_BEFORE_ATTEMPT: u32 = 2;
+pub(in crate::execution) const HOST_PHASE_AFTER_PROTECTION: u32 = 3;
+pub(in crate::execution) const HOST_PHASE_BEFORE_DELIVERY: u32 = 4;
 
 // Grant bitmask flags encoded into BowfinModuleMetaV2::default_grants_mask and
 // BowfinCustodySessionV2::grants_mask.
@@ -252,6 +297,194 @@ impl BowfinResourceHandleV2 {
     pub(in crate::execution) const fn raw(self) -> u64 {
         self.0
     }
+}
+
+// Fixed-capacity physical Sensor token slot inside BowfinCustodySessionV2.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::execution) struct BowfinSensorSlotV2 {
+    pub(in crate::execution) occupied: u32,
+    pub(in crate::execution) generation: u32,
+    pub(in crate::execution) identity: u64,
+}
+
+// Fixed-capacity trusted audit event record inside BowfinCustodySessionV2.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::execution) struct BowfinAuditEventV2 {
+    pub(in crate::execution) kind: u32,
+    pub(in crate::execution) aux: u32,
+    pub(in crate::execution) subject_id: u64,
+}
+
+// Pluggable deterministic host binding dispatch table bound into
+// BowfinExecCtx::host_ops for trusted profile executions.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(in crate::execution) struct BowfinHostOpsV2 {
+    pub(in crate::execution) sensor_open: Option<
+        unsafe extern "C" fn(
+            session: *mut BowfinCustodySessionV2,
+            expected_sensor: u64,
+            out_tag: *mut u8,
+            out_err: *mut i64,
+        ) -> c_int,
+    >,
+    pub(in crate::execution) sensor_read: Option<
+        unsafe extern "C" fn(
+            session: *mut BowfinCustodySessionV2,
+            observed_identity: u64,
+            out_tag: *mut u8,
+            out_val: *mut i64,
+        ) -> c_int,
+    >,
+    pub(in crate::execution) sensor_finish: Option<
+        unsafe extern "C" fn(
+            session: *mut BowfinCustodySessionV2,
+            sensor_identity: u64,
+            out_tag: *mut u8,
+            out_val: *mut i64,
+            out_prefix_units: *mut u8,
+        ) -> c_int,
+    >,
+    pub(in crate::execution) sensor_release: Option<
+        unsafe extern "C" fn(session: *mut BowfinCustodySessionV2, sensor_identity: u64) -> c_int,
+    >,
+    pub(in crate::execution) phase_gate: Option<
+        unsafe extern "C" fn(
+            session: *mut BowfinCustodySessionV2,
+            ordinal: u32,
+            invocation: u64,
+            phase: u32,
+        ) -> c_int,
+    >,
+}
+
+// Fixed-capacity retained native custody table (82,016 bytes, 8-byte aligned)
+// mirroring BowfinCustodySessionV2 in bowfin_rt_v2.h byte-for-byte.
+#[repr(C, align(8))]
+pub(in crate::execution) struct BowfinCustodySessionV2 {
+    pub(in crate::execution) scenario: u32,
+    pub(in crate::execution) grants_mask: u32,
+    pub(in crate::execution) sensor_limit: u32,
+    pub(in crate::execution) live_count: u32,
+    pub(in crate::execution) entries_high_water: u32,
+    pub(in crate::execution) pending_finish_active: u32,
+    pub(in crate::execution) protected_finish_tag: u8,
+    pub(in crate::execution) pending_finish_phase: u8,
+    pub(in crate::execution) protected_finish_present: u8,
+    pub(in crate::execution) pending_finish_prefix_units: u8,
+    pub(in crate::execution) pending_finish_ordinal: u32,
+    pub(in crate::execution) protected_finish_val: i64,
+    pub(in crate::execution) next_invocation: u64,
+    pub(in crate::execution) next_sensor: u64,
+    pub(in crate::execution) current_cleanup_handle: BowfinResourceHandleV2,
+    pub(in crate::execution) pending_finish_handle: BowfinResourceHandleV2,
+    pub(in crate::execution) pending_open_handle: BowfinResourceHandleV2,
+    pub(in crate::execution) pending_open_ordinal: u32,
+    pub(in crate::execution) pending_open_active: u32,
+    pub(in crate::execution) audit_len: u32,
+    pub(in crate::execution) audit_truncated: u32,
+    pub(in crate::execution) slots: [BowfinSensorSlotV2; MAX_CUSTODY_SLOTS],
+    pub(in crate::execution) audit_events: [BowfinAuditEventV2; MAX_AUDIT_EVENTS],
+}
+
+// Static read-only runtime ABI and layout handshake descriptor exported by
+// bowfin_rt_v2.c as bowfin_v2_runtime_handshake.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::execution) struct BowfinRuntimeHandshakeV2 {
+    pub(in crate::execution) abi_version: u32,
+    pub(in crate::execution) sizeof_exec_ctx: u32,
+    pub(in crate::execution) alignof_exec_ctx: u32,
+    pub(in crate::execution) sizeof_module_meta: u32,
+    pub(in crate::execution) sizeof_custody_session: u32,
+    pub(in crate::execution) alignof_custody_session: u32,
+    pub(in crate::execution) max_custody_slots: u32,
+    pub(in crate::execution) max_audit_events: u32,
+}
+
+// Static range descriptor row exported inside BowfinModuleMetaV2::ranges.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::execution) struct BowfinRangeMetaV2 {
+    pub(in crate::execution) range_id: u32,
+    pub(in crate::execution) name_len: u32,
+    pub(in crate::execution) name: *const c_char,
+    pub(in crate::execution) min_val: i64,
+    pub(in crate::execution) max_val: i64,
+}
+
+// Static record field descriptor row exported inside BowfinRecordMetaV2::fields.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::execution) struct BowfinFieldMetaV2 {
+    pub(in crate::execution) field_id: u32,
+    pub(in crate::execution) decl_index: u32,
+    pub(in crate::execution) range_id: u32,
+    pub(in crate::execution) name_len: u32,
+    pub(in crate::execution) name: *const c_char,
+}
+
+// Static nominal record descriptor row exported inside BowfinModuleMetaV2::records.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::execution) struct BowfinRecordMetaV2 {
+    pub(in crate::execution) record_id: u32,
+    pub(in crate::execution) field_count: u32,
+    pub(in crate::execution) name_len: u32,
+    pub(in crate::execution) reserved_pad: u32,
+    pub(in crate::execution) name: *const c_char,
+    pub(in crate::execution) fields: *const BowfinFieldMetaV2,
+}
+
+// Static function descriptor row exported inside BowfinModuleMetaV2::functions.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::execution) struct BowfinFunctionMetaV2 {
+    pub(in crate::execution) function_id: u32,
+    pub(in crate::execution) name_len: u32,
+    pub(in crate::execution) name: *const c_char,
+}
+
+// Root invocation thunk function-pointer type stored in BowfinModuleMetaV2::root_thunk.
+pub(in crate::execution) type BowfinRootThunkV2 =
+    unsafe extern "C" fn(ctx: *mut BowfinExecCtx, out_ret: *mut c_void) -> u32;
+
+// Static module metadata manifest exported as bowfin_v2_module_meta by every
+// emitted Direct LLVM IR and Restricted C17 translation unit (144 bytes on
+// 64-bit targets, 8-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(in crate::execution) struct BowfinModuleMetaV2 {
+    pub(in crate::execution) abi_version: u32,
+    pub(in crate::execution) root_function_id: u32,
+    pub(in crate::execution) root_fuel_site_id: u32,
+    pub(in crate::execution) root_call_depth_site_id: u32,
+    pub(in crate::execution) root_call_site_id: u32,
+    pub(in crate::execution) root_ret_kind: u32,
+    pub(in crate::execution) root_ret_type_id: u32,
+    pub(in crate::execution) root_ret_bytes: u32,
+    pub(in crate::execution) range_count: u32,
+    pub(in crate::execution) record_count: u32,
+    pub(in crate::execution) stop_site_count: u32,
+    pub(in crate::execution) call_site_count: u32,
+    pub(in crate::execution) function_count: u32,
+    pub(in crate::execution) result_count: u32,
+    pub(in crate::execution) has_trusted_profile: u32,
+    pub(in crate::execution) default_scenario: u32,
+    pub(in crate::execution) default_grants_mask: u32,
+    pub(in crate::execution) default_sensor_limit: u32,
+    pub(in crate::execution) program_trusted_invocation_count: u32,
+    pub(in crate::execution) trusted_invocation_count: u32,
+    pub(in crate::execution) root_thunk: Option<BowfinRootThunkV2>,
+    pub(in crate::execution) ranges: *const BowfinRangeMetaV2,
+    pub(in crate::execution) records: *const BowfinRecordMetaV2,
+    pub(in crate::execution) stop_sites: *const BowfinStopSiteV2,
+    pub(in crate::execution) call_sites: *const BowfinCallSiteV2,
+    pub(in crate::execution) functions: *const BowfinFunctionMetaV2,
+    pub(in crate::execution) results: *const BowfinResultMetaV2,
+    pub(in crate::execution) trusted_invocations: *const BowfinTrustedInvocationMetaV2,
 }
 
 // One row of the generated static rodata stop-site table indexed by
@@ -481,6 +714,26 @@ const _: () = {
     assert!(align_of::<BowfinStatus>() == 4);
     assert!(size_of::<BowfinResourceHandleV2>() == 8);
     assert!(align_of::<BowfinResourceHandleV2>() == 8);
+    assert!(size_of::<BowfinSensorSlotV2>() == 16);
+    assert!(align_of::<BowfinSensorSlotV2>() == 8);
+    assert!(size_of::<BowfinAuditEventV2>() == 16);
+    assert!(align_of::<BowfinAuditEventV2>() == 8);
+    assert!(size_of::<BowfinRuntimeHandshakeV2>() == 32);
+    assert!(align_of::<BowfinRuntimeHandshakeV2>() == 4);
+    assert!(align_of::<BowfinCustodySessionV2>() == 8);
+    assert!(offset_of!(BowfinCustodySessionV2, protected_finish_tag) == 24);
+    assert!(offset_of!(BowfinCustodySessionV2, pending_finish_phase) == 25);
+    assert!(offset_of!(BowfinCustodySessionV2, protected_finish_present) == 26);
+    assert!(offset_of!(BowfinCustodySessionV2, pending_finish_prefix_units) == 27);
+    assert!(offset_of!(BowfinCustodySessionV2, pending_finish_ordinal) == 28);
+    assert!(offset_of!(BowfinCustodySessionV2, protected_finish_val) == 32);
+    assert!(offset_of!(BowfinCustodySessionV2, current_cleanup_handle) == 56);
+    assert!(offset_of!(BowfinCustodySessionV2, pending_finish_handle) == 64);
+    assert!(offset_of!(BowfinCustodySessionV2, pending_open_handle) == 72);
+    assert!(offset_of!(BowfinCustodySessionV2, audit_len) == 88);
+    assert!(offset_of!(BowfinCustodySessionV2, slots) == 96);
+    assert!(offset_of!(BowfinCustodySessionV2, audit_events) == 16_480);
+    assert!(size_of::<BowfinCustodySessionV2>() == 82_016);
     assert!(size_of::<BowfinStopSiteV2>() == 24);
     assert!(align_of::<BowfinStopSiteV2>() == 4);
     assert!(size_of::<BowfinCallSiteV2>() == 12);
@@ -515,6 +768,14 @@ const _: () = {
     assert!(offset_of!(BowfinExecCtx, terminal_state_tag) == 344);
     assert!(offset_of!(BowfinExecCtx, reserved_flags) == 348);
     assert!(size_of::<BowfinExecCtx>() == 352);
+
+    assert!(size_of::<BowfinHostOpsV2>() == 40);
+    assert!(size_of::<BowfinRangeMetaV2>() == 32);
+    assert!(size_of::<BowfinFieldMetaV2>() == 24);
+    assert!(size_of::<BowfinRecordMetaV2>() == 32);
+    assert!(size_of::<BowfinFunctionMetaV2>() == 16);
+    assert!(offset_of!(BowfinModuleMetaV2, root_thunk) == 80);
+    assert!(size_of::<BowfinModuleMetaV2>() == 144);
 };
 
 #[cfg(test)]
@@ -618,6 +879,7 @@ mod tests {
         assert_eq!(super::STOP_SUBKIND_NONE, 0);
         assert_eq!(super::STOP_SUBKIND_LIVE_SENSOR_COUNT, 1);
         assert_eq!(super::STOP_SUBKIND_HOST_RELEASE_FAILURE, 2);
+        assert_eq!(super::STOP_SUBKIND_HOST_BOUNDARY_FAILURE, 3);
 
         let handle = BowfinResourceHandleV2::from_parts(7, 3);
         assert_ne!(handle, BowfinResourceHandleV2::NULL);

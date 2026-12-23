@@ -46,7 +46,8 @@ enum BowfinStatusCode {
 enum BowfinStopSubkindV2 {
     BOWFIN_STOP_SUBKIND_NONE = 0u,
     BOWFIN_STOP_SUBKIND_LIVE_SENSOR_COUNT = 1u,
-    BOWFIN_STOP_SUBKIND_HOST_RELEASE_FAILURE = 2u
+    BOWFIN_STOP_SUBKIND_HOST_RELEASE_FAILURE = 2u,
+    BOWFIN_STOP_SUBKIND_HOST_BOUNDARY_FAILURE = 3u
 };
 
 enum BowfinReturnKindV2 {
@@ -97,6 +98,35 @@ enum BowfinAuditEventKindV2 {
 };
 
 /*
+ * Explicit completion-custody lifecycle phases stored in
+ * BowfinCustodySessionV2::pending_finish_phase so ActualCustodyView reads the
+ * exact retained phase directly from session memory without inference.
+ */
+enum BowfinFinishPhaseV2 {
+    BOWFIN_FINISH_PHASE_NONE = 0u,
+    BOWFIN_FINISH_PHASE_RESERVED = 1u,
+    BOWFIN_FINISH_PHASE_CONSUMED = 2u,
+    BOWFIN_FINISH_PHASE_ATTEMPTED = 3u,
+    BOWFIN_FINISH_PHASE_OUTCOME_PROTECTED = 4u,
+    BOWFIN_FINISH_PHASE_RELEASE_PENDING = 5u,
+    BOWFIN_FINISH_PHASE_RELEASING = 6u,
+    BOWFIN_FINISH_PHASE_RELEASED = 7u,
+    BOWFIN_FINISH_PHASE_DELIVERED = 8u
+};
+
+/*
+ * Bounded physical-failure seam identifiers passed to optional
+ * BowfinHostOpsV2::phase_gate callbacks during in-process session testing.
+ */
+enum BowfinHostPhaseV2 {
+    BOWFIN_HOST_PHASE_BEFORE_HANDOFF = 0u,
+    BOWFIN_HOST_PHASE_HANDOFF_ACCEPTED = 1u,
+    BOWFIN_HOST_PHASE_BEFORE_ATTEMPT = 2u,
+    BOWFIN_HOST_PHASE_AFTER_PROTECTION = 3u,
+    BOWFIN_HOST_PHASE_BEFORE_DELIVERY = 4u
+};
+
+/*
  * Pinned Stage N2B-2 linear Resource ABI handle:
  * low 32 bits = physical custody slot index, high 32 bits = non-zero generation.
  * Zero (BOWFIN_V2_RESOURCE_HANDLE_NULL) represents a moved or vacant slot.
@@ -135,7 +165,10 @@ struct BowfinCustodySessionV2;
 
 /*
  * Pluggable deterministic host binding dispatch table stored in
- * BowfinExecCtx::host_ops when has_trusted_profile == 1.
+ * BowfinExecCtx::host_ops when has_trusted_profile == 1. The optional
+ * phase_gate pointer is NULL for default sensor-demo execution and may be
+ * populated by in-process controlled sessions to inject bounded physical
+ * host failures at exact protocol phase seams.
  */
 typedef struct BowfinHostOpsV2 {
     int (*sensor_open)(
@@ -161,13 +194,22 @@ typedef struct BowfinHostOpsV2 {
         struct BowfinCustodySessionV2 *session,
         uint64_t sensor_identity
     );
+    int (*phase_gate)(
+        struct BowfinCustodySessionV2 *session,
+        uint32_t ordinal,
+        uint64_t invocation,
+        uint32_t phase
+    );
 } BowfinHostOpsV2;
 
 /*
  * Fixed-capacity session custody state stored in BowfinExecCtx::custody_table
- * without heap allocation. entries_high_water tracks the historical peak table
- * length (never shrinking on release, reusing vacated slots first) so native
- * scan fuel matches Machine::trusted::State::entries.len() 1-to-1.
+ * without heap allocation inside the runtime. entries_high_water tracks the
+ * historical peak table length (never shrinking on release, reusing vacated
+ * slots first) so native scan fuel matches Machine::trusted::State::entries
+ * length one-to-one. Explicit completion and acquisition receipt fields record
+ * live sole-holder responsibility, protected completion outcomes, and committed
+ * prefix units across every fuel-cut and physical-failure boundary.
  */
 typedef struct BowfinCustodySessionV2 {
     uint32_t scenario;
@@ -177,17 +219,40 @@ typedef struct BowfinCustodySessionV2 {
     uint32_t entries_high_water;
     uint32_t pending_finish_active;
     uint8_t protected_finish_tag;
-    uint8_t reserved_pad[7];
+    uint8_t pending_finish_phase;
+    uint8_t protected_finish_present;
+    uint8_t pending_finish_prefix_units;
+    uint32_t pending_finish_ordinal;
     int64_t protected_finish_val;
     uint64_t next_invocation;
     uint64_t next_sensor;
     BowfinResourceHandleV2 current_cleanup_handle;
     BowfinResourceHandleV2 pending_finish_handle;
+    BowfinResourceHandleV2 pending_open_handle;
+    uint32_t pending_open_ordinal;
+    uint32_t pending_open_active;
     uint32_t audit_len;
     uint32_t audit_truncated;
     BowfinSensorSlotV2 slots[BOWFIN_V2_MAX_CUSTODY_SLOTS];
     BowfinAuditEventV2 audit_events[BOWFIN_V2_MAX_AUDIT_EVENTS];
 } BowfinCustodySessionV2;
+
+/*
+ * Static read-only ABI and struct-layout handshake descriptor exported by
+ * every Stage N2B-2b shared object so the in-process dlopen loader can verify
+ * exact runtime ABI version, byte sizes, alignments, and table capacities
+ * before invoking any native symbol.
+ */
+typedef struct BowfinRuntimeHandshakeV2 {
+    uint32_t abi_version;
+    uint32_t sizeof_exec_ctx;
+    uint32_t alignof_exec_ctx;
+    uint32_t sizeof_module_meta;
+    uint32_t sizeof_custody_session;
+    uint32_t alignof_custody_session;
+    uint32_t max_custody_slots;
+    uint32_t max_audit_events;
+} BowfinRuntimeHandshakeV2;
 
 typedef struct BowfinStopSiteV2 {
     uint32_t op_line;
@@ -335,6 +400,22 @@ _Static_assert(sizeof(BowfinSensorSlotV2) == 16u, "BowfinSensorSlotV2 size");
 _Static_assert(_Alignof(BowfinSensorSlotV2) == 8u, "BowfinSensorSlotV2 align");
 _Static_assert(sizeof(BowfinAuditEventV2) == 16u, "BowfinAuditEventV2 size");
 _Static_assert(_Alignof(BowfinAuditEventV2) == 8u, "BowfinAuditEventV2 align");
+_Static_assert(sizeof(BowfinRuntimeHandshakeV2) == 32u, "BowfinRuntimeHandshakeV2 size");
+_Static_assert(_Alignof(BowfinRuntimeHandshakeV2) == 4u, "BowfinRuntimeHandshakeV2 align");
+_Static_assert(_Alignof(BowfinCustodySessionV2) == 8u, "BowfinCustodySessionV2 align");
+_Static_assert(offsetof(BowfinCustodySessionV2, protected_finish_tag) == 24u, "offset protected_finish_tag");
+_Static_assert(offsetof(BowfinCustodySessionV2, pending_finish_phase) == 25u, "offset pending_finish_phase");
+_Static_assert(offsetof(BowfinCustodySessionV2, protected_finish_present) == 26u, "offset protected_finish_present");
+_Static_assert(offsetof(BowfinCustodySessionV2, pending_finish_prefix_units) == 27u, "offset pending_finish_prefix_units");
+_Static_assert(offsetof(BowfinCustodySessionV2, pending_finish_ordinal) == 28u, "offset pending_finish_ordinal");
+_Static_assert(offsetof(BowfinCustodySessionV2, protected_finish_val) == 32u, "offset protected_finish_val");
+_Static_assert(offsetof(BowfinCustodySessionV2, current_cleanup_handle) == 56u, "offset current_cleanup_handle");
+_Static_assert(offsetof(BowfinCustodySessionV2, pending_finish_handle) == 64u, "offset pending_finish_handle");
+_Static_assert(offsetof(BowfinCustodySessionV2, pending_open_handle) == 72u, "offset pending_open_handle");
+_Static_assert(offsetof(BowfinCustodySessionV2, audit_len) == 88u, "offset audit_len");
+_Static_assert(offsetof(BowfinCustodySessionV2, slots) == 96u, "offset slots");
+_Static_assert(offsetof(BowfinCustodySessionV2, audit_events) == 16480u, "offset audit_events");
+_Static_assert(sizeof(BowfinCustodySessionV2) == 82016u, "BowfinCustodySessionV2 size");
 _Static_assert(sizeof(BowfinStopSiteV2) == 24u, "BowfinStopSiteV2 size");
 _Static_assert(_Alignof(BowfinStopSiteV2) == 4u, "BowfinStopSiteV2 align");
 _Static_assert(sizeof(BowfinCallSiteV2) == 12u, "BowfinCallSiteV2 size");
@@ -369,6 +450,7 @@ _Static_assert(offsetof(BowfinExecCtx, reserved_flags) == 348u, "offset reserved
 _Static_assert(sizeof(BowfinExecCtx) == 352u, "BowfinExecCtx 64-bit size");
 
 _Static_assert(sizeof(BowfinCleanupFrameV2) == 16u, "BowfinCleanupFrameV2 64-bit size");
+_Static_assert(sizeof(BowfinHostOpsV2) == 40u, "BowfinHostOpsV2 64-bit size");
 _Static_assert(sizeof(BowfinRangeMetaV2) == 32u, "BowfinRangeMetaV2 64-bit size");
 _Static_assert(sizeof(BowfinFieldMetaV2) == 24u, "BowfinFieldMetaV2 64-bit size");
 _Static_assert(sizeof(BowfinRecordMetaV2) == 32u, "BowfinRecordMetaV2 64-bit size");
@@ -392,7 +474,7 @@ BowfinStatus bowfin_rt_v2_trap_range(
     int64_t trap_hi
 );
 
-/* Stage N2B-2a stack cleanup frame, lexical owner release, and trusted bindings. */
+/* Stage N2B-2 stack cleanup frame, lexical owner release, and trusted bindings. */
 BowfinStatus bowfin_rt_v2_push_cleanup_frame(
     BowfinExecCtx *ctx,
     BowfinCleanupFrameV2 *frame,
@@ -442,7 +524,9 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
     int64_t *out_err
 );
 
-/* Host adapter entrypoints (implemented in bowfin_rt_v2.c). */
+/* Host adapter entrypoints and static handshake exported by bowfin_rt_v2.c. */
+extern const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake;
+
 void bowfin_rt_v2_ctx_init(
     BowfinExecCtx *ctx,
     uint64_t steps,
@@ -459,6 +543,11 @@ int bowfin_rt_v2_custody_session_init(
 int bowfin_rt_v2_ctx_bind_sensor_demo(
     BowfinExecCtx *ctx,
     BowfinCustodySessionV2 *session
+);
+int bowfin_rt_v2_ctx_bind_host_ops(
+    BowfinExecCtx *ctx,
+    BowfinCustodySessionV2 *session,
+    const BowfinHostOpsV2 *host_ops
 );
 const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void);
 int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx);

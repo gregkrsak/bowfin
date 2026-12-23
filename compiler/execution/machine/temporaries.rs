@@ -195,7 +195,8 @@ impl State {
     pub(super) fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
-    #[cfg(test)]
+    // Visit every live Value currently owned or protected in active temporary frames
+    // without mutating custody state or charging fuel.
     pub(super) fn visit_values(&self, mut visit: impl FnMut(&Value)) {
         for f in &self.frames {
             for v in f

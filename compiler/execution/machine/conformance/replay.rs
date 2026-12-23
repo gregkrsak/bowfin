@@ -4,14 +4,14 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::execution::machine) enum Site {
+pub(in crate::execution) enum Site {
     Capacity(FunctionId, Span),
     Call(FunctionId, Span),
     Invocation(usize),
     Release(FunctionId, Span),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::execution::machine) enum Phase {
+pub(in crate::execution) enum Phase {
     Reservation,
     BeforeHandoff,
     HandoffAccepted,
@@ -26,7 +26,7 @@ pub(in crate::execution::machine) enum Phase {
     Delivery,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::execution::machine) struct Address {
+pub(in crate::execution) struct Address {
     pub site: Site,
     /// Ordinal in the logical activation ancestry, not a runtime frame number.
     pub activation: usize,
@@ -34,25 +34,25 @@ pub(in crate::execution::machine) struct Address {
     pub phase: Phase,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::execution::machine) struct Birth {
+pub(in crate::execution) struct Birth {
     pub plan: usize,
     pub activation: usize,
     pub occurrence: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::execution::machine) enum Response {
+pub(in crate::execution) enum Response {
     Open(hir::ResourceTypeId),
     Value(hir::RangeTypeId, i64, u8),
     Error(hir::RangeTypeId, i64, u8),
     Release(Birth, bool),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Item {
+pub(in crate::execution) struct Item {
     pub address: Address,
     pub response: Response,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Limits {
+pub(in crate::execution) struct Limits {
     pub sites: usize,
     pub items: usize,
     pub work: usize,
@@ -70,7 +70,7 @@ impl Default for Limits {
 }
 /// None uses the already selected deterministic fixture. Some is a strict
 /// addressed response transcript, including fixed release outcomes.
-pub(super) struct Input<'a> {
+pub(in crate::execution) struct Input<'a> {
     pub responses: Option<&'a [Item]>,
     pub failures: &'a [Address],
     pub limits: Limits,

@@ -291,6 +291,44 @@ ISSUE_207_ADDITIONS_COUNT = 3
 ISSUE_207_ADDITIONS_SHA256 = "99deee8e69d81a1c4b39c4ad62e4fceaa8d85797272fea74ddf69af7eb352997"
 ISSUE_207_COMPLETE_COUNT = 2853
 ISSUE_207_COMPLETE_SHA256 = "67fca0c95e3559f7db7cbf4a2be11865a13abe9478b7151e707f09f97caefc4e"
+
+# Classified post-Issue-#207 test inventory reconciliation for BED-038 Stage
+# N2B-2b (in-process dlopen shared-object session boundary, fail-closed ABI and
+# module association handshake, engine-neutral borrowed ActualCustodyView
+# projection, and full Issue #117 Section 5.2 and Section 6 3-way Native
+# Sentinel 0 fault and step-by-step fuel-cut conformance matrix). Peeled prior
+# to Issue #207 and Stage N2B-2a projection so every predecessor manifest and
+# SHA-256 digest remains byte-identical while hash-pinning the complete live
+# 39-target active and toolchain-backed ignored workspace profiles.
+STAGE_N2B2B_ADDITIONS = {
+    "lib.rs::execution::native_v2::session::tests::runtime_handshake_verification_fails_closed_on_abi_or_layout_drift": "stage_n2b2b_runtime_handshake_abi_and_layout_guards",
+    "lib.rs::execution::native_v2::session::tests::sha256_digest_matches_standard_fips_180_4_vectors": "stage_n2b2b_fips_180_4_sha256_provenance_vectors",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::actual_custody_view_conservation_rejects_corrupt_slots_holders_and_phases": "stage_n2b2b_actual_custody_view_conservation_invariants",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::interpreter_multi_sensor_slot_reuse_sorts_live_sensors_by_identity": "stage_n2b2b_interpreter_multi_sensor_slot_reuse_identity_order",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::interpreter_session_projects_read_only_actual_custody_view_across_lifecycle": "stage_n2b2b_interpreter_actual_custody_view_projection",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::native_session_loader_fails_closed_on_missing_corrupt_invalid_limits_or_tampered_profile": "stage_n2b2b_dlopen_loader_offline_fail_closed_controls",
+}
+STAGE_N2B2B_ADDITIONS_COUNT = 6
+STAGE_N2B2B_ADDITIONS_SHA256 = "173268904cde40ce5aa2ddc38c21385c8d1662ccdcf48fc19d69c42031469eb2"
+STAGE_N2B2B_IGNORED_ADDITIONS = {
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_case_a_acquisition_no_ownership_gap_and_open_receipt_cut": "stage_n2b2b_case_a_open_custody_and_receipt_cut",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_case_b_borrowed_read_preserves_owner_across_aliases_and_helpers": "stage_n2b2b_case_b_borrowed_read_non_consuming_custody",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_case_c_completion_partial_prefix_and_combined_sentinel_errors": "stage_n2b2b_case_c_partial_prefix_and_combined_sentinel_faults",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_case_d_successful_release_followed_by_publication_cut": "stage_n2b2b_case_d_post_release_publication_cut",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_case_e_release_failure_retains_sensor_and_protected_outcome": "stage_n2b2b_case_e_release_failure_retained_custody",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_case_f_valid_completion_release_delivery_and_sentinel_controls": "stage_n2b2b_case_f_full_scenario_three_way_dlopen_controls",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_case_g_relay_ownership_discrimination_and_temporary_cuts": "stage_n2b2b_case_g_relay_ownership_discrimination",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_cases_h_and_i_repeated_terminal_advances_and_exhaustive_phase_and_fuel_sweeps": "stage_n2b2b_cases_h_and_i_terminal_idempotence_and_fuel_sweeps",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_dlopen_handshake_association_and_dual_dso_isolation_controls": "stage_n2b2b_dlopen_handshake_association_and_dso_isolation",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_multi_sensor_slot_reuse_out_of_order_identity_fuel_sweep": "stage_n2b2b_multi_sensor_slot_reuse_three_way_fuel_sweep",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_same_path_shared_object_rebuild_and_overwrite_isolation": "stage_n2b2b_same_path_shared_object_rebuild_and_overwrite_isolation",
+}
+STAGE_N2B2B_IGNORED_ADDITIONS_COUNT = 11
+STAGE_N2B2B_IGNORED_ADDITIONS_SHA256 = "245300c6047628585445c1326bc28c1f0422a0f184775539fd77f34212086a4f"
+STAGE_N2B2B_LIVE_IGNORED_COUNT = 20
+STAGE_N2B2B_LIVE_IGNORED_SHA256 = "40daba8689c84baba887063adbc3d4cc5407c436f275c9da583357b045cf18db"
+STAGE_N2B2B_COMPLETE_COUNT = 2859
+STAGE_N2B2B_COMPLETE_SHA256 = "1e3a063eb77a5b6f7ecf48421cadcc15eff4a363a544cd4747dc560a0f3e0959"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -407,6 +445,44 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
+
+# First verify and hash-pin the live post-Stage-N2B-2b active and ignored test
+# inventories across all 39 Cargo targets before projecting back to Issue #207.
+stage_n2b2b_complete_actual = dict(actual)
+stage_n2b2b_live_ignored = set(stage_n2a_ignored)
+assert len(STAGE_N2B2B_ADDITIONS) == STAGE_N2B2B_ADDITIONS_COUNT, "unexpected Stage N2B-2b addition definition count"
+assert inventory_digest(STAGE_N2B2B_ADDITIONS) == STAGE_N2B2B_ADDITIONS_SHA256, "changed Stage N2B-2b addition inventory"
+assert all(stage_n2b2b_complete_actual.get(identity) == "ok" for identity in STAGE_N2B2B_ADDITIONS), "missing or failing Stage N2B-2b active control"
+assert not (set(STAGE_N2B2B_ADDITIONS) & (stage_n1_ignored | stage_n2b2b_live_ignored)), "Stage N2B-2b active and ignored inventories overlap"
+
+assert len(STAGE_N2B2B_IGNORED_ADDITIONS) == STAGE_N2B2B_IGNORED_ADDITIONS_COUNT, "unexpected Stage N2B-2b ignored addition definition count"
+assert inventory_digest(STAGE_N2B2B_IGNORED_ADDITIONS) == STAGE_N2B2B_IGNORED_ADDITIONS_SHA256, "changed Stage N2B-2b ignored addition inventory"
+assert set(STAGE_N2B2B_IGNORED_ADDITIONS) <= stage_n2b2b_live_ignored, "missing Stage N2B-2b ignored control"
+assert len(stage_n2b2b_live_ignored) == STAGE_N2B2A_LIVE_IGNORED_COUNT + STAGE_N2B2B_IGNORED_ADDITIONS_COUNT == STAGE_N2B2B_LIVE_IGNORED_COUNT, "unexpected live Stage N2B-2b ignored control count"
+assert inventory_digest(stage_n2b2b_live_ignored) == STAGE_N2B2B_LIVE_IGNORED_SHA256, "changed live Stage N2B-2b ignored control inventory"
+
+assert len(stage_n2b2b_complete_actual) == ISSUE_207_COMPLETE_COUNT + STAGE_N2B2B_ADDITIONS_COUNT == STAGE_N2B2B_COMPLETE_COUNT, "unexpected Stage N2B-2b complete test count"
+assert inventory_digest(stage_n2b2b_complete_actual) == STAGE_N2B2B_COMPLETE_SHA256, "changed Stage N2B-2b complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in stage_n2b2b_complete_actual.items()
+    if identity not in STAGE_N2B2B_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in STAGE_N2B2B_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+ignored_groups = [
+    [(name, outcome) for name, outcome in ig_group if target + "::" + name not in STAGE_N2B2B_IGNORED_ADDITIONS]
+    for target, ig_group in zip(targets, ignored_groups)
+]
+stage_n2a_ignored = {
+    identity
+    for identity in stage_n2b2b_live_ignored
+    if identity not in STAGE_N2B2B_IGNORED_ADDITIONS
+}
+summaries = [len(group) for group in groups]
 
 # First verify and hash-pin the live post-Issue-#207 active test inventory
 # across all 39 Cargo targets before projecting out the three classified CLI
@@ -1084,3 +1160,19 @@ for identity, classification in sorted(ISSUE_207_ADDITIONS.items()):
     print(f"Issue #207 control: {identity}; class={classification}")
 print(f"Issue #207 additions SHA-256: {inventory_digest(ISSUE_207_ADDITIONS)}")
 print(f"Issue #207 live complete inventory SHA-256: {inventory_digest(issue_207_complete_actual)}")
+
+assert not (set(issue_207_complete_actual) & set(STAGE_N2B2B_ADDITIONS)), "Stage N2B-2b addition substitutes a predecessor identity"
+assert set(stage_n2b2b_complete_actual) == set(issue_207_complete_actual) | set(STAGE_N2B2B_ADDITIONS), "unexpected or missing Stage N2B-2b complete-profile identity"
+print(
+    f"BED-038 Stage N2B-2b complete-profile reconciliation: {ISSUE_207_COMPLETE_COUNT} exact Issue #207 predecessors + "
+    f"{STAGE_N2B2B_ADDITIONS_COUNT} classified Stage N2B-2b active additions = "
+    f"{STAGE_N2B2B_COMPLETE_COUNT} passed across {ISSUE_198_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{STAGE_N2B2B_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(STAGE_N2B2B_ADDITIONS.items()):
+    print(f"BED-038 Stage N2B-2b control: {identity}; class={classification}")
+for identity, classification in sorted(STAGE_N2B2B_IGNORED_ADDITIONS.items()):
+    print(f"BED-038 Stage N2B-2b ignored control: {identity}; class={classification}")
+print(f"BED-038 Stage N2B-2b additions SHA-256: {inventory_digest(STAGE_N2B2B_ADDITIONS)}")
+print(f"BED-038 Stage N2B-2b live ignored controls SHA-256: {inventory_digest(stage_n2b2b_live_ignored)}")
+print(f"BED-038 Stage N2B-2b live complete inventory SHA-256: {inventory_digest(stage_n2b2b_complete_actual)}")

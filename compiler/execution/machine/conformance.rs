@@ -18,7 +18,7 @@ mod compare;
     clippy::type_complexity
 )]
 pub(in crate::execution) mod n1;
-pub(super) mod replay;
+pub(in crate::execution) mod replay;
 #[cfg(test)]
 mod sentinel_tests;
 pub use compare::{compare, Comparison, ComparisonLimits};
@@ -837,6 +837,17 @@ impl<'a> Session<'a> {
     ) -> Result<Self, ExecutionError> {
         Self::new_inner(contract, execution, observation, None)
     }
+    // Construct an internal controlled conformance session over an approved
+    // Contract with addressed responses or bounded physical-failure gates.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::execution) fn new_controlled(
+        contract: &'a contract::Contract<'a>,
+        execution: ExecutionLimits,
+        observation: Limits,
+        input: replay::Input<'_>,
+    ) -> Result<Self, ExecutionError> {
+        Self::new_inner(contract, execution, observation, Some(input))
+    }
     fn new_inner(
         contract: &'a contract::Contract<'a>,
         execution: ExecutionLimits,
@@ -946,6 +957,21 @@ impl<'a> Session<'a> {
     }
     pub fn record_count(&self) -> usize {
         self.capture().records.len()
+    }
+    // Project a non-owning ActualCustodyView from a trusted conformance session.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::execution) fn project_actual_custody_view(
+        &'a self,
+    ) -> Result<
+        crate::execution::native_v2::custody_view::ActualCustodyView<'a>,
+        crate::execution::native_v2::custody_view::CustodyViewError,
+    > {
+        match &self.engine {
+            Engine::Selected(session) => session.project_actual_custody_view(),
+            Engine::Ordinary { .. } => Err(
+                crate::execution::native_v2::custody_view::CustodyViewError::MissingTrustedSession,
+            ),
+        }
     }
 }
 
