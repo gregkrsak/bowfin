@@ -116,16 +116,20 @@ type FnInvokeRootV2 = unsafe extern "C" fn(
     out_ret: *mut c_void,
 ) -> u32;
 
-/// Immutable provenance recorded for the loaded native ELF shared object.
+/// Immutable provenance recorded for the dlopen-loaded native ELF shared object
+/// after runtime ABI handshake and BowfinModuleMetaV2 descriptor-table
+/// association checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeArtifactProvenanceV2 {
-    /// Pinned Stage N2 backend used to produce the shared object.
+    /// Stage N2 backend identity recorded for the shared object (caller-supplied
+    /// on from_shared_object under BowfinAbiV2 version 4 until Stage N3 adds
+    /// DSO-authenticated backend and instruction-body digest binding).
     pub backend: NativeBackend,
     /// Verified BowfinAbiV2 version reported by the runtime handshake symbol.
     pub abi_version: u32,
-    /// Byte length of the loaded ELF shared-object image on disk.
+    /// Byte length of the validated ELF shared-object image staged into dlopen.
     pub byte_len: usize,
-    /// FIPS 180-4 SHA-256 digest of the loaded ELF shared-object image.
+    /// FIPS 180-4 SHA-256 digest of the exact ELF shared-object bytes staged into dlopen.
     pub artifact_sha256: [u8; 32],
 }
 
@@ -685,6 +689,40 @@ impl SessionScratchDir {
             "exhausted exclusive session scratch directory attempts".to_owned(),
         ))
     }
+
+    // Materialize a freshly hashed ELF shared-object byte buffer into an
+    // exclusive private file inside this 0o700 scratch directory so dlopen maps
+    // a unique pathname and private inode decoupled from the caller's path.
+    fn stage_shared_object_bytes(&self, so_bytes: &[u8]) -> Result<PathBuf, NativeSessionError> {
+        use std::io::Write as _;
+        let staged_path = self.dir.join("libbowfin_staged_v2.so");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o700);
+        }
+        let mut file = options.open(&staged_path).map_err(|e| {
+            NativeSessionError::ArtifactIo(format!(
+                "failed to create private staged shared object {}: {e}",
+                staged_path.display()
+            ))
+        })?;
+        file.write_all(so_bytes).map_err(|e| {
+            NativeSessionError::ArtifactIo(format!(
+                "failed to write private staged shared object {}: {e}",
+                staged_path.display()
+            ))
+        })?;
+        file.flush().map_err(|e| {
+            NativeSessionError::ArtifactIo(format!(
+                "failed to flush private staged shared object {}: {e}",
+                staged_path.display()
+            ))
+        })?;
+        Ok(staged_path)
+    }
 }
 
 impl Drop for SessionScratchDir {
@@ -741,9 +779,15 @@ impl<'a> NativeExecutionSessionV2<'a> {
         Self::compile_and_open_inner(executable, entry_name, config, None)
     }
 
-    /// Load an existing compiled shared object from shared_object_path and verify
-    /// full runtime ABI handshake and 1-to-1 ValidatedNativePlanV2 association
-    /// before initializing a fresh private session.
+    /// Read and SHA-256-hash an existing compiled shared object from
+    /// shared_object_path, stage those exact validated bytes through a private
+    /// 0o700 scratch image for dlopen, and verify the runtime ABI handshake and
+    /// BowfinModuleMetaV2 descriptor-table association against
+    /// ValidatedNativePlanV2 before initializing a fresh private session.
+    ///
+    /// Under BowfinAbiV2 version 4, backend is caller-supplied for provenance
+    /// tagging until Stage N3 introduces DSO-authenticated backend and
+    /// instruction-body digest binding.
     pub fn from_shared_object(
         executable: &'a CheckedExecutable,
         entry_name: &str,
@@ -893,9 +937,22 @@ impl<'a> NativeExecutionSessionV2<'a> {
         }
         let artifact_sha256 = sha256_digest(&so_bytes);
         let byte_len = so_bytes.len();
+
+        // Stage the exact validated and SHA-256-hashed byte buffer into a fresh
+        // private 0o700 SessionScratchDir before calling dlopen, then unlink the
+        // private scratch directory immediately after dlopen maps the inode. This
+        // guarantees 1-to-1 identity between artifact_sha256 and the mapped ELF
+        // image, prevents glibc pathname-cache aliasing when a caller rebuilds a
+        // shared object at the same output path while an older session is live,
+        // closes any pathname TOCTOU gap between fs::read and dlopen, and isolates
+        // the live process mapping from later in-place mutations to shared_object_path.
+        let staged_scratch = SessionScratchDir::create()?;
+        let staged_so_path = staged_scratch.stage_shared_object_bytes(&so_bytes)?;
         drop(so_bytes);
 
-        let dso = LoadedSharedObject::open(shared_object_path)?;
+        let dso_result = LoadedSharedObject::open(&staged_so_path);
+        drop(staged_scratch);
+        let dso = dso_result?;
         let symbols = resolve_and_verify_dso_symbols(&dso)?;
 
         let validated = prepared
@@ -1037,9 +1094,23 @@ impl<'a> NativeExecutionSessionV2<'a> {
         self.project_actual_custody_view()
     }
 
-    /// Immutable provenance of the dlopen-loaded ELF shared object.
+    /// Immutable provenance of the dlopen-loaded ELF shared object after runtime
+    /// ABI handshake and BowfinModuleMetaV2 descriptor-table association checks
+    /// (recording caller-supplied backend on from_shared_object until Stage N3).
     pub const fn provenance(&self) -> &NativeArtifactProvenanceV2 {
         &self.provenance
+    }
+
+    #[cfg(test)]
+    pub(super) fn corrupt_custody_for_conservation_test(
+        &mut self,
+        mutate: impl FnOnce(&mut BowfinCustodySessionV2),
+    ) {
+        let envelope = self
+            .custody_envelope
+            .as_mut()
+            .expect("trusted session has custody_envelope");
+        mutate(&mut envelope.custody);
     }
 
     /// Selected zero-parameter root entry FunctionId.
@@ -1233,25 +1304,23 @@ impl<'a> NativeExecutionSessionV2<'a> {
             let occupied = raw_slot.occupied == 1;
             if occupied {
                 let handle = BowfinResourceHandleV2::from_parts(idx, raw_slot.generation);
-                let holder = if let Some((h, _, ordinal)) = pending_open {
-                    if h == handle {
+                // Match each occupied physical slot handle directly against every
+                // singleton protocol holder without short-circuiting non-matching
+                // occupied slots when pending_open is active, so any corrupted
+                // coexisting protocol holders across distinct slots surface honestly
+                // to ActualCustodyView::validate_conservation.
+                let holder =
+                    if let Some((_, _, ordinal)) = pending_open.filter(|(h, _, _)| *h == handle) {
                         CustodyHolder::PendingOpenReceipt { ordinal }
-                    } else {
-                        CustodyHolder::ActiveExecution
-                    }
-                } else if let Some((h, _, ordinal)) = pending_finish_held {
-                    if h == handle {
+                    } else if let Some((_, _, ordinal)) =
+                        pending_finish_held.filter(|(h, _, _)| *h == handle)
+                    {
                         CustodyHolder::PendingCompletion { ordinal }
                     } else if cleanup_cursor.is_some_and(|(ch, _)| ch == handle) {
                         CustodyHolder::ReleasingCursor
                     } else {
                         CustodyHolder::ActiveExecution
-                    }
-                } else if cleanup_cursor.is_some_and(|(ch, _)| ch == handle) {
-                    CustodyHolder::ReleasingCursor
-                } else {
-                    CustodyHolder::ActiveExecution
-                };
+                    };
 
                 slots.push(CustodySlotSnapshot {
                     slot_index: idx,
@@ -1280,6 +1349,14 @@ impl<'a> NativeExecutionSessionV2<'a> {
                 "occupied native slot count disagrees with BowfinCustodySessionV2::live_count",
             ));
         }
+
+        // Sort live Sensors in strictly ascending Sensor identity order before
+        // constructing ActualCustodyView. When an earlier lower-indexed physical
+        // slot is vacated and reused for a newer Sensor while a higher-indexed
+        // slot stays live, physical slot order differs from identity birth order;
+        // sorting here preserves canonical ascending identity order while keeping
+        // physical slots indexed by slot_index.
+        live_sensors.sort_by_key(|sensor| sensor.sensor_identity);
 
         let completion = if custody.pending_finish_active != 0 {
             if custody.pending_finish_active != 1

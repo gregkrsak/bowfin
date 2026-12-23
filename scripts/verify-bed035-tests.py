@@ -304,11 +304,12 @@ STAGE_N2B2B_ADDITIONS = {
     "lib.rs::execution::native_v2::session::tests::runtime_handshake_verification_fails_closed_on_abi_or_layout_drift": "stage_n2b2b_runtime_handshake_abi_and_layout_guards",
     "lib.rs::execution::native_v2::session::tests::sha256_digest_matches_standard_fips_180_4_vectors": "stage_n2b2b_fips_180_4_sha256_provenance_vectors",
     "lib.rs::execution::native_v2::stage_n2b2b_tests::actual_custody_view_conservation_rejects_corrupt_slots_holders_and_phases": "stage_n2b2b_actual_custody_view_conservation_invariants",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::interpreter_multi_sensor_slot_reuse_sorts_live_sensors_by_identity": "stage_n2b2b_interpreter_multi_sensor_slot_reuse_identity_order",
     "lib.rs::execution::native_v2::stage_n2b2b_tests::interpreter_session_projects_read_only_actual_custody_view_across_lifecycle": "stage_n2b2b_interpreter_actual_custody_view_projection",
     "lib.rs::execution::native_v2::stage_n2b2b_tests::native_session_loader_fails_closed_on_missing_corrupt_invalid_limits_or_tampered_profile": "stage_n2b2b_dlopen_loader_offline_fail_closed_controls",
 }
-STAGE_N2B2B_ADDITIONS_COUNT = 5
-STAGE_N2B2B_ADDITIONS_SHA256 = "17f58f04498164b38b85ceb7674154f37f6d99fa680b6b39f5a148ef194c042f"
+STAGE_N2B2B_ADDITIONS_COUNT = 6
+STAGE_N2B2B_ADDITIONS_SHA256 = "173268904cde40ce5aa2ddc38c21385c8d1662ccdcf48fc19d69c42031469eb2"
 STAGE_N2B2B_IGNORED_ADDITIONS = {
     "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_case_a_acquisition_no_ownership_gap_and_open_receipt_cut": "stage_n2b2b_case_a_open_custody_and_receipt_cut",
     "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_case_b_borrowed_read_preserves_owner_across_aliases_and_helpers": "stage_n2b2b_case_b_borrowed_read_non_consuming_custody",
@@ -319,13 +320,15 @@ STAGE_N2B2B_IGNORED_ADDITIONS = {
     "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_case_g_relay_ownership_discrimination_and_temporary_cuts": "stage_n2b2b_case_g_relay_ownership_discrimination",
     "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_cases_h_and_i_repeated_terminal_advances_and_exhaustive_phase_and_fuel_sweeps": "stage_n2b2b_cases_h_and_i_terminal_idempotence_and_fuel_sweeps",
     "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_dlopen_handshake_association_and_dual_dso_isolation_controls": "stage_n2b2b_dlopen_handshake_association_and_dso_isolation",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_multi_sensor_slot_reuse_out_of_order_identity_fuel_sweep": "stage_n2b2b_multi_sensor_slot_reuse_three_way_fuel_sweep",
+    "lib.rs::execution::native_v2::stage_n2b2b_tests::stage_n2b2b_same_path_shared_object_rebuild_and_overwrite_isolation": "stage_n2b2b_same_path_shared_object_rebuild_and_overwrite_isolation",
 }
-STAGE_N2B2B_IGNORED_ADDITIONS_COUNT = 9
-STAGE_N2B2B_IGNORED_ADDITIONS_SHA256 = "3ffa00ebed01d34beaff0025812fe43a24e2bcd2655d87199ab7d9175885be9d"
-STAGE_N2B2B_LIVE_IGNORED_COUNT = 18
-STAGE_N2B2B_LIVE_IGNORED_SHA256 = "ba75eb4e964f7f694be697568c698ebd9dc5f0442849670c6b2325a8dfc4d75f"
-STAGE_N2B2B_COMPLETE_COUNT = 2858
-STAGE_N2B2B_COMPLETE_SHA256 = "1846e49e481d6e8c83d929c88d98edc53eb6dd6ed21f6d3f4e42565f138ce543"
+STAGE_N2B2B_IGNORED_ADDITIONS_COUNT = 11
+STAGE_N2B2B_IGNORED_ADDITIONS_SHA256 = "245300c6047628585445c1326bc28c1f0422a0f184775539fd77f34212086a4f"
+STAGE_N2B2B_LIVE_IGNORED_COUNT = 20
+STAGE_N2B2B_LIVE_IGNORED_SHA256 = "40daba8689c84baba887063adbc3d4cc5407c436f275c9da583357b045cf18db"
+STAGE_N2B2B_COMPLETE_COUNT = 2859
+STAGE_N2B2B_COMPLETE_SHA256 = "1e3a063eb77a5b6f7ecf48421cadcc15eff4a363a544cd4747dc560a0f3e0959"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",

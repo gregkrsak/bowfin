@@ -838,6 +838,12 @@ impl<'a> ExecutionSession<'a> {
             });
         }
 
+        // Sort live Sensors in strictly ascending Sensor identity order before
+        // constructing ActualCustodyView so multi-Sensor physical slot reuse
+        // (where a lower physical slot index holds a newer, higher Sensor identity
+        // than a higher physical slot index) satisfies canonical ascending order.
+        live_sensors.sort_by_key(|sensor| sensor.sensor_identity);
+
         let completion = if let Some(pending) = &state.completion {
             let ordinal = u32::try_from(pending.plan).map_err(|_| {
                 CustodyViewError::ConservationViolation("completion ordinal overflow")

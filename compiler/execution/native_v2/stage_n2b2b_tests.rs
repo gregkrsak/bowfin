@@ -31,9 +31,13 @@ use crate::execution::{
 use crate::hir::{FunctionId, RangeTypeId, ResultTag};
 use crate::trusted::{Grants, Scenario, Selection};
 
-use super::abi::{BOWFIN_ABI_V2_VERSION, STOP_SUBKIND_NONE};
+use super::abi::{
+    BowfinResourceHandleV2, BOWFIN_ABI_V2_VERSION, FINISH_PHASE_CONSUMED, STOP_SUBKIND_NONE,
+};
 use super::driver::{resolve_authentic_gcc, resolve_pinned_llc};
-use super::session::{NativeControlledResponseV2, NativeHostControlV2, NativeHostPhaseV2};
+use super::session::{
+    sha256_digest, NativeControlledResponseV2, NativeHostControlV2, NativeHostPhaseV2,
+};
 use super::BOWFIN_RT_V2_H;
 
 static TEST_SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -553,6 +557,180 @@ fn actual_custody_view_conservation_rejects_corrupt_slots_holders_and_phases() {
         stopped_live.corresponds_to(&stopped_open_receipt),
         CustodyCorrespondence::Mismatch(msg) if msg.contains("live_sensors mismatch")
     ));
+
+    // 10. Corrupted coexisting PendingOpenReceipt and ReleasingCursor or
+    // PendingCompletion holders across distinct occupied slots fail closed, and
+    // PendingOpenReceipt coexisting with any active CustodyCompletionState
+    // (including Reserved or Released phases with zero completion/release token
+    // holders) fails closed.
+    let valid_slot1 = CustodySlotSnapshot {
+        slot_index: 1,
+        occupied: true,
+        generation: 1,
+        sensor_identity: Some(1),
+    };
+    let releasing_live1 = CustodyLiveSensor {
+        sensor_identity: 1,
+        slot_index: 1,
+        generation: 1,
+        holder: CustodyHolder::ReleasingCursor,
+    };
+    assert!(matches!(
+        ActualCustodyView::from_parts(
+            provenance,
+            24,
+            2,
+            2,
+            2,
+            vec![slot0, valid_slot1],
+            vec![alt_live, releasing_live1],
+            None,
+            &[],
+            CustodyPrimaryState::Stopped(&stopped_err),
+        ),
+        Err(CustodyViewError::ConservationViolation(msg))
+            if msg.contains("pending open receipt cannot coexist")
+    ));
+
+    let pending_comp_live1 = CustodyLiveSensor {
+        sensor_identity: 1,
+        slot_index: 1,
+        generation: 1,
+        holder: CustodyHolder::PendingCompletion { ordinal: 1 },
+    };
+    assert!(matches!(
+        ActualCustodyView::from_parts(
+            provenance,
+            24,
+            2,
+            2,
+            2,
+            vec![slot0, valid_slot1],
+            vec![alt_live, pending_comp_live1],
+            None,
+            &[],
+            CustodyPrimaryState::Stopped(&stopped_err),
+        ),
+        Err(CustodyViewError::ConservationViolation(msg))
+            if msg.contains("pending open receipt cannot coexist")
+    ));
+
+    let reserved_comp = CustodyCompletionState {
+        ordinal: 1,
+        phase: CustodyCompletionPhase::Reserved,
+        prefix_units: 0,
+        protected_outcome: None,
+        held_sensor_identity: None,
+    };
+    assert!(matches!(
+        ActualCustodyView::from_parts(
+            provenance,
+            18,
+            1,
+            2,
+            1,
+            vec![slot0],
+            vec![alt_live],
+            Some(reserved_comp),
+            &[],
+            CustodyPrimaryState::Stopped(&stopped_err),
+        ),
+        Err(CustodyViewError::ConservationViolation(msg))
+            if msg.contains("pending open receipt cannot coexist")
+    ));
+
+    let released_comp = CustodyCompletionState {
+        ordinal: 1,
+        phase: CustodyCompletionPhase::Released,
+        prefix_units: 0,
+        protected_outcome: Some(CustodyProtectedOutcome {
+            tag: ResultTag::Ok,
+            ty: RangeTypeId(0),
+            value: 1,
+        }),
+        held_sensor_identity: None,
+    };
+    assert!(matches!(
+        ActualCustodyView::from_parts(
+            provenance,
+            30,
+            1,
+            2,
+            1,
+            vec![slot0],
+            vec![alt_live],
+            Some(released_comp),
+            &[],
+            CustodyPrimaryState::Stopped(&stopped_err),
+        ),
+        Err(CustodyViewError::ConservationViolation(msg))
+            if msg.contains("pending open receipt cannot coexist")
+    ));
+}
+
+#[test]
+fn interpreter_multi_sensor_slot_reuse_sorts_live_sensors_by_identity() {
+    // Regression control for multi-Sensor physical slot reuse under the reference
+    // interpreter: opening s0 (slot 0, id 0), opening s1 (slot 1, id 1),
+    // finishing s0 (vacating slot 0), and opening s2 (reusing slot 0 at
+    // generation 2 with id 2 while slot 1 still holds id 1) places a higher
+    // Sensor identity in physical slot 0 than in physical slot 1. Every stopped
+    // fuel cut must project ActualCustodyView cleanly with slots ordered by
+    // slot_index and live_sensors sorted in ascending Sensor identity order.
+    let src = "fn demo() -> Result<success: FinishReceipt, failure: SensorError> effects io {
+        let s0 = sensor_open() or return;
+        let s1 = sensor_open() or return;
+        let r0 = sensor_finish(s0) or return;
+        let s2 = sensor_open() or return;
+        let v1 = sensor_read(&s1) or return;
+        let v2 = sensor_read(&s2) or return;
+        let r2 = sensor_finish(s2) or return;
+        return sensor_finish(s1);
+    }";
+    let exec = prepare_sensor_program(src, "demo", Scenario::Sample, 2);
+    let entry = exec.entry("demo").unwrap();
+
+    let mut discovery = ExecutionSession::new(&exec, entry, ExecutionLimits::default()).unwrap();
+    assert!(discovery.advance().is_ok());
+    let exact_fuel = ActualCustodyView::from_interpreter_session(&discovery)
+        .unwrap()
+        .fuel_spent();
+
+    let mut saw_inverted_physical_slot_order = false;
+    for steps in 1..=exact_fuel {
+        let limits = ExecutionLimits {
+            steps,
+            ..ExecutionLimits::default()
+        };
+        let mut session = ExecutionSession::new(&exec, entry, limits).unwrap();
+        let outcome = session.advance();
+        if steps < exact_fuel {
+            assert!(outcome.is_err());
+        } else {
+            assert!(outcome.is_ok());
+        }
+        let view = ActualCustodyView::from_interpreter_session(&session)
+            .expect("multi-Sensor slot-reuse fuel cut must project valid ActualCustodyView");
+        if view.slots().len() == 2
+            && view.slots()[0].sensor_identity == Some(2)
+            && view.slots()[1].sensor_identity == Some(1)
+        {
+            saw_inverted_physical_slot_order = true;
+            assert_eq!(view.slots()[0].generation, 2);
+            assert_eq!(view.slots()[1].generation, 1);
+            assert_eq!(view.live_sensor_count(), 2);
+            assert_eq!(view.live_sensors()[0].sensor_identity, 1);
+            assert_eq!(view.live_sensors()[0].slot_index, 1);
+            assert_eq!(view.live_sensors()[0].generation, 1);
+            assert_eq!(view.live_sensors()[1].sensor_identity, 2);
+            assert_eq!(view.live_sensors()[1].slot_index, 0);
+            assert_eq!(view.live_sensors()[1].generation, 2);
+        }
+    }
+    assert!(
+        saw_inverted_physical_slot_order,
+        "fuel sweep must observe slot 0 holding Sensor 2 alongside slot 1 holding Sensor 1"
+    );
 }
 
 #[test]
@@ -2798,4 +2976,333 @@ fn stage_n2b2b_cases_h_and_i_repeated_terminal_advances_and_exhaustive_phase_and
             "{label}: fuel sweep did not visit all 4 custody states: active={saw_active_holder}, pending_comp={saw_pending_completion_holder}, releasing={saw_releasing_cursor_holder}, released={saw_released_pre_delivery}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires pinned llc-18 (or BOWFIN_LLC) and authentic gcc; run with --ignored"]
+fn stage_n2b2b_same_path_shared_object_rebuild_and_overwrite_isolation() {
+    // Regression control for F-212-01 and F-212-03:
+    // 1. Rebuilding a shared object at the exact same filesystem path while an
+    //    earlier NativeExecutionSessionV2::from_shared_object session remains
+    //    live must map and execute the newly compiled ELF image (returning 99)
+    //    with its matching SHA-256 provenance rather than hitting glibc pathname
+    //    cache aliasing on the still-open older session (returning 10).
+    // 2. Overwriting the external shared-object file in place while live sessions
+    //    are open must neither crash the host process nor alter either session.
+    // 3. Corrupted multi-slot native custody memory combining pending_open on
+    //    slot 0 with current_cleanup_handle or pending_finish_handle on slot 1
+    //    must classify both slots without short-circuiting and fail closed with
+    //    CustodyViewError::ConservationViolation.
+    let (llc, gcc) = resolve_native_toolchains();
+    let scratch = TestScratch::new("same-path-rebuild");
+
+    let prog_a_src = "type R = range 0..100;
+fn run() -> R { return 10; }";
+    let prog_b_src = "type R = range 0..100;
+fn run() -> R { return 99; }";
+    let exec_a = prepare_execution(prog_a_src, AdmissionLimits::default()).expect("prepare prog_a");
+    let exec_b = prepare_execution(prog_b_src, AdmissionLimits::default()).expect("prepare prog_b");
+
+    for (backend, filename) in [
+        (NativeBackend::C, "libapp_c17.so"),
+        (NativeBackend::Llvm, "libapp_llvm.so"),
+    ] {
+        let shared_path = scratch.dir.join(filename);
+
+        admit_native_build(&exec_a, "run")
+            .expect("admit prog_a")
+            .finish(&NativeBuildRequest {
+                mode: NativeOutputMode::SharedObject(backend),
+                output_path: shared_path.clone(),
+                llc_override: Some(llc.clone()),
+                gcc_override: Some(gcc.clone()),
+            })
+            .expect("compile prog_a shared object");
+        let bytes_a = fs::read(&shared_path).expect("read prog_a bytes");
+        let sha_a = sha256_digest(&bytes_a);
+
+        let mut session_a = NativeExecutionSessionV2::from_shared_object(
+            &exec_a,
+            "run",
+            backend,
+            &shared_path,
+            ExecutionLimits::default(),
+        )
+        .expect("open session_a from shared_path");
+        assert_eq!(session_a.provenance().artifact_sha256, sha_a);
+        assert_eq!(session_a.provenance().byte_len, bytes_a.len());
+
+        // While session_a is still live (and before session_a has even run),
+        // rebuild prog_b to the exact same shared_path and open session_b.
+        admit_native_build(&exec_b, "run")
+            .expect("admit prog_b")
+            .finish(&NativeBuildRequest {
+                mode: NativeOutputMode::SharedObject(backend),
+                output_path: shared_path.clone(),
+                llc_override: Some(llc.clone()),
+                gcc_override: Some(gcc.clone()),
+            })
+            .expect("compile prog_b to same shared_path");
+        let bytes_b = fs::read(&shared_path).expect("read prog_b bytes");
+        let sha_b = sha256_digest(&bytes_b);
+        assert_ne!(
+            sha_a, sha_b,
+            "prog_a and prog_b ELF digests must differ on disk"
+        );
+
+        let mut session_b = NativeExecutionSessionV2::from_shared_object(
+            &exec_b,
+            "run",
+            backend,
+            &shared_path,
+            ExecutionLimits::default(),
+        )
+        .expect("open session_b from rebuilt shared_path");
+        assert_eq!(session_b.provenance().artifact_sha256, sha_b);
+        assert_eq!(session_b.provenance().byte_len, bytes_b.len());
+
+        // Also overwrite shared_path in place with zeroes while both sessions
+        // remain live to verify that private scratch staging completely isolates
+        // mapped DSO pages from external file modifications.
+        let overwrite_len = bytes_a.len().max(bytes_b.len());
+        fs::write(&shared_path, vec![0u8; overwrite_len])
+            .expect("overwrite shared_path in place while sessions are live");
+
+        let res_b = session_b
+            .advance()
+            .expect("session_b must execute rebuilt prog_b");
+        assert_eq!(exec_b.render_result(res_b, 256).unwrap(), "R(99)");
+        assert_eq!(session_b.provenance().artifact_sha256, sha_b);
+
+        let res_a = session_a
+            .advance()
+            .expect("session_a must execute original prog_a");
+        assert_eq!(exec_a.render_result(res_a, 256).unwrap(), "R(10)");
+        assert_eq!(session_a.provenance().artifact_sha256, sha_a);
+    }
+
+    // Verify F-212-03 directly on NativeExecutionSessionV2::project_actual_custody_view:
+    // when two physical slots are occupied and native custody memory is corrupted
+    // so slot 0 holds pending_open_handle while slot 1 holds current_cleanup_handle
+    // (or pending_finish_handle), slot 1 is NOT short-circuited to ActiveExecution
+    // and conservation fails closed.
+    let two_live_src =
+        "fn demo() -> Result<success: FinishReceipt, failure: SensorError> effects io {
+        let s0 = sensor_open() or return;
+        let s1 = sensor_open() or return;
+        let r1 = sensor_read(&s0) or return;
+        let f1 = sensor_finish(s1) or return;
+        return sensor_finish(s0);
+    }";
+    let two_live_exec = prepare_sensor_program(two_live_src, "demo", Scenario::Sample, 2);
+    let (_, two_live_c17_so) = compile_dual_shared_objects(
+        &two_live_exec,
+        "demo",
+        &scratch,
+        "corrupt_two_slot",
+        &llc,
+        &gcc,
+    );
+
+    // Find a fuel cut where both s0 (slot 0, gen 1) and s1 (slot 1, gen 1) are live.
+    let entry = two_live_exec.entry("demo").unwrap();
+    let mut discovery =
+        ExecutionSession::new(&two_live_exec, entry, ExecutionLimits::default()).unwrap();
+    assert!(discovery.advance().is_ok());
+    let total_steps = ActualCustodyView::from_interpreter_session(&discovery)
+        .unwrap()
+        .fuel_spent();
+    let two_live_step = (1..total_steps)
+        .find(|&steps| {
+            let limits = ExecutionLimits {
+                steps,
+                ..ExecutionLimits::default()
+            };
+            let mut probe = ExecutionSession::new(&two_live_exec, entry, limits).unwrap();
+            let _ = probe.advance();
+            let view = ActualCustodyView::from_interpreter_session(&probe).unwrap();
+            view.live_sensor_count() == 2
+                && view
+                    .live_sensors()
+                    .iter()
+                    .all(|s| s.holder == CustodyHolder::ActiveExecution)
+        })
+        .expect("locate fuel step with two ActiveExecution Sensors");
+
+    let cut_limits = ExecutionLimits {
+        steps: two_live_step,
+        ..ExecutionLimits::default()
+    };
+
+    // Subcase A: pending_open on slot 0 + current_cleanup_handle on slot 1.
+    let mut corrupt_cleanup_sess = NativeExecutionSessionV2::from_shared_object(
+        &two_live_exec,
+        "demo",
+        NativeBackend::C,
+        &two_live_c17_so,
+        cut_limits,
+    )
+    .unwrap();
+    assert!(corrupt_cleanup_sess.advance().is_err());
+    assert!(corrupt_cleanup_sess.actual_custody_view().is_ok());
+    corrupt_cleanup_sess.corrupt_custody_for_conservation_test(|custody| {
+        custody.pending_open_active = 1;
+        custody.pending_open_ordinal = 0;
+        custody.pending_open_handle = BowfinResourceHandleV2::from_parts(0, 1);
+        custody.current_cleanup_handle = BowfinResourceHandleV2::from_parts(1, 1);
+    });
+    assert!(matches!(
+        corrupt_cleanup_sess.actual_custody_view(),
+        Err(CustodyViewError::ConservationViolation(msg))
+            if msg.contains("pending open receipt cannot coexist")
+    ));
+
+    // Subcase B: pending_open on slot 0 + pending_finish_handle on slot 1.
+    let mut corrupt_finish_sess = NativeExecutionSessionV2::from_shared_object(
+        &two_live_exec,
+        "demo",
+        NativeBackend::C,
+        &two_live_c17_so,
+        cut_limits,
+    )
+    .unwrap();
+    assert!(corrupt_finish_sess.advance().is_err());
+    corrupt_finish_sess.corrupt_custody_for_conservation_test(|custody| {
+        custody.pending_open_active = 1;
+        custody.pending_open_ordinal = 0;
+        custody.pending_open_handle = BowfinResourceHandleV2::from_parts(0, 1);
+        custody.pending_finish_active = 1;
+        custody.pending_finish_ordinal = 3;
+        custody.pending_finish_phase = FINISH_PHASE_CONSUMED;
+        custody.pending_finish_handle = BowfinResourceHandleV2::from_parts(1, 1);
+    });
+    assert!(matches!(
+        corrupt_finish_sess.actual_custody_view(),
+        Err(CustodyViewError::ConservationViolation(msg))
+            if msg.contains("pending open receipt cannot coexist")
+    ));
+}
+
+#[test]
+#[ignore = "requires pinned llc-18 (or BOWFIN_LLC) and authentic gcc; run with --ignored"]
+fn stage_n2b2b_multi_sensor_slot_reuse_out_of_order_identity_fuel_sweep() {
+    // Regression control for F-212-02 across all three execution engines
+    // (Reference Interpreter, Direct LLVM IR -O0 shared object, and Restricted
+    // C17 -O0 shared object):
+    // Executes open(s0) -> open(s1) -> finish(s0) -> open(s2) -> read(&s1) ->
+    // read(&s2) -> finish(s2) -> finish(s1) with sensor_limit == 2 across every
+    // fuel budget 1..=exact_fuel. Reusing physical slot 0 for s2 (identity 2,
+    // generation 2) while physical slot 1 retains s1 (identity 1, generation 1)
+    // places identities [2, 1] in physical slot order; all three engines must
+    // project identical valid ActualCustodyView snapshots with slots ordered
+    // [slot 0 -> id 2 (gen 2), slot 1 -> id 1 (gen 1)] and live_sensors sorted
+    // [id 1 @ slot 1 (gen 1), id 2 @ slot 0 (gen 2)].
+    let (llc, gcc) = resolve_native_toolchains();
+    let scratch = TestScratch::new("multi-sensor-slot-reuse");
+
+    let src = "fn demo() -> Result<success: FinishReceipt, failure: SensorError> effects io {
+        let s0 = sensor_open() or return;
+        let s1 = sensor_open() or return;
+        let r0 = sensor_finish(s0) or return;
+        let s2 = sensor_open() or return;
+        let v1 = sensor_read(&s1) or return;
+        let v2 = sensor_read(&s2) or return;
+        let r2 = sensor_finish(s2) or return;
+        return sensor_finish(s1);
+    }";
+    let exec = prepare_sensor_program(src, "demo", Scenario::Sample, 2);
+    let entry = exec.entry("demo").unwrap();
+    let (llvm_so, c17_so) =
+        compile_dual_shared_objects(&exec, "demo", &scratch, "multi_slot_reuse", &llc, &gcc);
+
+    let mut discovery = ExecutionSession::new(&exec, entry, ExecutionLimits::default()).unwrap();
+    assert!(discovery.advance().is_ok());
+    let exact_fuel = ActualCustodyView::from_interpreter_session(&discovery)
+        .unwrap()
+        .fuel_spent();
+    assert!(
+        exact_fuel > 100,
+        "expected non-trivial multi-Sensor exact_fuel"
+    );
+
+    let mut saw_inverted_slot_identity_cut = false;
+    for steps in 1..=exact_fuel {
+        let limits = ExecutionLimits {
+            steps,
+            ..ExecutionLimits::default()
+        };
+        let mut si = ExecutionSession::new(&exec, entry, limits).unwrap();
+        let mut sl = NativeExecutionSessionV2::from_shared_object(
+            &exec,
+            "demo",
+            NativeBackend::Llvm,
+            &llvm_so,
+            limits,
+        )
+        .expect("open LLVM session");
+        let mut sc = NativeExecutionSessionV2::from_shared_object(
+            &exec,
+            "demo",
+            NativeBackend::C,
+            &c17_so,
+            limits,
+        )
+        .expect("open C17 session");
+
+        let ri = si.advance();
+        let rl = sl.advance();
+        let rc = sc.advance();
+        if steps < exact_fuel {
+            assert!(ri.is_err() && rl.is_err() && rc.is_err());
+        } else {
+            assert!(ri.is_ok() && rl.is_ok() && rc.is_ok());
+        }
+
+        let iv = ActualCustodyView::from_interpreter_session(&si)
+            .expect("interpreter ActualCustodyView on multi-Sensor slot-reuse cut");
+        let lv = sl
+            .actual_custody_view()
+            .expect("LLVM ActualCustodyView on multi-Sensor slot-reuse cut");
+        let cv = sc
+            .actual_custody_view()
+            .expect("C17 ActualCustodyView on multi-Sensor slot-reuse cut");
+
+        assert_three_way_views_equal(
+            &exec,
+            &iv,
+            &lv,
+            &cv,
+            4096,
+            &format!("multi_slot_reuse fuel={steps}/{exact_fuel}"),
+        );
+
+        if iv.slots().len() == 2
+            && iv.slots()[0].sensor_identity == Some(2)
+            && iv.slots()[1].sensor_identity == Some(1)
+        {
+            saw_inverted_slot_identity_cut = true;
+            for view in [&iv, &lv, &cv] {
+                assert_eq!(view.entries_high_water(), 2);
+                assert_eq!(view.slots()[0].slot_index, 0);
+                assert_eq!(view.slots()[0].generation, 2);
+                assert_eq!(view.slots()[0].sensor_identity, Some(2));
+                assert_eq!(view.slots()[1].slot_index, 1);
+                assert_eq!(view.slots()[1].generation, 1);
+                assert_eq!(view.slots()[1].sensor_identity, Some(1));
+
+                assert_eq!(view.live_sensor_count(), 2);
+                assert_eq!(view.live_sensors()[0].sensor_identity, 1);
+                assert_eq!(view.live_sensors()[0].slot_index, 1);
+                assert_eq!(view.live_sensors()[0].generation, 1);
+                assert_eq!(view.live_sensors()[1].sensor_identity, 2);
+                assert_eq!(view.live_sensors()[1].slot_index, 0);
+                assert_eq!(view.live_sensors()[1].generation, 2);
+            }
+        }
+    }
+
+    assert!(
+        saw_inverted_slot_identity_cut,
+        "3-way fuel sweep must traverse cuts where slot 0 holds Sensor 2 and slot 1 holds Sensor 1"
+    );
 }

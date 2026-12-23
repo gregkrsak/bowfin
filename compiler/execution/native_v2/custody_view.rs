@@ -382,7 +382,14 @@ impl<'a> ActualCustodyView<'a> {
                 "multiple live Sensors claim the same singleton protocol holder",
             ));
         }
-        if pending_open_holders != 0 && (pending_completion_holders != 0 || releasing_holders != 0)
+        // A pending open receipt is mutually exclusive with any active completion
+        // record (including Reserved, Released, and Delivered phases that hold
+        // zero PendingCompletion or ReleasingCursor tokens) as well as any live
+        // PendingCompletion or ReleasingCursor holder.
+        if pending_open_holders != 0
+            && (self.completion.is_some()
+                || pending_completion_holders != 0
+                || releasing_holders != 0)
         {
             return Err(CustodyViewError::ConservationViolation(
                 "pending open receipt cannot coexist with completion or release cursor",
