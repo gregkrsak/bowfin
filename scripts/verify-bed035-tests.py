@@ -355,6 +355,20 @@ ISSUE_186A_LIVE_IGNORED_COUNT = 21
 ISSUE_186A_LIVE_IGNORED_SHA256 = "5bc22ef0054a7f4532533738743feb3c05aac774eb3e1d0759b1906fa6a2b5c4"
 ISSUE_186A_COMPLETE_COUNT = 2865
 ISSUE_186A_COMPLETE_SHA256 = "3e33ff03f0956113be6396d4af241a952a1b6b944043770f5196011dae96c0a7"
+
+# Classified post-Issue-#186a CLI regression control for Issue #219 (dedicated
+# --help-profiles reference for sensor-demo fixture flags, normalized
+# <file.bow>-first Usage synopses across all five primary subcommands, and
+# order-independent check and verify flag parsing). Peeled prior to Issue #186a
+# projection so every predecessor manifest and SHA-256 digest stays
+# byte-identical while hash-pinning the complete live 39-target inventory.
+ISSUE_219_ADDITIONS = {
+    "tests/cli.rs::issue_219_help_profiles_normalized_usage_and_order_independent_flags": "issue_219_cli_help_profiles_and_normalized_usage",
+}
+ISSUE_219_ADDITIONS_COUNT = 1
+ISSUE_219_ADDITIONS_SHA256 = "35dd147044114d5873a2222f4fb21d42d4cc521c8af41cd5ba682c2e2205bc56"
+ISSUE_219_COMPLETE_COUNT = 2866
+ISSUE_219_COMPLETE_SHA256 = "207cafacbbd8408f9197430b06d536a48fc224ccb787a2543690ac02d8b9414a"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -472,7 +486,29 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Issue-#186a active and ignored test
+# First verify and hash-pin the live post-Issue-#219 active test inventory
+# across all 39 Cargo targets before projecting out the classified CLI
+# help-profiles and Usage-normalization regression control to recover the exact
+# Issue #186a baseline inventory.
+issue_219_complete_actual = dict(actual)
+assert len(ISSUE_219_ADDITIONS) == ISSUE_219_ADDITIONS_COUNT, "unexpected Issue #219 addition definition count"
+assert inventory_digest(ISSUE_219_ADDITIONS) == ISSUE_219_ADDITIONS_SHA256, "changed Issue #219 addition inventory"
+assert all(issue_219_complete_actual.get(identity) == "ok" for identity in ISSUE_219_ADDITIONS), "missing or failing Issue #219 active control"
+assert not (set(ISSUE_219_ADDITIONS) & (stage_n1_ignored | stage_n2a_ignored)), "Issue #219 active and ignored inventories overlap"
+assert len(issue_219_complete_actual) == ISSUE_186A_COMPLETE_COUNT + ISSUE_219_ADDITIONS_COUNT == ISSUE_219_COMPLETE_COUNT, "unexpected Issue #219 complete test count"
+assert inventory_digest(issue_219_complete_actual) == ISSUE_219_COMPLETE_SHA256, "changed Issue #219 complete test inventory"
+actual = {
+    identity: outcome
+    for identity, outcome in issue_219_complete_actual.items()
+    if identity not in ISSUE_219_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_219_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+summaries = [len(group) for group in groups]
+
+# Verify and hash-pin the projected post-Issue-#186a active and ignored test
 # inventories across all 39 Cargo targets before projecting back to Stage N2B-2b.
 issue_186a_complete_actual = dict(actual)
 issue_186a_live_ignored = set(stage_n2a_ignored)
@@ -1256,3 +1292,16 @@ for identity, classification in sorted(ISSUE_186A_IGNORED_ADDITIONS.items()):
 print(f"Issue #186a additions SHA-256: {inventory_digest(ISSUE_186A_ADDITIONS)}")
 print(f"Issue #186a live ignored controls SHA-256: {inventory_digest(issue_186a_live_ignored)}")
 print(f"Issue #186a live complete inventory SHA-256: {inventory_digest(issue_186a_complete_actual)}")
+
+assert not (set(issue_186a_complete_actual) & set(ISSUE_219_ADDITIONS)), "Issue #219 addition substitutes a predecessor identity"
+assert set(issue_219_complete_actual) == set(issue_186a_complete_actual) | set(ISSUE_219_ADDITIONS), "unexpected or missing Issue #219 complete-profile identity"
+print(
+    f"Issue #219 complete-profile reconciliation: {ISSUE_186A_COMPLETE_COUNT} exact Issue #186a predecessors + "
+    f"{ISSUE_219_ADDITIONS_COUNT} classified CLI help-profiles/usage addition = "
+    f"{ISSUE_219_COMPLETE_COUNT} passed across {ISSUE_198_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_186A_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_219_ADDITIONS.items()):
+    print(f"Issue #219 control: {identity}; class={classification}")
+print(f"Issue #219 additions SHA-256: {inventory_digest(ISSUE_219_ADDITIONS)}")
+print(f"Issue #219 live complete inventory SHA-256: {inventory_digest(issue_219_complete_actual)}")
