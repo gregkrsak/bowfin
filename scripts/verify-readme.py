@@ -230,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
 
 <p align="center">
   <code>bowfin build</code> ·
-  <code>bowfin test</code> ·
+  <code>bowfin run</code> ·
   <code>bowfin verify</code> ·
   <code>bowfin audit</code>
 </p>
