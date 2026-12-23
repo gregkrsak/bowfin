@@ -666,6 +666,17 @@ impl Program {
                     "record declaration field sequence must be nonempty",
                 ));
             }
+            if self
+                .resources
+                .leaves
+                .iter()
+                .any(|l| l.record == record.id && l.is_linear != record.is_linear)
+            {
+                return Err(invalid(
+                    record.span,
+                    "record declaration linearity disagrees with resource leaf",
+                ));
+            }
             let mut names = std::collections::BTreeSet::new();
             for id in &record.fields {
                 let field = self
@@ -695,6 +706,24 @@ impl Program {
                         field.span,
                         "record and field membership is reciprocally inconsistent",
                     ));
+                }
+                // Enforce structural closure on canonical HIR tables before
+                // checking field-schema admission so non-linear wrapper records
+                // containing direct or transitive linear record fields always
+                // fail closed with an explicit structural-closure diagnostic.
+                if let ValueType::Record(child_id) = field.ty {
+                    if let Some(child) = self.records.get(child_id.0).filter(|r| r.id == child_id) {
+                        if !record.is_linear && self.record_contains_linear(child.id) {
+                            return Err(Box::new(Diagnostic::semantic(
+                                field.span,
+                                format!(
+                                    "non-linear record {} cannot contain linear field {} of type {}",
+                                    record.name, field.name, child.name
+                                ),
+                                "declare the enclosing record as linear record so must-consume custody is preserved structurally",
+                            )));
+                        }
+                    }
                 }
                 if !self.resources.field_type_valid(self, field.ty) {
                     return Err(invalid(
@@ -752,6 +781,16 @@ impl Program {
                     "top-level harness bindings require a declared record of named-range fields",
                 )));
             };
+            if record.is_linear {
+                return Err(Box::new(Diagnostic::semantic(
+                    binding.span,
+                    format!(
+                        "top-level verification harness binding {} cannot instantiate linear record {}",
+                        binding.name, record.name
+                    ),
+                    "instantiate and consume linear records inside ordinary functions where every control-flow path is checked",
+                )));
+            }
             if record.fields.is_empty()
                 || self.resources.is_leaf(record.id)
                 || record

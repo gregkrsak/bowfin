@@ -781,7 +781,20 @@ struct Checker<'a> {
     replacement_target: Option<Place>,
     cleanup_custody: Option<crate::effects::custody::Custody>,
     outcomes: BTreeMap<Place, Outcome>,
+    // Active must-consume obligations for live linear parameters and locals.
+    // Every obligation must be discharged by an explicit whole-value move on
+    // every reachable control-flow path before scope exit, return, or propagation.
+    linear: BTreeMap<Place, LinearObligation>,
     outcome_trail: Option<Rc<std::cell::RefCell<Vec<outcomes::Witness>>>>,
+}
+
+// Tracks a live must-consume obligation for a linear parameter or local place
+// inside an ordinary function, recording its value type and introduction span
+// for dual-span diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinearObligation {
+    ty: ValueType,
+    origin: Span,
 }
 impl<'a> Checker<'a> {
     fn new(program: &'a Program, function: &'a ValueFunction) -> Self {
@@ -802,15 +815,23 @@ impl<'a> Checker<'a> {
             replacement_target: None,
             cleanup_custody: None,
             outcomes: BTreeMap::new(),
+            linear: BTreeMap::new(),
             outcome_trail: None,
         };
         if checker.initializers.invalid.is_some() {
             return checker;
         }
+        let is_primitive_release = program.resources.operations.iter().any(|op| {
+            op.function == function.id
+                && matches!(op.kind, crate::hir::resources::OperationKind::Release(_))
+        });
         for id in &function.parameters {
             if let ParameterType::Value(ty) = program.parameter(*id).ty {
                 let place = Place::Parameter(*id);
                 checker.initialize_outcome(place, ty, program.parameter(*id).span);
+                if !is_primitive_release {
+                    checker.initialize_linear(place, ty, program.parameter(*id).span);
+                }
                 if ownership_kind(ty) == OwnershipKind::Move {
                     checker.states.insert(place, State::Available);
                 }
@@ -841,6 +862,7 @@ impl<'a> Checker<'a> {
             assert!(matches!(flow, Flow::Return | Flow::Fallthrough));
             if flow == Flow::Fallthrough {
                 self.check_outcome_exit(|_| true, function.span)?;
+                self.check_linear_exit(|_| true, function.span, "at function fallthrough")?;
             }
             self.complete_no_value(function.span)?;
             if flow == Flow::Fallthrough {
@@ -956,7 +978,7 @@ impl<'a> Checker<'a> {
                 local,
                 initializer,
                 propagation,
-                ..
+                span,
             } => {
                 let loan = if let Some(mode) = propagation {
                     self.propagating_local(*local, initializer, *mode)?;
@@ -965,7 +987,10 @@ impl<'a> Checker<'a> {
                     self.expression(initializer, Transfer::Local(*local))?
                 };
                 let place = Place::Local(*local);
-                self.initialize_outcome(place, self.program.local(*local).ty, initializer.span);
+                let local_ty = self.program.local(*local).ty;
+                self.initialize_outcome(place, local_ty, initializer.span);
+                let linear_origin = propagation.map_or(*span, |mode| mode.syntax.binding);
+                self.initialize_linear(place, local_ty, linear_origin);
                 if let ValueType::Result(ty) = self.program.local(*local).ty {
                     self.witness(initializer.span, outcomes::Action::Initialize(place, ty))?;
                 }
@@ -1065,7 +1090,20 @@ impl<'a> Checker<'a> {
             {
                 return Err(self.provenance_error(span));
             }
+            if let Some(&obligation) = self.linear.get(&place) {
+                return Err(self.linear_overwrite_diagnostic(span, place, obligation));
+            }
             self.available(place, span)?;
+            if self.program.is_linear_type(declaration.ty) {
+                return Err(self.linear_overwrite_diagnostic(
+                    span,
+                    place,
+                    LinearObligation {
+                        ty: declaration.ty,
+                        origin: declaration.span,
+                    },
+                ));
+            }
             if self
                 .loop_scope
                 .as_ref()
@@ -1256,6 +1294,7 @@ impl<'a> Checker<'a> {
                                    // No operand, no terminal-expression permission, no local normalization.
         let completed = self
             .check_outcome_exit(|_| true, span)
+            .and_then(|_| self.check_linear_exit(|_| true, span, "at early return"))
             .and_then(|_| self.complete_no_value(span));
         match completed {
             Ok(()) => {
@@ -1344,6 +1383,7 @@ impl<'a> Checker<'a> {
         let result = (|| {
             self.expression(value, Transfer::Return(function))?;
             self.check_outcome_exit(|_| true, span)?;
+            self.check_linear_exit(|_| true, span, "at return")?;
             // Fallible final validation belongs in the same transaction. Never
             // discharge recurrence, reset provenance/allocator or clear holds.
             if self.loans.values().any(|loan| loan.held != 0) {
@@ -1398,6 +1438,7 @@ impl<'a> Checker<'a> {
         let availability = |state: &State| std::mem::discriminant(state);
         self.function == header.function
             && self.outcomes == header.outcomes
+            && self.linear == header.linear
             && self
                 .states
                 .iter()
@@ -1461,7 +1502,7 @@ impl<'a> Checker<'a> {
             outside: outside.clone(),
         });
         if iteration.statements_with(body, function, &outside)? == Flow::Fallthrough {
-            iteration.validate_loop_backedge(&header, span)?;
+            iteration.validate_loop_backedge_with(&header, span, "at while loop body end")?;
             if let Some(custody) = &mut iteration.cleanup_custody {
                 custody.retire(
                     |p| !header.states.contains_key(&p),
@@ -1586,6 +1627,11 @@ impl<'a> Checker<'a> {
         // Restricted, non-repairing projection of THIS candidate, never a copy of
         // the canonical exit. The integrity gate must precede these reductions.
         self.check_outcome_exit(|p| !target.header.states.contains_key(&p), span)?;
+        self.check_linear_exit(
+            |p| !target.header.states.contains_key(&p),
+            span,
+            "at loop break",
+        )?;
         self.remaining = target.outside.clone();
         self.scope_loop_locals(&target.header);
         self.recurrent.pop().expect("validated exact target frame");
@@ -1602,7 +1648,7 @@ impl<'a> Checker<'a> {
             .expect("resolved continue inside while")
             .clone();
         // Cleanup and comparison precede (and never perform) frame discharge.
-        match self.validate_loop_backedge(&target.header, span) {
+        match self.validate_loop_backedge_with(&target.header, span, "at loop continue") {
             Ok(()) => {
                 if let Some(custody) = &mut self.cleanup_custody {
                     custody.retire(
@@ -1620,7 +1666,16 @@ impl<'a> Checker<'a> {
             }
         }
     }
+    #[cfg(test)]
     fn validate_loop_backedge(&mut self, header: &Self, span: Span) -> OwnershipResult {
+        self.validate_loop_backedge_with(header, span, "at while loop body end")
+    }
+    fn validate_loop_backedge_with(
+        &mut self,
+        header: &Self,
+        span: Span,
+        linear_exit_context: &str,
+    ) -> OwnershipResult {
         if header.handles.keys().any(|place| {
             self.handles
                 .get(place)
@@ -1634,7 +1689,7 @@ impl<'a> Checker<'a> {
             ));
         }
         self.validate_incoming_lineage(header, span)?;
-        self.finish_loop_provenance(header, span)?;
+        self.finish_loop_provenance_with(header, span, linear_exit_context)?;
         self.assert_no_holds();
         // This check precedes discharge of the current recurrent frame.
         if !self.same_loop_state(header) {
@@ -1642,8 +1697,22 @@ impl<'a> Checker<'a> {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn finish_loop_provenance(&mut self, header: &Self, span: Span) -> OwnershipResult {
+        self.finish_loop_provenance_with(header, span, "at while loop body end")
+    }
+    fn finish_loop_provenance_with(
+        &mut self,
+        header: &Self,
+        span: Span,
+        linear_exit_context: &str,
+    ) -> OwnershipResult {
         self.check_outcome_exit(|p| !header.states.contains_key(&p), span)?;
+        self.check_linear_exit(
+            |p| !header.states.contains_key(&p),
+            span,
+            linear_exit_context,
+        )?;
         self.scope_loop_locals(header);
         self.expire();
         self.normalize_loop_allocator(header, span, "while backedge")
@@ -1669,11 +1738,14 @@ impl<'a> Checker<'a> {
     }
     fn scope_loop_locals(&mut self, header: &Self) {
         // Static body-local IDs may evolve within this iteration, but do not
-        // become header state. This is lexical cleanup, not runtime destruction.
+        // become header state. Any block-local linear bindings have already
+        // been verified discharged before this lexical projection runs.
         self.states
             .retain(|place, _| header.states.contains_key(place));
         self.handles
             .retain(|place, _| header.handles.contains_key(place));
+        self.linear
+            .retain(|place, _| header.states.contains_key(place));
     }
     fn conditional(
         &mut self,
@@ -1718,9 +1790,12 @@ impl<'a> Checker<'a> {
             (&mut no, no_flow, else_body),
         ] {
             if flow == Flow::Fallthrough {
-                branch.check_outcome_exit(
+                let branch_end = body.last().map(statement_span).unwrap_or(span);
+                branch.check_outcome_exit(|p| !self.states.contains_key(&p), branch_end)?;
+                branch.check_linear_exit(
                     |p| !self.states.contains_key(&p),
-                    body.last().map(statement_span).unwrap_or(span),
+                    branch_end,
+                    "at block exit",
                 )?;
                 if let Some(custody) = &mut branch.cleanup_custody {
                     let origin = body.last().map(statement_span).unwrap_or(span);
@@ -1750,7 +1825,11 @@ impl<'a> Checker<'a> {
                 self.cleanup_custody = merged_custody;
                 return Ok(if a == b { a } else { Flow::NoFallthrough });
             }
-            (Flow::Fallthrough, Flow::Fallthrough) => self.join(yes, no, after.clone(), span)?,
+            (Flow::Fallthrough, Flow::Fallthrough) => {
+                let then_end = then_body.last().map(statement_span).unwrap_or(span);
+                let else_end = else_body.last().map(statement_span).unwrap_or(span);
+                self.join_branches(yes, no, then_end, else_end, after.clone(), span)?;
+            }
             _ => {
                 let mut survivor = if yes_flow == Flow::Fallthrough {
                     yes
@@ -1779,6 +1858,7 @@ impl<'a> Checker<'a> {
         else_state.expire();
         (then_state, else_state, continuation)
     }
+    #[cfg(test)]
     fn join(
         &mut self,
         then_state: Self,
@@ -1786,6 +1866,45 @@ impl<'a> Checker<'a> {
         continuation: FutureUses,
         span: Span,
     ) -> OwnershipResult {
+        self.join_branches(then_state, else_state, span, span, continuation, span)
+    }
+    fn join_branches(
+        &mut self,
+        then_state: Self,
+        else_state: Self,
+        then_span: Span,
+        else_span: Span,
+        continuation: FutureUses,
+        span: Span,
+    ) -> OwnershipResult {
+        // Both falling-through arms must agree on every pre-existing linear
+        // obligation: if one arm consumes a linear value and its sibling arm
+        // leaves it unconsumed, reject immediately at the unconsumed arm.
+        for (&place, &obligation) in &self.linear {
+            let in_then = then_state.linear.contains_key(&place);
+            let in_else = else_state.linear.contains_key(&place);
+            if in_then != in_else {
+                let (unconsumed_span, consumed_state) = if in_then {
+                    (then_span, &else_state)
+                } else {
+                    (else_span, &then_state)
+                };
+                let sibling_move = match consumed_state.states.get(&place) {
+                    Some(
+                        State::Moved { span: moved, .. } | State::ConditionalMove { span: moved },
+                    ) => Some(*moved),
+                    _ => None,
+                };
+                return Err(self.linear_branch_divergence_diagnostic(
+                    unconsumed_span,
+                    place,
+                    obligation,
+                    sibling_move,
+                ));
+            }
+        }
+        self.linear
+            .retain(|place, _| then_state.linear.contains_key(place));
         self.outcomes = then_state
             .outcomes
             .iter()
@@ -1882,6 +2001,23 @@ impl<'a> Checker<'a> {
         {
             return Err(self.diagnostic(expression.span, "record construction is unsupported in recurring while conditions".into(), "construction produces a non-Copy record; use construction only outside the recurring condition", None));
         }
+        if self.loop_scope.as_ref().is_some_and(|s| s.condition) {
+            let cond_place = match &expression.kind {
+                ExprKind::Parameter(id) => Some(Place::Parameter(*id)),
+                ExprKind::Local(id) => Some(Place::Local(*id)),
+                _ => None,
+            };
+            if let Some(place) = cond_place {
+                if let Some(&obligation) = self.linear.get(&place) {
+                    return Err(self.linear_loop_consume_diagnostic(
+                        expression.span,
+                        place,
+                        obligation,
+                        true,
+                    ));
+                }
+            }
+        }
         if self.loop_scope.is_some() {
             self.loop_type(expression.ty, expression.span)?;
         }
@@ -1938,7 +2074,14 @@ impl<'a> Checker<'a> {
                 then_state.expire();
                 assert!(else_state.expression(else_value, transfer)?.is_none());
                 else_state.expire();
-                self.join(then_state, else_state, continuation, expression.span)?;
+                self.join_branches(
+                    then_state,
+                    else_state,
+                    then_value.span,
+                    else_value.span,
+                    continuation,
+                    expression.span,
+                )?;
                 Ok(None)
             }
             ExprKind::Parameter(id) => {
@@ -1989,9 +2132,25 @@ impl<'a> Checker<'a> {
             ExprKind::Binary { op, left, right } => {
                 self.expression(left, transfer)?;
                 let skip_outcomes = self.outcomes.clone();
+                let skip_linear = self.linear.clone();
                 let skip = self.cleanup_custody.clone();
                 self.expression(right, transfer)?;
                 if matches!(op, crate::hir::BinaryOp::And | crate::hir::BinaryOp::Or) {
+                    if let Some((&place, &obligation)) = skip_linear
+                        .iter()
+                        .find(|(place, _)| !self.linear.contains_key(place))
+                    {
+                        let right_move = match self.states.get(&place) {
+                            Some(
+                                State::Moved { span: moved, .. }
+                                | State::ConditionalMove { span: moved },
+                            ) => Some(*moved),
+                            _ => None,
+                        };
+                        return Err(self.linear_short_circuit_diagnostic(
+                            right.span, place, obligation, right_move,
+                        ));
+                    }
                     for (place, mut fact) in skip_outcomes {
                         if !self.outcomes.contains_key(&place) {
                             fact.conditional = Some(expression.span);
@@ -2376,6 +2535,9 @@ impl<'a> Checker<'a> {
             )
             && !self.terminal_return
         {
+            if let Some(&obligation) = self.linear.get(&place) {
+                return Err(self.linear_loop_consume_diagnostic(span, place, obligation, false));
+            }
             return Err(self.diagnostic(span, format!("cannot move pre-existing non-Copy value `{}` in while loop", self.metadata(place).0), "the conservative pre-existing-state boundary applies to loop backedges and canonical exits alike; terminal break paths do not relax it; outside the actual return-expression tree, only iteration-local Move values may transfer in the loop body; future generalized cyclic ownership analysis remains unresolved", None));
         }
         self.available(place, span)?;
@@ -2396,6 +2558,7 @@ impl<'a> Checker<'a> {
         }
         if ownership_kind(self.metadata(place).1) == OwnershipKind::Move {
             self.states.insert(place, State::Moved { span, transfer });
+            self.linear.remove(&place);
             if matches!(self.metadata(place).1, ValueType::Result(_)) {
                 let ty = match self.metadata(place).1 {
                     ValueType::Result(ty) => ty,
@@ -2427,6 +2590,190 @@ impl<'a> Checker<'a> {
         }
         Ok(self.handles.get(&place).copied())
     }
+    // Register a new must-consume obligation when a parameter, local binding,
+    // or Result match arm binding has an opt-in linear type.
+    fn initialize_linear(&mut self, place: Place, ty: ValueType, origin: Span) {
+        if self.program.is_linear_type(ty) {
+            self.linear.insert(place, LinearObligation { ty, origin });
+        }
+    }
+
+    // Check that no live linear obligation selected by exits remains unconsumed
+    // when control leaves a block, loop body, early return, or propagation site.
+    fn check_linear_exit(
+        &self,
+        exits: impl Fn(Place) -> bool,
+        span: Span,
+        context: &str,
+    ) -> OwnershipResult {
+        if let Some((&place, &obligation)) = self.linear.iter().find(|(p, _)| exits(**p)) {
+            let (name, _) = self.metadata(place);
+            let kind = self.linear_binding_kind(place);
+            let type_name = self.linear_type_name(obligation.ty);
+            return Err(Diagnostic {
+                message: format!("unconsumed {kind} {name} of type {type_name} {context}"),
+                span,
+                required: "consume every linear value on every control-flow path by returning it or passing it by value to a consuming function or constructor; borrows and Copy field accesses do not consume linear custody".into(),
+                known: vec![format!(
+                    "{kind} {name} of type {type_name} was introduced at line {}, column {}",
+                    obligation.origin.line, obligation.origin.column
+                )],
+                conclusion:
+                    "ownership checking stopped; this program has not been established valid"
+                        .into(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn linear_binding_kind(&self, place: Place) -> &'static str {
+        match place {
+            Place::Parameter(_) => "linear parameter",
+            Place::Local(_) => "linear binding",
+        }
+    }
+
+    fn linear_type_name(&self, ty: ValueType) -> &str {
+        match ty {
+            ValueType::Record(id) => &self.program.record(id).name,
+            ValueType::Resource(_) => "Resource",
+            _ => "linear value",
+        }
+    }
+
+    // Build a dual-span diagnostic when one branch of a conditional or match
+    // consumes an outer linear value while its sibling branch falls through
+    // without consuming it.
+    fn linear_branch_divergence_diagnostic(
+        &self,
+        unconsumed_span: Span,
+        place: Place,
+        obligation: LinearObligation,
+        sibling_move: Option<Span>,
+    ) -> Box<Diagnostic> {
+        let (name, _) = self.metadata(place);
+        let kind = self.linear_binding_kind(place);
+        let type_name = self.linear_type_name(obligation.ty);
+        let mut known = vec![format!(
+            "{kind} {name} of type {type_name} was introduced at line {}, column {}",
+            obligation.origin.line, obligation.origin.column
+        )];
+        if let Some(moved) = sibling_move {
+            known.push(format!(
+                "sibling branch consumed {name} at line {}, column {}",
+                moved.line, moved.column
+            ));
+        }
+        Diagnostic {
+            message: format!(
+                "unconsumed {kind} {name} of type {type_name} on conditional branch; sibling branch consumes it"
+            ),
+            span: unconsumed_span,
+            required: "consume the linear value on every falling-through branch, or keep it unconsumed across all branches and consume it after the join".into(),
+            known,
+            conclusion: "ownership checking stopped; this program has not been established valid"
+                .into(),
+        }
+        .into()
+    }
+
+    // Build a dual-span diagnostic when the right-hand operand of a short-circuit
+    // boolean operator consumes an outer linear value that remains unconsumed on
+    // the short-circuit skip path.
+    fn linear_short_circuit_diagnostic(
+        &self,
+        right_span: Span,
+        place: Place,
+        obligation: LinearObligation,
+        right_move: Option<Span>,
+    ) -> Box<Diagnostic> {
+        let (name, _) = self.metadata(place);
+        let kind = self.linear_binding_kind(place);
+        let type_name = self.linear_type_name(obligation.ty);
+        let mut known = vec![format!(
+            "{kind} {name} of type {type_name} was introduced at line {}, column {}",
+            obligation.origin.line, obligation.origin.column
+        )];
+        if let Some(moved) = right_move {
+            known.push(format!(
+                "right-hand operand consumed {name} at line {}, column {}",
+                moved.line, moved.column
+            ));
+        }
+        Diagnostic {
+            message: format!(
+                "unconsumed {kind} {name} of type {type_name} on short-circuit skip path; right-hand operand consumes it conditionally"
+            ),
+            span: right_span,
+            required: "do not consume an outer linear value inside a short-circuit right-hand operand that may be skipped".into(),
+            known,
+            conclusion: "ownership checking stopped; this program has not been established valid"
+                .into(),
+        }
+        .into()
+    }
+
+    // Build a dual-span diagnostic when an outer linear binding is consumed
+    // inside a recurring while loop condition or loop body.
+    fn linear_loop_consume_diagnostic(
+        &self,
+        span: Span,
+        place: Place,
+        obligation: LinearObligation,
+        in_condition: bool,
+    ) -> Box<Diagnostic> {
+        let (name, _) = self.metadata(place);
+        let kind = self.linear_binding_kind(place);
+        let type_name = self.linear_type_name(obligation.ty);
+        let position = if in_condition {
+            "recurring while condition"
+        } else {
+            "while loop body"
+        };
+        Diagnostic {
+            message: format!(
+                "cannot consume outer {kind} {name} of type {type_name} inside {position}"
+            ),
+            span,
+            required: "a while loop may execute zero or multiple times; consume outer linear values once outside the loop or via an explicit return path that also consumes the value when the loop does not execute".into(),
+            known: vec![format!(
+                "{kind} {name} of type {type_name} was introduced outside the loop at line {}, column {}",
+                obligation.origin.line, obligation.origin.column
+            )],
+            conclusion: "ownership checking stopped; this program has not been established valid"
+                .into(),
+        }
+        .into()
+    }
+
+    // Build a dual-span diagnostic when direct assignment attempts to overwrite
+    // a mutable local holding an unconsumed linear value.
+    fn linear_overwrite_diagnostic(
+        &self,
+        span: Span,
+        place: Place,
+        obligation: LinearObligation,
+    ) -> Box<Diagnostic> {
+        let (name, _) = self.metadata(place);
+        let kind = self.linear_binding_kind(place);
+        let type_name = self.linear_type_name(obligation.ty);
+        Diagnostic {
+            message: format!(
+                "cannot overwrite unconsumed {kind} {name} of type {type_name} by assignment"
+            ),
+            span,
+            required: "consume the existing linear value before binding a new linear value; in-place owned replacement cannot silently discard a linear resource".into(),
+            known: vec![format!(
+                "{kind} {name} of type {type_name} was introduced at line {}, column {}",
+                obligation.origin.line, obligation.origin.column
+            )],
+            conclusion: "ownership checking stopped; this program has not been established valid"
+                .into(),
+        }
+        .into()
+    }
+
     fn diagnostic(
         &self,
         span: Span,

@@ -160,6 +160,70 @@ impl Program {
         }
         false
     }
+
+    // Return true when a canonical RecordId is declared with opt-in linear
+    // must-consume custody or bound to a linear resource leaf.
+    pub fn is_linear_record(&self, id: RecordId) -> bool {
+        self.records
+            .get(id.0)
+            .filter(|r| r.id == id)
+            .is_some_and(|r| r.is_linear)
+            || self
+                .resources
+                .leaves
+                .iter()
+                .any(|l| l.record == id && l.is_linear)
+    }
+
+    // Return true when an owned value type carries an opt-in linear must-consume
+    // obligation. Borrowed references and affine Move records return false.
+    pub fn is_linear_type(&self, ty: ValueType) -> bool {
+        match ty {
+            ValueType::Record(id) => self.is_linear_record(id),
+            _ => false,
+        }
+    }
+
+    // Perform a bounded, cycle-safe walk over canonical record fields to detect
+    // whether a record is itself linear or transitively contains any linear
+    // record field. Used to enforce structural closure across HIR tables.
+    pub(crate) fn record_contains_linear(&self, root: RecordId) -> bool {
+        let limit = self.records.len();
+        if limit == 0 {
+            return false;
+        }
+        let mut visited = vec![false; limit];
+        let mut stack = Vec::new();
+        stack.push(root);
+        while let Some(current) = stack.pop() {
+            if self.is_linear_record(current) {
+                return true;
+            }
+            let Some(record) = self.records.get(current.0).filter(|r| r.id == current) else {
+                continue;
+            };
+            if visited[current.0] {
+                continue;
+            }
+            visited[current.0] = true;
+            for field_id in &record.fields {
+                if let Some(field) = self
+                    .fields
+                    .get(field_id.0)
+                    .filter(|f| f.id == *field_id && f.record == current)
+                {
+                    if let ValueType::Record(child) = field.ty {
+                        if child.0 < limit && !visited[child.0] {
+                            stack.push(child);
+                        } else if self.is_linear_record(child) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 // Canonical resolved nominal range descriptor, recording optional direct parent
@@ -183,6 +247,10 @@ pub enum DeclarationOrigin {
 pub struct Record {
     pub id: RecordId,
     pub name: String,
+    // True when declared as linear record, requiring explicit consumption on
+    // every control-flow path and prohibiting implicit scope-exit cleanup or
+    // in-place owned replacement.
+    pub is_linear: bool,
     /// Nonempty canonical declaration order; this specifies no physical layout.
     pub fields: Vec<FieldId>,
     pub span: Span,

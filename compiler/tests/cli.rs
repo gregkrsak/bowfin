@@ -1313,3 +1313,124 @@ fn issue_207_subcommand_help_trailing_arguments_and_unknown_commands_fail_closed
         assert!(!stderr.contains("Welcome!"));
     }
 }
+
+// Verify end-to-end CLI check and run execution for opt-in linear records and
+// plain-English zero-backtick diagnostics on unconsumed linear paths.
+#[test]
+fn issue_186a_cli_checks_and_runs_linear_records_and_renders_plain_english_diagnostics() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("bowfin-issue-186a-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    let ok_path = dir.join("linear_ok.bow");
+    fs::write(
+        &ok_path,
+        r#"// Domain range for linear CLI workflow verification.
+type Amount = range 0..200;
+
+// Opt-in must-consume linear voucher record.
+linear record Voucher {
+    credit: Amount
+}
+
+// Read voucher credit by shared borrow without consuming custody.
+function read_credit(v: &Voucher) -> Amount {
+    return v.credit;
+}
+
+// Add bonus credit through an exclusive borrow without consuming custody.
+function add_bonus(v: &mutable Voucher, bonus: Amount) {
+    v.credit += bonus;
+}
+
+// Consume a Voucher by value and issue a settled Voucher with matching credit.
+function settle_voucher(v: Voucher, extra: Amount) -> Voucher {
+    let mutable next = v;
+    next.credit = next.credit + extra;
+    return next;
+}
+
+// Execute a linear lifecycle through borrows, mutation, consuming call, and return.
+function main_flow() -> Voucher {
+    let mutable v = Voucher { credit: 40 };
+    add_bonus(&mutable v, 15);
+    let snapshot = read_credit(&v);
+    let settled = settle_voucher(v, snapshot);
+    return settled;
+}
+"#,
+    )
+    .unwrap();
+    let ok_str = ok_path.to_str().unwrap();
+
+    let check_ok = run(&["check", ok_str]);
+    assert_eq!(
+        check_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+    assert!(check_ok.stderr.is_empty());
+
+    let run_ok = run(&["run", ok_str, "--function", "main_flow"]);
+    assert_eq!(
+        run_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert!(run_ok.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&run_ok.stdout).trim(),
+        "Voucher { credit: Amount(110) }"
+    );
+
+    let leak_path = dir.join("linear_leak.bow");
+    fs::write(
+        &leak_path,
+        r#"// Domain range for negative linear CLI diagnostic verification.
+type Amount = range 0..200;
+
+// Opt-in must-consume linear voucher record.
+linear record Voucher {
+    credit: Amount
+}
+
+// Intentionally leak Voucher on function fallthrough after reading a Copy field.
+function leak_demo() {
+    let leaked = Voucher { credit: 25 };
+    let _copy = leaked.credit;
+}
+"#,
+    )
+    .unwrap();
+    let leak_str = leak_path.to_str().unwrap();
+
+    let check_fail = run(&["check", leak_str]);
+    assert_eq!(check_fail.status.code(), Some(1));
+    assert!(check_fail.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&check_fail.stderr);
+    assert!(
+        stderr.contains("unconsumed linear binding leaked of type Voucher at function fallthrough"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("linear binding leaked of type Voucher was introduced at line 11"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains('`'),
+        "unexpected backtick in CLI stderr: {stderr}"
+    );
+
+    let _ = fs::remove_file(&ok_path);
+    let _ = fs::remove_file(&leak_path);
+    let _ = fs::remove_dir(&dir);
+}

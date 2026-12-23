@@ -511,6 +511,44 @@ fn resolve_with(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
+    // Walk AST record declarations with cycle protection so any non-linear
+    // wrapper attempting to embed a direct or transitive linear record field is
+    // rejected with a structural-closure diagnostic before range lookup runs,
+    // while keeping existing unknown-range diagnostics unchanged for non-linear
+    // record names.
+    fn ast_record_contains_linear(
+        records: &[ast::RecordDef],
+        index_by_name: &HashMap<String, RecordId>,
+        root: RecordId,
+    ) -> bool {
+        let limit = records.len();
+        if limit == 0 || root.0 >= limit {
+            return false;
+        }
+        let mut visited = vec![false; limit];
+        let mut stack = vec![root];
+        while let Some(current) = stack.pop() {
+            let Some(record) = records.get(current.0) else {
+                continue;
+            };
+            if record.is_linear {
+                return true;
+            }
+            if visited[current.0] {
+                continue;
+            }
+            visited[current.0] = true;
+            for field in &record.fields {
+                if let Some(&child) = index_by_name.get(&field.ty) {
+                    if child.0 < limit && !visited[child.0] {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     for (index, record) in ast.records.iter().enumerate() {
         let id = RecordId(index);
         let mut fields = Vec::new();
@@ -526,6 +564,20 @@ fn resolve_with(
             unreserved(&declaration.name, declaration.span).map_err(|e| vec![*e])?;
             if !names.insert(&declaration.name) {
                 return Err(vec![*duplicate(declaration.span, &declaration.name)]);
+            }
+            if !record.is_linear {
+                if let Some(&child_id) = resolver.records.get(&declaration.ty) {
+                    if ast_record_contains_linear(&ast.records, &resolver.records, child_id) {
+                        return Err(vec![*error(
+                            declaration.span,
+                            format!(
+                                "non-linear record {} cannot contain linear field {} of type {}",
+                                record.name, declaration.name, declaration.ty
+                            ),
+                            "declare the enclosing record as linear record so must-consume custody is preserved structurally",
+                        )]);
+                    }
+                }
             }
             let ty = resolver
                 .range(&declaration.ty, declaration.span)
@@ -543,6 +595,7 @@ fn resolve_with(
         resolver.program.records.push(hir::Record {
             id,
             name: record.name.clone(),
+            is_linear: record.is_linear,
             fields,
             span: record.span,
         });
@@ -1321,6 +1374,16 @@ impl Resolver<'_> {
                 let record_type = self.record(&binding.record_type, binding.span)?;
                 self.validate_verified_record(record_type, binding.span)?;
                 let declaration = self.program.record(record_type);
+                if declaration.is_linear {
+                    return Err(error(
+                        binding.span,
+                        format!(
+                            "top-level verification harness binding {} cannot instantiate linear record {}",
+                            binding.name, declaration.name
+                        ),
+                        "instantiate and consume linear records inside ordinary functions where every control-flow path is checked",
+                    ));
+                }
                 let mut resolved_fields = Vec::with_capacity(binding.fields.len());
                 let mut seen = HashSet::new();
                 for entry in &binding.fields {

@@ -26,9 +26,13 @@ pub struct RangeType {
     pub span: Span,
 }
 
+// Parsed nominal record declaration. When is_linear is true, the record was
+// declared with the linear record header and carries must-consume ownership
+// obligations rather than default affine Move semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordDef {
     pub name: String,
+    pub is_linear: bool,
     pub fields: Vec<RecordFieldDecl>,
     pub span: Span,
 }

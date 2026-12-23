@@ -423,7 +423,12 @@ fn statements(
                 expression(p, f, initializer, c, 1, true, true)?;
             }
             ValueStatement::Assign { local, value, .. } => {
-                place(p, f, Place::Local(*local))?;
+                let target_ty = place(p, f, Place::Local(*local))?;
+                if p.is_linear_type(target_ty)
+                    || matches!(value.ty, ExprType::Record(id) if p.is_linear_record(id))
+                {
+                    return Err(bad());
+                }
                 expression(p, f, value, c, 1, true, false)?;
             }
             ValueStatement::CopyFieldAssign {
@@ -737,7 +742,8 @@ pub(super) fn mir_shape(
         }
         for site in &f.cleanup_effect_sites {
             let ty = cleanup_holder_type(p, f.function(), site)?;
-            if site.function != f.function() || ty != site.plan.value_type() {
+            if site.function != f.function() || ty != site.plan.value_type() || p.is_linear_type(ty)
+            {
                 return Err(bad());
             }
         }
@@ -818,9 +824,10 @@ pub(super) fn mir_shape(
                     || site.origin.kind != mir::OriginKind::TemporaryCreation
                     || site.transfer.kind != mir::OriginKind::TemporaryTransfer
                     || site.cleanup.kind != mir::OriginKind::TemporaryCleanup
-                    || site
-                        .plan
-                        .is_some_and(|r| site.ty != ExprType::from(r.value_type()))
+                    || site.plan.is_some_and(|r| {
+                        site.ty != ExprType::from(r.value_type())
+                            || p.is_linear_type(r.value_type())
+                    })
                     || site
                         .result_plan
                         .is_some_and(|r| site.ty != ExprType::Result(r))
@@ -861,16 +868,32 @@ pub(super) fn mir_shape(
                 }
             }
         }
+        // Verify that no linear parameter, return value, or local ever enters
+        // implicit MIR scope-exit cleanup metadata.
         if let Some(flow) = &f.cleanup {
             if flow.scopes.len() > c.limits.tokens
                 || flow.blocks.len() > c.limits.tokens.saturating_mul(4)
                 || flow.parameters.len() > c.limits.tokens
+                || (flow.protected_return
+                    && definition
+                        .return_type
+                        .is_some_and(|ret_ty| p.is_linear_type(ret_ty)))
             {
                 return Err(bad());
+            }
+            for param in &flow.parameters {
+                if p.is_linear_type(place(p, f.function(), Place::Parameter(*param))?) {
+                    return Err(bad());
+                }
             }
             for scope in &flow.scopes {
                 if scope.owners.len() > c.limits.tokens {
                     return Err(bad());
+                }
+                for owner in &scope.owners {
+                    if p.is_linear_type(place(p, f.function(), Place::Local(*owner))?) {
+                        return Err(bad());
+                    }
                 }
             }
             for block in &flow.blocks {
@@ -878,6 +901,11 @@ pub(super) fn mir_shape(
                     || block.exit.len() > c.limits.traversal_depth
                 {
                     return Err(bad());
+                }
+                for init in &block.initialize {
+                    if p.is_linear_type(place(p, f.function(), Place::Local(init.local))?) {
+                        return Err(bad());
+                    }
                 }
             }
         }
@@ -919,8 +947,22 @@ pub(super) fn mir_shape(
                         continue;
                     }
                     mir::Statement::Let { initializer, .. } => initializer,
+                    mir::Statement::ReplaceOwned {
+                        local,
+                        record,
+                        cleanup_plan,
+                        value,
+                        ..
+                    } => {
+                        if p.is_linear_record(*record)
+                            || p.is_linear_type(place(p, f.function(), Place::Local(*local))?)
+                            || cleanup_plan.is_some_and(|id| p.is_linear_record(id))
+                        {
+                            return Err(bad());
+                        }
+                        value
+                    }
                     mir::Statement::Assign { value, .. }
-                    | mir::Statement::ReplaceOwned { value, .. }
                     | mir::Statement::CopyFieldAssign { value, .. }
                     | mir::Statement::CopyReferenceFieldAssign { value, .. }
                     | mir::Statement::DerefAssign { value, .. } => value,
