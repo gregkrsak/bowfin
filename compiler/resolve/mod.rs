@@ -511,6 +511,44 @@ fn resolve_with(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
+    // Walk AST record declarations with cycle protection so any non-linear
+    // wrapper attempting to embed a direct or transitive linear record field is
+    // rejected with a structural-closure diagnostic, and any linear record
+    // attempting to embed a nested record or non-range field is rejected with
+    // plain-English range-only guidance before legacy range lookup runs.
+    fn ast_record_contains_linear(
+        records: &[ast::RecordDef],
+        index_by_name: &HashMap<String, RecordId>,
+        root: RecordId,
+    ) -> bool {
+        let limit = records.len();
+        if limit == 0 || root.0 >= limit {
+            return false;
+        }
+        let mut visited = vec![false; limit];
+        let mut stack = vec![root];
+        while let Some(current) = stack.pop() {
+            let Some(record) = records.get(current.0) else {
+                continue;
+            };
+            if record.is_linear {
+                return true;
+            }
+            if visited[current.0] {
+                continue;
+            }
+            visited[current.0] = true;
+            for field in &record.fields {
+                if let Some(&child) = index_by_name.get(&field.ty) {
+                    if child.0 < limit && !visited[child.0] {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     for (index, record) in ast.records.iter().enumerate() {
         let id = RecordId(index);
         let mut fields = Vec::new();
@@ -527,9 +565,43 @@ fn resolve_with(
             if !names.insert(&declaration.name) {
                 return Err(vec![*duplicate(declaration.span, &declaration.name)]);
             }
-            let ty = resolver
-                .range(&declaration.ty, declaration.span)
-                .map_err(|e| vec![*e])?;
+            if let Some(&child_id) = resolver.records.get(&declaration.ty) {
+                if !record.is_linear
+                    && ast_record_contains_linear(&ast.records, &resolver.records, child_id)
+                {
+                    return Err(vec![*error(
+                        declaration.span,
+                        format!(
+                            "non-linear record {} cannot contain linear field {} of type {}",
+                            record.name, declaration.name, declaration.ty
+                        ),
+                        "non-linear records cannot wrap linear types, and Bowfin source record fields currently support only named range types because nested record fields are not yet supported in source",
+                    )]);
+                }
+                if record.is_linear {
+                    return Err(vec![*error(
+                        declaration.span,
+                        format!(
+                            "linear record {} field {} cannot have nested record type {}",
+                            record.name, declaration.name, declaration.ty
+                        ),
+                        "Bowfin source record fields currently support only named range types; nested record fields are not yet supported in source",
+                    )]);
+                }
+            }
+            let ty = if record.is_linear {
+                resolver.ranges.get(&declaration.ty).copied().ok_or_else(|| {
+                    vec![*error(
+                        declaration.span,
+                        format!("unknown range type {}", declaration.ty),
+                        "declare a signed i64 range type; Bowfin source record fields currently support only named range types",
+                    )]
+                })?
+            } else {
+                resolver
+                    .range(&declaration.ty, declaration.span)
+                    .map_err(|e| vec![*e])?
+            };
             let field = FieldId(resolver.program.fields.len());
             resolver.program.fields.push(hir::Field {
                 id: field,
@@ -543,6 +615,7 @@ fn resolve_with(
         resolver.program.records.push(hir::Record {
             id,
             name: record.name.clone(),
+            is_linear: record.is_linear,
             fields,
             span: record.span,
         });
@@ -1321,6 +1394,16 @@ impl Resolver<'_> {
                 let record_type = self.record(&binding.record_type, binding.span)?;
                 self.validate_verified_record(record_type, binding.span)?;
                 let declaration = self.program.record(record_type);
+                if declaration.is_linear {
+                    return Err(error(
+                        binding.span,
+                        format!(
+                            "top-level verification harness binding {} cannot instantiate linear record {}",
+                            binding.name, declaration.name
+                        ),
+                        "instantiate and consume linear records inside ordinary functions where every control-flow path is checked",
+                    ));
+                }
                 let mut resolved_fields = Vec::with_capacity(binding.fields.len());
                 let mut seen = HashSet::new();
                 for entry in &binding.fields {

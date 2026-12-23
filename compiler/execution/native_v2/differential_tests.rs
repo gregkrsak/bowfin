@@ -3575,3 +3575,211 @@ fn three_way_stage_n2b2a_sentinel_scenarios_custody_relay_multi_finish_and_fuel_
         }
     }
 }
+
+// Fixture exercising opt-in linear must-consume records across Direct LLVM IR,
+// Restricted C17, and the reference MIR interpreter with zero runtime drop flags.
+const ISSUE_186A_LINEAR_CUSTODY_SOURCE: &str = r#"
+// Domain ranges for 3-way linear custody differential parity.
+type Amount = range 0..1000;
+type Step = range 0..10 of Amount;
+type ErrCode = range 1..9;
+
+// Affine record alongside linear records to verify mixed modules stay zero-overhead.
+record PlainNote {
+    tag: Step
+}
+
+// Must-consume linear grant record.
+linear record Grant {
+    value: Amount,
+    hops: Step
+}
+
+// Materialize domain values.
+function mk_amount(a: Amount) -> Amount {
+    return a;
+}
+
+function mk_step(s: Step) -> Step {
+    return s;
+}
+
+function mk_err(e: ErrCode) -> ErrCode {
+    return e;
+}
+
+// Wrap a Grant in an Ok Result.
+function wrap_grant_ok(g: Grant) -> Result<success: Grant, failure: ErrCode> {
+    return Ok(g);
+}
+
+// Read Grant fields through a shared borrow without consuming custody.
+function inspect_grant(g: &Grant) -> Amount {
+    return g.value + g.hops;
+}
+
+// Advance Grant fields through an exclusive borrow without consuming custody.
+function advance_grant(g: &mutable Grant, delta: Step) {
+    g.value = g.value + delta;
+    g.hops += 1;
+}
+
+// Consume a Grant by value and return an updated linear Grant.
+function relay_grant(g: Grant, bonus: Amount) -> Grant {
+    let mutable next = g;
+    next.value = next.value + bonus;
+    next.hops += 1;
+    return next;
+}
+
+// Fallible Grant consumer returning Result carrying a linear Grant on success.
+function try_open_grant(allow: bool, seed: Amount) -> Result<success: Grant, failure: ErrCode> {
+    if allow {
+        return Ok(Grant { value: seed, hops: 1 });
+    }
+    return Error(mk_err(3));
+}
+
+// Positive 3-way root exercising borrows, Copy-field writes, IfValue, Result,
+// or-return propagation, match arms, and multi-iteration while loop progression
+// returning a consumed and transformed linear Grant.
+function root_linear_pipeline_ok() -> Result<success: Grant, failure: ErrCode> {
+    let _unused_affine = PlainNote { tag: 2 };
+    let mutable rounds = mk_step(3);
+    let mutable bonus_acc = mk_amount(0);
+    while !(rounds == 0) {
+        if rounds == 1 {
+            let mutable g = try_open_grant(true, 50 + bonus_acc) or return;
+            advance_grant(&mutable g, 5);
+            let seen = inspect_grant(&g);
+            let routed = if true {
+                relay_grant(g, seen)
+            } else {
+                relay_grant(g, 1)
+            };
+            let wrapped = wrap_grant_ok(routed);
+            match wrapped {
+                Ok(final_grant) => {
+                    return Ok(relay_grant(final_grant, 4));
+                }
+                Error(code) => {
+                    return Error(code);
+                }
+            }
+        }
+        bonus_acc = bonus_acc + rounds;
+        rounds = rounds - 1;
+    }
+    return Error(mk_err(9));
+}
+
+// Positive 3-way root exercising early Error propagation on Result<Grant, ErrCode>.
+function root_linear_pipeline_propagated_err() -> Result<success: Grant, failure: ErrCode> {
+    let acquired = try_open_grant(false, 30) or return;
+    return Ok(relay_grant(acquired, 10));
+}
+"#;
+
+// Verify deterministic Direct LLVM IR and Restricted C17 emission, zero-backtick
+// C17 output, zero runtime cleanup thunks, and exact interpreter outputs for
+// opt-in linear record custody programs.
+#[test]
+fn issue_186a_linear_records_emit_deterministic_zero_cleanup_ir_and_c17() {
+    let limits = AdmissionLimits {
+        tokens: 2048,
+        frontend_work: 10_000_000_000_000_000,
+        working_storage: 1_073_741_824,
+        diagnostic_storage: 4_194_304,
+        ..AdmissionLimits::default()
+    };
+    let exec = prepare_execution(ISSUE_186A_LINEAR_CUSTODY_SOURCE, limits)
+        .expect("prepare linear custody differential fixture");
+
+    for (root, expected_render) in [
+        (
+            "root_linear_pipeline_ok",
+            "Ok(Grant { value: Amount(126), hops: Step(4) })",
+        ),
+        ("root_linear_pipeline_propagated_err", "Error(ErrCode(3))"),
+    ] {
+        let entry = exec.entry(root).expect("entry id");
+        let val = execute(&exec, entry, ExecutionLimits::default()).expect("interpreter run");
+        let rendered = exec.render_result(&val, 4096).expect("render result");
+        assert_eq!(rendered, expected_render, "{root}");
+
+        assert!(
+            exec.cleanup_plans.is_empty()
+                && exec.mir.functions().iter().all(|f| f.cleanup.is_none()),
+            "Slice 1 linear records must not synthesize MIR cleanup::Flow or CleanupPlan entries"
+        );
+        let prepared = prepare_named_native_module_v2(&exec, root).expect("prepare native v2");
+        assert!(
+            prepared.plan().trusted_profile.is_none()
+                && prepared
+                    .plan()
+                    .functions
+                    .iter()
+                    .all(|f| f.cleanup_params_lifo.is_empty()),
+            "Slice 1 linear records must not introduce retained custody slots or parameter cleanup"
+        );
+
+        let ir_a = prepared.emit_llvm_ir().expect("emit llvm A");
+        let ir_b = prepared.emit_llvm_ir().expect("emit llvm B");
+        assert_eq!(ir_a, ir_b, "{root}: non-deterministic LLVM IR");
+
+        let c_a = prepared.emit_c17().expect("emit c17 A");
+        let c_b = prepared.emit_c17().expect("emit c17 B");
+        assert_eq!(c_a, c_b, "{root}: non-deterministic C17");
+
+        audit_llvm_ir_zero_libc_and_abi(&ir_a, prepared.plan(), root);
+        audit_c17_zero_libc_and_abi(&c_a, prepared.plan(), root);
+    }
+}
+
+// Verify live 3-way differential parity (Interpreter == Direct LLVM IR -O0 ==
+// Restricted C17 -O0) and step-by-step fuel exhaustion parity across every step
+// budget for opt-in linear must-consume record custody programs.
+#[test]
+#[ignore = "requires authentic llc (BOWFIN_LLC / llc-18 / llc) and gcc (BOWFIN_GCC / gcc); run with --ignored"]
+fn three_way_issue_186a_linear_must_consume_custody_and_fuel_sweep() {
+    let tc = AuthenticToolchain::resolve_and_stage("issue186a-linear");
+    let limits = AdmissionLimits {
+        tokens: 2048,
+        frontend_work: 10_000_000_000_000_000,
+        working_storage: 1_073_741_824,
+        diagnostic_storage: 4_194_304,
+        ..AdmissionLimits::default()
+    };
+    let exec = prepare_execution(ISSUE_186A_LINEAR_CUSTODY_SOURCE, limits)
+        .expect("prepare linear custody differential fixture");
+
+    for root in [
+        "root_linear_pipeline_ok",
+        "root_linear_pipeline_propagated_err",
+    ] {
+        let exact_fuel = verify_root_default_exact_and_n_minus_1_fuel(
+            &tc,
+            &exec,
+            root,
+            &format!("issue186a_{root}"),
+        );
+        let entry = exec.entry(root).unwrap();
+        let prepared = prepare_named_native_module_v2(&exec, root).unwrap();
+        let (llvm_bin, c_bin) =
+            tc.compile_both_backends(&prepared, &format!("issue186a_{root}_sweep"));
+        for step_budget in 1..=exact_fuel {
+            assert_three_way_run(
+                &exec,
+                prepared.plan(),
+                entry,
+                &llvm_bin,
+                &c_bin,
+                ExecutionLimits {
+                    steps: step_budget,
+                    ..ExecutionLimits::default()
+                },
+                &format!("issue186a_{root}@sweep_{step_budget}_of_{exact_fuel}"),
+            );
+        }
+    }
+}

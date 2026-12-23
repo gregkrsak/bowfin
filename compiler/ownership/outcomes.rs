@@ -159,6 +159,11 @@ impl Checker<'_> {
         failure.remaining = FutureUses::new();
         failure.expire();
         failure.check_outcome_exit(|_| true, operation.syntax.phrase)?;
+        failure.check_linear_exit(
+            |_| true,
+            operation.syntax.phrase,
+            "across or return error propagation",
+        )?;
         if failure.loans.values().any(|loan| loan.held != 0) {
             return Err(failure.diagnostic(
                 operation.syntax.phrase,
@@ -243,9 +248,10 @@ impl Checker<'_> {
             if ownership_kind(declaration.ty) == OwnershipKind::Move {
                 state.states.insert(place, State::Available);
             }
-            // An inner Result is a new live obligation, independently of the
-            // outer wrapper's exhaustive consumption and resource properties.
+            // An inner Result or linear payload bound by an exhaustive match
+            // arm introduces a fresh path-local obligation for that arm.
             state.initialize_outcome(place, declaration.ty, arm.pattern_span);
+            state.initialize_linear(place, declaration.ty, arm.pattern_span);
             if let ValueType::Result(ty) = declaration.ty {
                 state.witness(arm.pattern_span, Action::Initialize(place, ty))?;
             }

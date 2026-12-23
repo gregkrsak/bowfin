@@ -329,6 +329,32 @@ STAGE_N2B2B_LIVE_IGNORED_COUNT = 20
 STAGE_N2B2B_LIVE_IGNORED_SHA256 = "40daba8689c84baba887063adbc3d4cc5407c436f275c9da583357b045cf18db"
 STAGE_N2B2B_COMPLETE_COUNT = 2859
 STAGE_N2B2B_COMPLETE_SHA256 = "1e3a063eb77a5b6f7ecf48421cadcc15eff4a363a544cd4747dc560a0f3e0959"
+
+# Classified post-Stage-N2B-2b test inventory reconciliation for Issue #186
+# Slice 1 (#186a: opt-in linear record must-consume custody, structural closure,
+# zero-cleanup MIR/execution invariants, plain-English dual-span diagnostics,
+# and 3-way native differential parity). Peeled prior to Stage N2B-2b projection
+# so every predecessor manifest and SHA-256 digest stays byte-identical while
+# hash-pinning the complete live 39-target active and ignored inventories.
+ISSUE_186A_ADDITIONS = {
+    "lib.rs::execution::native_v2::differential_tests::issue_186a_linear_records_emit_deterministic_zero_cleanup_ir_and_c17": "issue_186a_linear_zero_cleanup_native_emission",
+    "lib.rs::hir::resources::tests::linear_records_and_leaves_enforce_structural_closure_and_suppress_implicit_cleanup_and_replacement": "issue_186a_hir_structural_closure_and_mir_guards",
+    "tests/cli.rs::issue_186a_cli_checks_and_runs_linear_records_and_renders_plain_english_diagnostics": "issue_186a_cli_check_run_and_zero_backtick_diagnostics",
+    "tests/ownership.rs::linear_must_consume_positive_transfers_borrows_copy_fields_and_control_flow": "issue_186a_ownership_positive_must_consume_paths",
+    "tests/ownership.rs::linear_must_consume_rejects_all_unconsumed_divergent_loop_overwrite_and_wrapper_paths": "issue_186a_ownership_negative_must_consume_and_closure_matrix",
+    "tests/ownership.rs::linear_source_record_fields_reject_nested_records_with_accurate_plain_english_guidance": "issue_186a_source_record_field_range_only_guidance",
+}
+ISSUE_186A_ADDITIONS_COUNT = 6
+ISSUE_186A_ADDITIONS_SHA256 = "f716ebf4df8a3d69a4e822cc2198835d773ebc56bd3d845d4f7e59a9d758502f"
+ISSUE_186A_IGNORED_ADDITIONS = {
+    "lib.rs::execution::native_v2::differential_tests::three_way_issue_186a_linear_must_consume_custody_and_fuel_sweep": "issue_186a_three_way_linear_custody_and_fuel_sweep",
+}
+ISSUE_186A_IGNORED_ADDITIONS_COUNT = 1
+ISSUE_186A_IGNORED_ADDITIONS_SHA256 = "362f8dcd80936c490661c6cd7a532e9d2ff26ba550018a93be502856e3b99f32"
+ISSUE_186A_LIVE_IGNORED_COUNT = 21
+ISSUE_186A_LIVE_IGNORED_SHA256 = "5bc22ef0054a7f4532533738743feb3c05aac774eb3e1d0759b1906fa6a2b5c4"
+ISSUE_186A_COMPLETE_COUNT = 2865
+ISSUE_186A_COMPLETE_SHA256 = "3e33ff03f0956113be6396d4af241a952a1b6b944043770f5196011dae96c0a7"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -446,7 +472,45 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Stage-N2B-2b active and ignored test
+# First verify and hash-pin the live post-Issue-#186a active and ignored test
+# inventories across all 39 Cargo targets before projecting back to Stage N2B-2b.
+issue_186a_complete_actual = dict(actual)
+issue_186a_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_186A_ADDITIONS) == ISSUE_186A_ADDITIONS_COUNT, "unexpected Issue #186a addition definition count"
+assert inventory_digest(ISSUE_186A_ADDITIONS) == ISSUE_186A_ADDITIONS_SHA256, "changed Issue #186a addition inventory"
+assert all(issue_186a_complete_actual.get(identity) == "ok" for identity in ISSUE_186A_ADDITIONS), "missing or failing Issue #186a active control"
+assert not (set(ISSUE_186A_ADDITIONS) & (stage_n1_ignored | issue_186a_live_ignored)), "Issue #186a active and ignored inventories overlap"
+
+assert len(ISSUE_186A_IGNORED_ADDITIONS) == ISSUE_186A_IGNORED_ADDITIONS_COUNT, "unexpected Issue #186a ignored addition definition count"
+assert inventory_digest(ISSUE_186A_IGNORED_ADDITIONS) == ISSUE_186A_IGNORED_ADDITIONS_SHA256, "changed Issue #186a ignored addition inventory"
+assert set(ISSUE_186A_IGNORED_ADDITIONS) <= issue_186a_live_ignored, "missing Issue #186a ignored control"
+assert len(issue_186a_live_ignored) == STAGE_N2B2B_LIVE_IGNORED_COUNT + ISSUE_186A_IGNORED_ADDITIONS_COUNT == ISSUE_186A_LIVE_IGNORED_COUNT, "unexpected live Issue #186a ignored control count"
+assert inventory_digest(issue_186a_live_ignored) == ISSUE_186A_LIVE_IGNORED_SHA256, "changed live Issue #186a ignored control inventory"
+
+assert len(issue_186a_complete_actual) == STAGE_N2B2B_COMPLETE_COUNT + ISSUE_186A_ADDITIONS_COUNT == ISSUE_186A_COMPLETE_COUNT, "unexpected Issue #186a complete test count"
+assert inventory_digest(issue_186a_complete_actual) == ISSUE_186A_COMPLETE_SHA256, "changed Issue #186a complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_186a_complete_actual.items()
+    if identity not in ISSUE_186A_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_186A_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+ignored_groups = [
+    [(name, outcome) for name, outcome in ig_group if target + "::" + name not in ISSUE_186A_IGNORED_ADDITIONS]
+    for target, ig_group in zip(targets, ignored_groups)
+]
+stage_n2a_ignored = {
+    identity
+    for identity in issue_186a_live_ignored
+    if identity not in ISSUE_186A_IGNORED_ADDITIONS
+}
+summaries = [len(group) for group in groups]
+
+# Verify and hash-pin the projected post-Stage-N2B-2b active and ignored test
 # inventories across all 39 Cargo targets before projecting back to Issue #207.
 stage_n2b2b_complete_actual = dict(actual)
 stage_n2b2b_live_ignored = set(stage_n2a_ignored)
@@ -1176,3 +1240,19 @@ for identity, classification in sorted(STAGE_N2B2B_IGNORED_ADDITIONS.items()):
 print(f"BED-038 Stage N2B-2b additions SHA-256: {inventory_digest(STAGE_N2B2B_ADDITIONS)}")
 print(f"BED-038 Stage N2B-2b live ignored controls SHA-256: {inventory_digest(stage_n2b2b_live_ignored)}")
 print(f"BED-038 Stage N2B-2b live complete inventory SHA-256: {inventory_digest(stage_n2b2b_complete_actual)}")
+
+assert not (set(stage_n2b2b_complete_actual) & set(ISSUE_186A_ADDITIONS)), "Issue #186a addition substitutes a predecessor identity"
+assert set(issue_186a_complete_actual) == set(stage_n2b2b_complete_actual) | set(ISSUE_186A_ADDITIONS), "unexpected or missing Issue #186a complete-profile identity"
+print(
+    f"Issue #186 Slice 1 (#186a) complete-profile reconciliation: {STAGE_N2B2B_COMPLETE_COUNT} exact Stage N2B-2b predecessors + "
+    f"{ISSUE_186A_ADDITIONS_COUNT} classified linear-custody active additions = "
+    f"{ISSUE_186A_COMPLETE_COUNT} passed across {ISSUE_198_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_186A_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_186A_ADDITIONS.items()):
+    print(f"Issue #186a control: {identity}; class={classification}")
+for identity, classification in sorted(ISSUE_186A_IGNORED_ADDITIONS.items()):
+    print(f"Issue #186a ignored control: {identity}; class={classification}")
+print(f"Issue #186a additions SHA-256: {inventory_digest(ISSUE_186A_ADDITIONS)}")
+print(f"Issue #186a live ignored controls SHA-256: {inventory_digest(issue_186a_live_ignored)}")
+print(f"Issue #186a live complete inventory SHA-256: {inventory_digest(issue_186a_complete_actual)}")

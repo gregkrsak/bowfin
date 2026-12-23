@@ -487,16 +487,47 @@ fn lower_internal(
         let record_effects = program.resources.summaries(program, plans)?;
         program.variant_plans(plans, &record_effects)?
     };
-    fn replacements(body: &[ValueStatement]) -> bool {
+    // Linear records never undergo in-place owned replacement or scope-exit
+    // cleanup synthesis. Reject forged linear Assign statements cleanly before
+    // MIR block construction and exclude linear locals from replacement owners.
+    fn has_linear_replacement(program: &hir::Program, body: &[ValueStatement]) -> bool {
         body.iter().any(|s| match s {
-            ValueStatement::Assign { value, .. } => matches!(value.ty, hir::ExprType::Record(_)),
+            ValueStatement::Assign { local, value, .. } => {
+                program
+                    .locals
+                    .get(local.0)
+                    .is_some_and(|l| program.is_linear_type(l.ty))
+                    || matches!(value.ty, hir::ExprType::Record(id) if program.is_linear_record(id))
+            }
             ValueStatement::If {
                 then_body,
                 else_body,
                 ..
-            } => replacements(then_body) || replacements(else_body),
-            ValueStatement::While { body, .. } => replacements(body),
-            ValueStatement::Match { arms, .. } => arms.iter().any(|a| replacements(&a.body)),
+            } => {
+                has_linear_replacement(program, then_body)
+                    || has_linear_replacement(program, else_body)
+            }
+            ValueStatement::While { body, .. } => has_linear_replacement(program, body),
+            ValueStatement::Match { arms, .. } => arms
+                .iter()
+                .any(|a| has_linear_replacement(program, &a.body)),
+            _ => false,
+        })
+    }
+    fn replacements(program: &hir::Program, body: &[ValueStatement]) -> bool {
+        body.iter().any(|s| match s {
+            ValueStatement::Assign { value, .. } => {
+                matches!(value.ty, hir::ExprType::Record(id) if !program.is_linear_record(id))
+            }
+            ValueStatement::If {
+                then_body,
+                else_body,
+                ..
+            } => replacements(program, then_body) || replacements(program, else_body),
+            ValueStatement::While { body, .. } => replacements(program, body),
+            ValueStatement::Match { arms, .. } => {
+                arms.iter().any(|a| replacements(program, &a.body))
+            }
             _ => false,
         })
     }
@@ -506,17 +537,25 @@ fn lower_internal(
         .iter()
         .filter_map(|f| f.as_ordinary())
         .map(|f| {
+            if has_linear_replacement(program, &f.body) {
+                return Err(hir::resources::PlanError::Integrity(
+                    "linear record cannot undergo owned replacement",
+                ));
+            }
             let bearing = |ty| match ty {
-                hir::ValueType::Record(id) => plans.get(id.0).is_some_and(Option::is_some),
+                hir::ValueType::Record(id) => {
+                    !program.is_linear_record(id) && plans.get(id.0).is_some_and(Option::is_some)
+                }
                 hir::ValueType::Resource(_) => true,
                 hir::ValueType::Result(id) => result_plans.get(id.0).is_some_and(hir::results::VariantPlan::bearing),
                 _ => false,
             };
+            let has_replacements = replacements(program, &f.body);
             let resource_locals:Vec<_> = program.locals.iter().filter(|l| l.function==f.id && bearing(l.ty)).map(|l|l.id).collect();
             let parameters:Vec<_> = f.parameters.iter().rev().copied().filter(|id| matches!(program.parameter(*id).ty,hir::ParameterType::Value(ty) if bearing(ty))).collect();
             let protected_return=f.return_type.is_some_and(bearing);
-            let record_locals = if replacements(&f.body) { program.locals.iter().filter(|l| l.function == f.id && matches!(l.ty, hir::ValueType::Record(_))).map(|l| l.id).collect() } else { resource_locals.clone() };
-            let cleanup=(!resource_locals.is_empty() || !parameters.is_empty() || protected_return || replacements(&f.body)).then_some(cleanup::Flow {parameters,protected_return,..cleanup::Flow::default()});
+            let record_locals = if has_replacements { program.locals.iter().filter(|l| l.function == f.id && matches!(l.ty, hir::ValueType::Record(id) if !program.is_linear_record(id))).map(|l| l.id).collect() } else { resource_locals.clone() };
+            let cleanup=(!resource_locals.is_empty() || !parameters.is_empty() || protected_return || has_replacements).then_some(cleanup::Flow {parameters,protected_return,..cleanup::Flow::default()});
             let mut builder = Builder {temporaries: flows.next().flatten(), next_evaluation: 0, next_scope: 0, blocks:Vec::new(),loop_targets:Vec::new(),origins:Vec::new(),cleanup,resource_locals,record_locals,active_scopes:Vec::new()};
             let entry = builder.reserve();
             if let Some((tail, statements)) = builder.body(entry, &f.body, f.span) {

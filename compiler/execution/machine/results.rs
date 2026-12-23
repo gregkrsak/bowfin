@@ -1443,6 +1443,7 @@ mod tests {
                 acquire: OperationId(2),
                 release: OperationId(3),
                 cleanup_effects: clock,
+                is_linear: false,
             });
             p.resources.operations.push(Operation {
                 id: OperationId(2),

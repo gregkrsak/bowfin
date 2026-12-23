@@ -59,8 +59,22 @@ impl Parser<'_> {
         while !self.at(&TokenKind::Eof) {
             if self.at(&TokenKind::Type) {
                 program.ranges.push(self.parse_range_type()?);
+            } else if self.at(&TokenKind::Linear) {
+                // Accept the opt-in linear qualifier strictly before a record
+                // declaration header and diagnose misplaced top-level uses in
+                // plain English at the linear token span.
+                let linear_span = self.advance().span;
+                if !self.at(&TokenKind::Record) {
+                    return Err(ParseError {
+                        message: "linear qualifier is supported only on record declarations; write linear record Name { ... }".into(),
+                        span: linear_span,
+                    });
+                }
+                program
+                    .records
+                    .push(self.parse_record(true, Some(linear_span))?);
             } else if self.at(&TokenKind::Record) {
-                program.records.push(self.parse_record()?);
+                program.records.push(self.parse_record(false, None)?);
             } else if self.at(&TokenKind::Verified) {
                 program
                     .functions
@@ -125,8 +139,16 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_record(&mut self) -> Result<RecordDef, ParseError> {
-        let span = self.expect(&TokenKind::Record)?.span;
+    // Parse either an affine Move record declaration or an opt-in must-consume
+    // linear record declaration, anchoring the declaration span at the leading
+    // linear keyword when present.
+    fn parse_record(
+        &mut self,
+        is_linear: bool,
+        leading_span: Option<Span>,
+    ) -> Result<RecordDef, ParseError> {
+        let record_span = self.expect(&TokenKind::Record)?.span;
+        let span = leading_span.unwrap_or(record_span);
         let name = self.expect_ident()?;
         self.expect(&TokenKind::LBrace)?;
         if self.at(&TokenKind::RBrace) {
@@ -170,7 +192,12 @@ impl Parser<'_> {
             }
         }
         self.expect(&TokenKind::RBrace)?;
-        Ok(RecordDef { name, fields, span })
+        Ok(RecordDef {
+            name,
+            is_linear,
+            fields,
+            span,
+        })
     }
 
     fn parse_verified_function(&mut self) -> Result<VerifiedFunction, ParseError> {

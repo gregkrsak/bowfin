@@ -10,7 +10,7 @@ import sys
 
 COMPACT_KEYWORDS = frozenset({"fn", "mut", "pub", "mod", "impl", "const", "Err"})
 TOP_LEVEL_DECL_STARTERS = frozenset(
-    {"type", "record", "function", "fn", "verified", "public", "pub", "module", "mod", "implementation", "impl", "constant", "const"}
+    {"type", "linear", "record", "function", "fn", "verified", "public", "pub", "module", "mod", "implementation", "impl", "constant", "const"}
 )
 EXPECTED_EXAMPLE_COUNT = 75
 
