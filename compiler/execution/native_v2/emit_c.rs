@@ -8,9 +8,14 @@
 //! - uses canonical numeric C identifiers so Bowfin identifiers can never
 //!   collide with C17 keywords or runtime symbols,
 //! - performs recursive scalar-by-scalar transfers and zero-initializations
-//!   across records and two-payload Result structs (without C17 unions) so
-//!   gcc -O0 never synthesizes implicit memcpy or memset calls,
-//! - invokes zero raw libc functions.
+//!   across records, linear Sensor resource handles, and two-payload Result
+//!   structs (without C17 unions) so gcc -O0 never synthesizes implicit memcpy
+//!   or memset calls,
+//! - manages stack-allocated BowfinCleanupFrameV2 LIFO custody nodes, lexical
+//!   and parameter cleanup::Flow release schedules, and sensor-demo trusted
+//!   host bindings,
+//! - emits plain-English comments with zero raw Markdown backticks and invokes
+//!   zero raw libc functions.
 //!
 //! Per TC-001 (scripts/verify-rustc-164250.py), all structs and enums in this
 //! module are concrete types with zero generic bounds.
@@ -18,12 +23,12 @@
 use std::fmt::{self, Write as _};
 
 use crate::hir::{
-    FieldId, FunctionId, LocalId, ParameterId, Place, RangeTypeId, RecordId, ReferentType,
-    ResultTag, ResultTypeId,
+    BorrowKind, FieldId, FunctionId, LocalId, ParameterId, Place, RangeTypeId, RecordId,
+    ReferentType, ResultTag, ResultTypeId,
 };
 
 use super::abi::{BOWFIN_ABI_V2_VERSION, TARGET_TRIPLE_X86_64_LINUX_GNU};
-use super::emit_llvm::{plan_type_meta_tag, root_return_metadata};
+use super::emit_llvm::{plan_type_contains_resource, plan_type_meta_tag, root_return_metadata};
 use super::plan::{
     NativePlanV2, NumericCmpOp, PlanFunctionV2, PlanOpV2, PlanRangeDeclV2, PlanRecordDeclV2,
     PlanResultDeclV2, PlanTerminatorV2, PlanTypeV2, TempId,
@@ -47,12 +52,12 @@ impl fmt::Display for CEmitErrorV2 {
         match self.function {
             Some(fn_id) => write!(
                 f,
-                "Stage N2B-1 Restricted C17 emission failed in fn#{}: {}",
+                "Stage N2B-2a Restricted C17 emission failed in fn#{}: {}",
                 fn_id.0, self.message
             ),
             None => write!(
                 f,
-                "Stage N2B-1 Restricted C17 emission failed: {}",
+                "Stage N2B-2a Restricted C17 emission failed: {}",
                 self.message
             ),
         }
@@ -113,12 +118,15 @@ fn format_c_decl(c_ty: &str, ident: &str) -> String {
     }
 }
 
-fn c_referent_ptr_type(referent: ReferentType) -> Result<String, &'static str> {
+fn c_referent_ptr_type(kind: BorrowKind, referent: ReferentType) -> Result<String, &'static str> {
     match referent {
         ReferentType::Bool => Ok("uint8_t *".to_owned()),
         ReferentType::Range(_) => Ok("int64_t *".to_owned()),
         ReferentType::Record(rid) => Ok(format!("BowfinRec_{} *", rid.0)),
-        ReferentType::Resource(_) => Err("Stage N2B-1 excludes Resource referents"),
+        ReferentType::Resource(_) => match kind {
+            BorrowKind::Shared => Ok("const BowfinResourceHandleV2 *".to_owned()),
+            BorrowKind::Mutable => Err("Stage N2B-2a forbids mutable Resource references"),
+        },
     }
 }
 
@@ -128,8 +136,20 @@ fn c_storage_type(ty: PlanTypeV2) -> Result<String, &'static str> {
         PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) => Ok("int64_t".to_owned()),
         PlanTypeV2::Record(rid) => Ok(format!("BowfinRec_{}", rid.0)),
         PlanTypeV2::Result(res_id) => Ok(format!("BowfinRes_{}", res_id.0)),
-        PlanTypeV2::SharedRef(r) | PlanTypeV2::MutableRef(r) => c_referent_ptr_type(r),
+        PlanTypeV2::Resource(_) => Ok("BowfinResourceHandleV2".to_owned()),
+        PlanTypeV2::SharedRef(r) => c_referent_ptr_type(BorrowKind::Shared, r),
+        PlanTypeV2::MutableRef(r) => c_referent_ptr_type(BorrowKind::Mutable, r),
     }
+}
+
+fn is_cleanup_local_owner(func: &PlanFunctionV2, lid: LocalId) -> bool {
+    func.cleanup_scopes
+        .iter()
+        .any(|s| s.owners_lifo.contains(&lid))
+}
+
+fn is_cleanup_param_owner(func: &PlanFunctionV2, pid: ParameterId) -> bool {
+    func.cleanup_params_lifo.contains(&pid)
 }
 
 fn find_range(
@@ -205,10 +225,20 @@ fn bowfin_referent_name(
         ReferentType::Bool => Ok("bool".to_owned()),
         ReferentType::Range(rid) => Ok(sanitize_c_comment(&find_range(plan, rid, fn_id)?.name)),
         ReferentType::Record(rid) => Ok(sanitize_c_comment(&find_record(plan, rid, fn_id)?.name)),
-        ReferentType::Resource(_) => Err(CEmitErrorV2::new(
-            fn_id,
-            "Stage N2B-1 excludes Resource referents",
-        )),
+        ReferentType::Resource(res_ty) => {
+            if plan
+                .trusted_profile
+                .as_ref()
+                .is_some_and(|tp| tp.sensor_type == res_ty)
+            {
+                Ok("Sensor".to_owned())
+            } else {
+                Err(CEmitErrorV2::new(
+                    fn_id,
+                    "unapproved ResourceTypeId referent in Stage N2B-2a plan",
+                ))
+            }
+        }
     }
 }
 
@@ -222,6 +252,20 @@ fn bowfin_type_name(
         PlanTypeV2::IntLiteral => Ok("int".to_owned()),
         PlanTypeV2::Range(rid) => Ok(sanitize_c_comment(&find_range(plan, rid, fn_id)?.name)),
         PlanTypeV2::Record(rid) => Ok(sanitize_c_comment(&find_record(plan, rid, fn_id)?.name)),
+        PlanTypeV2::Resource(res_ty) => {
+            if plan
+                .trusted_profile
+                .as_ref()
+                .is_some_and(|tp| tp.sensor_type == res_ty)
+            {
+                Ok("Sensor".to_owned())
+            } else {
+                Err(CEmitErrorV2::new(
+                    fn_id,
+                    "unapproved ResourceTypeId in Stage N2B-2a plan",
+                ))
+            }
+        }
         PlanTypeV2::Result(res_id) => {
             let res = find_result(plan, res_id, fn_id)?;
             let ok_name = bowfin_type_name(plan, res.ok_ty, fn_id)?;
@@ -321,8 +365,9 @@ fn resolve_temp_type(func: &PlanFunctionV2, tid: TempId) -> Result<PlanTypeV2, C
         .ok_or_else(|| CEmitErrorV2::new(Some(func.id), "TempId out of bounds"))
 }
 
-// Zero-initialize any scalar, pointer, record, or nested two-payload Result
-// variable strictly leaf-by-leaf so gcc -O0 never emits implicit memset calls.
+// Zero-initialize any scalar, pointer, Resource handle, record, or nested
+// two-payload Result variable strictly leaf-by-leaf so gcc -O0 never emits
+// implicit memset calls.
 fn emit_c_zero_init(
     out: &mut String,
     plan: &NativePlanV2,
@@ -337,6 +382,9 @@ fn emit_c_zero_init(
         }
         PlanTypeV2::IntLiteral | PlanTypeV2::Range(_) => {
             let _ = writeln!(out, "{indent}{lhs_expr} = INT64_C(0);");
+        }
+        PlanTypeV2::Resource(_) => {
+            let _ = writeln!(out, "{indent}{lhs_expr} = BOWFIN_V2_RESOURCE_HANDLE_NULL;");
         }
         PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => {
             let _ = writeln!(out, "{indent}{lhs_expr} = NULL;");
@@ -371,8 +419,8 @@ fn emit_c_zero_init(
     Ok(())
 }
 
-// Copy any scalar, pointer, record, or nested two-payload Result value
-// strictly leaf-by-leaf so gcc -O0 never emits implicit memcpy calls.
+// Copy any scalar, pointer, Resource handle, record, or nested two-payload
+// Result value strictly leaf-by-leaf so gcc -O0 never emits implicit memcpy.
 fn emit_c_copy_value(
     out: &mut String,
     plan: &NativePlanV2,
@@ -386,6 +434,7 @@ fn emit_c_copy_value(
         PlanTypeV2::Bool
         | PlanTypeV2::IntLiteral
         | PlanTypeV2::Range(_)
+        | PlanTypeV2::Resource(_)
         | PlanTypeV2::SharedRef(_)
         | PlanTypeV2::MutableRef(_) => {
             let _ = writeln!(out, "{indent}{dst_expr} = {src_expr};");
@@ -455,21 +504,21 @@ pub(in crate::execution) fn emit_c17(
     }
     let root_sig = bowfin_fn_signature(plan, root_fn)?;
 
-    let mut out = String::with_capacity(24_576);
+    let mut out = String::with_capacity(28_672);
     let _ = writeln!(
         out,
         "/* ==========================================================================\n \
-         * Generated by Bowfin Stage N2B-1 Restricted C17 Emitter (BED-038)\n \
+         * Generated by Bowfin Stage N2B-2a Restricted C17 Emitter (BED-038)\n \
          *\n \
          * ABI Version    : BowfinAbiV2 (v{})\n \
          * Target Triple  : {}\n \
          * Root Entry     : {} (FunctionId({}) -> {})\n \
          * Runtime Header : \"bowfin_rt_v2.h\" (ISO C17 freestanding <stddef.h>, <stdint.h>)\n \
          * Runtime Model  : Freestanding / zero-libc contract via bowfin_rt_v2_*;\n \
-         *                  recursive scalar record and tagged Result transfers\n \
-         *                  (zero unions, zero implicit memcpy/memset under -O0);\n \
-         *                  deterministic 128-bit trap witnesses and static rodata\n \
-         *                  stop/call-site and Result layout descriptors.\n \
+         *                  recursive scalar record, Resource handle, and tagged\n \
+         *                  Result transfers (zero unions, zero implicit memcpy/memset\n \
+         *                  under -O0); stack cleanup frames, deterministic 128-bit\n \
+         *                  trap witnesses, and static rodata descriptors.\n \
          * ========================================================================== */\n",
         plan.abi_version,
         sanitize_c_comment(&plan.target_triple),
@@ -492,7 +541,7 @@ pub(in crate::execution) fn emit_c17(
     );
     let _ = writeln!(
         out,
-        "_Static_assert(sizeof(bowfin_i128) == 16u, \"Stage N2B-1 requires 128-bit integer support\");\n"
+        "_Static_assert(sizeof(bowfin_i128) == 16u, \"Stage N2B-2a requires 128-bit integer support\");\n"
     );
 
     let _ = writeln!(
@@ -509,7 +558,7 @@ pub(in crate::execution) fn emit_c17(
     } else {
         for rec in &plan.records {
             if rec.fields.is_empty() {
-                return Err(CEmitErrorV2::new(None, "empty record in Stage N2B-1 plan"));
+                return Err(CEmitErrorV2::new(None, "empty record in Stage N2B-2a plan"));
             }
             let _ = writeln!(
                 out,
@@ -875,6 +924,62 @@ fn emit_rodata_metadata_c(
         "bowfin_v2_results".to_owned()
     };
 
+    let (
+        has_trusted_profile,
+        default_scenario,
+        default_grants_mask,
+        default_sensor_limit,
+        program_trusted_invocation_count,
+        trusted_invocation_count,
+        trusted_invocations_ptr,
+    ) = if let Some(tp) = &plan.trusted_profile {
+        let inv_count = u32::try_from(tp.invocations.len())
+            .map_err(|_| CEmitErrorV2::new(None, "trusted_invocation_count overflow"))?;
+        let ptr_str = if tp.invocations.is_empty() {
+            "NULL".to_owned()
+        } else {
+            let _ = writeln!(
+                out,
+                "/* Approved sensor-demo trusted invocation table indexed by ordinal */"
+            );
+            let _ = writeln!(
+                out,
+                "static const BowfinTrustedInvocationMetaV2 bowfin_v2_trusted_invocations[{}] = {{",
+                tp.invocations.len()
+            );
+            for row in &tp.invocations {
+                let _ = writeln!(
+                    out,
+                    "    /* [{}] fn#{} binding={} */ {{ UINT32_C({}), UINT32_C({}), UINT32_C({}), UINT32_C({}), UINT32_C({}), UINT32_C({}), UINT32_C({}), UINT32_C({}) }},",
+                    row.ordinal,
+                    row.function_id,
+                    row.op_binding,
+                    row.ordinal,
+                    row.function_id,
+                    row.op_binding,
+                    row.result_id,
+                    row.call_stop_site_id,
+                    row.cleanup_stop_site_id,
+                    row.deliver_stop_site_id,
+                    row.reserved_pad
+                );
+            }
+            let _ = writeln!(out, "}};\n");
+            "bowfin_v2_trusted_invocations".to_owned()
+        };
+        (
+            1u32,
+            tp.default_scenario,
+            tp.default_grants_mask,
+            tp.default_sensor_limit,
+            tp.program_trusted_invocation_count,
+            inv_count,
+            ptr_str,
+        )
+    } else {
+        (0, 0, 0, 0, 0, 0, "NULL".to_owned())
+    };
+
     let (ret_kind, ret_type_id, ret_bytes) = root_return_metadata(plan, root_fn)
         .map_err(|e| CEmitErrorV2::new(Some(root_fn.id), e.message()))?;
     let root_id = u32::try_from(plan.root.entry.0)
@@ -933,13 +1038,38 @@ fn emit_rodata_metadata_c(
     );
     let _ = writeln!(out, "    UINT32_C({function_count}), /* function_count */");
     let _ = writeln!(out, "    UINT32_C({result_count}), /* result_count */");
+    let _ = writeln!(
+        out,
+        "    UINT32_C({has_trusted_profile}), /* has_trusted_profile */"
+    );
+    let _ = writeln!(
+        out,
+        "    UINT32_C({default_scenario}), /* default_scenario */"
+    );
+    let _ = writeln!(
+        out,
+        "    UINT32_C({default_grants_mask}), /* default_grants_mask */"
+    );
+    let _ = writeln!(
+        out,
+        "    UINT32_C({default_sensor_limit}), /* default_sensor_limit */"
+    );
+    let _ = writeln!(
+        out,
+        "    UINT32_C({program_trusted_invocation_count}), /* program_trusted_invocation_count */"
+    );
+    let _ = writeln!(
+        out,
+        "    UINT32_C({trusted_invocation_count}), /* trusted_invocation_count */"
+    );
     let _ = writeln!(out, "    bowfin_v2_root_thunk,");
     let _ = writeln!(out, "    {ranges_ptr},");
     let _ = writeln!(out, "    {records_ptr},");
     let _ = writeln!(out, "    {stop_sites_ptr},");
     let _ = writeln!(out, "    {call_sites_ptr},");
     let _ = writeln!(out, "    {functions_ptr},");
-    let _ = writeln!(out, "    {results_ptr}");
+    let _ = writeln!(out, "    {results_ptr},");
+    let _ = writeln!(out, "    {trusted_invocations_ptr}");
     let _ = writeln!(out, "}};");
 
     Ok(())
@@ -1028,6 +1158,8 @@ fn emit_function_c(
     plan: &NativePlanV2,
     func: &PlanFunctionV2,
 ) -> Result<(), CEmitErrorV2> {
+    let fn_id_u32 = u32::try_from(func.id.0)
+        .map_err(|_| CEmitErrorV2::new(Some(func.id), "function_id overflow"))?;
     let sig = bowfin_fn_signature(plan, func)?;
     let args_contract = if func.parameters.is_empty() {
         "MUST be NULL (0 parameters)".to_owned()
@@ -1091,10 +1223,11 @@ fn emit_function_c(
         || !func.short_circuit_slots.is_empty()
         || !func.result_scrutinee_slots.is_empty()
         || !func.temp_region_counters.is_empty()
+        || func.has_resource_custody_frame
     {
         let _ = writeln!(
             out,
-            "    /* ANF evaluation temporaries, merge slots, and region counters */"
+            "    /* ANF evaluation temporaries, merge slots, region counters, and custody flags */"
         );
     }
     for (idx, t) in func.temps.iter().enumerate() {
@@ -1113,6 +1246,29 @@ fn emit_function_c(
     }
     for idx in 0..func.temp_region_counters.len() {
         let _ = writeln!(out, "    uint32_t treg_{idx};");
+    }
+    if func.has_resource_custody_frame {
+        let _ = writeln!(out, "    BowfinCleanupFrameV2 cleanup_frame;");
+        for (idx, l) in func.locals.iter().enumerate() {
+            if is_cleanup_local_owner(func, l.id) {
+                let _ = writeln!(out, "    uint8_t cleanup_init_local_{idx};");
+                if matches!(l.ty, PlanTypeV2::Result(_))
+                    && plan_type_contains_resource(plan, l.ty)
+                        .map_err(|m| CEmitErrorV2::new(Some(func.id), m))?
+                {
+                    let _ = writeln!(out, "    uint8_t cleanup_moved_local_{idx};");
+                }
+            }
+        }
+        for (idx, p) in func.parameters.iter().enumerate() {
+            if is_cleanup_param_owner(func, p.id)
+                && matches!(p.ty, PlanTypeV2::Result(_))
+                && plan_type_contains_resource(plan, p.ty)
+                    .map_err(|m| CEmitErrorV2::new(Some(func.id), m))?
+            {
+                let _ = writeln!(out, "    uint8_t cleanup_moved_param_{idx};");
+            }
+        }
     }
 
     // Enforce BowfinAbiV2 three-pointer NULL and non-NULL contract.
@@ -1143,6 +1299,7 @@ fn emit_function_c(
         || !func.short_circuit_slots.is_empty()
         || !func.result_scrutinee_slots.is_empty()
         || !func.temp_region_counters.is_empty()
+        || func.has_resource_custody_frame
     {
         let _ = writeln!(
             out,
@@ -1187,6 +1344,38 @@ fn emit_function_c(
     for idx in 0..func.temp_region_counters.len() {
         let _ = writeln!(out, "    treg_{idx} = 0u;");
         let _ = writeln!(out, "    (void)treg_{idx};");
+    }
+    if func.has_resource_custody_frame {
+        let _ = writeln!(out, "    cleanup_frame.prev = NULL;");
+        let _ = writeln!(out, "    cleanup_frame.function_id = UINT32_C(0);");
+        let _ = writeln!(out, "    cleanup_frame.reserved_pad = UINT32_C(0);");
+        for (idx, l) in func.locals.iter().enumerate() {
+            if is_cleanup_local_owner(func, l.id) {
+                let _ = writeln!(out, "    cleanup_init_local_{idx} = 0u;");
+                let _ = writeln!(out, "    (void)cleanup_init_local_{idx};");
+                if matches!(l.ty, PlanTypeV2::Result(_))
+                    && plan_type_contains_resource(plan, l.ty)
+                        .map_err(|m| CEmitErrorV2::new(Some(func.id), m))?
+                {
+                    let _ = writeln!(out, "    cleanup_moved_local_{idx} = 0u;");
+                    let _ = writeln!(out, "    (void)cleanup_moved_local_{idx};");
+                }
+            }
+        }
+        for (idx, p) in func.parameters.iter().enumerate() {
+            if is_cleanup_param_owner(func, p.id)
+                && matches!(p.ty, PlanTypeV2::Result(_))
+                && plan_type_contains_resource(plan, p.ty)
+                    .map_err(|m| CEmitErrorV2::new(Some(func.id), m))?
+            {
+                let _ = writeln!(out, "    cleanup_moved_param_{idx} = 0u;");
+                let _ = writeln!(out, "    (void)cleanup_moved_param_{idx};");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "    {{ BowfinStatus st = bowfin_rt_v2_push_cleanup_frame(ctx, &cleanup_frame, UINT32_C({fn_id_u32})); if (st != BOWFIN_STATUS_OK) {{ return st; }} }}"
+        );
     }
 
     let reachable = compute_reachable_blocks(func);
@@ -1344,6 +1533,24 @@ fn emit_op_comment_c(
                 cs.call_col
             );
         }
+        PlanOpV2::TrustedOpen { ordinal, .. } => {
+            let _ = writeln!(
+                out,
+                "    /* Invoke approved sensor-demo SensorOpenV1 binding (ordinal {ordinal}) */"
+            );
+        }
+        PlanOpV2::TrustedRead { ordinal, .. } => {
+            let _ = writeln!(
+                out,
+                "    /* Invoke approved sensor-demo SensorReadV1 binding (ordinal {ordinal}) */"
+            );
+        }
+        PlanOpV2::TrustedFinish { ordinal, .. } => {
+            let _ = writeln!(
+                out,
+                "    /* Invoke approved sensor-demo SensorFinishV1 completion binding (ordinal {ordinal}) */"
+            );
+        }
         PlanOpV2::WriteLocal { local, is_init, .. } => {
             let (idx, _) = find_local_slot(func, *local)?;
             let verb = if *is_init { "Bind" } else { "Assign" };
@@ -1380,6 +1587,24 @@ fn emit_op_comment_c(
                 out,
                 "    /* Forward propagated Error payload from BowfinRes_{} to BowfinRes_{} */",
                 inner.0, outer.0
+            );
+        }
+        PlanOpV2::CleanupLocalOwner { local, site } => {
+            let (idx, _) = find_local_slot(func, *local)?;
+            let site_desc = describe_stop_site(plan, site.0, Some(func.id))?;
+            let _ = writeln!(
+                out,
+                "    /* Lexical LIFO cleanup check for local {} (local_{idx}, {site_desc}) */",
+                sanitize_c_comment(&func.locals[idx].name)
+            );
+        }
+        PlanOpV2::CleanupParamOwner { param, site } => {
+            let (idx, _) = find_param_slot(func, *param)?;
+            let site_desc = describe_stop_site(plan, site.0, Some(func.id))?;
+            let _ = writeln!(
+                out,
+                "    /* Return LIFO cleanup check for param {} (param_{idx}, {site_desc}) */",
+                sanitize_c_comment(&func.parameters[idx].name)
             );
         }
         _ => {}
@@ -1427,6 +1652,8 @@ fn emit_op_c(
     func: &PlanFunctionV2,
     op: &PlanOpV2,
 ) -> Result<(), CEmitErrorV2> {
+    let fn_id_u32 = u32::try_from(func.id.0)
+        .map_err(|_| CEmitErrorV2::new(Some(func.id), "function_id overflow"))?;
     match op {
         PlanOpV2::ChargeFuel { units, site } => {
             let _ = writeln!(
@@ -1482,13 +1709,44 @@ fn emit_op_c(
                 let _ = writeln!(out, "    tmp_{} = {var}; /* {place_label} */", dst.0);
             }
         }
+        PlanOpV2::MovePlace { dst, place } => {
+            let (var, ty, place_label) = resolve_place_var(func, *place)?;
+            let _ = writeln!(out, "    /* Move linear ownership from {place_label} */");
+            emit_c_copy_value(
+                out,
+                plan,
+                func.id,
+                &format!("tmp_{}", dst.0),
+                &var,
+                ty,
+                "    ",
+            )?;
+            emit_c_zero_init(out, plan, func.id, &var, ty, "    ")?;
+            if func.has_resource_custody_frame
+                && matches!(ty, PlanTypeV2::Result(_))
+                && plan_type_contains_resource(plan, ty)
+                    .map_err(|m| CEmitErrorV2::new(Some(func.id), m))?
+            {
+                match *place {
+                    Place::Local(lid) if is_cleanup_local_owner(func, lid) => {
+                        let (idx, _) = find_local_slot(func, lid)?;
+                        let _ = writeln!(out, "    cleanup_moved_local_{idx} = 1u;");
+                    }
+                    Place::Parameter(pid) if is_cleanup_param_owner(func, pid) => {
+                        let (idx, _) = find_param_slot(func, pid)?;
+                        let _ = writeln!(out, "    cleanup_moved_param_{idx} = 1u;");
+                    }
+                    _ => {}
+                }
+            }
+        }
         PlanOpV2::BorrowPlace {
             dst, kind, place, ..
         } => {
             let (var, _, place_label) = resolve_place_var(func, *place)?;
             let borrow_kw = match kind {
-                crate::hir::BorrowKind::Shared => "&",
-                crate::hir::BorrowKind::Mutable => "&mut ",
+                BorrowKind::Shared => "&",
+                BorrowKind::Mutable => "&mut ",
             };
             let _ = writeln!(
                 out,
@@ -1504,7 +1762,7 @@ fn emit_op_c(
             if !matches!(referent, ReferentType::Bool | ReferentType::Range(_)) {
                 return Err(CEmitErrorV2::new(
                     Some(func.id),
-                    "non-scalar DerefRead in Stage N2B-1 plan",
+                    "non-scalar DerefRead in Stage N2B-2a plan",
                 ));
             }
             let (ref_var, _, place_label) = resolve_place_var(func, *reference)?;
@@ -1558,8 +1816,6 @@ fn emit_op_c(
             range,
             site,
         } => {
-            // Widen both signed 64-bit operands to 128-bit integers before adding
-            // so C17 signed overflow is impossible and trap witnesses are exact.
             let expr = format!(
                 "((bowfin_i128)tmp_{} + (bowfin_i128)tmp_{})",
                 left.0, right.0
@@ -1696,8 +1952,73 @@ fn emit_op_c(
                 None,
             )?;
         }
-        PlanOpV2::WriteLocal { local, src, .. }
-        | PlanOpV2::ReplaceOwnedRecord { local, src, .. } => {
+        PlanOpV2::TrustedOpen {
+            dst,
+            ordinal,
+            result,
+            ..
+        } => {
+            let _ = find_result(plan, *result, Some(func.id))?;
+            let _ = writeln!(
+                out,
+                "    {{ BowfinStatus st = bowfin_rt_v2_trusted_open(ctx, &bowfin_v2_module_meta, UINT32_C({ordinal}), UINT32_C({fn_id_u32}), &tmp_{0}.tag, &tmp_{0}.ok_val, &tmp_{0}.err_val); if (st != BOWFIN_STATUS_OK) {{ return st; }} }}",
+                dst.0
+            );
+        }
+        PlanOpV2::TrustedRead {
+            dst,
+            ordinal,
+            result,
+            sensor_ref,
+            ..
+        } => {
+            let _ = find_result(plan, *result, Some(func.id))?;
+            let _ = writeln!(
+                out,
+                "    {{ BowfinStatus st = bowfin_rt_v2_trusted_read(ctx, &bowfin_v2_module_meta, UINT32_C({ordinal}), UINT32_C({fn_id_u32}), tmp_{1}, &tmp_{0}.tag, &tmp_{0}.ok_val, &tmp_{0}.err_val); if (st != BOWFIN_STATUS_OK) {{ return st; }} }}",
+                dst.0, sensor_ref.0
+            );
+        }
+        PlanOpV2::TrustedFinish {
+            dst,
+            ordinal,
+            result,
+            sensor,
+            ..
+        } => {
+            let _ = find_result(plan, *result, Some(func.id))?;
+            let _ = writeln!(
+                out,
+                "    {{ BowfinStatus st = bowfin_rt_v2_trusted_finish(ctx, &bowfin_v2_module_meta, UINT32_C({ordinal}), UINT32_C({fn_id_u32}), tmp_{1}, &tmp_{0}.tag, &tmp_{0}.ok_val, &tmp_{0}.err_val); if (st != BOWFIN_STATUS_OK) {{ return st; }} }}",
+                dst.0, sensor.0
+            );
+        }
+        PlanOpV2::WriteLocal {
+            local,
+            src,
+            is_init,
+        } => {
+            let (idx, ty) = find_local_slot(func, *local)?;
+            emit_c_copy_value(
+                out,
+                plan,
+                func.id,
+                &format!("local_{idx}"),
+                &format!("tmp_{}", src.0),
+                ty,
+                "    ",
+            )?;
+            if *is_init
+                && func.has_resource_custody_frame
+                && is_cleanup_local_owner(func, *local)
+                && matches!(ty, PlanTypeV2::Result(_))
+                && plan_type_contains_resource(plan, ty)
+                    .map_err(|m| CEmitErrorV2::new(Some(func.id), m))?
+            {
+                let _ = writeln!(out, "    cleanup_moved_local_{idx} = 0u;");
+            }
+        }
+        PlanOpV2::ReplaceOwnedRecord { local, src, .. } => {
             let (idx, ty) = find_local_slot(func, *local)?;
             emit_c_copy_value(
                 out,
@@ -1748,7 +2069,7 @@ fn emit_op_c(
             if !matches!(referent, ReferentType::Bool | ReferentType::Range(_)) {
                 return Err(CEmitErrorV2::new(
                     Some(func.id),
-                    "non-scalar DerefWrite in Stage N2B-1 plan",
+                    "non-scalar DerefWrite in Stage N2B-2a plan",
                 ));
             }
             let (ref_var, _, place_label) = resolve_place_var(func, *reference)?;
@@ -1804,6 +2125,14 @@ fn emit_op_c(
                 local_ty,
                 "    ",
             )?;
+            if func.has_resource_custody_frame
+                && is_cleanup_local_owner(func, *local)
+                && matches!(local_ty, PlanTypeV2::Result(_))
+                && plan_type_contains_resource(plan, local_ty)
+                    .map_err(|m| CEmitErrorV2::new(Some(func.id), m))?
+            {
+                let _ = writeln!(out, "    cleanup_moved_local_{local_idx} = 0u;");
+            }
         }
         PlanOpV2::ForwardResultError {
             dst,
@@ -1831,6 +2160,74 @@ fn emit_op_c(
                 outer_res.err_ty,
                 "    ",
             )?;
+        }
+        PlanOpV2::EnterCleanupScope { scope_id } => {
+            let scope = func
+                .cleanup_scopes
+                .get(*scope_id as usize)
+                .ok_or_else(|| CEmitErrorV2::new(Some(func.id), "EnterCleanupScope OOB"))?;
+            for &lid in &scope.owners_lifo {
+                let (idx, _) = find_local_slot(func, lid)?;
+                let _ = writeln!(out, "    cleanup_init_local_{idx} = 0u;");
+            }
+        }
+        PlanOpV2::MarkCleanupOwnerInit { local } => {
+            let (idx, _) = find_local_slot(func, *local)?;
+            let _ = writeln!(out, "    cleanup_init_local_{idx} = 1u;");
+        }
+        PlanOpV2::CleanupLocalOwner { local, site } => {
+            let (idx, lty) = find_local_slot(func, *local)?;
+            let _ = writeln!(out, "    if (cleanup_init_local_{idx} != 0u) {{");
+            match lty {
+                PlanTypeV2::Resource(_) => {
+                    let _ = writeln!(
+                        out,
+                        "        BowfinStatus st = bowfin_rt_v2_cleanup_sensor_slot(ctx, &local_{idx}, UINT32_C({}));",
+                        site.0
+                    );
+                }
+                PlanTypeV2::Result(_) => {
+                    let _ = writeln!(
+                        out,
+                        "        BowfinStatus st = bowfin_rt_v2_cleanup_transferred_result_slot(ctx, cleanup_moved_local_{idx}, UINT32_C({}));",
+                        site.0
+                    );
+                }
+                _ => {
+                    return Err(CEmitErrorV2::new(
+                        Some(func.id),
+                        "CleanupLocalOwner targets non-resource local",
+                    ));
+                }
+            }
+            let _ = writeln!(out, "        if (st != BOWFIN_STATUS_OK) {{ return st; }}");
+            let _ = writeln!(out, "        cleanup_init_local_{idx} = 0u;");
+            let _ = writeln!(out, "    }}");
+        }
+        PlanOpV2::CleanupParamOwner { param, site } => {
+            let (idx, pty) = find_param_slot(func, *param)?;
+            match pty {
+                PlanTypeV2::Resource(_) => {
+                    let _ = writeln!(
+                        out,
+                        "    {{ BowfinStatus st = bowfin_rt_v2_cleanup_sensor_slot(ctx, &param_{idx}, UINT32_C({})); if (st != BOWFIN_STATUS_OK) {{ return st; }} }}",
+                        site.0
+                    );
+                }
+                PlanTypeV2::Result(_) => {
+                    let _ = writeln!(
+                        out,
+                        "    {{ BowfinStatus st = bowfin_rt_v2_cleanup_transferred_result_slot(ctx, cleanup_moved_param_{idx}, UINT32_C({})); if (st != BOWFIN_STATUS_OK) {{ return st; }} }}",
+                        site.0
+                    );
+                }
+                _ => {
+                    return Err(CEmitErrorV2::new(
+                        Some(func.id),
+                        "CleanupParamOwner targets non-resource parameter",
+                    ));
+                }
+            }
         }
         PlanOpV2::ResetTempRegionCounter { counter } => {
             let _ = writeln!(out, "    treg_{} = 0u;", counter.0);
@@ -1865,10 +2262,10 @@ fn emit_call_c(
     dst: Option<TempId>,
 ) -> Result<(), CEmitErrorV2> {
     let callee_fn = find_function(plan, callee, Some(func.id))?;
-    let result_param_count = callee_fn
+    let registered_temp_param_count = callee_fn
         .parameters
         .iter()
-        .filter(|p| matches!(p.ty, PlanTypeV2::Result(_)))
+        .filter(|p| matches!(p.ty, PlanTypeV2::Result(_) | PlanTypeV2::Resource(_)))
         .count();
     let _ = writeln!(out, "    {{");
     let _ = writeln!(out, "        BowfinStatus st;");
@@ -1916,7 +2313,7 @@ fn emit_call_c(
     let _ = writeln!(out, "        if (st != BOWFIN_STATUS_OK) {{ return st; }}");
     // Match Machine::enter parameter temporary_take charges after pushing the
     // callee frame so fuel exhaustion unwinds with the callee on trace_call_sites.
-    for _ in 0..result_param_count {
+    for _ in 0..registered_temp_param_count {
         let _ = writeln!(
             out,
             "        st = bowfin_rt_v2_charge_fuel(ctx, UINT32_C(1), UINT32_C({invoke_site_id}));"
@@ -2038,6 +2435,12 @@ fn emit_terminator_c(
             );
         }
         PlanTerminatorV2::ReturnValue { value, site } => {
+            if func.has_resource_custody_frame {
+                let _ = writeln!(
+                    out,
+                    "    {{ BowfinStatus st = bowfin_rt_v2_pop_cleanup_frame(ctx, &cleanup_frame); if (st != BOWFIN_STATUS_OK) {{ return st; }} }}"
+                );
+            }
             let val_ty = resolve_temp_type(func, *value)?;
             let _ = writeln!(
                 out,
@@ -2060,6 +2463,12 @@ fn emit_terminator_c(
             let _ = writeln!(out, "    return BOWFIN_STATUS_OK;");
         }
         PlanTerminatorV2::ReturnVoid => {
+            if func.has_resource_custody_frame {
+                let _ = writeln!(
+                    out,
+                    "    {{ BowfinStatus st = bowfin_rt_v2_pop_cleanup_frame(ctx, &cleanup_frame); if (st != BOWFIN_STATUS_OK) {{ return st; }} }}"
+                );
+            }
             let _ = writeln!(out, "    return BOWFIN_STATUS_OK;");
         }
     }

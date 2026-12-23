@@ -3,39 +3,44 @@
 //!
 //! Only validate_plan can mint a ValidatedNativePlanV2 seal. Validation
 //! performs two distinct passes:
-//! 1. Low-level ABI, metadata-table, topological Result layout, 4096-byte
-//!    root-return ceiling, SSA single-definition and dominance checks across
-//!    TempId, ShortCircuitSlotId, ResultScrutineeSlotId, and
-//!    TempRegionCounterId, plus instruction and terminator type soundness.
+//! 1. Low-level ABI, metadata-table, trusted sensor-demo profile and
+//!    invocation-table, topological Result layout, 4096-byte root-return
+//!    ceiling, lexical and parameter cleanup scope table, SSA single-definition
+//!    and dominance checks across TempId, ShortCircuitSlotId,
+//!    ResultScrutineeSlotId, and TempRegionCounterId, plus instruction and
+//!    terminator type soundness.
 //! 2. An independent 1-to-1 cursor walk over the original approved MIR
 //!    verifying exact operation order, written argument and field-initializer
-//!    evaluation order, fuel, depth, and range-trap sites, inert lexical
-//!    cleanup charges, resource-free temporary region accounting, short-circuit
+//!    evaluation order, fuel, depth, and range-trap sites, Stage N2B-2a linear
+//!    Resource moves, lexical and parameter cleanup::Flow schedules, temporary
+//!    region accounting, sensor-demo TrustedCall operations, short-circuit
 //!    diamonds, Result dispatch and propagation, and zero orphaned or injected
-//!    ANF blocks or instructions (Issue #117 Section 4.3).
+//!    ANF blocks or instructions (Issue #117 Section 4.3 and Section 5.2).
 
 use std::fmt;
 
 use crate::execution::{CheckedExecutable, ExecutionError};
 use crate::hir::{
-    self, BinaryOp, BorrowKind, ExprKind, ExprType, FieldId, FunctionId, ParameterType, Place,
-    RangeTypeId, RecordId, ReferentType, ResultTag, ResultTypeId, TypedExpr, UnaryOp, ValueType,
+    self, BinaryOp, BorrowKind, ExprKind, ExprType, FieldId, FunctionId, LocalId, ParameterType,
+    Place, RangeTypeId, RecordId, ReferentType, ResultTag, ResultTypeId, TypedExpr, UnaryOp,
+    ValueType,
 };
 use crate::lexer::Span;
 use crate::mir::temporaries::{Destination as TempDestination, Flow as TempFlow, Point, SiteId};
 use crate::mir::{BasicBlockId, MirFunction, Statement, Terminator};
+use crate::trusted::{Binding, PROFILE as SENSOR_DEMO_PROFILE_V1};
 
 use super::abi::{
-    args_type_symbol, compute_result_abi_layout, function_symbol, result_type_symbol,
-    ret_type_symbol, BowfinCallSiteV2, BowfinStopSiteV2, BOWFIN_ABI_V2_VERSION,
-    LLVM_DATALAYOUT_X86_64_LINUX_GNU, MAX_ROOT_RET_BYTES, NO_RANGE_ID,
-    TARGET_TRIPLE_X86_64_LINUX_GNU,
+    args_type_symbol, compute_result_abi_layout, encode_grants_mask, encode_sensor_scenario,
+    encode_trusted_binding, function_symbol, result_type_symbol, ret_type_symbol, BowfinCallSiteV2,
+    BowfinStopSiteV2, BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU, MAX_ROOT_RET_BYTES,
+    NO_RANGE_ID, NO_SITE_ID, TARGET_TRIPLE_X86_64_LINUX_GNU,
 };
 use super::admit::AdmittedProgramV2;
 use super::plan::{
-    CallSiteId, NativePlanV2, NumericCmpOp, PlanBlockId, PlanFunctionV2, PlanOpV2,
-    PlanTerminatorV2, PlanTypeV2, ResultScrutineeSlotId, ShortCircuitSlotId, StopSiteId, TempId,
-    TempRegionCounterId,
+    plan_type_is_resource_bearing, CallSiteId, NativePlanV2, NumericCmpOp, PlanBlockId,
+    PlanFunctionV2, PlanOpV2, PlanTerminatorV2, PlanTypeV2, ResultScrutineeSlotId,
+    ShortCircuitSlotId, StopSiteId, TempId, TempRegionCounterId,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,8 +211,8 @@ pub(in crate::execution) fn validate_plan<'p, 'a>(
 }
 
 // Compute the System V AMD64 (byte_size, align) of an owned non-reference
-// PlanTypeV2 using already-validated plan.ranges, plan.records, and earlier
-// topological entries in plan.results[..before_res_idx].
+// PlanTypeV2 using already-validated plan.trusted_profile, plan.ranges,
+// plan.records, and earlier topological entries in plan.results[..before_res_idx].
 fn compute_plan_owned_layout(
     plan: &NativePlanV2,
     ty: PlanTypeV2,
@@ -221,6 +226,11 @@ fn compute_plan_owned_layout(
             let bytes = u32::try_from(rec.fields.len().checked_mul(8)?).ok()?;
             (bytes > 0 && bytes <= MAX_ROOT_RET_BYTES).then_some((bytes, 8))
         }
+        PlanTypeV2::Resource(res_ty) => plan
+            .trusted_profile
+            .as_ref()
+            .is_some_and(|tp| tp.sensor_type == res_ty)
+            .then_some((8, 8)),
         PlanTypeV2::Result(res_id) => {
             let decl = plan.results[..before_res_idx]
                 .iter()
@@ -228,6 +238,167 @@ fn compute_plan_owned_layout(
             Some((decl.byte_size, decl.align))
         }
         PlanTypeV2::IntLiteral | PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => None,
+    }
+}
+
+fn validate_trusted_profile_table(
+    executable: &CheckedExecutable,
+    closure: &[FunctionId],
+    plan: &NativePlanV2,
+) -> Result<(), PlanValidationError> {
+    match (&executable.trusted, &plan.trusted_profile) {
+        (None, None) => Ok(()),
+        (Some(_), None) | (None, Some(_)) => Err(PlanValidationError::new(
+            None,
+            None,
+            "plan.trusted_profile presence disagrees with CheckedExecutable",
+        )),
+        (Some(approved), Some(tp)) => {
+            if SENSOR_DEMO_PROFILE_V1 != "bowfin.sensor-demo.profile.v1"
+                || executable.program.trusted.as_ref() != Some(&approved.catalog)
+                || approved.catalog.validate(&executable.program).is_err()
+            {
+                return Err(PlanValidationError::new(
+                    None,
+                    None,
+                    "unsupported trusted profile in plan.trusted_profile",
+                ));
+            }
+            if tp.sensor_type != approved.catalog.sensor
+                || tp.default_scenario
+                    != encode_sensor_scenario(approved.catalog.selection.scenario())
+                || tp.default_grants_mask != encode_grants_mask(approved.catalog.selection.grants())
+                || tp.default_sensor_limit as usize != approved.catalog.selection.sensor_limit()
+                || !(1..=1024).contains(&tp.default_sensor_limit)
+                || tp.program_trusted_invocation_count as usize != approved.invocations.len()
+                || tp.invocations.len() != approved.invocations.len()
+            {
+                return Err(PlanValidationError::new(
+                    None,
+                    None,
+                    "plan.trusted_profile header fields disagree with approved catalog",
+                ));
+            }
+
+            for (idx, (row, inv)) in tp
+                .invocations
+                .iter()
+                .zip(approved.invocations.iter())
+                .enumerate()
+            {
+                let Some(op_desc) = approved.catalog.operation(inv.operation) else {
+                    return Err(PlanValidationError::new(
+                        None,
+                        None,
+                        "unknown TrustedOperationId in approved invocation",
+                    ));
+                };
+                if op_desc.binding == Binding::SensorReleaseV1 {
+                    return Err(PlanValidationError::new(
+                        None,
+                        None,
+                        "cleanup-only SensorReleaseV1 present in trusted_invocations table",
+                    ));
+                }
+                if inv.ordinal != idx
+                    || row.ordinal as usize != idx
+                    || row.function_id as usize != inv.function.0
+                    || row.op_binding != encode_trusted_binding(op_desc.binding)
+                    || row.result_id as usize != inv.result.0
+                    || row.reserved_pad != 0
+                {
+                    return Err(PlanValidationError::new(
+                        None,
+                        None,
+                        "BowfinTrustedInvocationMetaV2 row disagrees with approved invocation",
+                    ));
+                }
+
+                if closure.contains(&inv.function) {
+                    if !plan.results.iter().any(|r| r.id == inv.result) {
+                        return Err(PlanValidationError::new(
+                            Some(inv.function),
+                            None,
+                            "trusted invocation ResultTypeId missing from plan.results",
+                        ));
+                    }
+                    let mir_fn = executable.function(inv.function)?;
+                    let Some(tf) = mir_fn.temporaries.as_ref() else {
+                        return Err(PlanValidationError::new(
+                            Some(inv.function),
+                            None,
+                            "trusted invocation function lacks MIR temporary flow",
+                        ));
+                    };
+                    let Some(site_meta) = tf.sites.get(inv.site.0) else {
+                        return Err(PlanValidationError::new(
+                            Some(inv.function),
+                            None,
+                            "trusted invocation SiteId OOB in MIR temporary flow",
+                        ));
+                    };
+                    let expected_call =
+                        BowfinStopSiteV2::expression(site_meta.origin.span, inv.source, None)
+                            .map_err(|m| PlanValidationError::new(Some(inv.function), None, m))?;
+                    if plan.stop_sites.get(row.call_stop_site_id as usize) != Some(&expected_call) {
+                        return Err(PlanValidationError::new(
+                            Some(inv.function),
+                            None,
+                            "trusted invocation call_stop_site_id disagrees with MIR coordinates",
+                        ));
+                    }
+                    if op_desc.binding == Binding::SensorFinishV1 {
+                        let Some(comp) = inv.completion.as_ref() else {
+                            return Err(PlanValidationError::new(
+                                Some(inv.function),
+                                None,
+                                "SensorFinishV1 invocation lacks CompletionPlan",
+                            ));
+                        };
+                        let expected_clean =
+                            BowfinStopSiteV2::expression(comp.cleanup.span, inv.source, None)
+                                .map_err(|m| {
+                                    PlanValidationError::new(Some(inv.function), None, m)
+                                })?;
+                        let expected_deliver =
+                            BowfinStopSiteV2::expression(comp.delivery.span, inv.source, None)
+                                .map_err(|m| {
+                                    PlanValidationError::new(Some(inv.function), None, m)
+                                })?;
+                        if plan.stop_sites.get(row.cleanup_stop_site_id as usize)
+                            != Some(&expected_clean)
+                            || plan.stop_sites.get(row.deliver_stop_site_id as usize)
+                                != Some(&expected_deliver)
+                        {
+                            return Err(PlanValidationError::new(
+                                Some(inv.function),
+                                None,
+                                "SensorFinishV1 completion stop-site coordinates mismatch",
+                            ));
+                        }
+                    } else if inv.completion.is_some()
+                        || row.cleanup_stop_site_id != NO_SITE_ID
+                        || row.deliver_stop_site_id != NO_SITE_ID
+                    {
+                        return Err(PlanValidationError::new(
+                            Some(inv.function),
+                            None,
+                            "non-finish trusted invocation carries unexpected completion sites",
+                        ));
+                    }
+                } else if row.call_stop_site_id != NO_SITE_ID
+                    || row.cleanup_stop_site_id != NO_SITE_ID
+                    || row.deliver_stop_site_id != NO_SITE_ID
+                {
+                    return Err(PlanValidationError::new(
+                        None,
+                        None,
+                        "outside-closure trusted invocation row must carry NO_SITE_ID sentinels",
+                    ));
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -279,7 +450,7 @@ fn validate_schema_tables(
             return Err(PlanValidationError::new(
                 None,
                 None,
-                "resource-bearing record present in Stage N2B-1 plan.records",
+                "resource-bearing record present in Stage N2B-2a plan.records",
             ));
         }
         let orig = program
@@ -329,6 +500,17 @@ fn validate_schema_tables(
         }
     }
 
+    // Validate trusted profile header fields before plan.results so Resource
+    // payloads inside Result types verify against the approved sensor_type,
+    // then complete stop-site and Result cross-checks right after plan.stop_sites.
+    if plan.trusted_profile.is_some() != executable.trusted.is_some() {
+        return Err(PlanValidationError::new(
+            None,
+            None,
+            "plan.trusted_profile presence disagrees with CheckedExecutable",
+        ));
+    }
+
     for (idx, res) in plan.results.iter().enumerate() {
         if idx > 0 && plan.results[idx - 1].id.0 >= res.id.0 {
             return Err(PlanValidationError::new(
@@ -341,11 +523,12 @@ fn validate_schema_tables(
             .result_plans
             .get(res.id.0)
             .is_some_and(hir::results::VariantPlan::bearing)
+            && plan.trusted_profile.is_none()
         {
             return Err(PlanValidationError::new(
                 None,
                 None,
-                "resource-bearing Result present in Stage N2B-1 plan.results",
+                "resource-bearing Result present without approved trusted profile",
             ));
         }
         let orig = program.result_type(res.id).ok_or_else(|| {
@@ -451,6 +634,8 @@ fn validate_schema_tables(
         }
     }
 
+    validate_trusted_profile_table(executable, closure, plan)?;
+
     Ok(())
 }
 
@@ -493,6 +678,13 @@ fn validate_root_preflight(
 
     if let Some(root_fn) = plan.functions.first() {
         if let Some(ret_ty) = root_fn.return_type {
+            if matches!(ret_ty, PlanTypeV2::Resource(_)) {
+                return Err(PlanValidationError::new(
+                    Some(plan.root.entry),
+                    None,
+                    "root entry cannot return a live Resource",
+                ));
+            }
             let Some((ret_bytes, _)) = compute_plan_owned_layout(plan, ret_ty, plan.results.len())
             else {
                 return Err(PlanValidationError::new(
@@ -520,7 +712,20 @@ fn check_plan_type_registered(plan: &NativePlanV2, ty: PlanTypeV2) -> bool {
         PlanTypeV2::Range(id) => plan.ranges.iter().any(|r| r.id == id),
         PlanTypeV2::Record(id) => plan.records.iter().any(|r| r.id == id),
         PlanTypeV2::Result(id) => plan.results.iter().any(|r| r.id == id),
-        PlanTypeV2::SharedRef(r) | PlanTypeV2::MutableRef(r) => match r {
+        PlanTypeV2::Resource(id) => plan
+            .trusted_profile
+            .as_ref()
+            .is_some_and(|tp| tp.sensor_type == id),
+        PlanTypeV2::SharedRef(r) => match r {
+            ReferentType::Bool => true,
+            ReferentType::Range(id) => plan.ranges.iter().any(|x| x.id == id),
+            ReferentType::Record(id) => plan.records.iter().any(|x| x.id == id),
+            ReferentType::Resource(id) => plan
+                .trusted_profile
+                .as_ref()
+                .is_some_and(|tp| tp.sensor_type == id),
+        },
+        PlanTypeV2::MutableRef(r) => match r {
             ReferentType::Bool => true,
             ReferentType::Range(id) => plan.ranges.iter().any(|x| x.id == id),
             ReferentType::Record(id) => plan.records.iter().any(|x| x.id == id),
@@ -554,6 +759,119 @@ fn lookup_place_in_fn(plan_fn: &PlanFunctionV2, place: Place) -> Option<(PlanTyp
             .find(|p| p.id == pid)
             .map(|p| (p.ty, false)),
     }
+}
+
+fn validate_function_cleanup_tables(
+    executable: &CheckedExecutable,
+    plan: &NativePlanV2,
+    plan_fn: &PlanFunctionV2,
+    mir_fn: &MirFunction,
+) -> Result<(), PlanValidationError> {
+    let fn_id = plan_fn.id;
+    let Some(flow) = &mir_fn.cleanup else {
+        if !plan_fn.cleanup_scopes.is_empty()
+            || !plan_fn.cleanup_params_lifo.is_empty()
+            || plan_fn.has_resource_custody_frame
+        {
+            return Err(PlanValidationError::new(
+                Some(fn_id),
+                None,
+                "unexpected cleanup metadata on function without MIR cleanup::Flow",
+            ));
+        }
+        return Ok(());
+    };
+
+    if plan_fn.cleanup_scopes.len() != flow.scopes.len() {
+        return Err(PlanValidationError::new(
+            Some(fn_id),
+            None,
+            "cleanup_scopes length disagrees with MIR cleanup::Flow",
+        ));
+    }
+
+    let mut expected_has_custody = false;
+    for (s_idx, (ps, ms)) in plan_fn
+        .cleanup_scopes
+        .iter()
+        .zip(flow.scopes.iter())
+        .enumerate()
+    {
+        if ps.scope_id as usize != s_idx {
+            return Err(PlanValidationError::new(
+                Some(fn_id),
+                None,
+                "cleanup_scopes scope_id sequence invalid",
+            ));
+        }
+        let mut expected_owners = Vec::new();
+        for &owner_lid in ms.owners.iter().rev() {
+            let Some(loc_decl) = plan_fn.locals.iter().find(|l| l.id == owner_lid) else {
+                return Err(PlanValidationError::new(
+                    Some(fn_id),
+                    None,
+                    "MIR cleanup owner missing from plan_fn.locals",
+                ));
+            };
+            if plan_type_is_resource_bearing(executable, loc_decl.ty) {
+                expected_owners.push(owner_lid);
+            }
+        }
+        if ps.owners_lifo != expected_owners {
+            return Err(PlanValidationError::new(
+                Some(fn_id),
+                None,
+                "cleanup_scopes owners_lifo order disagrees with reverse MIR initialization order",
+            ));
+        }
+        if !ps.owners_lifo.is_empty() {
+            expected_has_custody = true;
+        }
+    }
+
+    if plan_fn.cleanup_params_lifo != flow.parameters {
+        return Err(PlanValidationError::new(
+            Some(fn_id),
+            None,
+            "cleanup_params_lifo disagrees with MIR cleanup::Flow::parameters",
+        ));
+    }
+    for &pid in &plan_fn.cleanup_params_lifo {
+        let Some((pty, _)) = lookup_place_in_fn(plan_fn, Place::Parameter(pid)) else {
+            return Err(PlanValidationError::new(
+                Some(fn_id),
+                None,
+                "cleanup_params_lifo references unknown ParameterId",
+            ));
+        };
+        if !plan_type_is_resource_bearing(executable, pty) {
+            return Err(PlanValidationError::new(
+                Some(fn_id),
+                None,
+                "cleanup_params_lifo references non-resource parameter",
+            ));
+        }
+    }
+
+    if !plan_fn.cleanup_params_lifo.is_empty() || flow.protected_return {
+        expected_has_custody = true;
+    }
+    if plan_fn.has_resource_custody_frame != expected_has_custody {
+        return Err(PlanValidationError::new(
+            Some(fn_id),
+            None,
+            "has_resource_custody_frame flag disagrees with MIR cleanup custody requirements",
+        ));
+    }
+    if plan_fn.has_resource_custody_frame && plan.trusted_profile.is_none() {
+        return Err(PlanValidationError::new(
+            Some(fn_id),
+            None,
+            "has_resource_custody_frame requires approved trusted profile",
+        ));
+    }
+
+    Ok(())
 }
 
 fn validate_function_soundness(
@@ -671,6 +989,8 @@ fn validate_function_soundness(
             ));
         }
     }
+
+    validate_function_cleanup_tables(executable, plan, plan_fn, mir_fn)?;
 
     for (idx, t) in plan_fn.temps.iter().enumerate() {
         if t.id.0 as usize != idx || !check_plan_type_registered(plan, t.ty) {
@@ -792,6 +1112,7 @@ fn validate_function_soundness(
                 | PlanOpV2::ConstInt { dst, .. }
                 | PlanOpV2::CheckedRangeConst { dst, .. }
                 | PlanOpV2::ReadPlace { dst, .. }
+                | PlanOpV2::MovePlace { dst, .. }
                 | PlanOpV2::BorrowPlace { dst, .. }
                 | PlanOpV2::DerefRead { dst, .. }
                 | PlanOpV2::ReadField { dst, .. }
@@ -804,6 +1125,9 @@ fn validate_function_soundness(
                 | PlanOpV2::ConstructRecord { dst, .. }
                 | PlanOpV2::ConstructResult { dst, .. }
                 | PlanOpV2::CallValue { dst, .. }
+                | PlanOpV2::TrustedOpen { dst, .. }
+                | PlanOpV2::TrustedRead { dst, .. }
+                | PlanOpV2::TrustedFinish { dst, .. }
                 | PlanOpV2::ReadShortCircuitSlot { dst, .. }
                 | PlanOpV2::ForwardResultError { dst, .. } => Some(*dst),
                 PlanOpV2::WriteShortCircuitSlot { slot, .. } => {
@@ -840,6 +1164,10 @@ fn validate_function_soundness(
                 | PlanOpV2::WriteRefField { .. }
                 | PlanOpV2::DerefWrite { .. }
                 | PlanOpV2::BindResultPayload { .. }
+                | PlanOpV2::EnterCleanupScope { .. }
+                | PlanOpV2::MarkCleanupOwnerInit { .. }
+                | PlanOpV2::CleanupLocalOwner { .. }
+                | PlanOpV2::CleanupParamOwner { .. }
                 | PlanOpV2::IncrementTempRegionCounter { .. }
                 | PlanOpV2::RetireTempRegionOwners { .. } => None,
             };
@@ -1122,6 +1450,17 @@ fn validate_function_soundness(
                 PlanOpV2::ReadPlace { dst, place } => {
                     let (pty, _) = lookup_place_in_fn(plan_fn, *place)
                         .ok_or_else(|| err("invalid ReadPlace"))?;
+                    if plan_type_is_resource_bearing(executable, pty) {
+                        return Err(err("ReadPlace cannot read a resource-bearing place"));
+                    }
+                    def_temp(*dst, pty, &mut temp_def_block, &mut live_in_block)?;
+                }
+                PlanOpV2::MovePlace { dst, place } => {
+                    let (pty, _) = lookup_place_in_fn(plan_fn, *place)
+                        .ok_or_else(|| err("invalid MovePlace"))?;
+                    if !plan_type_is_resource_bearing(executable, pty) {
+                        return Err(err("MovePlace requires a resource-bearing place"));
+                    }
                     def_temp(*dst, pty, &mut temp_def_block, &mut live_in_block)?;
                 }
                 PlanOpV2::BorrowPlace {
@@ -1141,6 +1480,9 @@ fn validate_function_soundness(
                         BorrowKind::Shared => PlanTypeV2::SharedRef(*referent),
                         BorrowKind::Mutable => PlanTypeV2::MutableRef(*referent),
                     };
+                    if !check_plan_type_registered(plan, ref_ty) {
+                        return Err(err("BorrowPlace produces unregistered reference type"));
+                    }
                     def_temp(*dst, ref_ty, &mut temp_def_block, &mut live_in_block)?;
                 }
                 PlanOpV2::DerefRead {
@@ -1435,6 +1777,139 @@ fn validate_function_soundness(
                         }
                     }
                 }
+                PlanOpV2::TrustedOpen {
+                    dst,
+                    ordinal,
+                    result,
+                    call_site,
+                } => {
+                    let tp = plan
+                        .trusted_profile
+                        .as_ref()
+                        .ok_or_else(|| err("TrustedOpen without plan.trusted_profile"))?;
+                    let row = tp
+                        .invocations
+                        .get(*ordinal as usize)
+                        .ok_or_else(|| err("TrustedOpen ordinal OOB"))?;
+                    if row.ordinal != *ordinal
+                        || row.function_id as usize != fn_id.0
+                        || row.op_binding != encode_trusted_binding(Binding::SensorOpenV1)
+                        || row.result_id as usize != result.0
+                        || row.call_stop_site_id != call_site.0
+                        || (call_site.0 as usize) >= plan.stop_sites.len()
+                    {
+                        return Err(err("TrustedOpen metadata row mismatch"));
+                    }
+                    if lookup_result_payload_type(plan, *result, ResultTag::Ok)
+                        != Some(PlanTypeV2::Resource(tp.sensor_type))
+                        || !matches!(
+                            lookup_result_payload_type(plan, *result, ResultTag::Error),
+                            Some(PlanTypeV2::Range(_))
+                        )
+                    {
+                        return Err(err("TrustedOpen Result payload types invalid"));
+                    }
+                    def_temp(
+                        *dst,
+                        PlanTypeV2::Result(*result),
+                        &mut temp_def_block,
+                        &mut live_in_block,
+                    )?;
+                }
+                PlanOpV2::TrustedRead {
+                    dst,
+                    ordinal,
+                    result,
+                    sensor_ref,
+                    call_site,
+                } => {
+                    let tp = plan
+                        .trusted_profile
+                        .as_ref()
+                        .ok_or_else(|| err("TrustedRead without plan.trusted_profile"))?;
+                    let row = tp
+                        .invocations
+                        .get(*ordinal as usize)
+                        .ok_or_else(|| err("TrustedRead ordinal OOB"))?;
+                    if row.ordinal != *ordinal
+                        || row.function_id as usize != fn_id.0
+                        || row.op_binding != encode_trusted_binding(Binding::SensorReadV1)
+                        || row.result_id as usize != result.0
+                        || row.call_stop_site_id != call_site.0
+                        || (call_site.0 as usize) >= plan.stop_sites.len()
+                    {
+                        return Err(err("TrustedRead metadata row mismatch"));
+                    }
+                    if temp_ty(*sensor_ref, &live_in_block)?
+                        != PlanTypeV2::SharedRef(ReferentType::Resource(tp.sensor_type))
+                    {
+                        return Err(err("TrustedRead sensor_ref must be &Sensor"));
+                    }
+                    if !matches!(
+                        lookup_result_payload_type(plan, *result, ResultTag::Ok),
+                        Some(PlanTypeV2::Range(_))
+                    ) || !matches!(
+                        lookup_result_payload_type(plan, *result, ResultTag::Error),
+                        Some(PlanTypeV2::Range(_))
+                    ) {
+                        return Err(err("TrustedRead Result payload types invalid"));
+                    }
+                    def_temp(
+                        *dst,
+                        PlanTypeV2::Result(*result),
+                        &mut temp_def_block,
+                        &mut live_in_block,
+                    )?;
+                }
+                PlanOpV2::TrustedFinish {
+                    dst,
+                    ordinal,
+                    result,
+                    sensor,
+                    call_site,
+                    cleanup_site,
+                    deliver_site,
+                } => {
+                    let tp = plan
+                        .trusted_profile
+                        .as_ref()
+                        .ok_or_else(|| err("TrustedFinish without plan.trusted_profile"))?;
+                    let row = tp
+                        .invocations
+                        .get(*ordinal as usize)
+                        .ok_or_else(|| err("TrustedFinish ordinal OOB"))?;
+                    if row.ordinal != *ordinal
+                        || row.function_id as usize != fn_id.0
+                        || row.op_binding != encode_trusted_binding(Binding::SensorFinishV1)
+                        || row.result_id as usize != result.0
+                        || row.call_stop_site_id != call_site.0
+                        || row.cleanup_stop_site_id != cleanup_site.0
+                        || row.deliver_stop_site_id != deliver_site.0
+                        || (call_site.0 as usize) >= plan.stop_sites.len()
+                        || (cleanup_site.0 as usize) >= plan.stop_sites.len()
+                        || (deliver_site.0 as usize) >= plan.stop_sites.len()
+                    {
+                        return Err(err("TrustedFinish metadata row mismatch"));
+                    }
+                    if temp_ty(*sensor, &live_in_block)? != PlanTypeV2::Resource(tp.sensor_type) {
+                        return Err(err("TrustedFinish sensor must be owned Sensor"));
+                    }
+                    if !matches!(
+                        lookup_result_payload_type(plan, *result, ResultTag::Ok),
+                        Some(PlanTypeV2::Range(_))
+                    ) || !matches!(
+                        lookup_result_payload_type(plan, *result, ResultTag::Error),
+                        Some(PlanTypeV2::Range(_))
+                    ) {
+                        return Err(err("TrustedFinish Result payload types invalid"));
+                    }
+                    def_temp(
+                        *dst,
+                        PlanTypeV2::Result(*result),
+                        &mut temp_def_block,
+                        &mut live_in_block,
+                    )?;
+                }
                 PlanOpV2::WriteLocal {
                     local,
                     src,
@@ -1617,6 +2092,60 @@ fn validate_function_soundness(
                         &mut live_in_block,
                     )?;
                 }
+                PlanOpV2::EnterCleanupScope { scope_id } => {
+                    let valid = plan_fn.has_resource_custody_frame
+                        && plan_fn
+                            .cleanup_scopes
+                            .get(*scope_id as usize)
+                            .is_some_and(|s| s.scope_id == *scope_id && !s.owners_lifo.is_empty());
+                    if !valid {
+                        return Err(err("EnterCleanupScope invalid scope_id or custody frame"));
+                    }
+                }
+                PlanOpV2::MarkCleanupOwnerInit { local } => {
+                    let Some((lty, _)) = lookup_place_in_fn(plan_fn, Place::Local(*local)) else {
+                        return Err(err("MarkCleanupOwnerInit unknown local"));
+                    };
+                    if !plan_fn.has_resource_custody_frame
+                        || !plan_type_is_resource_bearing(executable, lty)
+                        || !plan_fn
+                            .cleanup_scopes
+                            .iter()
+                            .any(|s| s.owners_lifo.contains(local))
+                    {
+                        return Err(err(
+                            "MarkCleanupOwnerInit local not a registered cleanup owner",
+                        ));
+                    }
+                }
+                PlanOpV2::CleanupLocalOwner { local, site } => {
+                    let Some((lty, _)) = lookup_place_in_fn(plan_fn, Place::Local(*local)) else {
+                        return Err(err("CleanupLocalOwner unknown local"));
+                    };
+                    if !plan_fn.has_resource_custody_frame
+                        || (site.0 as usize) >= plan.stop_sites.len()
+                        || !plan_type_is_resource_bearing(executable, lty)
+                        || !plan_fn
+                            .cleanup_scopes
+                            .iter()
+                            .any(|s| s.owners_lifo.contains(local))
+                    {
+                        return Err(err("CleanupLocalOwner local or stop site invalid"));
+                    }
+                }
+                PlanOpV2::CleanupParamOwner { param, site } => {
+                    let Some((pty, _)) = lookup_place_in_fn(plan_fn, Place::Parameter(*param))
+                    else {
+                        return Err(err("CleanupParamOwner unknown parameter"));
+                    };
+                    if !plan_fn.has_resource_custody_frame
+                        || (site.0 as usize) >= plan.stop_sites.len()
+                        || !plan_type_is_resource_bearing(executable, pty)
+                        || !plan_fn.cleanup_params_lifo.contains(param)
+                    {
+                        return Err(err("CleanupParamOwner parameter or stop site invalid"));
+                    }
+                }
                 PlanOpV2::ResetTempRegionCounter { counter } => {
                     let idx = counter.0 as usize;
                     if idx >= plan_fn.temp_region_counters.len() {
@@ -1762,6 +2291,7 @@ fn find_temp_point(
 }
 
 struct MirReplayCursor<'p> {
+    executable: &'p CheckedExecutable,
     plan: &'p NativePlanV2,
     plan_fn: &'p PlanFunctionV2,
     visited_blocks: Vec<bool>,
@@ -1894,10 +2424,12 @@ impl<'p> MirReplayCursor<'p> {
         }
     }
 
-    fn replay_cleanup_exit(
+    fn replay_cleanup_owner_init(
         &mut self,
         mir_fn: &MirFunction,
         bb_id: BasicBlockId,
+        stmt_idx: usize,
+        expected_local: LocalId,
     ) -> Result<(), PlanValidationError> {
         let Some(flow) = &mir_fn.cleanup else {
             return Ok(());
@@ -1906,17 +2438,79 @@ impl<'p> MirReplayCursor<'p> {
             .blocks
             .get(bb_id.0)
             .ok_or_else(|| self.err("missing cleanup block row in MIR"))?;
-        if block_flow.exit.is_empty() {
+        let Some(init) = block_flow
+            .initialize
+            .iter()
+            .find(|i| i.statement == stmt_idx)
+        else {
             return Ok(());
+        };
+        if init.local != expected_local {
+            return Err(self.err("MIR cleanup Initialization local mismatch"));
+        }
+        self.expect_op_fuel(init.origin.span)?;
+        match self.next_op()? {
+            PlanOpV2::MarkCleanupOwnerInit { local } if *local == expected_local => Ok(()),
+            _ => Err(self.err("MarkCleanupOwnerInit mismatch after Let or BindResult")),
+        }
+    }
+
+    fn replay_cleanup_exit(
+        &mut self,
+        mir_fn: &MirFunction,
+        bb_id: BasicBlockId,
+    ) -> Result<Option<Span>, PlanValidationError> {
+        let Some(flow) = &mir_fn.cleanup else {
+            return Ok(None);
+        };
+        let block_flow = flow
+            .blocks
+            .get(bb_id.0)
+            .ok_or_else(|| self.err("missing cleanup block row in MIR"))?;
+        if block_flow.exit.is_empty() {
+            return Ok(None);
         }
         let exit_span = block_flow
             .exit_origin
             .ok_or_else(|| self.err("missing cleanup exit_origin in MIR"))?
             .span;
-        for _ in &block_flow.exit {
+        for scope_id in &block_flow.exit {
             self.expect_op_fuel(exit_span)?;
+            let scope_decl = self
+                .plan_fn
+                .cleanup_scopes
+                .get(scope_id.0)
+                .ok_or_else(|| self.err("cleanup ScopeId OOB in replay"))?;
+            for &expected_local in &scope_decl.owners_lifo {
+                match self.next_op()? {
+                    PlanOpV2::CleanupLocalOwner { local, site } if *local == expected_local => {
+                        self.check_stop_site(*site, exit_span, None, None)?;
+                    }
+                    _ => return Err(self.err("CleanupLocalOwner LIFO correspondence mismatch")),
+                }
+            }
         }
-        Ok(())
+        Ok(Some(exit_span))
+    }
+
+    fn replay_return_cleanup(
+        &mut self,
+        mir_fn: &MirFunction,
+        bb_id: BasicBlockId,
+        default_term_span: Span,
+    ) -> Result<Span, PlanValidationError> {
+        let active_span = self
+            .replay_cleanup_exit(mir_fn, bb_id)?
+            .unwrap_or(default_term_span);
+        for &expected_param in &self.plan_fn.cleanup_params_lifo {
+            match self.next_op()? {
+                PlanOpV2::CleanupParamOwner { param, site } if *param == expected_param => {
+                    self.check_stop_site(*site, active_span, None, None)?;
+                }
+                _ => return Err(self.err("CleanupParamOwner correspondence mismatch")),
+            }
+        }
+        Ok(active_span)
     }
 
     fn replay_finish_temporary(
@@ -1924,7 +2518,7 @@ impl<'p> MirReplayCursor<'p> {
         temp_flow: &TempFlow,
         point: &Point,
         push_op_span: Span,
-        root_is_result_temp: bool,
+        root_is_registered_temp: bool,
     ) -> Result<(), PlanValidationError> {
         if !point.complete {
             return Ok(());
@@ -1935,7 +2529,7 @@ impl<'p> MirReplayCursor<'p> {
             .ok_or_else(|| self.err("temporary region OOB in replay"))?;
         let expected_counter = TempRegionCounterId(reg.id.0 as u32);
         self.expect_op_fuel(push_op_span)?;
-        if !matches!(reg.destination, TempDestination::NoValue(_)) && root_is_result_temp {
+        if !matches!(reg.destination, TempDestination::NoValue(_)) && root_is_registered_temp {
             self.expect_op_fuel(push_op_span)?;
         }
         self.expect_op_fuel(push_op_span)?;
@@ -1983,13 +2577,13 @@ impl<'p> MirReplayCursor<'p> {
                 .ok_or_else(|| self.err("missing root SiteId in temporary Point"))?;
             let val =
                 self.replay_expr_at_site(program, mir_block, expr, 1, push_op_span, tf, site_id)?;
-            let root_is_result = tf
+            let site_meta = tf
                 .sites
                 .get(site_id.0)
-                .ok_or_else(|| self.err("temporary SiteId OOB"))?
-                .result_plan
-                .is_some();
-            self.replay_finish_temporary(tf, p, push_op_span, root_is_result)?;
+                .ok_or_else(|| self.err("temporary SiteId OOB"))?;
+            let root_is_registered_temp =
+                site_meta.result_plan.is_some() || site_meta.plan.is_some();
+            self.replay_finish_temporary(tf, p, push_op_span, root_is_registered_temp)?;
             Ok(val)
         } else {
             self.replay_expr_plain(program, mir_block, expr, 1, base_op_span)
@@ -2032,7 +2626,7 @@ impl<'p> MirReplayCursor<'p> {
             Some(temp_flow),
             Some(site_id),
         )?;
-        if site_meta.result_plan.is_some() {
+        if site_meta.result_plan.is_some() || site_meta.plan.is_some() {
             self.expect_expr_fuel(parent_op_span, expr.span)?;
             let expected_counter = TempRegionCounterId(site_meta.region.0 as u32);
             match self.next_op()? {
@@ -2088,6 +2682,7 @@ impl<'p> MirReplayCursor<'p> {
         temp_flow: Option<&TempFlow>,
         site_id: Option<SiteId>,
     ) -> Result<TempId, PlanValidationError> {
+        let expr_ty = PlanTypeV2::from_expr_type(expr.ty).map_err(|m| self.err(m))?;
         self.expect_expr_fuel(op_span, expr.span)?;
         match self.next_op()? {
             PlanOpV2::CheckExprDepth {
@@ -2134,14 +2729,34 @@ impl<'p> MirReplayCursor<'p> {
                     _ => Err(self.err("CheckedRangeConst mismatch")),
                 }
             }
-            ExprKind::Parameter(pid) => match self.next_op()? {
-                PlanOpV2::ReadPlace { dst, place } if *place == Place::Parameter(*pid) => Ok(*dst),
-                _ => Err(self.err("Parameter ReadPlace mismatch")),
-            },
-            ExprKind::Local(lid) => match self.next_op()? {
-                PlanOpV2::ReadPlace { dst, place } if *place == Place::Local(*lid) => Ok(*dst),
-                _ => Err(self.err("Local ReadPlace mismatch")),
-            },
+            ExprKind::Parameter(pid) => {
+                let expected_place = Place::Parameter(*pid);
+                if plan_type_is_resource_bearing(self.executable, expr_ty) {
+                    match self.next_op()? {
+                        PlanOpV2::MovePlace { dst, place } if *place == expected_place => Ok(*dst),
+                        _ => Err(self.err("Parameter MovePlace mismatch")),
+                    }
+                } else {
+                    match self.next_op()? {
+                        PlanOpV2::ReadPlace { dst, place } if *place == expected_place => Ok(*dst),
+                        _ => Err(self.err("Parameter ReadPlace mismatch")),
+                    }
+                }
+            }
+            ExprKind::Local(lid) => {
+                let expected_place = Place::Local(*lid);
+                if plan_type_is_resource_bearing(self.executable, expr_ty) {
+                    match self.next_op()? {
+                        PlanOpV2::MovePlace { dst, place } if *place == expected_place => Ok(*dst),
+                        _ => Err(self.err("Local MovePlace mismatch")),
+                    }
+                } else {
+                    match self.next_op()? {
+                        PlanOpV2::ReadPlace { dst, place } if *place == expected_place => Ok(*dst),
+                        _ => Err(self.err("Local ReadPlace mismatch")),
+                    }
+                }
+            }
             ExprKind::Borrow { kind, place } => match self.next_op()? {
                 PlanOpV2::BorrowPlace {
                     dst,
@@ -2288,7 +2903,7 @@ impl<'p> MirReplayCursor<'p> {
                     program, mir_block, payload, next_depth, op_span, temp_flow, site_id, 0,
                 )?;
                 self.expect_expr_fuel(op_span, expr.span)?;
-                if matches!(payload.ty, ExprType::Result(_)) {
+                if matches!(payload.ty, ExprType::Result(_) | ExprType::Resource(_)) {
                     self.expect_expr_fuel(op_span, expr.span)?;
                 }
                 match self.next_op()? {
@@ -2299,6 +2914,124 @@ impl<'p> MirReplayCursor<'p> {
                         payload: ap,
                     } if ar == result && at == tag && *ap == payload_t => Ok(*dst),
                     _ => Err(self.err("ConstructResult mismatch")),
+                }
+            }
+            ExprKind::TrustedCall {
+                operation,
+                arguments,
+            } => {
+                let Some(active_site) = site_id else {
+                    return Err(self.err("TrustedCall missing temporary SiteId in replay"));
+                };
+                let Some(approved) = self.executable.trusted.as_ref() else {
+                    return Err(self.err("TrustedCall without approved trusted profile in replay"));
+                };
+                for _ in 0..approved.invocations.len() {
+                    self.expect_expr_fuel(op_span, expr.span)?;
+                }
+                let inv = approved
+                    .invocations
+                    .iter()
+                    .find(|p| {
+                        p.function == self.plan_fn.id
+                            && p.site == active_site
+                            && p.operation == *operation
+                            && p.source == expr.span
+                    })
+                    .ok_or_else(|| {
+                        self.err("TrustedCall missing matching approved Invocation in replay")
+                    })?;
+                let op_desc = approved
+                    .catalog
+                    .operation(*operation)
+                    .ok_or_else(|| self.err("TrustedCall unknown catalog operation in replay"))?;
+                let mut expected_args = Vec::with_capacity(arguments.len());
+                for (a_idx, arg) in arguments.iter().enumerate() {
+                    expected_args.push(self.replay_child_expr(
+                        program, mir_block, arg, next_depth, op_span, temp_flow, site_id, a_idx,
+                    )?);
+                }
+                match op_desc.binding {
+                    Binding::SensorOpenV1 => {
+                        if !expected_args.is_empty() {
+                            return Err(self.err("SensorOpenV1 unexpected argument count"));
+                        }
+                        match self.next_op()? {
+                            PlanOpV2::TrustedOpen {
+                                dst,
+                                ordinal,
+                                result,
+                                call_site,
+                            } if *ordinal as usize == inv.ordinal && *result == inv.result => {
+                                self.check_stop_site(*call_site, op_span, Some(expr.span), None)?;
+                                Ok(*dst)
+                            }
+                            _ => Err(self.err("TrustedOpen correspondence mismatch")),
+                        }
+                    }
+                    Binding::SensorReadV1 => {
+                        if expected_args.len() != 1 {
+                            return Err(self.err("SensorReadV1 unexpected argument count"));
+                        }
+                        match self.next_op()? {
+                            PlanOpV2::TrustedRead {
+                                dst,
+                                ordinal,
+                                result,
+                                sensor_ref,
+                                call_site,
+                            } if *ordinal as usize == inv.ordinal
+                                && *result == inv.result
+                                && *sensor_ref == expected_args[0] =>
+                            {
+                                self.check_stop_site(*call_site, op_span, Some(expr.span), None)?;
+                                Ok(*dst)
+                            }
+                            _ => Err(self.err("TrustedRead correspondence mismatch")),
+                        }
+                    }
+                    Binding::SensorFinishV1 => {
+                        if expected_args.len() != 1 {
+                            return Err(self.err("SensorFinishV1 unexpected argument count"));
+                        }
+                        let comp = inv
+                            .completion
+                            .as_ref()
+                            .ok_or_else(|| self.err("SensorFinishV1 lacks CompletionPlan"))?;
+                        match self.next_op()? {
+                            PlanOpV2::TrustedFinish {
+                                dst,
+                                ordinal,
+                                result,
+                                sensor,
+                                call_site,
+                                cleanup_site,
+                                deliver_site,
+                            } if *ordinal as usize == inv.ordinal
+                                && *result == inv.result
+                                && *sensor == expected_args[0] =>
+                            {
+                                self.check_stop_site(*call_site, op_span, Some(expr.span), None)?;
+                                self.check_stop_site(
+                                    *cleanup_site,
+                                    comp.cleanup.span,
+                                    Some(inv.source),
+                                    None,
+                                )?;
+                                self.check_stop_site(
+                                    *deliver_site,
+                                    comp.delivery.span,
+                                    Some(inv.source),
+                                    None,
+                                )?;
+                                Ok(*dst)
+                            }
+                            _ => Err(self.err("TrustedFinish correspondence mismatch")),
+                        }
+                    }
+                    Binding::SensorReleaseV1 => {
+                        Err(self.err("cleanup-only SensorReleaseV1 in expression replay"))
+                    }
                 }
             }
             ExprKind::Call {
@@ -2519,10 +3252,9 @@ impl<'p> MirReplayCursor<'p> {
                     }
                 }
             }
-            ExprKind::IfValue { .. }
-            | ExprKind::TrustedCall { .. }
-            | ExprKind::FieldAccess(_)
-            | ExprKind::OldField(_) => Err(self.err("inadmissible MIR expression in replay")),
+            ExprKind::IfValue { .. } | ExprKind::FieldAccess(_) | ExprKind::OldField(_) => {
+                Err(self.err("inadmissible MIR expression in replay"))
+            }
         }
     }
 }
@@ -2543,6 +3275,7 @@ fn validate_function_mir_correspondence(
         .map(|b| vec![false; b.ops.len()])
         .collect();
     let mut cursor = MirReplayCursor {
+        executable,
         plan,
         plan_fn,
         visited_blocks: vec![false; plan_fn.blocks.len()],
@@ -2571,8 +3304,19 @@ fn validate_function_mir_correspondence(
                 .blocks
                 .get(bb_id.0)
                 .ok_or_else(|| cursor.err("missing cleanup block row"))?;
-            if let Some((_scope, enter_origin)) = block_cleanup.enter {
+            if let Some((scope, enter_origin)) = block_cleanup.enter {
                 cursor.expect_op_fuel(enter_origin.span)?;
+                let has_owners = plan_fn
+                    .cleanup_scopes
+                    .get(scope.0)
+                    .is_some_and(|s| !s.owners_lifo.is_empty());
+                if has_owners {
+                    match cursor.next_op()? {
+                        PlanOpV2::EnterCleanupScope { scope_id }
+                            if *scope_id as usize == scope.0 => {}
+                        _ => return Err(cursor.err("EnterCleanupScope correspondence mismatch")),
+                    }
+                }
             }
         }
 
@@ -2602,6 +3346,7 @@ fn validate_function_mir_correspondence(
                         } if al == local && *src == val => {}
                         _ => return Err(cursor.err("Let WriteLocal correspondence mismatch")),
                     }
+                    cursor.replay_cleanup_owner_init(mir_fn, bb_id, stmt_idx, *local)?;
                 }
                 Statement::Assign { local, value, span } => {
                     cursor.expect_op_fuel(*span)?;
@@ -2656,13 +3401,13 @@ fn validate_function_mir_correspondence(
                             tf,
                             site_id,
                         )?;
-                        let root_is_res = tf
+                        let site_meta = tf
                             .sites
                             .get(site_id.0)
-                            .ok_or_else(|| cursor.err("ReplaceOwned site OOB"))?
-                            .result_plan
-                            .is_some();
-                        cursor.replay_finish_temporary(tf, p, origin.span, root_is_res)?;
+                            .ok_or_else(|| cursor.err("ReplaceOwned site OOB"))?;
+                        let root_is_reg =
+                            site_meta.result_plan.is_some() || site_meta.plan.is_some();
+                        cursor.replay_finish_temporary(tf, p, origin.span, root_is_reg)?;
                         v
                     } else {
                         cursor.expect_op_fuel(origin.span)?;
@@ -2859,6 +3604,7 @@ fn validate_function_mir_correspondence(
                         } if al == local && ar == result && at == tag => *slot,
                         _ => return Err(cursor.err("BindResultPayload correspondence mismatch")),
                     };
+                    cursor.replay_cleanup_owner_init(mir_fn, bb_id, stmt_idx, *local)?;
                     cursor.expect_op_fuel(*pattern_origin)?;
                     observed_bind_or_forward_slot[bb_id.0] = Some(bound_slot);
                 }
@@ -2871,7 +3617,7 @@ fn validate_function_mir_correspondence(
 
         match mir_block.terminator() {
             Terminator::Goto { target } => {
-                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                let _ = cursor.replay_cleanup_exit(mir_fn, bb_id)?;
                 let expected_target = plan_fn.mir_block_entries[target.0];
                 match cursor.expect_end_of_ops()? {
                     PlanTerminatorV2::Goto { target: actual } if actual == expected_target => {}
@@ -2886,7 +3632,7 @@ fn validate_function_mir_correspondence(
                 let cond_t = cursor.replay_point_expr(
                     program, bb_id, condition, term_span, temp_flow, term_point,
                 )?;
-                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                let _ = cursor.replay_cleanup_exit(mir_fn, bb_id)?;
                 let expected_then = plan_fn.mir_block_entries[then_target.0];
                 let expected_else = plan_fn.mir_block_entries[else_target.0];
                 match cursor.expect_end_of_ops()? {
@@ -2916,7 +3662,7 @@ fn validate_function_mir_correspondence(
                     } if ar == result && *src == scrut_t => *slot,
                     _ => return Err(cursor.err("Match WriteResultScrutineeSlot mismatch")),
                 };
-                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                let _ = cursor.replay_cleanup_exit(mir_fn, bb_id)?;
                 let expected_ok = plan_fn.mir_block_entries[ok_target.0];
                 let expected_err = plan_fn.mir_block_entries[error_target.0];
                 match cursor.expect_end_of_ops()? {
@@ -2965,7 +3711,7 @@ fn validate_function_mir_correspondence(
                     } if *ar == operation.inner && *src == init_t => *slot,
                     _ => return Err(cursor.err("Propagate WriteResultScrutineeSlot mismatch")),
                 };
-                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                let _ = cursor.replay_cleanup_exit(mir_fn, bb_id)?;
                 let expected_ok = plan_fn.mir_block_entries[ok_target.0];
                 let expected_err = plan_fn.mir_block_entries[error_target.0];
                 match cursor.expect_end_of_ops()? {
@@ -3002,10 +3748,10 @@ fn validate_function_mir_correspondence(
                     } if *inner == operation.inner && *outer == operation.outer => (*dst, *slot),
                     _ => return Err(cursor.err("ForwardResultError correspondence mismatch")),
                 };
-                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                let active_span = cursor.replay_return_cleanup(mir_fn, bb_id, term_span)?;
                 match cursor.expect_end_of_ops()? {
                     PlanTerminatorV2::ReturnValue { value, site } if value == fwd_dst => {
-                        cursor.check_stop_site(site, term_span, None, None)?;
+                        cursor.check_stop_site(site, active_span, None, None)?;
                     }
                     _ => return Err(cursor.err("ForwardError ReturnValue terminator mismatch")),
                 }
@@ -3014,16 +3760,16 @@ fn validate_function_mir_correspondence(
             Terminator::Return { value } => {
                 let val_t = cursor
                     .replay_point_expr(program, bb_id, value, term_span, temp_flow, term_point)?;
-                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                let active_span = cursor.replay_return_cleanup(mir_fn, bb_id, term_span)?;
                 match cursor.expect_end_of_ops()? {
                     PlanTerminatorV2::ReturnValue { value: av, site } if av == val_t => {
-                        cursor.check_stop_site(site, term_span, None, None)?;
+                        cursor.check_stop_site(site, active_span, None, None)?;
                     }
                     _ => return Err(cursor.err("ReturnValue terminator correspondence mismatch")),
                 }
             }
             Terminator::ReturnNoValue => {
-                cursor.replay_cleanup_exit(mir_fn, bb_id)?;
+                let _ = cursor.replay_return_cleanup(mir_fn, bb_id, term_span)?;
                 match cursor.expect_end_of_ops()? {
                     PlanTerminatorV2::ReturnVoid => {}
                     _ => return Err(cursor.err("ReturnVoid terminator correspondence mismatch")),

@@ -961,7 +961,7 @@ fn assert_rejected_extension_str(output: &Output, raw_path: &str) {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "error: unsupported source file extension for `{raw_path}`; Bowfin source files must use the .bow extension\n"
+            "error: unsupported source file extension for '{raw_path}'; Bowfin source files must use the .bow extension\n"
         ),
         "{raw_path}"
     );

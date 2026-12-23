@@ -37,7 +37,7 @@ jobs:
 
       - name: Verify default Cargo command
         run: |
-          test "$(cargo run --locked --quiet -- --version)" = "bowfin 0.0.1 (vertical-slice prototype)"
+          test "$(cargo run --locked --quiet -- --version)" = "Bowfin v0.0.1 (Goldfish)"
 
       - name: Verify clean network clone and installed commands
         shell: bash
@@ -74,7 +74,7 @@ jobs:
             printf 'Installed check %s passed: ' "$label"
             cat "$M7_TEMP/$label.out"
           }
-          printf '%s\n' 'bowfin 0.0.1 (vertical-slice prototype)' > "$M7_TEMP/bowfin-version.expected"
+          printf '%s\n' 'Bowfin v0.0.1 (Goldfish)' > "$M7_TEMP/bowfin-version.expected"
           check_installed bowfin-version "$M7_TEMP/bowfin-version.expected" "$M7_INSTALL/bin/bowfin" --version
 
           cp "$M7_SOURCE/examples/ordinary_run.bow" "$M7_TEMP/ordinary.bow"
@@ -92,7 +92,7 @@ jobs:
             set -e
             test "$M7_KLX_STATUS" -eq 2
             test ! -s "$M7_TEMP/$M7_COMMAND-klx.out"
-            printf 'error: unsupported source file extension for `%s`; Bowfin source files must use the .bow extension\n' \
+            printf "error: unsupported source file extension for '%s'; Bowfin source files must use the .bow extension\n" \
               "$M7_TEMP/ordinary.klx" > "$M7_TEMP/$M7_COMMAND-klx.expected-err"
             cmp "$M7_TEMP/$M7_COMMAND-klx.expected-err" "$M7_TEMP/$M7_COMMAND-klx.err"
             printf 'Installed check %s-klx rejected legacy extension with exit code 2\n' "$M7_COMMAND"

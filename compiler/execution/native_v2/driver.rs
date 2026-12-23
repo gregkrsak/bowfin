@@ -55,6 +55,9 @@ pub enum NativeBackend {
 pub enum NativeOutputMode {
     /// Compile and link a standalone `x86_64-unknown-linux-gnu` native ELF binary.
     Executable(NativeBackend),
+    /// Compile and link a hardened position-independent shared object for in-process
+    /// session loading on x86_64-unknown-linux-gnu without an OS main entrypoint.
+    SharedObject(NativeBackend),
     /// Emit Direct LLVM IR (`.ll`) offline without requiring `llc-18` or `gcc`.
     EmitLlvmIr,
     /// Emit 5-section Restricted C17 (`.c`) offline without requiring `gcc` or `llc-18`.
@@ -110,7 +113,7 @@ impl fmt::Display for NativeBuildError {
             Self::Execution(err) => write!(f, "{err}"),
             Self::Rejected(diag) => write!(
                 f,
-                "Stage N2B-1 native admission rejected at {}:{}: {}",
+                "Stage N2B-2a native admission rejected at {}:{}: {}",
                 diag.primary_line, diag.primary_column, diag.primary_reason
             ),
             Self::Internal(msg) => write!(f, "native codegen internal failure: {msg}"),
@@ -153,6 +156,13 @@ impl<'a> NativeBuildSession<'a> {
             NativeOutputMode::Executable(backend) => {
                 compile_native_executable(&self.prepared, backend, request)
             }
+            NativeOutputMode::SharedObject(backend) => compile_prepared_shared_object(
+                &self.prepared,
+                backend,
+                &request.output_path,
+                request.llc_override.as_deref(),
+                request.gcc_override.as_deref(),
+            ),
         }
     }
 }
@@ -203,12 +213,12 @@ fn summarize_rejection(
         })
         .collect();
 
-    // Identify rejections deferred specifically to Stage N2B-2 so CLI reporting
-    // can direct callers to run resource-bearing or effectful programs in the
-    // reference interpreter.
+    // Identify rejections involving unapproved trusted profiles, synthetic
+    // record-resource cleanup or temporaries, or unsupported resource
+    // constructs so CLI reporting can direct callers to run in the reference
+    // interpreter.
     let stage_n2b_reasons = [
         RejectionReason::TrustedProfile,
-        RejectionReason::NonEmptyEffects,
         RejectionReason::CleanupFlowPresent,
         RejectionReason::TemporariesFlowPresent,
         RejectionReason::ResourceType,
@@ -378,11 +388,132 @@ fn compile_native_executable(
     write_file_atomically(&request.output_path, &exe_bytes, true)
 }
 
+// Compile and link a hardened position-independent ELF shared object (.so)
+// omitting the standalone CLI main entrypoint and mutable static host buffer
+// so multiple in-process dlopen sessions never alias global custody memory.
+pub(in crate::execution) fn compile_prepared_shared_object(
+    prepared: &PreparedNativeModuleV2<'_>,
+    backend: NativeBackend,
+    output_path: &Path,
+    llc_override: Option<&Path>,
+    gcc_override: Option<&Path>,
+) -> Result<(), NativeBuildError> {
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        return Err(NativeBuildError::Toolchain(
+            "Stage N2B-2b shared-object linking requires an x86_64-unknown-linux-gnu host"
+                .to_owned(),
+        ));
+    }
+
+    let gcc = resolve_authentic_gcc(gcc_override).map_err(NativeBuildError::Toolchain)?;
+
+    let scratch = ScratchWorkspace::new(match backend {
+        NativeBackend::Llvm => "so-llvm",
+        NativeBackend::C => "so-c17",
+    })?;
+
+    let rt_h = scratch.dir.join("bowfin_rt_v2.h");
+    let rt_c = scratch.dir.join("bowfin_rt_v2.c");
+    let rt_obj = scratch.dir.join("bowfin_rt_v2.o");
+    fs::write(&rt_h, BOWFIN_RT_V2_H)
+        .map_err(|e| NativeBuildError::Toolchain(format!("failed to stage bowfin_rt_v2.h: {e}")))?;
+    fs::write(&rt_c, BOWFIN_RT_V2_C)
+        .map_err(|e| NativeBuildError::Toolchain(format!("failed to stage bowfin_rt_v2.c: {e}")))?;
+
+    let module_obj = scratch.dir.join("bowfin_module_v2.o");
+    match backend {
+        NativeBackend::Llvm => {
+            let llc = resolve_pinned_llc(llc_override).map_err(NativeBuildError::Toolchain)?;
+            let ir = prepared
+                .emit_llvm_ir()
+                .map_err(|e| NativeBuildError::Internal(e.to_string()))?;
+            let ll_path = scratch.dir.join("bowfin_module_v2.ll");
+            fs::write(&ll_path, ir.as_bytes()).map_err(|e| {
+                NativeBuildError::Toolchain(format!("failed to stage emitted LLVM IR: {e}"))
+            })?;
+
+            run_checked_tool(
+                Command::new(&llc)
+                    .args([
+                        "-O0",
+                        "-mtriple=x86_64-unknown-linux-gnu",
+                        "-mcpu=x86-64",
+                        "-relocation-model=pic",
+                        "-code-model=small",
+                        "-filetype=obj",
+                    ])
+                    .arg(&ll_path)
+                    .arg("-o")
+                    .arg(&module_obj),
+                "llc-18 Direct LLVM shared-object compilation",
+            )?;
+        }
+        NativeBackend::C => {
+            let c_src = prepared
+                .emit_c17()
+                .map_err(|e| NativeBuildError::Internal(e.to_string()))?;
+            let c_path = scratch.dir.join("bowfin_module_v2.c");
+            fs::write(&c_path, c_src.as_bytes()).map_err(|e| {
+                NativeBuildError::Toolchain(format!("failed to stage emitted Restricted C17: {e}"))
+            })?;
+
+            compile_c17_object(
+                &gcc,
+                &scratch.dir,
+                &c_path,
+                &module_obj,
+                "Restricted C17 shared-object module",
+            )?;
+        }
+    }
+
+    compile_c17_object_with_extra_args(
+        &gcc,
+        &scratch.dir,
+        &rt_c,
+        &rt_obj,
+        &["-DBOWFIN_RT_V2_SHARED_OBJECT", "-DBOWFIN_RT_V2_NO_MAIN"],
+        "bowfin_rt_v2 shared-object runtime adapter",
+    )?;
+
+    let staged_so = scratch.dir.join("libbowfin_module_v2.so");
+    run_checked_tool(
+        Command::new(&gcc)
+            .args([
+                "-m64",
+                "-shared",
+                "-fPIC",
+                "-Wl,-Bsymbolic,-z,relro,-z,now,-z,noexecstack",
+            ])
+            .arg(&module_obj)
+            .arg(&rt_obj)
+            .arg("-o")
+            .arg(&staged_so),
+        "hardened native shared-object link",
+    )?;
+
+    let so_bytes = fs::read(&staged_so).map_err(|e| {
+        NativeBuildError::Toolchain(format!("failed to read linked native shared object: {e}"))
+    })?;
+    write_file_atomically(output_path, &so_bytes, true)
+}
+
 fn compile_c17_object(
     gcc: &Path,
     include_dir: &Path,
     src_path: &Path,
     obj_path: &Path,
+    unit_label: &str,
+) -> Result<(), NativeBuildError> {
+    compile_c17_object_with_extra_args(gcc, include_dir, src_path, obj_path, &[], unit_label)
+}
+
+fn compile_c17_object_with_extra_args(
+    gcc: &Path,
+    include_dir: &Path,
+    src_path: &Path,
+    obj_path: &Path,
+    extra_args: &[&str],
     unit_label: &str,
 ) -> Result<(), NativeBuildError> {
     run_checked_tool(
@@ -396,6 +527,7 @@ fn compile_c17_object(
                 "-I",
             ])
             .arg(include_dir)
+            .args(extra_args)
             .args(["-Wall", "-Wextra", "-Werror", "-c"])
             .arg(src_path)
             .arg("-o")
@@ -848,12 +980,39 @@ mod tests {
 
     #[test]
     fn rejection_summary_identifies_stage_n2b_and_function_coordinates() {
-        // Explicit non-empty effect declarations remain deferred to Stage N2B-2
-        // and must populate Stage N2B guidance and function-scoped site summaries.
-        let source = include_str!("../../../examples/explicit_effects.bow");
-        let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
-        let Err(NativeBuildError::Rejected(diag)) = admit_native_build(&exec, "demo") else {
-            panic!("explicit_effects.bow must reject in Stage N2B-1");
+        // Stage N2B-2a admits explicit_effects.bow and sensor-demo programs while
+        // populating Stage N2B guidance and function-scoped site summaries when
+        // trusted profile metadata or ABI value ceilings are violated.
+        let effects_source = include_str!("../../../examples/explicit_effects.bow");
+        let effects_exec =
+            prepare_execution(effects_source, AdmissionLimits::default()).expect("prepare effects");
+        assert!(admit_native_build(&effects_exec, "demo").is_ok());
+
+        let sensor_source = include_str!("../../../examples/trusted_sensor.bow");
+        let sel = crate::trusted::Selection::sensor_demo(
+            crate::trusted::Scenario::Sample,
+            crate::trusted::Grants::ALL,
+            &["sample"],
+        )
+        .expect("Selection::sensor_demo");
+        let sensor_exec = crate::execution::prepare_execution_with_profile(
+            sensor_source,
+            AdmissionLimits::default(),
+            &sel,
+        )
+        .expect("prepare trusted_sensor");
+        assert!(admit_native_build(&sensor_exec, "sample").is_ok());
+
+        // Synthetic unapproved resource fixture passes Contract::extract and
+        // produces fail-closed Stage N2B resource rejections with coordinates.
+        let unapproved_exec = crate::execution::prepare_synthetic(
+            crate::hir::resources::fixture_with("fn sample(){let a=acquire();}"),
+            AdmissionLimits::default(),
+        )
+        .expect("prepare synthetic resource fixture");
+        let Err(NativeBuildError::Rejected(diag)) = admit_native_build(&unapproved_exec, "sample")
+        else {
+            panic!("unapproved resource fixture must reject in Stage N2B-2a");
         };
         assert!(diag.involves_stage_n2b);
         assert!(!diag.truncated);
@@ -861,7 +1020,36 @@ mod tests {
         assert!(diag
             .sites
             .iter()
-            .any(|s| s.function_name.as_deref() == Some("demo")));
+            .any(|s| s.function_name.as_deref() == Some("sample")));
+
+        // An oversized 4344-byte nested Result in the call closure fails closed
+        // with function coordinates and involves_stage_n2b == false.
+        let l1 = "Result<success: Row16, failure: Row16>";
+        let l2 = format!("Result<success: {l1}, failure: {l1}>");
+        let l3 = format!("Result<success: {l2}, failure: {l2}>");
+        let l4 = format!("Result<success: {l3}, failure: {l3}>");
+        let l5 = format!("Result<success: {l4}, failure: {l4}>");
+        let oversized_src = format!(
+            "// Oversized 4344-byte Result fixture exceeding 4096 bytes.\n             type Small = range 0..10;\n             record Row16 {{ f0: Small, f1: Small, f2: Small, f3: Small, f4: Small, f5: Small, f6: Small, f7: Small, f8: Small, f9: Small, f10: Small, f11: Small, f12: Small, f13: Small, f14: Small, f15: Small }}\n             fn mk() -> Row16 {{ return Row16 {{ f0: 1, f1: 1, f2: 1, f3: 1, f4: 1, f5: 1, f6: 1, f7: 1, f8: 1, f9: 1, f10: 1, f11: 1, f12: 1, f13: 1, f14: 1, f15: 1 }}; }}\n             fn drop_l1(x: {l1}) -> bool {{ match x {{ Ok(a) => {{ return a.f0 == 1; }} Error(b) => {{ return b.f0 == 1; }} }} }}\n             fn drop_l2(x: {l2}) -> bool {{ match x {{ Ok(a) => {{ return drop_l1(a); }} Error(b) => {{ return drop_l1(b); }} }} }}\n             fn drop_l3(x: {l3}) -> bool {{ match x {{ Ok(a) => {{ return drop_l2(a); }} Error(b) => {{ return drop_l2(b); }} }} }}\n             fn drop_l4(x: {l4}) -> bool {{ match x {{ Ok(a) => {{ return drop_l3(a); }} Error(b) => {{ return drop_l3(b); }} }} }}\n             fn wide() -> {l5} {{ return Ok(Ok(Ok(Ok(Ok(mk()))))); }}\n             fn demo() -> bool {{ if false {{ match wide() {{ Ok(a) => {{ return drop_l4(a); }} Error(b) => {{ return drop_l4(b); }} }} }} return true; }}\n"
+        );
+        let wide_limits = AdmissionLimits {
+            tokens: 2048,
+            frontend_work: 10_000_000_000_000_000,
+            working_storage: 1_073_741_824,
+            diagnostic_storage: 4_194_304,
+            ..AdmissionLimits::default()
+        };
+        let oversized_exec =
+            prepare_execution(&oversized_src, wide_limits).expect("prepare oversized");
+        let Err(NativeBuildError::Rejected(abi_diag)) = admit_native_build(&oversized_exec, "demo")
+        else {
+            panic!("oversized Result must reject at BowfinAbiV2 ceiling");
+        };
+        assert!(!abi_diag.involves_stage_n2b);
+        assert!(abi_diag
+            .sites
+            .iter()
+            .any(|s| s.function_name.as_deref() == Some("wide")));
     }
 
     #[test]
