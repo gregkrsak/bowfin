@@ -816,13 +816,22 @@ function fallible_token(succeed: bool) -> Result<success: Token, failure: Code> 
 record Wrapper {{ inner: Token }}
 "
     );
-    let wrapper_err = compile_source(&direct_wrapper).unwrap_err();
-    let wrapper_text = wrapper_err.to_string();
-    assert!(!wrapper_text.contains('`') && !wrapper_text.contains('*'));
+    let FrontendError::Resolve(wrapper_diags) = compile_source(&direct_wrapper).unwrap_err() else {
+        panic!("expected Resolve error for non-linear wrapper");
+    };
+    let wrapper_rendered = wrapper_diags[0].render("wrapper.bow", &direct_wrapper);
+    assert!(!wrapper_rendered.contains('`') && !wrapper_rendered.contains('*'));
     assert!(
-        wrapper_text
+        wrapper_diags[0]
+            .message
             .contains("non-linear record Wrapper cannot contain linear field inner of type Token"),
-        "{wrapper_text}"
+        "{wrapper_rendered}"
+    );
+    assert!(
+        wrapper_diags[0]
+            .required
+            .contains("Bowfin source record fields currently support only named range types"),
+        "{wrapper_rendered}"
     );
 
     let transitive_wrapper = format!(
@@ -874,4 +883,93 @@ linear type S = range 0..1;
             "{parse_text}"
         );
     }
+}
+
+// Regression test for [F-218-01]: verify that both non-linear and linear source
+// record declarations attempting to embed a nested record field fail closed
+// with accurate plain-English named-range guidance and zero Markdown backticks,
+// while non-linear unknown-range diagnostics remain unchanged.
+#[test]
+fn linear_source_record_fields_reject_nested_records_with_accurate_plain_english_guidance() {
+    let base = r#"// Shared domain and record declarations for [F-218-01] regressions.
+type Code = range 0..100;
+
+// Affine record declaration.
+record Plain {
+    code: Code
+}
+
+// Opt-in linear record declaration.
+linear record Token {
+    id: Code
+}
+"#;
+
+    // 1. Non-linear record wrapping a linear record fails closed on structural
+    // closure and accurately states that source record fields admit only named
+    // range types rather than advising an invalid linear record wrapper.
+    let non_linear_wrapper = format!(
+        "{base}\n// Non-linear wrapper around linear Token.\nrecord Wrapper {{ inner: Token }}\n"
+    );
+    let FrontendError::Resolve(nl_diags) = compile_source(&non_linear_wrapper).unwrap_err() else {
+        panic!("expected Resolve error on non-linear wrapper");
+    };
+    let rendered_nl = nl_diags[0].render("non_linear.bow", &non_linear_wrapper);
+    assert!(!rendered_nl.contains('`') && !rendered_nl.contains('*'));
+    assert_eq!(
+        nl_diags[0].message,
+        "non-linear record Wrapper cannot contain linear field inner of type Token"
+    );
+    assert_eq!(
+        nl_diags[0].required,
+        "non-linear records cannot wrap linear types, and Bowfin source record fields currently support only named range types because nested record fields are not yet supported in source"
+    );
+    assert!(!rendered_nl.contains("declare the enclosing record as linear record"));
+
+    // 2. Linear record wrapping a linear record rejects the nested record field
+    // directly in plain English instead of falling through to unknown range type.
+    let linear_wrapper = format!(
+        "{base}\n// Linear wrapper around linear Token.\nlinear record Wrapper {{ inner: Token }}\n"
+    );
+    let FrontendError::Resolve(lin_diags) = compile_source(&linear_wrapper).unwrap_err() else {
+        panic!("expected Resolve error on linear wrapper");
+    };
+    let rendered_lin = lin_diags[0].render("linear.bow", &linear_wrapper);
+    assert!(!rendered_lin.contains('`') && !rendered_lin.contains('*'));
+    assert_eq!(
+        lin_diags[0].message,
+        "linear record Wrapper field inner cannot have nested record type Token"
+    );
+    assert_eq!(
+        lin_diags[0].required,
+        "Bowfin source record fields currently support only named range types; nested record fields are not yet supported in source"
+    );
+    assert!(!rendered_lin.contains("unknown range type"));
+
+    // 3. Linear record wrapping an affine record or unknown non-range type also
+    // emits plain-English diagnostics with zero backticks.
+    let linear_affine_wrapper = format!(
+        "{base}\n// Linear wrapper around affine Plain.\nlinear record Wrapper {{ inner: Plain }}\n"
+    );
+    let FrontendError::Resolve(aff_diags) = compile_source(&linear_affine_wrapper).unwrap_err()
+    else {
+        panic!("expected Resolve error on linear wrapper around affine record");
+    };
+    let rendered_aff = aff_diags[0].render("linear_affine.bow", &linear_affine_wrapper);
+    assert!(!rendered_aff.contains('`') && !rendered_aff.contains('*'));
+    assert_eq!(
+        aff_diags[0].message,
+        "linear record Wrapper field inner cannot have nested record type Plain"
+    );
+
+    let linear_unknown_field = format!(
+        "{base}\n// Linear record with undeclared field type.\nlinear record Bad {{ field: MissingDomain }}\n"
+    );
+    let FrontendError::Resolve(unk_diags) = compile_source(&linear_unknown_field).unwrap_err()
+    else {
+        panic!("expected Resolve error on unknown linear field domain");
+    };
+    let rendered_unk = unk_diags[0].render("linear_unknown.bow", &linear_unknown_field);
+    assert!(!rendered_unk.contains('`') && !rendered_unk.contains('*'));
+    assert_eq!(unk_diags[0].message, "unknown range type MissingDomain");
 }

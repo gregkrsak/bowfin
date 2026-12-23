@@ -1430,7 +1430,74 @@ function leak_demo() {
         "unexpected backtick in CLI stderr: {stderr}"
     );
 
+    let non_linear_wrap_path = dir.join("non_linear_wrap.bow");
+    fs::write(
+        &non_linear_wrap_path,
+        r#"// Domain range and linear record for [F-218-01] CLI wrapper checks.
+type Amount = range 0..200;
+
+// Linear token record.
+linear record Token {
+    credit: Amount
+}
+
+// Non-linear wrapper attempting to embed Token.
+record Wrapper {
+    inner: Token
+}
+"#,
+    )
+    .unwrap();
+    let nl_out = run(&["check", non_linear_wrap_path.to_str().unwrap()]);
+    assert_eq!(nl_out.status.code(), Some(1));
+    let nl_stderr = String::from_utf8_lossy(&nl_out.stderr);
+    assert!(
+        nl_stderr
+            .contains("non-linear record Wrapper cannot contain linear field inner of type Token"),
+        "{nl_stderr}"
+    );
+    assert!(
+        nl_stderr.contains("nested record fields are not yet supported in source"),
+        "{nl_stderr}"
+    );
+    assert!(!nl_stderr.contains('`'), "{nl_stderr}");
+
+    let linear_wrap_path = dir.join("linear_wrap.bow");
+    fs::write(
+        &linear_wrap_path,
+        r#"// Domain range and linear record for [F-218-01] CLI linear wrapper check.
+type Amount = range 0..200;
+
+// Linear token record.
+linear record Token {
+    credit: Amount
+}
+
+// Linear wrapper attempting to embed Token in source.
+linear record Wrapper {
+    inner: Token
+}
+"#,
+    )
+    .unwrap();
+    let lw_out = run(&["check", linear_wrap_path.to_str().unwrap()]);
+    assert_eq!(lw_out.status.code(), Some(1));
+    let lw_stderr = String::from_utf8_lossy(&lw_out.stderr);
+    assert!(
+        lw_stderr
+            .contains("linear record Wrapper field inner cannot have nested record type Token"),
+        "{lw_stderr}"
+    );
+    assert!(
+        lw_stderr.contains("nested record fields are not yet supported in source"),
+        "{lw_stderr}"
+    );
+    assert!(!lw_stderr.contains("unknown range type"), "{lw_stderr}");
+    assert!(!lw_stderr.contains('`'), "{lw_stderr}");
+
     let _ = fs::remove_file(&ok_path);
     let _ = fs::remove_file(&leak_path);
+    let _ = fs::remove_file(&non_linear_wrap_path);
+    let _ = fs::remove_file(&linear_wrap_path);
     let _ = fs::remove_dir(&dir);
 }
