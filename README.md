@@ -20,7 +20,7 @@
   <a href="#a-quick-taste">Quick Taste</a> ·
   <a href="#try-bowfin-today">Try It Today</a> ·
   <a href="#one-language-with-escalating-assurance">Core Model</a> ·
-  <a href="#how-bowfin-compares-to-rust-ada-zig-dafny-c-and-c">Comparisons</a> ·
+  <a href="#how-bowfin-compares-to-rust-ada-zig-blood-dafny-c-and-c">Comparisons</a> ·
   <a href="#what-works-today-vs-whats-next">Status</a> ·
   <a href="#contributing">Contributing</a> ·
   <a href="#license">License</a>
@@ -189,7 +189,7 @@ control_loop
 
 ---
 
-## How Bowfin compares to Rust, Ada, Zig, Dafny, C, and C++
+## How Bowfin compares to Rust, Ada, Zig, Blood, Dafny, C, and C++
 
 > **Rust taught Bowfin how ownership can shape a language.**  
 > **Ada/SPARK taught Bowfin that specifications and proof belong in real engineering.**
@@ -199,7 +199,7 @@ Each systems and verification language draws the boundary between compiler guara
 <p align="center">
   <picture>
     <source media="(max-width: 767px)" srcset="./assets/diagrams/guarantee-boundaries-mobile.svg">
-    <img src="./assets/diagrams/guarantee-boundaries.svg" alt="Guarantee-boundary strip comparing C, C++, Zig, Rust, Dafny, Ada/SPARK, and Bowfin across No-GC memory safety, domain ranges, contracts, explicit effects, and static proof" width="100%">
+    <img src="./assets/diagrams/guarantee-boundaries.svg" alt="Guarantee-boundary strip comparing C, C++, Zig, Rust, Blood, Dafny, Ada/SPARK, and Bowfin across No-GC memory safety, domain ranges, contracts, explicit effects, and static proof" width="100%">
   </picture>
 </p>
 
@@ -207,6 +207,7 @@ Each systems and verification language draws the boundary between compiler guara
 - **C++:** Adds RAII, templates, and language-level runtime-checked C++26 contracts for high-performance systems, without compiler-enforced aliasing safety or an integrated verifier.
 - **Zig:** Optimizes for explicit C replacement with slice bounds checking, safety modes, and arbitrary bit-width integers, relying on `std.debug.assert` and allocator-passing idioms rather than static proof.
 - **Rust:** Proved that ownership and borrowing scale to general systems work; domain ranges, pre/postconditions, and formal verification live in library wrappers and external tools (Kani, Verus).
+- **Blood:** Pairs compile-time ownership/borrows, `linear` types, and capability-gated `std.Unsafe` (pre-alpha ownership checker) with compile-time `needs {}` service capabilities, typed `fails {}` error rows, runtime-checked `where` refinements and `requires`/`ensures` contracts, and BIR bounds/overflow abstract interpretation plus `pkg/verify` model checking—without static proof of user contracts (`anomalyco/blood` `v0.0.19`).
 - **Dafny:** Makes predicate subset types, `requires`/`ensures` contracts, heap framing, and Z3 SMT proof first-class, while targeting GC-managed host runtimes rather than ownership-controlled bare-metal systems.
 - **Ada/SPARK:** Set the industrial bar for first-class range types, SPARK contracts, dataflow aspects, and integrated proof (`GNATprove`); Bowfin brings that specification rigor to an ownership-native, modern systems syntax.
 

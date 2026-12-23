@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<svg width="1200" height="736" viewBox="0 0 1200 736" role="img" aria-labelledby="title desc" version="1.1" xmlns="http://www.w3.org/2000/svg">
-  <title id="title">Where the guarantees live: Bowfin compared to C, C++, Zig, Rust, Dafny, and Ada/SPARK</title>
-  <desc id="desc">Guarantee-boundary strip comparing C, C++, Zig, Rust, Dafny, Ada/SPARK, and Bowfin across No-GC Memory Safety, Domain Ranges, Contracts, Explicit Effects, and Static Proof. Four monotonic luminance tiers distinguish core language static guarantees, core language runtime or partial features, library patterns or external tools, and programmer-managed responsibilities.</desc>
-  <rect width="1200" height="736" rx="28" fill="#10131A"/>
+<svg width="1200" height="832" viewBox="0 0 1200 832" role="img" aria-labelledby="title desc" version="1.1" xmlns="http://www.w3.org/2000/svg">
+  <title id="title">Where the guarantees live: Bowfin compared to C, C++, Zig, Rust, Blood, Dafny, and Ada/SPARK</title>
+  <desc id="desc">Guarantee-boundary strip comparing C, C++, Zig, Rust, Blood, Dafny, Ada/SPARK, and Bowfin across No-GC Memory Safety, Domain Ranges, Contracts, Explicit Effects, and Static Proof. Four monotonic luminance tiers distinguish core language static guarantees, core language runtime or partial features, library patterns or external tools, and programmer-managed responsibilities.</desc>
+  <rect width="1200" height="832" rx="28" fill="#10131A"/>
   <text x="64" y="74" fill="#F2F5FB" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="30" font-weight="700" letter-spacing="0.4">WHERE THE GUARANTEES LIVE</text>
-  <text x="64" y="106" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16.5">How seven systems and verification languages divide responsibility across five architectural boundaries.</text>
+  <text x="64" y="106" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16.5">How eight systems and verification languages divide responsibility across five architectural boundaries.</text>
   <line x1="64" y1="134" x2="1136" y2="134" stroke="#303B4C" stroke-width="1"/>
   <g font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">
     <rect x="64" y="153" width="16" height="13" rx="3" fill="#42DEEE"/>
@@ -68,42 +68,55 @@
     <text x="868" y="431" fill="#AEC0D6" font-size="13.5" font-weight="400" text-anchor="middle">const / no_std</text>
     <rect x="968" y="406" width="172" height="40" rx="8" fill="#182230" stroke="#566982" stroke-width="1.2" stroke-dasharray="4 3"/>
     <text x="1054" y="431" fill="#AEC0D6" font-size="13.5" font-weight="400" text-anchor="middle">Kani / Verus</text>
-    <text x="64" y="490" fill="#F2F5FB" font-size="17.5" font-weight="600">Dafny</text>
-    <rect x="224" y="464" width="172" height="40" rx="8" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
-    <text x="310" y="489" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">GC-managed (safe)</text>
-    <rect x="410" y="464" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="496" y="489" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">Subset types</text>
-    <rect x="596" y="464" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="682" y="489" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">requires / ensures</text>
-    <rect x="782" y="464" width="172" height="40" rx="8" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
-    <text x="868" y="489" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">Heap framing</text>
-    <rect x="968" y="464" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="1054" y="489" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">Z3 SMT built in</text>
-    <text x="64" y="548" fill="#F2F5FB" font-size="17.5" font-weight="600">Ada/SPARK</text>
-    <rect x="224" y="522" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="310" y="547" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">SPARK ownership</text>
+    <text x="64" y="490" fill="#F2F5FB" font-size="17.5" font-weight="600">Blood*</text>
+    <rect x="224" y="464" width="172" height="40" rx="8" fill="#42DEEE"/>
+    <text x="310" y="489" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">Own + gated Unsafe</text>
+    <rect x="410" y="464" width="172" height="40" rx="8" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+    <text x="496" y="489" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">Refinements (rt)</text>
+    <rect x="596" y="464" width="172" height="40" rx="8" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+    <text x="682" y="489" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">requires/ensures (rt)</text>
+    <rect x="782" y="464" width="172" height="40" rx="8" fill="#42DEEE"/>
+    <text x="868" y="489" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">needs {} / fails {}</text>
+    <rect x="968" y="464" width="172" height="40" rx="8" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+    <text x="1054" y="489" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">BIR bounds/overflow</text>
+    <text x="64" y="548" fill="#F2F5FB" font-size="17.5" font-weight="600">Dafny</text>
+    <rect x="224" y="522" width="172" height="40" rx="8" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+    <text x="310" y="547" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">GC-managed (safe)</text>
     <rect x="410" y="522" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="496" y="547" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">Range types</text>
+    <text x="496" y="547" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">Subset types</text>
     <rect x="596" y="522" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="682" y="547" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">SPARK contracts</text>
+    <text x="682" y="547" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">requires / ensures</text>
     <rect x="782" y="522" width="172" height="40" rx="8" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
-    <text x="868" y="547" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">Global / flow</text>
+    <text x="868" y="547" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">Heap framing</text>
     <rect x="968" y="522" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="1054" y="547" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">GNATprove</text>
-    <line x1="64" y1="584" x2="1136" y2="584" stroke="#303B4C" stroke-width="1"/>
-    <rect x="64" y="602" width="4" height="32" rx="2" fill="#C0A2FF"/>
-    <text x="80" y="624" fill="#C0A2FF" font-size="18.5" font-weight="700">Bowfin</text>
-    <rect x="224" y="598" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="310" y="623" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">Ownership + linear</text>
-    <rect x="410" y="598" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="496" y="623" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">range types</text>
-    <rect x="596" y="598" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="682" y="623" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">requires / ensures</text>
-    <rect x="782" y="598" width="172" height="40" rx="8" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
-    <text x="868" y="623" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">Upper bounds (WIP)</text>
-    <rect x="968" y="598" width="172" height="40" rx="8" fill="#42DEEE"/>
-    <text x="1054" y="623" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">safe → verified</text>
+    <text x="1054" y="547" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">Z3 SMT built in</text>
+    <text x="64" y="606" fill="#F2F5FB" font-size="17.5" font-weight="600">Ada/SPARK</text>
+    <rect x="224" y="580" width="172" height="40" rx="8" fill="#42DEEE"/>
+    <text x="310" y="605" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">SPARK ownership</text>
+    <rect x="410" y="580" width="172" height="40" rx="8" fill="#42DEEE"/>
+    <text x="496" y="605" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">Range types</text>
+    <rect x="596" y="580" width="172" height="40" rx="8" fill="#42DEEE"/>
+    <text x="682" y="605" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">SPARK contracts</text>
+    <rect x="782" y="580" width="172" height="40" rx="8" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+    <text x="868" y="605" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">Global / flow</text>
+    <rect x="968" y="580" width="172" height="40" rx="8" fill="#42DEEE"/>
+    <text x="1054" y="605" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">GNATprove</text>
+    <line x1="64" y1="642" x2="1136" y2="642" stroke="#303B4C" stroke-width="1"/>
+    <rect x="64" y="660" width="4" height="32" rx="2" fill="#C0A2FF"/>
+    <text x="80" y="682" fill="#C0A2FF" font-size="18.5" font-weight="700">Bowfin</text>
+    <rect x="224" y="656" width="172" height="40" rx="8" fill="#42DEEE"/>
+    <text x="310" y="681" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">Ownership + linear</text>
+    <rect x="410" y="656" width="172" height="40" rx="8" fill="#42DEEE"/>
+    <text x="496" y="681" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">range types</text>
+    <rect x="596" y="656" width="172" height="40" rx="8" fill="#42DEEE"/>
+    <text x="682" y="681" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">requires / ensures</text>
+    <rect x="782" y="656" width="172" height="40" rx="8" fill="#1F4452" stroke="#499FB3" stroke-width="1.3"/>
+    <text x="868" y="681" fill="#E2F7FB" font-size="13.5" font-weight="500" text-anchor="middle">Upper bounds (WIP)</text>
+    <rect x="968" y="656" width="172" height="40" rx="8" fill="#42DEEE"/>
+    <text x="1054" y="681" fill="#081016" font-size="13.5" font-weight="600" text-anchor="middle">safe → verified</text>
   </g>
-  <text x="64" y="684" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">Comparison reflects language architecture. Bowfin is an early-stage prototype—ordinary effect upper bounds are enforced today</text>
-  <text x="64" y="704" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">while the broader effect system and general SMT proof coverage remain in active development (see Status below).</text>
+  <text x="64" y="742" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">Comparison reflects language architecture. Bowfin is an early-stage prototype: ordinary effect upper bounds are enforced today</text>
+  <text x="64" y="762" fill="#AEBBCD" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">while the broader effect system and general SMT proof coverage remain in active development (see Status below).</text>
+  <text x="64" y="788" fill="#8698B0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">*Blood (anomalyco/blood v0.0.19, Dec 2026) reflects verified public compiler source, docs/guide/, compiler/prove/, and .github/SECURITY.md.</text>
+  <text x="64" y="806" fill="#8698B0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">Ownership checker is pre-alpha; requires/ensures and where refinements check at runtime; pkg/verify adds finite-state model checking.</text>
 </svg>
