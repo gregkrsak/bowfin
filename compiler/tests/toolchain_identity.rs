@@ -341,70 +341,126 @@ Run 'bowfin --help' for all commands, options, and exit codes.\n"
     assert!(!expected_welcome.contains("vertical-slice prototype"));
 }
 
-// Verify that `--help`, `-h`, `help`, and `<command> --help` / `-h` across all
-// five primary subcommands exit 0 on stdout with identical reference text that
-// documents every CLI flag, subcommand, profile selector, budget ceiling, and
-// exit code implemented in `compiler/main.rs`.
+// Verify that --help, -h, help, and <command> --help or -h across all five
+// primary subcommands exit 0 on stdout with identical reference text that
+// leads with <file.bow> across every subcommand Usage line, points to
+// --help-profiles instead of embedding sensor-demo fixture catalogs, and
+// pairs with --help-profiles to cover every CLI flag in compiler/main.rs
+// without Markdown backticks.
 #[test]
 fn issue_207_help_reference_covers_every_main_flag_command_and_exit_code() {
     let canonical = invoke_expecting(&["--help"], 0);
     assert!(canonical.stderr.is_empty());
     let help_text = String::from_utf8(canonical.stdout).unwrap();
 
-    // Header and core sections must be present and anchored to CARGO_PKG_VERSION.
+    let profiles_out = invoke_expecting(&["--help-profiles"], 0);
+    assert!(profiles_out.stderr.is_empty());
+    let profiles_help_text = String::from_utf8(profiles_out.stdout).unwrap();
+
+    // Both help surfaces must open with the live Cargo package version header.
     let expected_header = format!("Bowfin v{} (Goldfish)\n", env!("CARGO_PKG_VERSION"));
     assert!(help_text.starts_with(&expected_header), "{help_text}");
+    assert!(
+        profiles_help_text.starts_with(&expected_header),
+        "{profiles_help_text}"
+    );
+
     for required_fragment in [
         "Copyright (c) 2026 Greg M. Krsak",
         "Licensed under Apache-2.0 WITH LLVM-exception",
         "https://bowfin-lang.com/",
+        "  bowfin check <file.bow> [options]",
+        "  bowfin verify <file.bow> [--require-proof] [options]",
+        "  bowfin run <file.bow> --function <name> [options]",
+        "  bowfin audit <file.bow> --function <name> --profile sensor-demo [options]",
+        "  bowfin build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm [<path>] | --emit-c [<path>]) [options]",
+        "  bowfin --help-profiles",
         "Global Options:",
+        "  --help-profiles                    Print trusted execution profile and sensor-demo fixture options and exit 0",
         "check & verify Options:",
         "run & audit Options:",
+        "  (Run 'bowfin --help-profiles' for trusted execution profile and sensor-demo fixture options.)",
         "build Options:",
         "Exit Codes:",
         "commentless-source",
-        "sensor-demo",
+        "BOWFIN_LLC",
+        "BOWFIN_GCC",
+    ] {
+        assert!(
+            help_text.contains(required_fragment),
+            "missing '{required_fragment}' in --help output"
+        );
+    }
+
+    // Detailed sensor-demo fixture flags and enumerated fault scenarios/grant
+    // sets must stay tucked inside --help-profiles rather than cluttering
+    // top-level --help.
+    for tucked_fragment in [
+        "--profile <name>",
+        "--scenario",
+        "--grants",
+        "--sensor-limit",
         "no-sensor",
         "open-io-failure",
         "no-sample",
         "read-io-failure",
         "finish-io-failure",
         "finish-partial-io-failure",
-        "warning",
-        "critical",
         "finish-release",
         "open-finish-release",
         "open-release",
         "read-release",
-        "BOWFIN_LLC",
-        "BOWFIN_GCC",
+    ] {
+        assert!(
+            !help_text.contains(tucked_fragment),
+            "unexpected sensor-demo fixture detail '{tucked_fragment}' in top-level --help"
+        );
+    }
+
+    for required_profile_fragment in [
+        "Trusted Profile & sensor-demo Fixture Options:",
+        "--profile <name>",
+        "sensor-demo",
+        "--scenario <name>",
+        "sample, no-sensor, open-io-failure, no-sample,",
+        "read-io-failure, finish-io-failure,",
+        "finish-partial-io-failure, warning, critical",
+        "--grants <set>",
+        "all, none, finish-release, open-finish-release,",
+        "open-release, read-release, release",
         "--sensor-limit <count>             sensor-demo Sensor handle ceiling\n                                     (default: 16, max: 1024)",
     ] {
         assert!(
-            help_text.contains(required_fragment),
-            "missing `{required_fragment}` in `--help` output"
+            profiles_help_text.contains(required_profile_fragment),
+            "missing '{required_profile_fragment}' in --help-profiles output"
         );
     }
-    // Both the reference interpreter (`Selection::with_sensor_limit`) and Stage
-    // N2B-2a native compilation (`BOWFIN_V2_MAX_CUSTODY_SLOTS = 1024`) support
-    // the full `1..=1024` Sensor handle range; `64` is the `--max-trace-depth`
-    // ceiling and must never be claimed as a native `--sensor-limit` cap.
+
+    // Both the reference interpreter (Selection::with_sensor_limit) and Stage
+    // N2B-2a native compilation (BOWFIN_V2_MAX_CUSTODY_SLOTS = 1024) support
+    // the full 1..=1024 Sensor handle range; 64 is the --max-trace-depth
+    // ceiling and must never be claimed as a native --sensor-limit cap.
     assert!(
-        !help_text.contains("native build max: 64"),
-        "`bowfin --help` must not claim a 64-handle native build cap for `--sensor-limit`"
+        !help_text.contains("native build max: 64")
+            && !profiles_help_text.contains("native build max: 64"),
+        "help output must not claim a 64-handle native build cap for --sensor-limit"
     );
 
     // Terminal help output must never contain Markdown backticks, which are
     // noisy in raw stdout and act as shell command-substitution footguns when
     // users copy flags or values into bash or zsh.
     assert!(
-        !help_text.contains('`'),
+        !help_text.contains('\x60'),
         "bowfin --help output must not contain Markdown backticks"
     );
+    assert!(
+        !profiles_help_text.contains('\x60'),
+        "bowfin --help-profiles output must not contain Markdown backticks"
+    );
 
-    // Extract every `--<name>` CLI option literal directly from compiler/main.rs
-    // so any future flag added to main.rs cannot silently drift out of `--help`.
+    // Extract every --<name> CLI option literal directly from compiler/main.rs
+    // so any future flag added to main.rs cannot silently drift out of --help
+    // or --help-profiles.
     let main_src = include_str!("../main.rs");
     let mut discovered_long_flags = std::collections::BTreeSet::new();
     let bytes = main_src.as_bytes();
@@ -433,29 +489,46 @@ fn issue_207_help_reference_covers_every_main_flag_command_and_exit_code() {
         }
     }
     assert!(
-        discovered_long_flags.len() >= 27,
+        discovered_long_flags.len() >= 28,
         "expected full CLI flag set from compiler/main.rs, found {discovered_long_flags:?}"
     );
+    let profile_only_flags = ["--scenario", "--grants", "--sensor-limit"];
     for flag in discovered_long_flags {
-        assert!(
-            help_text.contains(flag),
-            "CLI flag `{flag}` from compiler/main.rs is missing from `bowfin --help`"
-        );
+        if profile_only_flags.contains(&flag) {
+            assert!(
+                profiles_help_text.contains(flag),
+                "profile flag '{flag}' from compiler/main.rs is missing from bowfin --help-profiles"
+            );
+            assert!(
+                !help_text.contains(flag),
+                "profile flag '{flag}' must live in bowfin --help-profiles, not top-level bowfin --help"
+            );
+        } else if flag == "--profile" {
+            assert!(
+                profiles_help_text.contains("--profile <name>"),
+                "--profile <name> is missing from bowfin --help-profiles"
+            );
+        } else {
+            assert!(
+                help_text.contains(flag),
+                "CLI flag '{flag}' from compiler/main.rs is missing from bowfin --help"
+            );
+        }
     }
     for short_flag in ["-h,", "-V,", "-o,"] {
         assert!(
             help_text.contains(short_flag),
-            "short flag `{short_flag}` missing from `bowfin --help`"
+            "short flag '{short_flag}' missing from bowfin --help"
         );
     }
     for exit_line in ["  0    ", "  1    ", "  2    "] {
         assert!(
             help_text.contains(exit_line),
-            "exit code row `{exit_line}` missing from `bowfin --help`"
+            "exit code row '{exit_line}' missing from bowfin --help"
         );
     }
 
-    // Top-level aliases (`-h`, `help`) and `<command> --help` / `-h` for every
+    // Top-level aliases (-h, help) and <command> --help or -h for every
     // shipped subcommand must emit the exact same reference text on stdout.
     for alias in [
         &["-h"][..],

@@ -59,6 +59,17 @@ fn run() -> Result<(), i32> {
         return print_full_help();
     }
 
+    // Handle top-level trusted execution profile and sensor-demo fixture help
+    // on stdout with exit code 0 while rejecting any unexpected trailing
+    // arguments fail-closed on stderr with exit code 2.
+    if command == "--help-profiles" {
+        if args.next().is_some() {
+            eprintln!("error: too many arguments");
+            return Err(2);
+        }
+        return print_profiles_help();
+    }
+
     // Support bowfin <command> --help and bowfin <command> -h across every
     // shipped subcommand, printing the complete CLI reference on stdout with
     // exit code 0 and rejecting extra trailing arguments with exit code 2.
@@ -73,6 +84,17 @@ fn run() -> Result<(), i32> {
             return Err(2);
         }
         return print_full_help();
+    }
+
+    // Reject --help-profiles when mixed after a subcommand rather than
+    // misinterpreting it as a subcommand flag or positional source path.
+    if matches!(
+        command.as_str(),
+        "check" | "verify" | "run" | "build" | "audit"
+    ) && args.peek().map(String::as_str) == Some("--help-profiles")
+    {
+        eprintln!("error: unexpected arguments alongside --help-profiles");
+        return Err(2);
     }
 
     if command == "run" || command == "audit" {
@@ -103,7 +125,7 @@ fn run() -> Result<(), i32> {
     let mut level_seen = false;
     let mut capacity_seen = false;
     while let Some(arg) = args.next() {
-        if arg == "--help" || arg == "-h" {
+        if arg == "--help" || arg == "-h" || arg == "--help-profiles" {
             eprintln!("error: unexpected arguments alongside {arg}");
             return Err(2);
         }
@@ -297,10 +319,11 @@ Run '{COMMAND} --help' for all commands, options, and exit codes.\n"
     write_stdout(&banner)
 }
 
-// Render and write the complete Bowfin CLI reference to stdout, covering every
-// supported subcommand, global flag, lint control, trusted profile selector,
-// native compilation switch, bounded admission and execution budget override
-// (sourced directly from live compiler defaults and maximums), and exit code.
+// Render and write the primary Bowfin CLI reference to stdout, covering every
+// supported subcommand (normalized to lead with <file.bow>), global flag, lint
+// control, native compilation switch, bounded admission and execution budget
+// override (sourced directly from live compiler defaults and maximums), exit
+// code, and a concise pointer to --help-profiles for trusted execution profiles.
 fn print_full_help() -> Result<(), i32> {
     use execution::{AdmissionLimits, ExecutionLimits};
 
@@ -322,13 +345,14 @@ Systems programming you can reason about.
 
 Usage:
   {COMMAND}
-  {COMMAND} check [options] <file.bow>
-  {COMMAND} verify [--require-proof] [options] <file.bow>
+  {COMMAND} check <file.bow> [options]
+  {COMMAND} verify <file.bow> [--require-proof] [options]
   {COMMAND} run <file.bow> --function <name> [options]
   {COMMAND} audit <file.bow> --function <name> --profile sensor-demo [options]
   {COMMAND} build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm [<path>] | --emit-c [<path>]) [options]
   {COMMAND} --help | -h | help
   {COMMAND} <command> --help | -h
+  {COMMAND} --help-profiles
   {COMMAND} --version | -V
 
 Commands:
@@ -341,6 +365,7 @@ Commands:
 
 Global Options:
   -h, --help                         Print this complete CLI reference and exit 0
+  --help-profiles                    Print trusted execution profile and sensor-demo fixture options and exit 0
   -V, --version                      Print the Bowfin version and release codename and exit 0
 
 check & verify Options:
@@ -353,16 +378,7 @@ check & verify Options:
 
 run & audit Options:
   --function <name>                  Entry function identifier to execute or audit (required)
-  --profile <name>                   Trusted execution profile (sensor-demo; required for audit)
-  --scenario <name>                  sensor-demo fixture scenario (default: sample):
-                                     sample, no-sensor, open-io-failure, no-sample,
-                                     read-io-failure, finish-io-failure,
-                                     finish-partial-io-failure, warning, critical
-  --grants <set>                     sensor-demo capability grant set (default: all):
-                                     all, none, finish-release, open-finish-release,
-                                     open-release, read-release, release
-  --sensor-limit <count>             sensor-demo Sensor handle ceiling
-                                     (default: 16, max: 1024)
+  (Run '{COMMAND} --help-profiles' for trusted execution profile and sensor-demo fixture options.)
   --max-steps <steps>                Interpreter execution step fuel
                                      (default: {}, max: {})
   --max-call-depth <frames>          Interpreter call-stack frame ceiling
@@ -404,7 +420,7 @@ build Options:
   -o, --output <path>                Output path (defaults to <stem>, <stem>.ll, or <stem>.c)
   --llc <path>                       Override LLVM llc-18 binary path (or set BOWFIN_LLC)
   --gcc <path>                       Override authentic GNU gcc binary path (or set BOWFIN_GCC)
-  (Also accepts --profile, --scenario, --grants, --sensor-limit, --max-source-bytes,
+  (Also accepts trusted profile options from '{COMMAND} --help-profiles', --max-source-bytes,
    --max-tokens, --max-identifier-bytes, --max-frontend-work, --max-traversal-depth,
    --max-alias-depth, --max-alias-work, --max-admission-storage, --max-diagnostic-storage,
    --max-output-bytes, --allow, --warn, --deny, and --max-lint-report-bytes.)
@@ -443,6 +459,44 @@ Exit Codes:
         adm_max.working_storage,
         adm_def.diagnostic_storage,
         adm_max.diagnostic_storage,
+    );
+    write_stdout(&reference)
+}
+
+// Render and write the dedicated trusted execution profile and sensor-demo
+// fixture CLI reference to stdout. Keeping fixture fault-injection scenarios,
+// capability grant sets, and Sensor handle ceilings under --help-profiles
+// avoids cluttering the general-purpose top-level --help output while keeping
+// every profile option documented in plain text with zero Markdown formatting.
+fn print_profiles_help() -> Result<(), i32> {
+    let reference = format!(
+        "\
+Bowfin v{VERSION} ({RELEASE_CODENAME})
+Copyright (c) 2026 Greg M. Krsak
+Licensed under Apache-2.0 WITH LLVM-exception
+https://bowfin-lang.com/
+
+Trusted execution profiles and sensor-demo fixture options.
+
+Usage:
+  {COMMAND} run <file.bow> --function <name> --profile sensor-demo [profile options]
+  {COMMAND} audit <file.bow> --function <name> --profile sensor-demo [profile options]
+  {COMMAND} build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm [<path>] | --emit-c [<path>]) --profile sensor-demo [profile options]
+
+Trusted Profile & sensor-demo Fixture Options:
+  --profile <name>                   Trusted execution profile (sensor-demo; required for audit
+                                     and whenever --scenario, --grants, or --sensor-limit is used)
+  --scenario <name>                  sensor-demo fixture scenario (default: sample):
+                                     sample, no-sensor, open-io-failure, no-sample,
+                                     read-io-failure, finish-io-failure,
+                                     finish-partial-io-failure, warning, critical
+  --grants <set>                     sensor-demo capability grant set (default: all):
+                                     all, none, finish-release, open-finish-release,
+                                     open-release, read-release, release
+  --sensor-limit <count>             sensor-demo Sensor handle ceiling
+                                     (default: 16, max: 1024)
+
+Run '{COMMAND} --help' for general commands, options, budget ceilings, and exit codes.\n"
     );
     write_stdout(&reference)
 }
@@ -589,10 +643,10 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
         let Some(flag) = args.next() else {
             break;
         };
-        // Reject --help and -h when mixed after a positional input path or
-        // other run/audit flags rather than misreporting them as missing option
-        // values.
-        if flag == "--help" || flag == "-h" {
+        // Reject --help, -h, and --help-profiles when mixed after a positional
+        // input path or other run/audit flags rather than misreporting them as
+        // missing option values.
+        if flag == "--help" || flag == "-h" || flag == "--help-profiles" {
             eprintln!("error: unexpected arguments alongside {flag}");
             return Err(2);
         }
@@ -826,9 +880,10 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         let Some(flag) = args.next() else {
             break;
         };
-        // Reject --help and -h when mixed after a positional input path or
-        // other build flags rather than misreporting them as missing values.
-        if flag == "--help" || flag == "-h" {
+        // Reject --help, -h, and --help-profiles when mixed after a positional
+        // input path or other build flags rather than misreporting them as
+        // missing option values.
+        if flag == "--help" || flag == "-h" || flag == "--help-profiles" {
             eprintln!("error: unexpected arguments alongside {flag}");
             return Err(2);
         }
