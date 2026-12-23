@@ -688,7 +688,7 @@ function helper() -> Percent {{
             let err_text = String::from_utf8(out.stderr).unwrap();
             assert!(err_text.contains("--require-proof failed"), "{err_text}");
             assert!(
-                err_text.contains("no `verified` function bodies were proven"),
+                err_text.contains("no verified function bodies were proven"),
                 "{err_text}"
             );
             assert!(err_text.contains("function bodies proven: 0"), "{err_text}");
@@ -1308,7 +1308,7 @@ fn issue_207_subcommand_help_trailing_arguments_and_unknown_commands_fail_closed
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert_eq!(
             stderr,
-            format!("error: unknown command `{unknown}`\nrun 'bowfin --help' for usage\n")
+            format!("error: unknown command '{unknown}'\nrun 'bowfin --help' for usage\n")
         );
         assert!(!stderr.contains("Welcome!"));
     }

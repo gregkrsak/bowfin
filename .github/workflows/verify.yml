@@ -92,7 +92,7 @@ jobs:
             set -e
             test "$M7_KLX_STATUS" -eq 2
             test ! -s "$M7_TEMP/$M7_COMMAND-klx.out"
-            printf 'error: unsupported source file extension for `%s`; Bowfin source files must use the .bow extension\n' \
+            printf "error: unsupported source file extension for '%s'; Bowfin source files must use the .bow extension\n" \
               "$M7_TEMP/ordinary.klx" > "$M7_TEMP/$M7_COMMAND-klx.expected-err"
             cmp "$M7_TEMP/$M7_COMMAND-klx.expected-err" "$M7_TEMP/$M7_COMMAND-klx.err"
             printf 'Installed check %s-klx rejected legacy extension with exit code 2\n' "$M7_COMMAND"

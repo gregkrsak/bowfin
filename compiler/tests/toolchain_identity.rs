@@ -38,7 +38,7 @@ fn m2_version_and_usage_identify_canonical_bowfin_command() {
         ),
         (
             vec!["foo"],
-            "error: unknown command `foo`\n",
+            "error: unknown command 'foo'\n",
             "run 'bowfin --help' for usage\n",
         ),
         (
@@ -316,7 +316,7 @@ https://bowfin-lang.com/
 
 Welcome! Systems programming you can reason about.
 
-Usage: bowfin <command> [options] <file.bow>
+Usage: bowfin <command> [arguments]
 
 Commands:
   check    Type-check, ownership-check, and effect-check a .bow file
@@ -325,7 +325,7 @@ Commands:
   build    Compile a .bow program (--experimental-native)
   audit    Inspect execution trace and custody audit output
 
-Run `bowfin --help` for all commands, options, and exit codes.\n"
+Run 'bowfin --help' for all commands, options, and exit codes.\n"
     );
 
     let output = invoke_expecting(&[], 0);
@@ -379,7 +379,7 @@ fn issue_207_help_reference_covers_every_main_flag_command_and_exit_code() {
         "read-release",
         "BOWFIN_LLC",
         "BOWFIN_GCC",
-        "--sensor-limit <count>             `sensor-demo` Sensor handle ceiling\n                                     (default: 16, max: 1024)",
+        "--sensor-limit <count>             sensor-demo Sensor handle ceiling\n                                     (default: 16, max: 1024)",
     ] {
         assert!(
             help_text.contains(required_fragment),
@@ -393,6 +393,14 @@ fn issue_207_help_reference_covers_every_main_flag_command_and_exit_code() {
     assert!(
         !help_text.contains("native build max: 64"),
         "`bowfin --help` must not claim a 64-handle native build cap for `--sensor-limit`"
+    );
+
+    // Terminal help output must never contain Markdown backticks, which are
+    // noisy in raw stdout and act as shell command-substitution footguns when
+    // users copy flags or values into bash or zsh.
+    assert!(
+        !help_text.contains('`'),
+        "bowfin --help output must not contain Markdown backticks"
     );
 
     // Extract every `--<name>` CLI option literal directly from compiler/main.rs
