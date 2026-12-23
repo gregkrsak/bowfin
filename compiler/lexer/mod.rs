@@ -14,6 +14,9 @@ pub enum TokenKind {
     Number(u64),
     Type,
     Range,
+    // Reserved qualifier marking an opt-in must-consume record declaration that
+    // cannot be implicitly dropped or overwritten on any reachable path.
+    Linear,
     Record,
     Verified,
     Fn,
@@ -257,6 +260,7 @@ pub(crate) fn lex_with_comments(
                 let kind = match text {
                     "type" => TokenKind::Type,
                     "range" => TokenKind::Range,
+                    "linear" => TokenKind::Linear,
                     "record" => TokenKind::Record,
                     "verified" => TokenKind::Verified,
                     "fn" | "function" => TokenKind::Fn,

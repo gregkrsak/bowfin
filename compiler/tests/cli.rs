@@ -1313,3 +1313,513 @@ fn issue_207_subcommand_help_trailing_arguments_and_unknown_commands_fail_closed
         assert!(!stderr.contains("Welcome!"));
     }
 }
+
+// Verify end-to-end CLI check and run execution for opt-in linear records and
+// plain-English zero-backtick diagnostics on unconsumed linear paths.
+#[test]
+fn issue_186a_cli_checks_and_runs_linear_records_and_renders_plain_english_diagnostics() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("bowfin-issue-186a-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    let ok_path = dir.join("linear_ok.bow");
+    fs::write(
+        &ok_path,
+        r#"// Domain range for linear CLI workflow verification.
+type Amount = range 0..200;
+
+// Opt-in must-consume linear voucher record.
+linear record Voucher {
+    credit: Amount
+}
+
+// Read voucher credit by shared borrow without consuming custody.
+function read_credit(v: &Voucher) -> Amount {
+    return v.credit;
+}
+
+// Add bonus credit through an exclusive borrow without consuming custody.
+function add_bonus(v: &mutable Voucher, bonus: Amount) {
+    v.credit += bonus;
+}
+
+// Consume a Voucher by value and issue a settled Voucher with matching credit.
+function settle_voucher(v: Voucher, extra: Amount) -> Voucher {
+    let mutable next = v;
+    next.credit = next.credit + extra;
+    return next;
+}
+
+// Execute a linear lifecycle through borrows, mutation, consuming call, and return.
+function main_flow() -> Voucher {
+    let mutable v = Voucher { credit: 40 };
+    add_bonus(&mutable v, 15);
+    let snapshot = read_credit(&v);
+    let settled = settle_voucher(v, snapshot);
+    return settled;
+}
+"#,
+    )
+    .unwrap();
+    let ok_str = ok_path.to_str().unwrap();
+
+    let check_ok = run(&["check", ok_str]);
+    assert_eq!(
+        check_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+    assert!(check_ok.stderr.is_empty());
+
+    let run_ok = run(&["run", ok_str, "--function", "main_flow"]);
+    assert_eq!(
+        run_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert!(run_ok.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&run_ok.stdout).trim(),
+        "Voucher { credit: Amount(110) }"
+    );
+
+    let leak_path = dir.join("linear_leak.bow");
+    fs::write(
+        &leak_path,
+        r#"// Domain range for negative linear CLI diagnostic verification.
+type Amount = range 0..200;
+
+// Opt-in must-consume linear voucher record.
+linear record Voucher {
+    credit: Amount
+}
+
+// Intentionally leak Voucher on function fallthrough after reading a Copy field.
+function leak_demo() {
+    let leaked = Voucher { credit: 25 };
+    let _copy = leaked.credit;
+}
+"#,
+    )
+    .unwrap();
+    let leak_str = leak_path.to_str().unwrap();
+
+    let check_fail = run(&["check", leak_str]);
+    assert_eq!(check_fail.status.code(), Some(1));
+    assert!(check_fail.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&check_fail.stderr);
+    assert!(
+        stderr.contains("unconsumed linear binding leaked of type Voucher at function fallthrough"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("linear binding leaked of type Voucher was introduced at line 11"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains('`'),
+        "unexpected backtick in CLI stderr: {stderr}"
+    );
+
+    let non_linear_wrap_path = dir.join("non_linear_wrap.bow");
+    fs::write(
+        &non_linear_wrap_path,
+        r#"// Domain range and linear record for [F-218-01] CLI wrapper checks.
+type Amount = range 0..200;
+
+// Linear token record.
+linear record Token {
+    credit: Amount
+}
+
+// Non-linear wrapper attempting to embed Token.
+record Wrapper {
+    inner: Token
+}
+"#,
+    )
+    .unwrap();
+    let nl_out = run(&["check", non_linear_wrap_path.to_str().unwrap()]);
+    assert_eq!(nl_out.status.code(), Some(1));
+    let nl_stderr = String::from_utf8_lossy(&nl_out.stderr);
+    assert!(
+        nl_stderr
+            .contains("non-linear record Wrapper cannot contain linear field inner of type Token"),
+        "{nl_stderr}"
+    );
+    assert!(
+        nl_stderr.contains("nested record fields are not yet supported in source"),
+        "{nl_stderr}"
+    );
+    assert!(!nl_stderr.contains('`'), "{nl_stderr}");
+
+    let linear_wrap_path = dir.join("linear_wrap.bow");
+    fs::write(
+        &linear_wrap_path,
+        r#"// Domain range and linear record for [F-218-01] CLI linear wrapper check.
+type Amount = range 0..200;
+
+// Linear token record.
+linear record Token {
+    credit: Amount
+}
+
+// Linear wrapper attempting to embed Token in source.
+linear record Wrapper {
+    inner: Token
+}
+"#,
+    )
+    .unwrap();
+    let lw_out = run(&["check", linear_wrap_path.to_str().unwrap()]);
+    assert_eq!(lw_out.status.code(), Some(1));
+    let lw_stderr = String::from_utf8_lossy(&lw_out.stderr);
+    assert!(
+        lw_stderr
+            .contains("linear record Wrapper field inner cannot have nested record type Token"),
+        "{lw_stderr}"
+    );
+    assert!(
+        lw_stderr.contains("nested record fields are not yet supported in source"),
+        "{lw_stderr}"
+    );
+    assert!(!lw_stderr.contains("unknown range type"), "{lw_stderr}");
+    assert!(!lw_stderr.contains('`'), "{lw_stderr}");
+
+    let _ = fs::remove_file(&ok_path);
+    let _ = fs::remove_file(&leak_path);
+    let _ = fs::remove_file(&non_linear_wrap_path);
+    let _ = fs::remove_file(&linear_wrap_path);
+    let _ = fs::remove_dir(&dir);
+}
+
+// Verify Issue #219 CLI help and argument-ordering requirements:
+// 1. Top-level bowfin --help leads with <file.bow> across all five subcommand
+//    Usage lines, documents --help-profiles, and omits detailed sensor-demo
+//    fixture scenario and capability grant catalogs.
+// 2. Top-level bowfin --help-profiles exits 0 on stdout with complete plain-text
+//    documentation for --profile, --scenario, --grants, and --sensor-limit and
+//    rejects unexpected extra or subcommand-mixed arguments fail-closed on
+//    stderr with exit code 2.
+// 3. bowfin check and bowfin verify accept their CLI flags in any order (both
+//    before and after <file.bow>), and run/audit/build preserve full runtime
+//    behavior for all four sensor-demo profile flags.
+#[test]
+fn issue_219_help_profiles_normalized_usage_and_order_independent_flags() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let help_out = run(&["--help"]);
+    assert_eq!(help_out.status.code(), Some(0));
+    assert!(help_out.stderr.is_empty());
+    let help_stdout = String::from_utf8(help_out.stdout).unwrap();
+
+    // Every subcommand Usage synopsis in top-level --help must lead with <file.bow>.
+    for usage_line in [
+        "  bowfin check <file.bow> [options]\n",
+        "  bowfin verify <file.bow> [--require-proof] [options]\n",
+        "  bowfin run <file.bow> --function <name> [options]\n",
+        "  bowfin audit <file.bow> --function <name> --profile sensor-demo [options]\n",
+        "  bowfin build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm [<path>] | --emit-c [<path>]) [options]\n",
+        "  bowfin --help-profiles\n",
+    ] {
+        assert!(
+            help_stdout.contains(usage_line),
+            "missing Usage line {usage_line:?} in bowfin --help"
+        );
+    }
+    assert!(!help_stdout.contains("bowfin check [options] <file.bow>"));
+    assert!(!help_stdout.contains("bowfin verify [--require-proof] [options] <file.bow>"));
+    assert!(!help_stdout.contains('\x60'));
+    assert!(!help_stdout.contains('*'));
+
+    // Top-level --help must omit the detailed sensor-demo fixture options.
+    for omitted in [
+        "--profile <name>",
+        "--scenario",
+        "--grants",
+        "--sensor-limit",
+        "no-sensor",
+        "open-io-failure",
+        "finish-partial-io-failure",
+        "open-finish-release",
+    ] {
+        assert!(
+            !help_stdout.contains(omitted),
+            "unexpected sensor-demo detail '{omitted}' in top-level bowfin --help"
+        );
+    }
+
+    // Top-level bowfin --help-profiles prints the complete plain-text profile
+    // and sensor-demo fixture reference on stdout and exits 0.
+    let profiles_out = run(&["--help-profiles"]);
+    assert_eq!(profiles_out.status.code(), Some(0));
+    assert!(profiles_out.stderr.is_empty());
+    let profiles_stdout = String::from_utf8(profiles_out.stdout).unwrap();
+    assert!(!profiles_stdout.contains('\x60'));
+    assert!(!profiles_stdout.contains('*'));
+    for expected in [
+        "Trusted execution profiles and sensor-demo fixture options.",
+        "Trusted Profile & sensor-demo Fixture Options:",
+        "--profile <name>",
+        "--scenario <name>",
+        "sample, no-sensor, open-io-failure, no-sample,",
+        "read-io-failure, finish-io-failure,",
+        "finish-partial-io-failure, warning, critical",
+        "--grants <set>",
+        "all, none, finish-release, open-finish-release,",
+        "open-release, read-release, release",
+        "--sensor-limit <count>",
+        "(default: 16, max: 1024)",
+        "Run 'bowfin --help' for general commands, options, budget ceilings, and exit codes.",
+    ] {
+        assert!(
+            profiles_stdout.contains(expected),
+            "missing '{expected}' in bowfin --help-profiles"
+        );
+    }
+
+    // Extra trailing arguments after top-level --help-profiles fail closed on
+    // stderr with exit code 2 and empty stdout.
+    for extra_args in [
+        vec!["--help-profiles", "extra"],
+        vec!["--help-profiles", "sensor-demo"],
+        vec!["--help-profiles", "--help"],
+    ] {
+        let out = run(&extra_args);
+        assert_eq!(out.status.code(), Some(2), "{extra_args:?}");
+        assert!(out.stdout.is_empty(), "{extra_args:?}");
+        assert_eq!(out.stderr, b"error: too many arguments\n", "{extra_args:?}");
+    }
+
+    // Mixing --help-profiles with any subcommand or subcommand arguments fails
+    // closed on stderr with exit code 2 and empty stdout.
+    let battery_ok = example("battery_ok.bow");
+    for mixed_args in [
+        vec!["check", "--help-profiles"],
+        vec!["check", &battery_ok, "--help-profiles"],
+        vec!["verify", "--help-profiles"],
+        vec!["verify", &battery_ok, "--require-proof", "--help-profiles"],
+        vec!["run", "--help-profiles"],
+        vec!["run", &battery_ok, "--help-profiles"],
+        vec!["run", &battery_ok, "--function", "main", "--help-profiles"],
+        vec!["audit", "--help-profiles"],
+        vec!["audit", &battery_ok, "--help-profiles"],
+        vec!["build", "--help-profiles"],
+        vec!["build", &battery_ok, "--help-profiles"],
+        vec![
+            "build",
+            &battery_ok,
+            "--experimental-native",
+            "--emit-c",
+            "--help-profiles",
+        ],
+    ] {
+        let out = run(&mixed_args);
+        assert_eq!(out.status.code(), Some(2), "{mixed_args:?}");
+        assert!(out.stdout.is_empty(), "{mixed_args:?}");
+        assert_eq!(
+            out.stderr, b"error: unexpected arguments alongside --help-profiles\n",
+            "{mixed_args:?}"
+        );
+    }
+
+    // Create a temporary commentless .bow file and a temporary output path to
+    // verify order-independent check/verify flags and preserved sensor-demo
+    // runtime flag behavior across run, audit, and build.
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("bowfin-issue-219-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let commentless_path = dir.join("commentless_order.bow");
+    fs::write(
+        &commentless_path,
+        "type Count = range 0..10;\nfunction id(x: Count) -> Count { return x; }\n",
+    )
+    .unwrap();
+    let commentless_str = commentless_path.to_str().unwrap();
+
+    // bowfin check accepts lint flags both after <file.bow> and before <file.bow>.
+    let check_deny_after = run(&["check", commentless_str, "--deny", "commentless-source"]);
+    let check_deny_before = run(&["check", "--deny", "commentless-source", commentless_str]);
+    assert_eq!(check_deny_after.status.code(), Some(1));
+    assert_eq!(check_deny_before.status.code(), Some(1));
+    assert_eq!(check_deny_after.stdout, check_deny_before.stdout);
+    assert_eq!(check_deny_after.stderr, check_deny_before.stderr);
+
+    let check_allow_after = run(&[
+        "check",
+        commentless_str,
+        "--allow",
+        "commentless-source",
+        "--max-lint-report-bytes",
+        "1024",
+    ]);
+    let check_allow_before = run(&[
+        "check",
+        "--allow",
+        "commentless-source",
+        "--max-lint-report-bytes",
+        "1024",
+        commentless_str,
+    ]);
+    let check_allow_split = run(&[
+        "check",
+        "--allow",
+        "commentless-source",
+        commentless_str,
+        "--max-lint-report-bytes",
+        "1024",
+    ]);
+    assert_eq!(check_allow_after.status.code(), Some(0));
+    assert_eq!(check_allow_before.status.code(), Some(0));
+    assert_eq!(check_allow_split.status.code(), Some(0));
+    assert!(check_allow_after.stderr.is_empty());
+    assert_eq!(check_allow_after.stdout, check_allow_before.stdout);
+    assert_eq!(check_allow_after.stdout, check_allow_split.stdout);
+
+    // bowfin verify accepts --require-proof and lint flags both after and before <file.bow>.
+    let verify_ok_after = run(&[
+        "verify",
+        &battery_ok,
+        "--require-proof",
+        "--allow",
+        "commentless-source",
+    ]);
+    let verify_ok_before = run(&[
+        "verify",
+        "--require-proof",
+        "--allow",
+        "commentless-source",
+        &battery_ok,
+    ]);
+    let verify_ok_split = run(&[
+        "verify",
+        "--require-proof",
+        &battery_ok,
+        "--allow",
+        "commentless-source",
+    ]);
+    assert_eq!(verify_ok_after.status.code(), Some(0));
+    assert_eq!(verify_ok_before.status.code(), Some(0));
+    assert_eq!(verify_ok_split.status.code(), Some(0));
+    assert!(verify_ok_after.stderr.is_empty());
+    assert_eq!(verify_ok_after.stdout, verify_ok_before.stdout);
+    assert_eq!(verify_ok_after.stdout, verify_ok_split.stdout);
+
+    let verify_fail_after = run(&[
+        "verify",
+        commentless_str,
+        "--require-proof",
+        "--allow",
+        "commentless-source",
+    ]);
+    let verify_fail_before = run(&[
+        "verify",
+        "--require-proof",
+        "--allow",
+        "commentless-source",
+        commentless_str,
+    ]);
+    assert_eq!(verify_fail_after.status.code(), Some(1));
+    assert_eq!(verify_fail_before.status.code(), Some(1));
+    assert_eq!(verify_fail_after.stdout, verify_fail_before.stdout);
+    assert_eq!(verify_fail_after.stderr, verify_fail_before.stderr);
+
+    // Runtime handling for --profile, --scenario, --grants, and --sensor-limit
+    // remains unchanged across run, audit, and build.
+    let trusted_sensor = example("trusted_sensor.bow");
+    let run_sensor = run(&[
+        "run",
+        &trusted_sensor,
+        "--function",
+        "sample",
+        "--profile",
+        "sensor-demo",
+        "--scenario",
+        "no-sensor",
+        "--grants",
+        "all",
+        "--sensor-limit",
+        "8",
+    ]);
+    assert_eq!(run_sensor.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&run_sensor.stdout).trim(),
+        "Error(SensorError(1))"
+    );
+
+    let audit_sensor = run(&[
+        "audit",
+        &trusted_sensor,
+        "--function",
+        "sample",
+        "--profile",
+        "sensor-demo",
+        "--scenario",
+        "sample",
+        "--grants",
+        "all",
+        "--sensor-limit",
+        "8",
+    ]);
+    assert_eq!(audit_sensor.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&audit_sensor.stdout).contains("authority account v1"));
+
+    let audit_denied = run(&[
+        "audit",
+        &trusted_sensor,
+        "--function",
+        "sample",
+        "--profile",
+        "sensor-demo",
+        "--scenario",
+        "sample",
+        "--grants",
+        "open-release",
+        "--sensor-limit",
+        "8",
+    ]);
+    assert_eq!(audit_denied.status.code(), Some(1));
+
+    let emitted_c = dir.join("trusted_sensor.c");
+    let build_sensor = run(&[
+        "build",
+        &trusted_sensor,
+        "--function",
+        "sample",
+        "--experimental-native",
+        "--emit-c",
+        emitted_c.to_str().unwrap(),
+        "--profile",
+        "sensor-demo",
+        "--scenario",
+        "sample",
+        "--grants",
+        "all",
+        "--sensor-limit",
+        "8",
+    ]);
+    assert_eq!(
+        build_sensor.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&build_sensor.stderr)
+    );
+    assert!(emitted_c.is_file());
+
+    let _ = fs::remove_file(&emitted_c);
+    let _ = fs::remove_file(&commentless_path);
+    let _ = fs::remove_dir(&dir);
+}

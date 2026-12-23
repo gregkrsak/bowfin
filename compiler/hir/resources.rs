@@ -43,6 +43,9 @@ pub(crate) struct Leaf {
     pub(crate) acquire: OperationId,
     pub(crate) release: OperationId,
     pub(crate) cleanup_effects: crate::effects::EffectSet,
+    // Opt-in linear flag for synthetic resource leaves, defaulting to false in
+    // Slice 1 so existing affine resource contracts and Sensor remain unchanged.
+    pub(crate) is_linear: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Catalog {
@@ -226,9 +229,9 @@ impl Catalog {
         for (i, leaf) in self.leaves.iter().enumerate() {
             if leaf.id != ResourceId(i)
                 || self.leaves[..i].iter().any(|l| l.record == leaf.record)
-                || p.records
-                    .get(leaf.record.0)
-                    .map_or(true, |r| r.id != leaf.record || !r.fields.is_empty())
+                || p.records.get(leaf.record.0).map_or(true, |r| {
+                    r.id != leaf.record || !r.fields.is_empty() || r.is_linear != leaf.is_linear
+                })
             {
                 return Err("invalid or duplicate canonical resource leaf".into());
             }
@@ -512,7 +515,14 @@ impl Catalog {
             marks[id.0] = 1;
             let mut height = 1;
             if let Some(l) = c.leaves.iter().find(|l| l.record == id) {
-                plans[id.0] = Some(CleanupPlan::Release(l.id, l.release));
+                if r.is_linear != l.is_linear {
+                    return Err("resource leaf linearity disagrees with canonical record".into());
+                }
+                // Linear leaves carry must-consume custody and never synthesize
+                // an implicit scope-exit cleanup plan.
+                if !r.is_linear && !l.is_linear {
+                    plans[id.0] = Some(CleanupPlan::Release(l.id, l.release));
+                }
             } else {
                 let mut children = Vec::new();
                 reserve_plan(
@@ -528,15 +538,18 @@ impl Catalog {
                         .ok_or("foreign cleanup field identity")?;
                     if let ValueType::Record(child) = f.ty {
                         visit(c, p, child, marks, plans, heights, (depth + 1, max_depth))?;
+                        if !r.is_linear && p.record_contains_linear(child) {
+                            return Err("non-linear record cannot contain a linear field".into());
+                        }
                         height = height.max(heights[child.0] + 1);
-                        if plans[child.0].is_some() {
+                        if !r.is_linear && plans[child.0].is_some() {
                             children.push((*field, child));
                         }
                     } else if !c.field_type_valid(p, f.ty) {
                         return Err("unsupported cleanup field type".into());
                     }
                 }
-                if !children.is_empty() {
+                if !r.is_linear && !children.is_empty() {
                     plans[id.0] = Some(CleanupPlan::Fields(children));
                 }
             }
@@ -685,6 +698,7 @@ pub(crate) fn fixture_with(extra: &str) -> Program {
             acquire: OperationId(0),
             release: OperationId(1),
             cleanup_effects: crate::effects::EffectSet::EMPTY,
+            is_linear: false,
         }],
         operations: vec![
             Operation {
@@ -780,6 +794,7 @@ mod tests {
             acquire: OperationId(2),
             release: OperationId(3),
             cleanup_effects: second,
+            is_linear: false,
         });
         p.resources.operations.extend([
             Operation {
@@ -927,5 +942,73 @@ mod tests {
         let mut p = fixture();
         p.records[1].fields[0] = FieldId(99);
         assert!(p.resources.validate(&p).is_err());
+    }
+
+    // Verify HIR structural closure across direct and transitive record fields,
+    // CleanupPlan suppression for linear records and linear resource leaves, and
+    // fail-closed MIR and execution validation against forged linear replacement.
+    #[test]
+    fn linear_records_and_leaves_enforce_structural_closure_and_suppress_implicit_cleanup_and_replacement(
+    ) {
+        let mut p = fixture_with("record Outer { payload: R }");
+        // Record 0 is Leaf, Record 1 is Pair (containing Leaf fields), Record 2 is Outer.
+        p.fields[3].ty = ValueType::Record(RecordId(1));
+
+        // Marking Leaf linear while Pair remains non-linear violates structural closure.
+        p.records[0].is_linear = true;
+        p.resources.leaves[0].is_linear = true;
+        let err = p
+            .validate_record_expressions_without_resources()
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("non-linear record Pair cannot contain linear field"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains('`') && !err.required.contains('`'));
+        assert!(p.resources.plans(&p).is_err());
+
+        // Promoting Pair to linear while Outer remains non-linear catches transitive containment.
+        p.records[1].is_linear = true;
+        let transitive_err = p
+            .validate_record_expressions_without_resources()
+            .unwrap_err();
+        assert!(
+            transitive_err
+                .message
+                .contains("non-linear record Outer cannot contain linear field"),
+            "{}",
+            transitive_err.message
+        );
+        assert!(!transitive_err.message.contains('`') && !transitive_err.required.contains('`'));
+        assert!(p.resources.plans(&p).is_err());
+
+        // Once Outer is also linear, structural closure holds and every linear
+        // record produces CleanupPlan None (zero implicit drop synthesis).
+        p.records[2].is_linear = true;
+        p.validate_record_expressions_without_resources().unwrap();
+        let plans = p.resources.plans(&p).unwrap();
+        assert_eq!(plans, vec![None, None, None]);
+        assert!(crate::ownership::check(&p).is_ok());
+
+        // Disagreement between Record.is_linear and Leaf.is_linear fails closed.
+        p.resources.leaves[0].is_linear = false;
+        assert!(p.validate_record_expressions_without_resources().is_err());
+        assert!(p.resources.validate(&p).is_err());
+
+        // Forging an in-place Assign on a linear record after bypassing ownership
+        // fails closed in both MIR lowering and synthetic execution validation.
+        let mut forged = crate::compile_source(
+            "type R = range 0..10; record Tok { id: R } function f(a: Tok, b: Tok) -> Tok { let mutable s = a; s = b; return s; }",
+        )
+        .unwrap();
+        forged.records[0].is_linear = true;
+        assert!(crate::mir::lower_with_origins(&forged).is_err());
+        assert!(crate::execution::prepare_ordinary_synthetic(
+            forged,
+            crate::execution::AdmissionLimits::default()
+        )
+        .is_err());
     }
 }

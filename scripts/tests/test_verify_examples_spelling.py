@@ -175,6 +175,14 @@ class VerifyExamplesSpellingTests(unittest.TestCase):
                 "top-level `record` declaration missing immediately preceding `//` prose comment",
             ),
             (
+                "uncommented_linear_record_decl",
+                "// File header.\n\n"
+                "// Documented type.\n"
+                "type Percent = range 0..100;\n\n"
+                "linear record Lease { charge: Percent }\n",
+                "declaration missing immediately preceding",
+            ),
+            (
                 "uncommented_verified_function_decl",
                 "// File header.\n\n"
                 "// Documented type.\n"
