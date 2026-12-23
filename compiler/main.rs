@@ -413,7 +413,7 @@ run & audit Options:
 
 build Options:
   --function <name>                  Entry function identifier to compile (required)
-  --experimental-native              Enable experimental Stage N2B-2a native compilation (required)
+  --experimental-native              Enable experimental Stage N2B-2 native compilation (required)
   --backend <llvm|c>                 Compile a Linux x86-64 native binary via llvm or c
   --emit-llvm [<path>]               Emit textual LLVM IR (.ll) without running host native tools
   --emit-c [<path>]                  Emit Restricted C17 source (.c) without running host tools
@@ -1035,7 +1035,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     }
     if !experimental_native {
         eprintln!(
-            "error: native compilation is experimental in Stage N2B-2a; pass --experimental-native (or use '{COMMAND} run' for interpreter execution)"
+            "error: native compilation is experimental in Stage N2B-2; pass --experimental-native (or use '{COMMAND} run' for interpreter execution)"
         );
         return Err(2);
     }
@@ -1108,7 +1108,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     let allowance = admission.rendered_output;
     let report_rejection = |diag: &NativeRejectionDiagnostic| -> Result<(), i32> {
         let mut msg = format!(
-            "error: Stage N2B-2a native admission rejected '{path}' (entry '{entry}'): {} at {}:{}",
+            "error: Stage N2B-2 native admission rejected '{path}' (entry '{entry}'): {} at {}:{}",
             diag.primary_reason, diag.primary_line, diag.primary_column
         );
         if msg.len() < allowance {
@@ -1138,14 +1138,14 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         if msg.len() < allowance {
             // Direct unsupported resource or profile constructs and BowfinAbiV2
             // value-ceiling rejections to the reference interpreter while
-            // accurately describing Stage N2B-2a native compilation support.
+            // accurately describing Stage N2B-2 native compilation support.
             if diag.involves_stage_n2b {
                 msg.push_str(&format!(
-                    "\nhelp: Stage N2B-2a (--experimental-native) supports ordinary functions, explicit effects, and the sensor-demo linear Sensor profile; use '{COMMAND} run {path} --function {entry}' to execute unsupported resource or profile constructs in the reference interpreter"
+                    "\nhelp: Stage N2B-2 (--experimental-native) supports ordinary functions, explicit effects, and the sensor-demo linear Sensor profile; use '{COMMAND} run {path} --function {entry}' to execute unsupported resource or profile constructs in the reference interpreter"
                 ));
             } else {
                 msg.push_str(&format!(
-                    "\nhelp: Stage N2B-2a (--experimental-native) compiles ordinary functions within the 4096-byte BowfinAbiV2 value ceiling; use '{COMMAND} run {path} --function {entry}' to execute in the reference interpreter"
+                    "\nhelp: Stage N2B-2 (--experimental-native) compiles ordinary functions within the 4096-byte BowfinAbiV2 value ceiling; use '{COMMAND} run {path} --function {entry}' to execute in the reference interpreter"
                 ));
             }
         }

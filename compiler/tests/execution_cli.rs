@@ -355,7 +355,7 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
         assert!(bare_err.starts_with(&format!("usage: {cmd_name} build <file.bow>")));
         assert!(!bare_err.contains("compatibility command"));
 
-        // Missing `--experimental-native` fails closed with exit code 2.
+        // Missing --experimental-native fails closed with exit code 2 and reports Stage N2B-2.
         let no_exp = Command::new(bin)
             .args([
                 "build",
@@ -368,7 +368,14 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
             .output()
             .unwrap();
         assert_eq!(no_exp.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&no_exp.stderr).contains("--experimental-native"));
+        let no_exp_err = String::from_utf8_lossy(&no_exp.stderr);
+        assert!(
+            no_exp_err.contains(
+                "native compilation is experimental in Stage N2B-2; pass --experimental-native"
+            ),
+            "{no_exp_err}"
+        );
+        assert!(!no_exp_err.contains("Stage N2B-2a"), "{no_exp_err}");
 
         // Conflicting or malformed option combinations exit 2.
         for bad_args in [
@@ -467,7 +474,7 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
         assert!(String::from_utf8_lossy(&deny_res.stderr).starts_with("error[commentless-source]"));
         assert!(!denied_out.exists());
 
-        // Constructs outside the Stage N2B-2a native ABI contract (such as
+        // Constructs outside the Stage N2B-2 native ABI contract (such as
         // 4216-byte nested Results exceeding the 4096-byte BowfinAbiV2 ceiling)
         // fail closed with exit code 1 and guidance to bowfin run, while
         // profile-dependent programs missing --profile sensor-demo or denied
@@ -501,9 +508,14 @@ fn stage_n2a_cli_build_quarantine_usage_and_fail_closed_n2b_rejections() {
         assert!(!never_out.exists());
         let err_text = String::from_utf8_lossy(&res.stderr);
         assert!(
-            err_text.contains("Stage N2B-2a native admission rejected"),
-            "missing Stage N2B-2a rejection header: {err_text}"
+            err_text.contains("Stage N2B-2 native admission rejected"),
+            "missing Stage N2B-2 rejection header: {err_text}"
         );
+        assert!(
+            err_text.contains("help: Stage N2B-2 (--experimental-native) compiles ordinary functions within the 4096-byte BowfinAbiV2 value ceiling"),
+            "missing Stage N2B-2 ABI ceiling help guidance: {err_text}"
+        );
+        assert!(!err_text.contains("Stage N2B-2a"), "{err_text}");
         assert!(
             err_text.contains("Result value layout exceeds 4096-byte native ABI ceiling"),
             "missing oversized Result reason: {err_text}"

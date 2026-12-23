@@ -113,7 +113,7 @@ impl fmt::Display for NativeBuildError {
             Self::Execution(err) => write!(f, "{err}"),
             Self::Rejected(diag) => write!(
                 f,
-                "Stage N2B-2a native admission rejected at {}:{}: {}",
+                "Stage N2B-2 native admission rejected at {}:{}: {}",
                 diag.primary_line, diag.primary_column, diag.primary_reason
             ),
             Self::Internal(msg) => write!(f, "native codegen internal failure: {msg}"),
@@ -1016,6 +1016,12 @@ mod tests {
         };
         assert!(diag.involves_stage_n2b);
         assert!(!diag.truncated);
+        let rendered_rejection = NativeBuildError::Rejected(diag.clone()).to_string();
+        assert!(
+            rendered_rejection.starts_with("Stage N2B-2 native admission rejected at "),
+            "unexpected driver rejection display: {rendered_rejection}"
+        );
+        assert!(!rendered_rejection.contains("Stage N2B-2a"));
         assert!(!diag.sites.is_empty());
         assert!(diag
             .sites

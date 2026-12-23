@@ -381,6 +381,7 @@ fn issue_207_help_reference_covers_every_main_flag_command_and_exit_code() {
         "run & audit Options:",
         "  (Run 'bowfin --help-profiles' for trusted execution profile and sensor-demo fixture options.)",
         "build Options:",
+        "  --experimental-native              Enable experimental Stage N2B-2 native compilation (required)",
         "Exit Codes:",
         "commentless-source",
         "BOWFIN_LLC",
@@ -444,6 +445,10 @@ fn issue_207_help_reference_covers_every_main_flag_command_and_exit_code() {
         !help_text.contains("native build max: 64")
             && !profiles_help_text.contains("native build max: 64"),
         "help output must not claim a 64-handle native build cap for --sensor-limit"
+    );
+    assert!(
+        !help_text.contains("Stage N2B-2a") && !profiles_help_text.contains("Stage N2B-2a"),
+        "CLI help output must report Stage N2B-2 rather than stale Stage N2B-2a"
     );
 
     // Terminal help output must never contain Markdown backticks, which are
