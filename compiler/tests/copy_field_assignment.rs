@@ -104,7 +104,7 @@ reject!(
     field_not_selected_from_another_record,
     "fn f(b: Battery) { let mut working = b; working.level = 80; }",
     "Type",
-    "unknown field `level`"
+    "unknown field level"
 );
 reject!(
     nonliteral_no_contextual_propagation,
@@ -140,8 +140,8 @@ fn malformed_field_statement_diagnostics_and_locations() {
             "nested field projection",
             ".health",
         ),
-        ("working.charge -= 80;", "requires `=`", "-="),
-        ("working.charge;", "requires `=`", ";"),
+        ("working.charge -= 80;", "requires '='", "-="),
+        ("working.charge;", "requires '='", ";"),
         ("working.charge = ;", "RHS expression", ";"),
         ("working.charge = 80 }", "expected", "}"),
     ] {
@@ -344,10 +344,10 @@ fn final_conflict_diagnostic(borrow: &str, finish: &str, field: &str, kind: &str
     let e = &errors[0];
     assert_eq!(
         e.message,
-        format!("cannot assign `working.{field}` while it is borrowed")
+        format!("cannot assign working.{field} while it is borrowed")
     );
-    assert!(e.required.contains(&format!("field `Battery.{field}`")));
-    assert!(e.required.contains("declared named-range type `Percent`"));
+    assert!(e.required.contains(&format!("field Battery.{field}")));
+    assert!(e.required.contains("declared named-range type Percent"));
     assert!(e
         .required
         .contains(&format!("active {kind} whole-record loan")));
