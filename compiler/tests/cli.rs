@@ -2048,7 +2048,49 @@ function bad() {
         "{bad_stderr}"
     );
 
+    let arm_invalid_path = dir.join("lsec_arm_mut_invalid.bow");
+    fs::write(
+        &arm_invalid_path,
+        "// LSEC Part A negative CLI test fixture for [F-225-01]: &mutable of immutable parameter before de-arming.
+type Step = range 0..10;
+type ErrCode = range 1..9;
+record Bus { last: Step }
+linear record Slot { id: Step }
+function abort_bus(bus: &mutable Bus, s: Slot) {
+    let Slot { id } = s;
+    bus.last = id;
+}
+function commit_slot(s: Slot) -> Result<success: Step, failure: ErrCode> {
+    let Slot { id } = s;
+    return Ok(id);
+}
+function bad(imm_bus: Bus) -> Result<success: Step, failure: ErrCode> {
+    let s = Slot { id: 1 };
+    on error abort_bus(&mutable imm_bus, s);
+    let out = commit_slot(s) or return;
+    return Ok(out);
+}
+",
+    )
+    .unwrap();
+    let arm_invalid_str = arm_invalid_path.to_str().unwrap();
+    let arm_bad_out = run(&["check", arm_invalid_str]);
+    assert_eq!(arm_bad_out.status.code(), Some(1));
+    assert!(arm_bad_out.stdout.is_empty());
+    let arm_bad_stderr = String::from_utf8(arm_bad_out.stderr).unwrap();
+    assert!(
+        arm_bad_stderr.contains(
+            "invalid on error compensation for s: cannot mutably borrow immutable value imm_bus"
+        ),
+        "{arm_bad_stderr}"
+    );
+    assert!(
+        !arm_bad_stderr.contains('\x60') && !arm_bad_stderr.contains('*'),
+        "{arm_bad_stderr}"
+    );
+
     let _ = fs::remove_file(&valid_path);
     let _ = fs::remove_file(&invalid_path);
+    let _ = fs::remove_file(&arm_invalid_path);
     let _ = fs::remove_dir(&dir);
 }

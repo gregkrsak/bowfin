@@ -1173,6 +1173,10 @@ impl Builder {
                                 kind: OriginKind::ResultPropagation,
                             },
                         );
+                        // Emit a dedicated per-site error_target block populated with
+                        // the statically pruned active LIFO CallNoValue compensation list
+                        // so NativePlanV2 preserves its one-to-one ResultScrutineeSlotId
+                        // propagation handoff with zero backend changes.
                         let mut failure_statements = Vec::with_capacity(self.compensations.len());
                         let active_lifo: Vec<LoweredCompensation> =
                             self.compensations.iter().rev().cloned().collect();

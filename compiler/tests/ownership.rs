@@ -1097,7 +1097,7 @@ function take_plain(p: Plain) {
 // 2. Multi-handle LIFO compensation execution order across all 5 failure cuts.
 // 3. No premature loan freezing on &mutable bus between arming and consumption (L3).
 // 4. Static de-arming on happy-path moves and before fallible consuming calls (L4),
-//    with suffix-deduplicated MIR error_target blocks and zero CleanupPlan metadata.
+//    with statically pruned per-site LIFO MIR error_target blocks and zero CleanupPlan metadata.
 // 5. Loop inner-then-outer LIFO compensation on an inner or return exit edge,
 //    conditional/match single-fallthrough arm survival, and named reference retention.
 #[test]
@@ -1348,7 +1348,7 @@ function named_ref_and_post_dearm_companion_move() -> Result<success: Code, fail
     let mir = bowfin_compiler::mir::lower(&program);
 
     // Directly inspect lowered MIR for cut4_middle_dearmed_lifo to verify
-    // suffix-deduplicated error_target CallNoValue counts:
+    // statically pruned per-site LIFO error_target CallNoValue counts:
     // Propagate #0 (claim s1): 0 active compensations.
     // Propagate #1 (claim s2): 1 active compensation (s1).
     // Propagate #2 (claim s3, after s2 was committed & de-armed): 1 active compensation (s1).
@@ -2013,5 +2013,263 @@ function entry_destructure() -> Result<success: Amount, failure: ErrCode> {
                 | FrontendError::Type(_)
                 | FrontendError::Ownership(_)
         );
+    }
+}
+
+// Focused regression suite for [F-225-01] verifying that Checker::arm_on_error
+// validates intrinsic mutability, unmoved companion availability, and intra-call
+// argument ownership/borrowing on an isolated empty-loan fork at arming time
+// (even when the target linear binding is immediately consumed and statically
+// de-armed before any subsequent or return), while preserving L3 so unrelated
+// transient straight-line &mutable borrows that expire before or return still
+// compile and execute cleanly.
+#[test]
+fn lsec_on_error_validates_arming_time_mutability_moves_and_intra_call_aliasing_without_freezing_l3_borrows(
+) {
+    use bowfin_compiler::execution::{
+        execute, prepare_execution, AdmissionLimits, ExecutionLimits,
+    };
+    use bowfin_compiler::{compile_source, FrontendError};
+
+    let helper_defs = "
+function abort_aliased_bus(a: &mutable Bus, b: &Bus, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    a.last_aborted = id + b.last_aborted;
+}
+
+function abort_aliased_bus_rev(b: &Bus, a: &mutable Bus, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    a.last_aborted = id + b.last_aborted;
+}
+
+function abort_double_mut_bus(a: &mutable Bus, b: &mutable Bus, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    a.last_aborted = id;
+    b.aborted_count += 1;
+}
+
+function abort_mut_and_step(a: &mutable Bus, extra: Step, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    a.last_aborted = id + extra;
+}
+
+function abort_mut_and_owned_bus(a: &mutable Bus, owned: Bus, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    let Bus { last_aborted, aborted_count: _ac, committed_count: _cc, pings: _p } = owned;
+    a.last_aborted = id + last_aborted;
+}
+
+function abort_double_plain(p1: Plain, p2: Plain, slot: TxSlot) {
+    take_plain(p1);
+    take_plain(p2);
+    abort_plain(slot);
+}
+
+function abort_borrowed_plain(p: &Plain, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    let _sum = p.tag + id;
+}
+";
+
+    let negative_cases: &[(&str, &str, &str)] = &[
+        (
+            "mutable_borrow_of_immutable_parameter_before_fallible_commit",
+            "function bad(immutable_bus: Bus) -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s1 = TxSlot { id: 1 };
+    on error abort_checked(&mutable immutable_bus, s1, 0);
+    let c1 = fallible_commit_slot(&mutable work_bus, s1, false) or return;
+    return Ok(c1);
+}",
+            "invalid on error compensation for s1: cannot mutably borrow immutable value immutable_bus",
+        ),
+        (
+            "mutable_borrow_of_immutable_local_before_direct_consume",
+            "function bad() {
+    let immutable_local = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s1 = TxSlot { id: 1 };
+    on error abort_checked(&mutable immutable_local, s1, 0);
+    commit_slot(&mutable work_bus, s1);
+}",
+            "invalid on error compensation for s1: cannot mutably borrow immutable value immutable_local",
+        ),
+        (
+            "already_moved_companion_local_before_fallible_commit",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let moved_helper = Plain { tag: 5 };
+    take_plain(moved_helper);
+    let s2 = TxSlot { id: 2 };
+    on error abort_with_companion(moved_helper, s2);
+    let c2 = fallible_commit_slot(&mutable work_bus, s2, false) or return;
+    return Ok(c2);
+}",
+            "invalid on error compensation for s2: use of moved value moved_helper",
+        ),
+        (
+            "already_moved_companion_parameter_borrowed_before_direct_consume",
+            "function bad(moved_param: Plain) {
+    take_plain(moved_param);
+    let s2 = TxSlot { id: 2 };
+    on error abort_borrowed_plain(&moved_param, s2);
+    abort_plain(s2);
+}",
+            "invalid on error compensation for s2: use of moved value moved_param",
+        ),
+        (
+            "intra_call_mut_and_shared_borrow_conflict_before_fallible_commit",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s3 = TxSlot { id: 3 };
+    on error abort_aliased_bus(&mutable work_bus, &work_bus, s3);
+    let c3 = fallible_commit_slot(&mutable work_bus, s3, false) or return;
+    return Ok(c3);
+}",
+            "invalid on error compensation for s3: cannot create shared borrow of work_bus while exclusive borrow is active",
+        ),
+        (
+            "intra_call_shared_then_mut_borrow_conflict_before_direct_consume",
+            "function bad() {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s3 = TxSlot { id: 3 };
+    on error abort_aliased_bus_rev(&work_bus, &mutable work_bus, s3);
+    commit_slot(&mutable work_bus, s3);
+}",
+            "invalid on error compensation for s3: cannot create exclusive borrow of work_bus while shared borrow is active",
+        ),
+        (
+            "intra_call_named_shared_handle_and_mut_borrow_conflict",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let shared_view = &work_bus;
+    let s3 = TxSlot { id: 3 };
+    on error abort_aliased_bus(&mutable work_bus, shared_view, s3);
+    let c3 = fallible_commit_slot(&mutable work_bus, s3, false) or return;
+    return Ok(c3);
+}",
+            "invalid on error compensation for s3: cannot create exclusive borrow of work_bus while shared borrow is active",
+        ),
+        (
+            "intra_call_double_mut_borrow_conflict_before_fallible_commit",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s3 = TxSlot { id: 3 };
+    on error abort_double_mut_bus(&mutable work_bus, &mutable work_bus, s3);
+    let c3 = fallible_commit_slot(&mutable work_bus, s3, false) or return;
+    return Ok(c3);
+}",
+            "invalid on error compensation for s3: cannot create a second exclusive borrow of work_bus",
+        ),
+        (
+            "intra_call_mut_borrow_and_copy_field_read_conflict",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s3 = TxSlot { id: 3 };
+    on error abort_mut_and_step(&mutable work_bus, work_bus.pings, s3);
+    let c3 = fallible_commit_slot(&mutable work_bus, s3, false) or return;
+    return Ok(c3);
+}",
+            "invalid on error compensation for s3: cannot read field of work_bus while it is exclusively borrowed",
+        ),
+        (
+            "intra_call_mut_borrow_and_whole_value_move_conflict",
+            "function bad() {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s3 = TxSlot { id: 3 };
+    on error abort_mut_and_owned_bus(&mutable work_bus, work_bus, s3);
+    abort_plain(s3);
+}",
+            "invalid on error compensation for s3: cannot use work_bus while it is exclusively borrowed",
+        ),
+        (
+            "intra_call_double_move_of_companion_before_fallible_commit",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let p = Plain { tag: 4 };
+    let s4 = TxSlot { id: 4 };
+    on error abort_double_plain(p, p, s4);
+    let c4 = fallible_commit_slot(&mutable work_bus, s4, false) or return;
+    return Ok(c4);
+}",
+            "invalid on error compensation for s4: use of moved value p",
+        ),
+    ];
+
+    for &(label, snippet, expected_msg) in negative_cases {
+        let src = format!(
+            "{LSEC_TEST_HEADER}
+{helper_defs}
+{snippet}
+"
+        );
+        let err = compile_source(&src).expect_err(label);
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains('\x60') && !rendered.contains('*'),
+            "{label}: diagnostic contains Markdown formatting: {rendered}"
+        );
+        let FrontendError::Ownership(diags) = err else {
+            panic!("{label}: expected Ownership error, got {rendered}");
+        };
+        assert_eq!(diags.len(), 1, "{label}");
+        assert!(
+            diags[0].message.contains(expected_msg),
+            "{label}: expected '{expected_msg}', got '{}'",
+            diags[0].message
+        );
+    }
+
+    // Positive L3 control: a pre-existing transient straight-line &mutable borrow
+    // live across the on error arming site, mutated through after on error, and
+    // expired before any subsequent or return must still compile and execute
+    // cleanly on both happy-path de-arming and error-path compensation edges.
+    let positive_l3_src = format!(
+        "{LSEC_TEST_HEADER}
+function transient_mut_borrow_dearmed_happy() -> Result<success: Code, failure: ErrCode> {{
+    let mutable work_bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let transient = &mutable work_bus;
+    let s = TxSlot {{ id: 1 }};
+    on error abort_checked(&mutable work_bus, s, 0);
+    transient.pings = 6;
+    let post_arm_transient = &mutable work_bus;
+    post_arm_transient.pings += 1;
+    let c = fallible_commit_slot(&mutable work_bus, s, false) or return;
+    return Ok(c + work_bus.pings);
+}}
+
+function transient_mut_borrow_expired_before_propagating_err() -> Result<success: Code, failure: ErrCode> {{
+    let mutable work_bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let transient = &mutable work_bus;
+    let s = TxSlot {{ id: 2 }};
+    on error abort_checked(&mutable work_bus, s, 4);
+    transient.last_aborted = 4;
+    let ack = step_gate(&mutable work_bus, false, 8) or return;
+    commit_slot(&mutable work_bus, s);
+    return Ok(ack);
+}}
+"
+    );
+
+    let limits = AdmissionLimits {
+        tokens: 2048,
+        frontend_work: 10_000_000_000_000_000,
+        working_storage: 1_073_741_824,
+        diagnostic_storage: 4_194_304,
+        ..AdmissionLimits::default()
+    };
+    let exec = prepare_execution(&positive_l3_src, limits)
+        .expect("prepare positive L3 transient mutable borrow fixture");
+    for (entry_name, expected) in [
+        ("transient_mut_borrow_dearmed_happy", "Ok(Code(49))"),
+        (
+            "transient_mut_borrow_expired_before_propagating_err",
+            "Error(ErrCode(8))",
+        ),
+    ] {
+        let id = exec.entry(entry_name).expect(entry_name);
+        let value = execute(&exec, id, ExecutionLimits::default()).expect(entry_name);
+        let rendered = exec.render_result(&value, 4096).expect("render result");
+        assert_eq!(rendered, expected, "{entry_name}");
     }
 }

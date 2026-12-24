@@ -2956,14 +2956,35 @@ impl<'a> Checker<'a> {
         for argument in arguments {
             count_expression(argument, &mut uses);
         }
-        let referenced_places: BTreeSet<Place> = uses.into_keys().collect();
-        // Verify any named reference binding captured directly by the handler is
-        // currently available and carries live provenance before retention begins.
-        for &place in &referenced_places {
-            if self.handles.contains_key(&place) {
-                self.available(place, span)?;
-                self.live_handle(place, span)?;
-            }
+        let referenced_places: BTreeSet<Place> = uses.keys().copied().collect();
+        // Validate intrinsic mutability, unmoved companion availability, named
+        // reference provenance, and intra-call argument ownership and borrowing
+        // on an isolated fork whose active loans retain only handles referenced
+        // directly by this call. This rejects invalid on error calls even when
+        // target is statically de-armed before any subsequent or return, while
+        // creating zero straight-line loans on self and never conflicting with
+        // unrelated transient straight-line borrows that expire before or return (L3).
+        let referenced_handle_loans: BTreeSet<LoanId> = referenced_places
+            .iter()
+            .filter_map(|place| self.handles.get(place).copied())
+            .collect();
+        let mut fork = self.clone();
+        fork.loans
+            .retain(|id, _| referenced_handle_loans.contains(id));
+        fork.remaining = uses;
+        fork.recurrent.clear();
+        fork.compensations.clear();
+        fork.replacement_target = None;
+        fork.cleanup_custody = None;
+        fork.outcome_trail = None;
+        if let Err(mut diag) = fork.call_statement(function, arguments, span) {
+            Self::strip_diagnostic_backticks(&mut diag);
+            let (target_name, _) = self.metadata(target);
+            diag.message = format!(
+                "invalid on error compensation for {target_name}: {}",
+                diag.message
+            );
+            return Err(diag);
         }
 
         self.compensations.push(ArmedCompensation {
@@ -3115,20 +3136,16 @@ impl<'a> Checker<'a> {
             self.compensations
                 .retain(|entry| entry.target != comp.target);
             if let Err(mut diag) = self.call_statement(comp.function, &comp.arguments, comp.span) {
+                Self::strip_diagnostic_backticks(&mut diag);
                 let (target_name, _) = self.metadata(comp.target);
                 diag.span = propagation_span;
                 diag.message = format!(
-                    "active on error compensation for {} cannot execute across or return: {}",
-                    target_name,
-                    diag.message.replace('\x60', "")
+                    "active on error compensation for {target_name} cannot execute across or return: {}",
+                    diag.message
                 );
-                diag.required = diag.required.replace('\x60', "");
-                for note in &mut diag.known {
-                    *note = note.replace('\x60', "");
-                }
                 diag.known.push(format!(
-                    "on error compensation for {} was armed at line {}, column {}",
-                    target_name, comp.span.line, comp.span.column
+                    "on error compensation for {target_name} was armed at line {}, column {}",
+                    comp.span.line, comp.span.column
                 ));
                 self.loop_scope = saved_loop_scope;
                 return Err(diag);
@@ -3137,6 +3154,17 @@ impl<'a> Checker<'a> {
         }
         self.loop_scope = saved_loop_scope;
         Ok(())
+    }
+
+    // Remove Markdown backtick bytes from pre-existing ownership diagnostic
+    // templates when surfaced through on error arming or exit-edge validation.
+    fn strip_diagnostic_backticks(diag: &mut Diagnostic) {
+        diag.message = diag.message.replace('\x60', "");
+        diag.required = diag.required.replace('\x60', "");
+        for note in &mut diag.known {
+            *note = note.replace('\x60', "");
+        }
+        diag.conclusion = diag.conclusion.replace('\x60', "");
     }
 
     fn linear_binding_kind(&self, place: Place) -> &'static str {

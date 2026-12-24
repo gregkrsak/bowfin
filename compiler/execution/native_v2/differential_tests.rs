@@ -4000,7 +4000,7 @@ function root_lsec_loop_inner_outer_lifo_err() -> Result<success: Amount, failur
 }
 "#;
 
-// Verify suffix-deduplicated MIR error_target lowering, zero CleanupPlan / zero
+// Verify statically pruned per-site LIFO MIR error_target lowering, zero CleanupPlan / zero
 // parameter-cleanup overhead, deterministic Direct LLVM IR and Restricted C17
 // emission, zero-backtick C17 comments, and exact reference interpreter outcomes
 // across all 7 LSEC Part A (#186b) multi-handle and loop roots.

@@ -386,21 +386,23 @@ ISSUE_222_COMPLETE_SHA256 = "7987d4db84a0c89bc4bee96fde5fc64ac5ec87bdcf54170ff08
 # Classified post-Issue-#222 regression and 3-way native differential controls
 # for Issue #186 Slice 2 (#186b, completing Issue #186): LSEC Part A static
 # on error compensation, exit-edge LIFO borrow/availability verification,
-# static de-arming on consumption, suffix-deduplicated MIR error_target blocks,
+# static de-arming on consumption, statically pruned per-site LIFO MIR
+# error_target blocks, arming-time mutability/move/intra-call aliasing validation,
 # and explicit record destructuring elimination lowered to Let + CopyFieldRead
 # with zero backend changes. Peeled prior to Issue #222 projection so every
 # predecessor manifest and SHA-256 digest stays byte-identical while hash-pinning
 # the complete live 39-target workspace inventory.
 ISSUE_186B_ADDITIONS = {
-    "lib.rs::execution::native_v2::differential_tests::issue_186b_lsec_on_error_emits_deduplicated_lifo_error_blocks_and_deterministic_code": "issue_186b_lsec_on_error_emission_and_mir_dedup",
+    "lib.rs::execution::native_v2::differential_tests::issue_186b_lsec_on_error_emits_deduplicated_lifo_error_blocks_and_deterministic_code": "issue_186b_lsec_on_error_emission_and_pruned_per_site_lifo_mir",
     "tests/cli.rs::cli_runs_lsec_on_error_compensations_and_renders_plain_english_diagnostics": "issue_186b_lsec_on_error_cli",
     "tests/ownership.rs::explicit_record_destructuring_discharges_linear_custody_and_enforces_field_and_ownership_rules": "issue_186b_explicit_record_destructuring_linear_elimination",
     "tests/ownership.rs::lsec_on_error_positive_lifo_cuts_loop_scoping_and_identifier_noncollision": "issue_186b_lsec_on_error_positive_lifo_and_noncollision",
     "tests/ownership.rs::lsec_on_error_rejects_exit_edge_loan_and_move_conflicts_duplicates_and_branch_mismatches": "issue_186b_lsec_on_error_exit_edge_and_branch_rejections",
     "tests/ownership.rs::lsec_on_error_rejects_happy_path_drops_l2_call_violations_and_effect_gaps": "issue_186b_lsec_on_error_l1_l2_and_effects_rejections",
+    "tests/ownership.rs::lsec_on_error_validates_arming_time_mutability_moves_and_intra_call_aliasing_without_freezing_l3_borrows": "issue_186b_lsec_on_error_arming_time_validation_and_l3_transient_borrows",
 }
-ISSUE_186B_ADDITIONS_COUNT = 6
-ISSUE_186B_ADDITIONS_SHA256 = "4f999a5dc83a4870c5621b2ade0f38f3f4c4500cf554f1ffa645ff100374db5d"
+ISSUE_186B_ADDITIONS_COUNT = 7
+ISSUE_186B_ADDITIONS_SHA256 = "dce29db97b9e898779e2a03f38b01e11357729f680f3acf60f69edb224e0ae5c"
 ISSUE_186B_IGNORED_ADDITIONS = {
     "lib.rs::execution::native_v2::differential_tests::three_way_issue_186b_lsec_on_error_lifo_cuts_and_fuel_sweep": "issue_186b_three_way_lsec_on_error_lifo_and_fuel_sweep",
 }
@@ -408,8 +410,8 @@ ISSUE_186B_IGNORED_ADDITIONS_COUNT = 1
 ISSUE_186B_IGNORED_ADDITIONS_SHA256 = "110238decf1ba30bed6bfde79015cba7de43f0849ec70d2f03125d8b3a3d4714"
 ISSUE_186B_LIVE_IGNORED_COUNT = 22
 ISSUE_186B_LIVE_IGNORED_SHA256 = "b601c2e02a83f7e291238a37d494a6b0a44519fdf656337891a0b715a92614e4"
-ISSUE_186B_COMPLETE_COUNT = 2873
-ISSUE_186B_COMPLETE_SHA256 = "464da6101df1cc86d504b18934bfa7dee6c30d7b6d4d12452d911f5a2546672d"
+ISSUE_186B_COMPLETE_COUNT = 2874
+ISSUE_186B_COMPLETE_SHA256 = "09c8abaaf02b0a25031bc52f0cabed0005437357e3b413d4b1d244efb4e9f81f"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
