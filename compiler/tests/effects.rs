@@ -200,7 +200,7 @@ fn recursive_contract_diagnostics_terminate_at_an_honest_declaration_edge() {
     let error = compile_source(source).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("clock"));
-    assert!(message.contains("call to `a`"));
+    assert!(message.contains("call to a"));
     assert!(message.len() < 512);
     let e = execution::prepare_execution(source, AdmissionLimits::default())
         .err()

@@ -1724,7 +1724,7 @@ mod tests {
         let after = ownership::check(&p).unwrap_err();
         assert_eq!(before[0].span, after[0].span);
         assert_eq!(before[0].known, after[0].known);
-        assert!(after[0].message.contains("`display` may have been moved"));
+        assert!(after[0].message.contains("display may have been moved"));
     }
     #[test]
     fn validator_rejects_invalid_entry_target_and_unreachable_block() {
