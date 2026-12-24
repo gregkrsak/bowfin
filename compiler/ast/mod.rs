@@ -51,6 +51,17 @@ pub struct RecordFieldInit {
     pub span: Span,
 }
 
+// Parsed field binding inside an explicit record destructuring let statement,
+// supporting both field: binding and shorthand field forms with optional mutability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordFieldBinding {
+    pub field: String,
+    pub binding: String,
+    pub mutable: bool,
+    pub field_span: Span,
+    pub binding_span: Span,
+}
+
 /// Both function forms share source declaration order and a name namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionDecl {
@@ -159,6 +170,14 @@ pub enum ValueStatement {
         arguments: Vec<Expr>,
         span: Span,
     },
+    // Liveness-scoped error compensation statement that arms an infallible
+    // no-value consuming call to execute only on subsequent or return error
+    // propagation edges while its target linear binding remains live.
+    OnError {
+        callee: String,
+        arguments: Vec<Expr>,
+        span: Span,
+    },
     Break {
         span: Span,
     },
@@ -199,6 +218,15 @@ pub enum ValueStatement {
         mutable: bool,
         initializer: Expr,
         propagation: Option<PropagationSyntax>,
+        span: Span,
+    },
+    // Explicit record destructuring statement consuming an owned record or
+    // linear record value and binding every declared field by name.
+    RecordDestructure {
+        record: String,
+        record_span: Span,
+        fields: Vec<RecordFieldBinding>,
+        initializer: Expr,
         span: Span,
     },
     Return {

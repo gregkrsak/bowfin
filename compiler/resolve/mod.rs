@@ -87,6 +87,13 @@ pub(crate) enum ResolvedValueStatement {
         arguments: Vec<ResolvedExpr>,
         span: Span,
     },
+    // Resolved liveness-scoped error compensation call referencing an ordinary
+    // function candidate and resolved argument expressions before L2 typing.
+    OnError {
+        function: FunctionId,
+        arguments: Vec<ResolvedExpr>,
+        span: Span,
+    },
     Break {
         span: Span,
     },
@@ -131,11 +138,30 @@ pub(crate) enum ResolvedValueStatement {
         propagation: Option<ast::PropagationSyntax>,
         span: Span,
     },
+    RecordDestructure {
+        record: RecordId,
+        record_span: Span,
+        scrutinee_local: LocalId,
+        function: FunctionId,
+        fields: Vec<ResolvedDestructureField>,
+        initializer: ResolvedExpr,
+        span: Span,
+    },
     Return {
         value: ResolvedExpr,
         span: Span,
     },
 }
+#[derive(Debug)]
+pub(crate) struct ResolvedDestructureField {
+    pub field: FieldId,
+    pub local: LocalId,
+    pub name: String,
+    pub mutable: bool,
+    pub field_span: Span,
+    pub binding_span: Span,
+}
+
 #[derive(Debug)]
 pub(crate) struct ResolvedMatchArm {
     pub tag: hir::ResultTag,
@@ -1124,6 +1150,115 @@ impl Resolver<'_> {
                         span: *span,
                     }
                 }
+                ast::ValueStatement::RecordDestructure {
+                    record,
+                    record_span,
+                    fields,
+                    initializer,
+                    span,
+                } => {
+                    let Some(&record_id) = self.records.get(record) else {
+                        return Err(error(
+                            *record_span,
+                            format!("unknown record type {record} in record destructuring"),
+                            "destructure a declared record or linear record type",
+                        ));
+                    };
+                    // Resolve the RHS before introducing unpacked locals so RHS
+                    // names refer to prior bindings and cannot self-reference.
+                    let initializer = self.expression(initializer, scope, false)?;
+                    let declaration_name = self.program.record(record_id).name.clone();
+                    let declared_fields = self.program.record(record_id).fields.clone();
+                    let mut seen_fields = HashSet::new();
+                    let mut resolved_field_ids = Vec::with_capacity(fields.len());
+                    for entry in fields {
+                        let Some(field_id) = declared_fields
+                            .iter()
+                            .copied()
+                            .find(|id| self.program.field(*id).name == entry.field)
+                        else {
+                            return Err(error(
+                                entry.field_span,
+                                format!(
+                                    "unknown field {} for record {}",
+                                    entry.field, declaration_name
+                                ),
+                                "destructure only declared fields of the named record",
+                            ));
+                        };
+                        if !seen_fields.insert(field_id) {
+                            return Err(error(
+                                entry.field_span,
+                                format!(
+                                    "duplicate destructured field {} for record {}",
+                                    entry.field, declaration_name
+                                ),
+                                "each declared field must appear once in a record destructuring pattern",
+                            ));
+                        }
+                        resolved_field_ids.push(field_id);
+                    }
+                    let missing: Vec<&str> = declared_fields
+                        .iter()
+                        .filter(|id| !seen_fields.contains(id))
+                        .map(|id| self.program.field(*id).name.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Err(error(
+                            *span,
+                            format!(
+                                "missing fields in record destructuring of {}: {}",
+                                declaration_name,
+                                missing.join(", ")
+                            ),
+                            "record destructuring must list every declared field so no field value is implicitly ignored",
+                        ));
+                    }
+                    let scrutinee_local = LocalId(self.local_count);
+                    self.local_count += 1;
+                    let mut resolved_fields = Vec::with_capacity(fields.len());
+                    for (entry, field_id) in fields.iter().zip(resolved_field_ids) {
+                        if crate::lexer::reserved_result_family(&entry.binding).is_some() {
+                            return Err(error(
+                                entry.binding_span,
+                                format!(
+                                    "reserved Result-family identifier {}",
+                                    entry.binding
+                                ),
+                                "complete Result, Ok, Error, Err, and match spelling families are unavailable as user identifiers",
+                            ));
+                        }
+                        if scope.values.contains_key(&entry.binding) {
+                            return Err(error(
+                                entry.binding_span,
+                                format!("duplicate declaration {}", entry.binding),
+                                "bound names must be unique in the current lexical scope",
+                            ));
+                        }
+                        let local = LocalId(self.local_count);
+                        self.local_count += 1;
+                        scope
+                            .values
+                            .insert(entry.binding.clone(), Reference::Local(local));
+                        resolved_fields.push(ResolvedDestructureField {
+                            field: field_id,
+                            local,
+                            name: entry.binding.clone(),
+                            mutable: entry.mutable,
+                            field_span: entry.field_span,
+                            binding_span: entry.binding_span,
+                        });
+                    }
+                    ResolvedValueStatement::RecordDestructure {
+                        record: record_id,
+                        record_span: *record_span,
+                        scrutinee_local,
+                        function,
+                        fields: resolved_fields,
+                        initializer,
+                        span: *span,
+                    }
+                }
                 ast::ValueStatement::FieldAssign { owner, field, owner_span, field_span, value, span } => {
                     let owner = self.reference_place(owner, scope, *owner_span)?;
                     ResolvedValueStatement::FieldAssign {
@@ -1173,6 +1308,40 @@ impl Resolver<'_> {
                     }
                     let arguments = arguments.iter().map(|a| self.expression(a, scope, false)).collect::<ResolutionResult<Vec<_>>>()?;
                     ResolvedValueStatement::CallNoValue { function, arguments, span: *span }
+                },
+                ast::ValueStatement::OnError { callee, arguments, span } => {
+                    // Reject trusted profile operations and verified proof functions
+                    // fail-closed because L2 requires an ordinary infallible no-value call.
+                    if self.selected_call(callee, *span)?.is_some() {
+                        return Err(error(
+                            *span,
+                            "trusted operations return Result and cannot be used as on error compensation calls",
+                            "on error requires an ordinary infallible no-value function call",
+                        ));
+                    }
+                    let function = self.functions.get(callee).copied().ok_or_else(|| {
+                        error(
+                            *span,
+                            format!("unknown function {callee}"),
+                            "declare an ordinary no-value function for on error compensation",
+                        )
+                    })?;
+                    if !self.ordinary[function.0] {
+                        return Err(error(
+                            *span,
+                            "on error compensation requires an ordinary no-value function",
+                            "verified functions retain their specialized call harness; mixed-assurance calls are unsupported",
+                        ));
+                    }
+                    let arguments = arguments
+                        .iter()
+                        .map(|argument| self.expression(argument, scope, false))
+                        .collect::<ResolutionResult<Vec<_>>>()?;
+                    ResolvedValueStatement::OnError {
+                        function,
+                        arguments,
+                        span: *span,
+                    }
                 },
                 ast::ValueStatement::Return { value, span } => ResolvedValueStatement::Return {
                     value: self.expression(value, scope, false)?,

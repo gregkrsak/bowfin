@@ -441,6 +441,83 @@ fn value_statements(
                     span: *span,
                 }
             }
+            ResolvedValueStatement::RecordDestructure {
+                record,
+                record_span,
+                scrutinee_local,
+                function,
+                fields,
+                initializer,
+                span,
+            } => {
+                if program
+                    .resources
+                    .leaves
+                    .iter()
+                    .any(|leaf| leaf.record == *record)
+                {
+                    return Err(Diagnostic::semantic(
+                        *record_span,
+                        "primitive resource leaf records cannot be destructured directly",
+                        "release opaque resource leaves through their declared release operation",
+                    )
+                    .into());
+                }
+                let initializer = expression(program, functions, initializer)?;
+                if initializer.ty != ExprType::Record(*record) {
+                    return Err(Diagnostic::semantic(
+                        initializer.span,
+                        format!(
+                            "record destructuring pattern for {} cannot unpack expression of type {}",
+                            program.record(*record).name,
+                            display_type(program, initializer.ty).replace('\x60', "")
+                        ),
+                        "destructure an expression whose type is the exact named record or linear record",
+                    )
+                    .into());
+                }
+                program.locals.push(hir::Local {
+                    mutable: false,
+                    id: *scrutinee_local,
+                    function: *function,
+                    name: "_destructure".into(),
+                    ty: ValueType::Record(*record),
+                    span: *span,
+                });
+                let mut typed_fields = Vec::with_capacity(fields.len());
+                for entry in fields {
+                    let field_ty = program.field(entry.field).ty;
+                    if !matches!(field_ty, ValueType::Range(_)) {
+                        return Err(Diagnostic::semantic(
+                            entry.field_span,
+                            "record destructuring supports only declared named-range fields",
+                            "source record fields must have named range types",
+                        )
+                        .into());
+                    }
+                    program.locals.push(hir::Local {
+                        mutable: entry.mutable,
+                        id: entry.local,
+                        function: *function,
+                        name: entry.name.clone(),
+                        ty: field_ty,
+                        span: entry.binding_span,
+                    });
+                    typed_fields.push(hir::DestructureField {
+                        field: entry.field,
+                        local: entry.local,
+                        ty: field_ty,
+                        span: entry.binding_span,
+                    });
+                }
+                hir::ValueStatement::RecordDestructure {
+                    record: *record,
+                    scrutinee_local: *scrutinee_local,
+                    initializer,
+                    fields: typed_fields,
+                    span: *span,
+                }
+            }
             ResolvedValueStatement::FieldAssign {
                 owner,
                 field_name,
@@ -606,6 +683,11 @@ fn value_statements(
                     span: *span,
                 }
             }
+            ResolvedValueStatement::OnError {
+                function,
+                arguments,
+                span,
+            } => check_on_error_statement(program, functions, *function, arguments, *span)?,
             ResolvedValueStatement::Return { value, span } => {
                 let Some(return_type) = return_type else {
                     return Err(Diagnostic::semantic(*span, "value return is not permitted in a no-value function", "an omitted result declaration means NoValue, not inference; use return; or normal function completion").into());
@@ -617,6 +699,249 @@ fn value_statements(
         body.push(statement);
     }
     Ok(body)
+}
+
+// Check LSEC Part A L2 semantic rules on an on error compensation call:
+// 1. The callee must be an ordinary no-value function (returning no value and
+//    introducing no fallible Result or new linear return value).
+// 2. Arguments must be infallible (no Result values or trusted operations).
+// 3. Exactly one parameter must have a linear value type, and that argument
+//    must be a direct live local or parameter binding of the enclosing function,
+//    with zero linear values constructed or moved in companion arguments.
+fn check_on_error_statement(
+    program: &hir::Program,
+    functions: &[ResolvedFunction],
+    function: hir::FunctionId,
+    arguments: &[ResolvedExpr],
+    span: crate::lexer::Span,
+) -> TypeResult<hir::ValueStatement> {
+    let callee = ordinary_callee(functions, function, span)?;
+    if let Some(resolved_return_ty) = callee.return_type {
+        let return_ty = value_type(resolved_return_ty, callee.span)?;
+        let detail = if matches!(return_ty, ValueType::Result(_)) {
+            "on error compensation calls must be infallible no-value functions; handle fallible cleanup explicitly with match"
+        } else {
+            "on error compensation calls must return no value so no return payload or new linear obligation is discarded on an error path"
+        };
+        return Err(Diagnostic::semantic(
+            span,
+            format!(
+                "on error compensation function {} must return no value, found {}",
+                callee.name,
+                display_type(program, ExprType::from(return_ty)).replace('\x60', "")
+            ),
+            detail,
+        )
+        .into());
+    }
+    let typed_arguments = call_arguments(program, functions, callee, arguments, span)?;
+
+    fn find_fallible_subexpr(expr: &hir::TypedExpr) -> Option<crate::lexer::Span> {
+        if matches!(expr.ty, ExprType::Result(_))
+            || matches!(expr.kind, hir::ExprKind::TrustedCall { .. })
+        {
+            return Some(expr.span);
+        }
+        match &expr.kind {
+            hir::ExprKind::ResultConstruct { payload, .. }
+            | hir::ExprKind::Unary {
+                operand: payload, ..
+            } => find_fallible_subexpr(payload),
+            hir::ExprKind::RecordConstruct { fields, .. } => fields
+                .iter()
+                .find_map(|entry| find_fallible_subexpr(&entry.value)),
+            hir::ExprKind::IfValue {
+                condition,
+                then_value,
+                else_value,
+            } => find_fallible_subexpr(condition)
+                .or_else(|| find_fallible_subexpr(then_value))
+                .or_else(|| find_fallible_subexpr(else_value)),
+            hir::ExprKind::Call { arguments, .. }
+            | hir::ExprKind::TrustedCall { arguments, .. } => {
+                arguments.iter().find_map(find_fallible_subexpr)
+            }
+            hir::ExprKind::Binary { left, right, .. } => {
+                find_fallible_subexpr(left).or_else(|| find_fallible_subexpr(right))
+            }
+            _ => None,
+        }
+    }
+
+    fn find_linear_subexpr(
+        program: &hir::Program,
+        expr: &hir::TypedExpr,
+    ) -> Option<crate::lexer::Span> {
+        let is_linear = match expr.ty {
+            ExprType::Record(id) => program.is_linear_record(id),
+            ExprType::Resource(id) => program.is_linear_type(ValueType::Resource(id)),
+            _ => false,
+        };
+        if is_linear {
+            return Some(expr.span);
+        }
+        match &expr.kind {
+            hir::ExprKind::ResultConstruct { payload, .. }
+            | hir::ExprKind::Unary {
+                operand: payload, ..
+            } => find_linear_subexpr(program, payload),
+            hir::ExprKind::RecordConstruct { fields, .. } => fields
+                .iter()
+                .find_map(|entry| find_linear_subexpr(program, &entry.value)),
+            hir::ExprKind::IfValue {
+                condition,
+                then_value,
+                else_value,
+            } => find_linear_subexpr(program, condition)
+                .or_else(|| find_linear_subexpr(program, then_value))
+                .or_else(|| find_linear_subexpr(program, else_value)),
+            hir::ExprKind::Call { arguments, .. }
+            | hir::ExprKind::TrustedCall { arguments, .. } => arguments
+                .iter()
+                .find_map(|argument| find_linear_subexpr(program, argument)),
+            hir::ExprKind::Binary { left, right, .. } => {
+                find_linear_subexpr(program, left).or_else(|| find_linear_subexpr(program, right))
+            }
+            _ => None,
+        }
+    }
+
+    for argument in &typed_arguments {
+        if let Some(fallible_span) = find_fallible_subexpr(argument) {
+            return Err(Diagnostic::semantic(
+                fallible_span,
+                "on error compensation arguments must be infallible and cannot produce Result values",
+                "evaluate fallible Result operations before arming on error so error-path compensation itself cannot fail",
+            )
+            .into());
+        }
+    }
+
+    let mut linear_indices = Vec::new();
+    for (index, param_id) in callee.parameters.iter().enumerate() {
+        let ParameterType::Value(param_ty) = program.parameter(*param_id).ty else {
+            unreachable!("ordinary compensation parameters carry value types")
+        };
+        if program.is_linear_type(param_ty) {
+            linear_indices.push(index);
+        }
+    }
+
+    if linear_indices.is_empty() {
+        // Distinguish borrowing a linear value vs passing a non-linear binding
+        // so the programmer gets an exact, human-legible repair hint.
+        for argument in &typed_arguments {
+            if let hir::ExprKind::Borrow { place, .. } = argument.kind {
+                let place_ty = match place {
+                    hir::Place::Local(id) => program.local(id).ty,
+                    hir::Place::Parameter(id) => match program.parameter(id).ty {
+                        ParameterType::Value(ty) => ty,
+                        _ => unreachable!("ordinary place"),
+                    },
+                };
+                if program.is_linear_type(place_ty) {
+                    let place_name = match place {
+                        hir::Place::Local(id) => &program.local(id).name,
+                        hir::Place::Parameter(id) => &program.parameter(id).name,
+                    };
+                    return Err(Diagnostic::semantic(
+                        argument.span,
+                        format!(
+                            "on error compensation call {} borrows linear binding {} instead of consuming it by value",
+                            callee.name, place_name
+                        ),
+                        "pass the linear binding by value to a consuming no-value function so error propagation discharges its must-consume obligation",
+                    )
+                    .into());
+                }
+            }
+        }
+        for argument in &typed_arguments {
+            let direct_non_linear = match argument.kind {
+                hir::ExprKind::Local(id) => Some((&program.local(id).name, program.local(id).ty)),
+                hir::ExprKind::Parameter(id) => match program.parameter(id).ty {
+                    ParameterType::Value(ty) => Some((&program.parameter(id).name, ty)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((binding_name, binding_ty)) = direct_non_linear {
+                if !matches!(
+                    binding_ty,
+                    ValueType::SharedRef(_) | ValueType::MutableRef(_)
+                ) {
+                    return Err(Diagnostic::semantic(
+                        argument.span,
+                        format!(
+                            "cannot arm on error for non-linear binding {} of type {} in call to {}",
+                            binding_name,
+                            display_type(program, ExprType::from(binding_ty)).replace('\x60', ""),
+                            callee.name
+                        ),
+                        "on error compensation applies only to linear bindings declared from a linear record type",
+                    )
+                    .into());
+                }
+            }
+        }
+        return Err(Diagnostic::semantic(
+            span,
+            format!(
+                "on error compensation call {} must consume exactly one live linear binding by value, found zero linear parameters",
+                callee.name
+            ),
+            "pass one live linear local or parameter by value to an infallible no-value consuming function",
+        )
+        .into());
+    }
+
+    if linear_indices.len() > 1 {
+        return Err(Diagnostic::semantic(
+            span,
+            format!(
+                "on error compensation call {} must consume exactly one live linear binding by value, found {}",
+                callee.name,
+                linear_indices.len()
+            ),
+            "arm one separate on error compensation statement per linear binding so compensations run and de-arm independently in reverse order",
+        )
+        .into());
+    }
+
+    let target_index = linear_indices[0];
+    let target_argument = &typed_arguments[target_index];
+    let target = match target_argument.kind {
+        hir::ExprKind::Local(id) => hir::Place::Local(id),
+        hir::ExprKind::Parameter(id) => hir::Place::Parameter(id),
+        _ => {
+            return Err(Diagnostic::semantic(
+                target_argument.span,
+                "on error compensation must pass an existing live linear local or parameter directly by name",
+                "bind the linear value before arming on error and do not construct or return a fresh linear value inside the compensation call",
+            )
+            .into());
+        }
+    };
+
+    for (index, argument) in typed_arguments.iter().enumerate() {
+        if index != target_index {
+            if let Some(linear_span) = find_linear_subexpr(program, argument) {
+                return Err(Diagnostic::semantic(
+                    linear_span,
+                    "on error compensation companion arguments cannot construct or consume additional linear values",
+                    "each on error statement may discharge only its single target linear binding without introducing or moving other linear values",
+                )
+                .into());
+            }
+        }
+    }
+
+    Ok(hir::ValueStatement::OnError {
+        target,
+        function,
+        arguments: typed_arguments,
+        span,
+    })
 }
 fn value_type(ty: ResolvedValueType, span: crate::lexer::Span) -> TypeResult<ValueType> {
     Ok(match ty {

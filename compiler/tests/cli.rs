@@ -1944,3 +1944,153 @@ fn issue_222_cli_help_and_native_build_diagnostics_report_stage_n2b2() {
     let _ = fs::remove_file(&oversized_path);
     let _ = fs::remove_dir(&dir);
 }
+
+// End-to-end CLI check and run verification for Issue #186 Slice 2 (#186b)
+// LSEC Part A static on error compensation, confirming happy-path execution,
+// LIFO error-path compensation execution, and plain-English zero-backtick
+// CLI diagnostics on invalid on error programs.
+#[test]
+fn cli_runs_lsec_on_error_compensations_and_renders_plain_english_diagnostics() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("bowfin-issue-186b-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    let valid_path = dir.join("lsec_valid.bow");
+    fs::write(
+        &valid_path,
+        "// LSEC Part A CLI test fixture.
+type Step = range 0..10;
+type ErrCode = range 1..9;
+record Bus { last: Step }
+linear record Slot { id: Step }
+function claim(allow: bool, id: Step, fail_code: ErrCode) -> Result<success: Slot, failure: ErrCode> {
+    if allow { return Ok(Slot { id: id }); }
+    return Error(fail_code);
+}
+function abort_slot(bus: &mutable Bus, slot: Slot) {
+    let Slot { id } = slot;
+    bus.last = id;
+}
+function run_flow(fail_third: bool) -> Result<success: Step, failure: ErrCode> {
+    let mutable bus = Bus { last: 0 };
+    let a = claim(true, 1, 1) or return;
+    on error abort_slot(&mutable bus, a);
+    let b = claim(!fail_third, 2, 7) or return;
+    let Slot { id: id_b } = b;
+    let Slot { id: id_a } = a;
+    return Ok(id_a + id_b);
+}
+function run_ok() -> Result<success: Step, failure: ErrCode> { return run_flow(false); }
+function run_lifo_err() -> Result<success: Step, failure: ErrCode> { return run_flow(true); }
+",
+    )
+    .unwrap();
+    let valid_str = valid_path.to_str().unwrap();
+
+    let check_out = run(&["check", valid_str]);
+    assert_eq!(check_out.status.code(), Some(0));
+    assert!(check_out.stderr.is_empty());
+
+    let ok_out = run(&["run", valid_str, "--function", "run_ok"]);
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(ok_out.stderr.is_empty());
+    assert!(String::from_utf8(ok_out.stdout)
+        .unwrap()
+        .contains("Ok(Step(3))"));
+
+    let err_out = run(&["run", valid_str, "--function", "run_lifo_err"]);
+    assert_eq!(err_out.status.code(), Some(0));
+    assert!(err_out.stderr.is_empty());
+    assert!(String::from_utf8(err_out.stdout)
+        .unwrap()
+        .contains("Error(ErrCode(7))"));
+
+    let invalid_path = dir.join("lsec_invalid.bow");
+    fs::write(
+        &invalid_path,
+        "// LSEC Part A negative CLI test fixture: duplicate on error arming.
+type Step = range 0..10;
+linear record Slot { id: Step }
+function abort_slot(s: Slot) { let Slot { id: _id } = s; }
+function bad() {
+    let s = Slot { id: 1 };
+    on error abort_slot(s);
+    on error abort_slot(s);
+    abort_slot(s);
+}
+",
+    )
+    .unwrap();
+    let invalid_str = invalid_path.to_str().unwrap();
+
+    let bad_out = run(&["check", invalid_str]);
+    assert_eq!(bad_out.status.code(), Some(1));
+    assert!(bad_out.stdout.is_empty());
+    let bad_stderr = String::from_utf8(bad_out.stderr).unwrap();
+    assert!(
+        bad_stderr.contains("duplicate on error compensation for linear binding s of type Slot"),
+        "{bad_stderr}"
+    );
+    assert!(
+        !bad_stderr.contains('\x60') && !bad_stderr.contains('*'),
+        "{bad_stderr}"
+    );
+
+    let arm_invalid_path = dir.join("lsec_arm_mut_invalid.bow");
+    fs::write(
+        &arm_invalid_path,
+        "// LSEC Part A negative CLI test fixture for [F-225-01]: &mutable of immutable parameter before de-arming.
+type Step = range 0..10;
+type ErrCode = range 1..9;
+record Bus { last: Step }
+linear record Slot { id: Step }
+function abort_bus(bus: &mutable Bus, s: Slot) {
+    let Slot { id } = s;
+    bus.last = id;
+}
+function commit_slot(s: Slot) -> Result<success: Step, failure: ErrCode> {
+    let Slot { id } = s;
+    return Ok(id);
+}
+function bad(imm_bus: Bus) -> Result<success: Step, failure: ErrCode> {
+    let s = Slot { id: 1 };
+    on error abort_bus(&mutable imm_bus, s);
+    let out = commit_slot(s) or return;
+    return Ok(out);
+}
+",
+    )
+    .unwrap();
+    let arm_invalid_str = arm_invalid_path.to_str().unwrap();
+    let arm_bad_out = run(&["check", arm_invalid_str]);
+    assert_eq!(arm_bad_out.status.code(), Some(1));
+    assert!(arm_bad_out.stdout.is_empty());
+    let arm_bad_stderr = String::from_utf8(arm_bad_out.stderr).unwrap();
+    assert!(
+        arm_bad_stderr.contains(
+            "invalid on error compensation for s: cannot mutably borrow immutable value imm_bus"
+        ),
+        "{arm_bad_stderr}"
+    );
+    assert!(
+        !arm_bad_stderr.contains('\x60') && !arm_bad_stderr.contains('*'),
+        "{arm_bad_stderr}"
+    );
+
+    let _ = fs::remove_file(&valid_path);
+    let _ = fs::remove_file(&invalid_path);
+    let _ = fs::remove_file(&arm_invalid_path);
+    let _ = fs::remove_dir(&dir);
+}

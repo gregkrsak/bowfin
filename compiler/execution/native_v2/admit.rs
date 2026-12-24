@@ -1815,7 +1815,12 @@ fn inspect_terminator(
                 );
             let err_arm_valid = error_target.0 < block_count && {
                 let err_bb = mir_fn.block(*error_target);
-                err_bb.statements().is_empty()
+                // Allow zero or more lowered LSEC Part A CallNoValue error-path
+                // compensation statements ahead of the terminal ForwardError.
+                err_bb
+                    .statements()
+                    .iter()
+                    .all(|stmt| matches!(stmt, Statement::CallNoValue { .. }))
                     && matches!(
                         err_bb.terminator(),
                         Terminator::ForwardError { operation: out } if out == operation

@@ -382,11 +382,13 @@ impl Catalog {
                             statements(&arm.body, plans, leaves)?;
                         }
                     }
-                    ValueStatement::Let { initializer, .. } => {
+                    ValueStatement::Let { initializer, .. }
+                    | ValueStatement::RecordDestructure { initializer, .. } => {
                         expression(initializer, plans, leaves, true)?
                     }
                     ValueStatement::Return { value, .. } => expression(value, plans, leaves, true)?,
-                    ValueStatement::CallNoValue { arguments, .. } => {
+                    ValueStatement::CallNoValue { arguments, .. }
+                    | ValueStatement::OnError { arguments, .. } => {
                         for a in arguments {
                             expression(a, plans, leaves, true)?;
                         }
@@ -639,6 +641,16 @@ pub(crate) fn fixture_with(extra: &str) -> Program {
                     }
                 }
                 ValueStatement::Let { initializer, .. } => expression(initializer),
+                ValueStatement::RecordDestructure {
+                    initializer,
+                    fields,
+                    ..
+                } => {
+                    expression(initializer);
+                    for entry in fields {
+                        field(&mut entry.field);
+                    }
+                }
                 ValueStatement::Return { value, .. }
                 | ValueStatement::Assign { value, .. }
                 | ValueStatement::DerefAssign { value, .. } => expression(value),
@@ -651,7 +663,8 @@ pub(crate) fn fixture_with(extra: &str) -> Program {
                     field(id);
                     expression(value);
                 }
-                ValueStatement::CallNoValue { arguments, .. } => {
+                ValueStatement::CallNoValue { arguments, .. }
+                | ValueStatement::OnError { arguments, .. } => {
                     for a in arguments {
                         expression(a);
                     }
