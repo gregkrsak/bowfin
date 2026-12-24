@@ -1084,7 +1084,7 @@ step_fn(&mut inst, {call_amt});
 
 // Verify Issue #233 and Issue #234: unbounded public frontend entry points
 // (parse_source and compile_source, when bounded::Context is None) enforce a
-// conservative fail-closed recursion and expression-nesting cap (128) across
+// conservative fail-closed recursion and expression-nesting cap (64) across
 // 4,000-deep parentheses, 4,000-deep unary chains, 3,000-deep statement blocks,
 // 3,000-deep conditional initializers, 4,000-term left-associative binary
 // spines, and 4,000-deep call/constructor chains without overflowing a 2 MiB
@@ -1165,15 +1165,15 @@ function deep_res() -> bool {{ let r = {}true{}; return true; }}",
             );
 
             for (label, source, expected_substring) in [
-                ("ordinary_4000_parens", &ord_parens, "parser recursion depth exceeds maximum supported nesting limit (128)"),
-                ("verified_4000_parens", &ver_parens, "parser recursion depth exceeds maximum supported nesting limit (128)"),
-                ("ordinary_4000_unary_not", &deep_unary, "parser recursion depth exceeds maximum supported nesting limit (128)"),
-                ("ordinary_3000_if_blocks", &deep_if_blocks, "parser recursion depth exceeds maximum supported nesting limit (128)"),
-                ("ordinary_3000_while_blocks", &deep_while_blocks, "parser recursion depth exceeds maximum supported nesting limit (128)"),
-                ("ordinary_3000_if_initializers", &deep_init_src, "parser recursion depth exceeds maximum supported nesting limit (128)"),
-                ("ordinary_4000_binary_add_spine", &binary_spine, "expression nesting depth exceeds maximum supported limit (128)"),
-                ("ordinary_4000_nested_calls", &deep_calls, "parser recursion depth exceeds maximum supported nesting limit (128)"),
-                ("ordinary_4000_nested_ok", &deep_ok, "parser recursion depth exceeds maximum supported nesting limit (128)"),
+                ("ordinary_4000_parens", &ord_parens, "parser recursion depth exceeds maximum supported nesting limit (64)"),
+                ("verified_4000_parens", &ver_parens, "parser recursion depth exceeds maximum supported nesting limit (64)"),
+                ("ordinary_4000_unary_not", &deep_unary, "parser recursion depth exceeds maximum supported nesting limit (64)"),
+                ("ordinary_3000_if_blocks", &deep_if_blocks, "parser recursion depth exceeds maximum supported nesting limit (64)"),
+                ("ordinary_3000_while_blocks", &deep_while_blocks, "parser recursion depth exceeds maximum supported nesting limit (64)"),
+                ("ordinary_3000_if_initializers", &deep_init_src, "parser recursion depth exceeds maximum supported nesting limit (64)"),
+                ("ordinary_4000_binary_add_spine", &binary_spine, "expression nesting depth exceeds maximum supported limit (64)"),
+                ("ordinary_4000_nested_calls", &deep_calls, "parser recursion depth exceeds maximum supported nesting limit (64)"),
+                ("ordinary_4000_nested_ok", &deep_ok, "parser recursion depth exceeds maximum supported nesting limit (64)"),
             ] {
                 for (entry_label, err) in [
                     ("parse_source", parse_source(source).expect_err(label)),
@@ -1208,7 +1208,7 @@ function deep_res() -> bool {{ let r = {}true{}; return true; }}",
                 }
             }
 
-            // 7. Moderate nesting well below 128 continues to compile cleanly via
+            // 7. Moderate nesting well below 64 continues to compile cleanly via
             // compile_source, while prepare_execution's stricter default traversal_depth
             // (24) remains completely unchanged when bounded::Context is Some.
             // 23 nested if blocks + 1 outer function block + 2 expression frames
@@ -1220,7 +1220,7 @@ function deep_res() -> bool {{ let r = {}true{}; return true; }}",
             );
             assert!(
                 compile_source(&depth_23_blocks).is_ok(),
-                "23-deep blocks must remain accepted by compile_source under the 128 cap"
+                "23-deep blocks must remain accepted by compile_source under the 64 cap"
             );
             let bounded_err = prepare_execution(&depth_23_blocks, AdmissionLimits::default())
                 .err()
@@ -1243,7 +1243,7 @@ function deep_res() -> bool {{ let r = {}true{}; return true; }}",
                 "23-deep blocks (depth 26) must remain admitted when bounded traversal_depth is 32"
             );
             // 30 nested if blocks + 1 outer function block + 2 expression frames
-            // reaches parser traversal depth 33 (> 32 max, <= 128 unbounded cap).
+            // reaches parser traversal depth 33 (> 32 max, <= 64 unbounded cap).
             let depth_30_blocks = format!(
                 "function over_32() -> bool {{ {}return true;{} return false; }}",
                 "if true { ".repeat(30),
@@ -1251,7 +1251,7 @@ function deep_res() -> bool {{ let r = {}true{}; return true; }}",
             );
             assert!(
                 compile_source(&depth_30_blocks).is_ok(),
-                "30-deep blocks (depth 33) must compile under compile_source (128 cap)"
+                "30-deep blocks (depth 33) must compile under compile_source (64 cap)"
             );
             let over_32_err = prepare_execution(&depth_30_blocks, max_32_limits)
                 .err()
@@ -1266,4 +1266,502 @@ function deep_res() -> bool {{ let r = {}true{}; return true; }}",
     worker
         .join()
         .expect("2 MiB worker must complete without panic or stack overflow");
+}
+
+// Verify [F-236-01] combined block-recursion and expression-nesting boundary
+// invariants on an explicit 2 MiB worker thread stack:
+// 1. Maximum-accepted programs right below the combined depth cap of 64
+//    (pure nested if blocks, pure nested while blocks, pure nested match arms,
+//    pure nested conditional let initializers, flat binary + 0 spines, and
+//    combined nested if blocks plus chained + 0 spines including += compound
+//    addition) complete parse_source, compile_source, mir::lower, and
+//    verify::verify_report cleanly without overflowing a 2 MiB dev stack.
+// 2. Programs exceeding the combined depth cap of 64 (exact off-by-one 65
+//    boundaries, 65+ pure if/while/match nesting, and 30 nested if/while/match
+//    blocks plus 40+ chained + 0 terms, as well as 60 nested if blocks plus
+//    126 chained + 0 terms) fail closed with a clean backtick-free Diagnostic
+//    in both parse_source and compile_source.
+#[test]
+fn issue_233_combined_block_and_expression_depth_boundary_fits_2mib_worker_stack() {
+    use bowfin_compiler::diagnostics::Diagnostic;
+    use bowfin_compiler::mir;
+    use bowfin_compiler::verify::verify_report;
+    use bowfin_compiler::{compile_source, parse_source, FrontendError};
+
+    fn build_nested_if_with_add(if_depth: usize, add_terms: usize) -> String {
+        let mut src = String::from(
+            "// Combined nested if blocks and chained binary addition fixture.
+type P = range 0..100;
+function check_if_add(flag: bool, a: P) -> P {
+",
+        );
+        for _ in 0..if_depth {
+            src.push_str("if flag { ");
+        }
+        src.push_str("return a");
+        for _ in 0..add_terms {
+            src.push_str(" + 0");
+        }
+        src.push(';');
+        for _ in 0..if_depth {
+            src.push_str(" } else { return a; }");
+        }
+        src.push_str(
+            "
+}
+",
+        );
+        src
+    }
+
+    fn build_nested_if_compound_add(if_depth: usize, rhs_add_terms: usize) -> String {
+        let mut src = String::from(
+            "// Combined nested if blocks and compound += addition fixture.
+type P = range 0..100;
+function check_compound(flag: bool, a: P) -> P {
+    let mutable cur = a;
+",
+        );
+        for _ in 0..if_depth {
+            src.push_str("if flag { ");
+        }
+        src.push_str("cur += a");
+        for _ in 0..rhs_add_terms {
+            src.push_str(" + 0");
+        }
+        src.push(';');
+        for _ in 0..if_depth {
+            src.push_str(" }");
+        }
+        src.push_str(
+            "
+    return cur;
+}
+",
+        );
+        src
+    }
+
+    fn build_nested_while_blocks(while_depth: usize) -> String {
+        let mut src = String::from(
+            "// Pure nested while blocks boundary fixture.
+function check_while(flag: bool) -> bool {
+",
+        );
+        for _ in 0..while_depth {
+            src.push_str("while flag { ");
+        }
+        src.push_str("break;");
+        for _ in 0..while_depth {
+            src.push_str(" break; }");
+        }
+        src.replace_range(
+            src.find("break; break; }").expect("innermost while break")
+                ..src.find("break; break; }").unwrap() + "break; break; }".len(),
+            "break; }",
+        );
+        src.push_str(
+            "
+    return flag;
+}
+",
+        );
+        src
+    }
+
+    fn build_nested_while_with_add(while_depth: usize, add_terms: usize) -> String {
+        let mut src = String::from(
+            "// Combined nested while blocks and chained binary addition fixture.
+type P = range 0..100;
+function check_while_add(flag: bool, a: P) -> P {
+    let mutable cur = a;
+",
+        );
+        for _ in 0..while_depth {
+            src.push_str("while flag { ");
+        }
+        src.push_str("cur = cur");
+        for _ in 0..add_terms {
+            src.push_str(" + 0");
+        }
+        src.push_str("; break;");
+        if while_depth > 0 {
+            src.push_str(" }");
+        }
+        for _ in 1..while_depth {
+            src.push_str(" break; }");
+        }
+        src.push_str(
+            "
+    return cur;
+}
+",
+        );
+        src
+    }
+
+    fn build_nested_match_arms(match_depth: usize, add_terms: usize) -> String {
+        let mut src = String::from(
+            "// Nested Result match arms and optional binary addition fixture.
+type P = range 0..100;
+type E = range 1..5;
+function mk_p(p: P) -> P {
+    return p;
+}
+function mk_res() -> Result<success: P, failure: E> {
+    return Ok(mk_p(1));
+}
+function check_match(fallback: P) -> P {
+",
+        );
+        for i in 0..match_depth {
+            src.push_str(&format!("match mk_res() {{ Ok(v{i}) => {{ "));
+        }
+        let leaf_name = if match_depth == 0 {
+            String::from("fallback")
+        } else {
+            format!("v{}", match_depth - 1)
+        };
+        src.push_str(&format!("return {leaf_name}"));
+        for _ in 0..add_terms {
+            src.push_str(" + 0");
+        }
+        src.push(';');
+        for i in (0..match_depth).rev() {
+            src.push_str(&format!(" }} Error(_e{i}) => {{ return fallback; }} }}"));
+        }
+        src.push_str(
+            "
+}
+",
+        );
+        src
+    }
+
+    fn build_nested_if_initializers(init_depth: usize) -> String {
+        let mut src = String::from(
+            "// Pure nested conditional let initializers boundary fixture.
+function check_init(flag: bool) -> bool {
+    let out = ",
+        );
+        for _ in 0..init_depth {
+            src.push_str("if flag { ");
+        }
+        src.push_str("true");
+        for _ in 0..init_depth {
+            src.push_str(" } else { false }");
+        }
+        src.push_str(
+            ";
+    return out;
+}
+",
+        );
+        src
+    }
+
+    fn build_nested_if_with_short_circuit_and(if_depth: usize, and_terms: usize) -> String {
+        let mut src = String::from(
+            "// Combined nested if blocks and short-circuit && diamond spine fixture.
+function check_if_and(flag: bool) -> bool {
+",
+        );
+        for _ in 0..if_depth {
+            src.push_str("if flag { ");
+        }
+        src.push_str("return flag");
+        for _ in 0..and_terms {
+            src.push_str(" && flag");
+        }
+        src.push(';');
+        for _ in 0..if_depth {
+            src.push_str(" } else { return false; }");
+        }
+        src.push_str("\n}\n");
+        src
+    }
+
+    fn build_nested_if_with_live_record_and_loan(if_depth: usize) -> String {
+        let mut src = String::from(
+            "// Maximum nested if blocks carrying Move-record and active loan snapshots across joins.
+type P = range 0..100;
+record Ticket { v: P }
+function read_ticket(r: &Ticket) -> P {
+    return r.v;
+}
+function check_snapshots(flag: bool, t: Ticket) -> P {
+    let borrowed = &t;
+    let mutable acc = read_ticket(borrowed);
+",
+        );
+        for _ in 0..if_depth {
+            src.push_str("if flag { ");
+        }
+        src.push_str("acc = read_ticket(borrowed);");
+        for _ in 0..if_depth {
+            src.push_str(" } else { acc = acc; }");
+        }
+        src.push_str("\n    return acc;\n}\n");
+        src
+    }
+
+    fn build_nested_if_with_lsec_propagate(if_depth: usize) -> String {
+        let mut src = String::from(
+            "// Maximum nested if blocks propagating Result across armed linear on error custody.
+type P = range 0..100;
+type E = range 1..5;
+linear record Slot { id: P }
+function mk_p(p: P) -> P {
+    return p;
+}
+function abort_slot(s: Slot) {
+    let Slot { id: _id } = s;
+}
+function step_ok() -> Result<success: P, failure: E> {
+    return Ok(mk_p(1));
+}
+function check_lsec_depth(flag: bool) -> Result<success: P, failure: E> {
+    let slot = Slot { id: 1 };
+    on error abort_slot(slot);
+",
+        );
+        for _ in 0..if_depth {
+            src.push_str("if flag { ");
+        }
+        src.push_str("let _ack = step_ok() or return;");
+        for _ in 0..if_depth {
+            src.push_str(" }");
+        }
+        src.push_str(
+            "
+    let Slot { id } = slot;
+    return Ok(id);
+}
+",
+        );
+        src
+    }
+
+    let worker = std::thread::Builder::new()
+        .name("issue-233-2mib-boundary-guard".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            // Part A: Exact maximum-accepted programs at combined depth == 64.
+            // Every accepted case must complete parse_source, compile_source,
+            // mir::lower, and verify_report cleanly on this 2 MiB thread stack.
+            let accepted_cases: Vec<(&str, String)> = vec![
+                // 1 outer block + 61 nested if blocks + 2 frames for return a; = 64.
+                ("max_pure_if_61", build_nested_if_with_add(61, 0)),
+                // 1 outer block + 61 outer while blocks + 2 frames for 62nd condition = 64.
+                ("max_pure_while_62", build_nested_while_blocks(62)),
+                // 1 outer block + 61 nested match Ok blocks + 2 frames for return v60; = 64.
+                ("max_pure_match_61", build_nested_match_arms(61, 0)),
+                // 1 outer block + 61 parse_initializer frames (60 nested ifs + leaf) + 2 = 64.
+                (
+                    "max_pure_if_initializer_60",
+                    build_nested_if_initializers(60),
+                ),
+                // 1 outer block + 1 parse_expression_at frame (seed 2) + 62 binary + 0 edges = 64.
+                ("max_flat_binary_add_62", build_nested_if_with_add(0, 62)),
+                // Combined nested if blocks + chained binary + 0 spines right at depth 64:
+                // seed = if_depth + 2, so (if_depth + 2) + add_terms == 64.
+                (
+                    "combined_30_if_32_add_at_cap_64",
+                    build_nested_if_with_add(30, 32),
+                ),
+                (
+                    "combined_15_if_47_add_at_cap_64",
+                    build_nested_if_with_add(15, 47),
+                ),
+                (
+                    "combined_45_if_17_add_at_cap_64",
+                    build_nested_if_with_add(45, 17),
+                ),
+                // Compound += synthesizes 1 BinaryOp::Add plus 31 RHS + 0 edges = 32 additions:
+                // seed = 30 + 2 = 32, 32 + 32 == 64.
+                (
+                    "combined_30_if_compound_add_at_cap_64",
+                    build_nested_if_compound_add(30, 31),
+                ),
+                // Combined 30 nested while blocks + 32 chained + 0 terms = 64.
+                (
+                    "combined_30_while_32_add_at_cap_64",
+                    build_nested_while_with_add(30, 32),
+                ),
+                // Combined 30 nested match arms + 32 chained + 0 terms = 64.
+                (
+                    "combined_30_match_32_add_at_cap_64",
+                    build_nested_match_arms(30, 32),
+                ),
+                // Combined 30 nested if blocks + 32 short-circuit && diamond edges = 64.
+                (
+                    "combined_30_if_32_short_circuit_and_at_cap_64",
+                    build_nested_if_with_short_circuit_and(30, 32),
+                ),
+                // 60 nested if/else blocks forking/joining ownership & loan snapshots:
+                // 1 outer + 60 if blocks + 1 parse_expression_at + 1 parse_primary_at (call) + 2 arg frames -> 59 ifs = 64.
+                (
+                    "max_if_59_with_live_record_and_loan_snapshots",
+                    build_nested_if_with_live_record_and_loan(59),
+                ),
+                // 60 nested if blocks containing or return under armed linear on error:
+                // 1 outer + 60 if blocks + 1 parse_initializer + 2 call frames = 64.
+                (
+                    "max_if_60_with_armed_linear_on_error_propagate",
+                    build_nested_if_with_lsec_propagate(60),
+                ),
+            ];
+
+            for (label, src) in &accepted_cases {
+                let parsed = parse_source(src).unwrap_or_else(|err| {
+                    panic!("{label}: parse_source rejected valid boundary program: {err}")
+                });
+                assert!(!parsed.functions.is_empty(), "{label}");
+
+                let checked = compile_source(src).unwrap_or_else(|err| {
+                    panic!("{label}: compile_source rejected valid boundary program: {err}")
+                });
+                let lowered = mir::lower(&checked);
+                assert_eq!(lowered.functions().len(), parsed.functions.len(), "{label}");
+
+                let verification = verify_report(&checked);
+                assert!(
+                    verification.diagnostics.is_empty(),
+                    "{label}: unexpected verifier diagnostics: {:?}",
+                    verification.diagnostics
+                );
+            }
+
+            // Part B: Exact off-by-one (depth 65) and deeper combined/pure
+            // nesting cases above 64 must fail closed cleanly in both
+            // parse_source and compile_source with zero Markdown backticks.
+            let rejected_cases: Vec<(&str, String, &str)> = vec![
+                (
+                    "off_by_one_pure_if_62",
+                    build_nested_if_with_add(62, 0),
+                    "parser recursion depth exceeds maximum supported nesting limit (64)",
+                ),
+                (
+                    "pure_if_65",
+                    build_nested_if_with_add(65, 0),
+                    "parser recursion depth exceeds maximum supported nesting limit (64)",
+                ),
+                (
+                    "off_by_one_pure_while_63",
+                    build_nested_while_blocks(63),
+                    "parser recursion depth exceeds maximum supported nesting limit (64)",
+                ),
+                (
+                    "pure_while_65",
+                    build_nested_while_blocks(65),
+                    "parser recursion depth exceeds maximum supported nesting limit (64)",
+                ),
+                (
+                    "off_by_one_pure_match_62",
+                    build_nested_match_arms(62, 0),
+                    "parser recursion depth exceeds maximum supported nesting limit (64)",
+                ),
+                (
+                    "pure_match_65",
+                    build_nested_match_arms(65, 0),
+                    "parser recursion depth exceeds maximum supported nesting limit (64)",
+                ),
+                (
+                    "off_by_one_if_initializer_61",
+                    build_nested_if_initializers(61),
+                    "parser recursion depth exceeds maximum supported nesting limit (64)",
+                ),
+                (
+                    "if_initializer_65",
+                    build_nested_if_initializers(65),
+                    "parser recursion depth exceeds maximum supported nesting limit (64)",
+                ),
+                (
+                    "off_by_one_flat_binary_add_63",
+                    build_nested_if_with_add(0, 63),
+                    "expression nesting depth exceeds maximum supported limit (64)",
+                ),
+                (
+                    "off_by_one_combined_30_if_33_add",
+                    build_nested_if_with_add(30, 33),
+                    "expression nesting depth exceeds maximum supported limit (64)",
+                ),
+                (
+                    "combined_30_if_40_add",
+                    build_nested_if_with_add(30, 40),
+                    "expression nesting depth exceeds maximum supported limit (64)",
+                ),
+                (
+                    "sarah_reproducer_60_if_126_add",
+                    build_nested_if_with_add(60, 126),
+                    "expression nesting depth exceeds maximum supported limit (64)",
+                ),
+                (
+                    "off_by_one_combined_30_if_compound_add_32",
+                    build_nested_if_compound_add(30, 32),
+                    "expression nesting depth exceeds maximum supported limit (64)",
+                ),
+                (
+                    "off_by_one_combined_30_while_33_add",
+                    build_nested_while_with_add(30, 33),
+                    "expression nesting depth exceeds maximum supported limit (64)",
+                ),
+                (
+                    "combined_30_while_40_add",
+                    build_nested_while_with_add(30, 40),
+                    "expression nesting depth exceeds maximum supported limit (64)",
+                ),
+                (
+                    "off_by_one_combined_30_match_33_add",
+                    build_nested_match_arms(30, 33),
+                    "expression nesting depth exceeds maximum supported limit (64)",
+                ),
+                (
+                    "combined_30_match_40_add",
+                    build_nested_match_arms(30, 40),
+                    "expression nesting depth exceeds maximum supported limit (64)",
+                ),
+                (
+                    "off_by_one_combined_30_if_33_short_circuit_and",
+                    build_nested_if_with_short_circuit_and(30, 33),
+                    "expression nesting depth exceeds maximum supported limit (64)",
+                ),
+            ];
+
+            for (label, src, expected_msg) in &rejected_cases {
+                for (entry_label, err) in [
+                    ("parse_source", parse_source(src).expect_err(label)),
+                    ("compile_source", compile_source(src).expect_err(label)),
+                ] {
+                    let FrontendError::Parse(parse_err) = err else {
+                        panic!("{label} ({entry_label}): expected FrontendError::Parse, got {err}");
+                    };
+                    assert!(
+                        parse_err.message.contains(expected_msg),
+                        "{label} ({entry_label}): expected '{expected_msg}', got '{}'",
+                        parse_err.message
+                    );
+                    assert!(
+                        !parse_err.message.contains('\x60'),
+                        "{label} ({entry_label}): backtick in parse error: {}",
+                        parse_err.message
+                    );
+                    let rendered = Diagnostic::semantic(
+                        parse_err.span,
+                        parse_err.message,
+                        "use only the supported Bowfin subset and exact prototype syntax",
+                    )
+                    .render("boundary_case.bow", "function f() {}");
+                    assert!(
+                        !rendered.contains('\x60'),
+                        "{label} ({entry_label}): backtick in rendered diagnostic"
+                    );
+                }
+            }
+        })
+        .expect("spawn 2 MiB boundary worker thread");
+
+    worker
+        .join()
+        .expect("2 MiB boundary worker must complete without panic or stack overflow");
 }
