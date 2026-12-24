@@ -446,20 +446,22 @@ ISSUE_226_COMPLETE_COUNT = 2882
 ISSUE_226_COMPLETE_SHA256 = "a4efec5f9f98dc2ce5656e2b441eb602a0df8259c8175f2042cfbcc3b246012e"
 
 # Classified post-Issue-#226 regression controls for Issues #233 and #234
-# (fail-closed 128-level parser recursion and expression-nesting depth cap in
-# parse_source and compile_source on 2 MiB worker stacks while keeping bounded
-# prepare_execution limits 24 and 32 unchanged, and zero Markdown backtick bytes
+# (fail-closed 64-level combined block-recursion and expression-nesting depth
+# cap in parse_source and compile_source on 2 MiB worker stacks while keeping
+# bounded prepare_execution limits 24 and 32 unchanged, maximum-accepted 64-cap
+# full-pipeline 2 MiB boundary verification, and zero Markdown backtick bytes
 # across all frontend, verifier, and execution diagnostic strings). Peeled prior
 # to Issue #226 projection so every predecessor manifest and SHA-256 digest
 # stays byte-identical while hash-pinning the complete live 39-target inventory.
 ISSUE_233_234_ADDITIONS = {
     "tests/cli.rs::issue_233_and_234_cli_deep_nesting_and_all_phase_diagnostics_contain_zero_backticks": "issue_233_234_cli_deep_nesting_and_zero_backtick_phase_diagnostics",
+    "tests/regressions.rs::issue_233_combined_block_and_expression_depth_boundary_fits_2mib_worker_stack": "issue_233_combined_block_and_expression_depth_boundary_2mib_stack_envelope",
     "tests/regressions.rs::issue_233_unbounded_parser_recursion_and_expression_depth_cap_fails_closed": "issue_233_unbounded_parser_recursion_and_expression_depth_cap_2mib_stack_guard",
 }
-ISSUE_233_234_ADDITIONS_COUNT = 2
-ISSUE_233_234_ADDITIONS_SHA256 = "de4c6e954a721c8cd2ce027d2280bedb7169e04143c2ef6dd8d5ae8f47121a46"
-ISSUE_233_234_COMPLETE_COUNT = 2884
-ISSUE_233_234_COMPLETE_SHA256 = "ff80250d054d14a3530fc0faa9de2d1fc2de3016f2cbe2e9f44908b292cf19a5"
+ISSUE_233_234_ADDITIONS_COUNT = 3
+ISSUE_233_234_ADDITIONS_SHA256 = "b71cbc839b297e592bdbca36c3cd5c7529a8d22b2076651e7858ac1039756399"
+ISSUE_233_234_COMPLETE_COUNT = 2885
+ISSUE_233_234_COMPLETE_SHA256 = "8b4a41824efa2d3b3c46769b5b80245c2a33b7237c9475c77cd5042827980a20"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
