@@ -75,7 +75,7 @@ fn independent_records_and_interleaved_construction() {
     let result = report(&format!(
         "{PREFIX}let mut first = Battery {{ charge: 80 }};
         consume(&mut first, 50); let mutable second = Battery {{ charge: 90 }};
-        consume(&mut second, 90); consume(&mut first, 30);"
+        consume(&mutable second, 90); consume(&mut first, 30);"
     ));
     assert!(result.diagnostics.is_empty());
     assert_eq!(result.calls_checked, 3);
