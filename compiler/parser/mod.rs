@@ -26,12 +26,16 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-// Conservative fail-closed recursion and expression-nesting depth ceiling
-// enforced when no bounded::Context is supplied (parse_source and
-// compile_source, backing bowfin check and bowfin verify). Bounded execution
-// paths (prepare_execution) continue to enforce their stricter configured
-// AdmissionLimits::traversal_depth (24 default, 32 max) unchanged.
-const UNBOUNDED_PARSER_DEPTH_CAP: usize = 128;
+// Conservative fail-closed combined block-recursion and expression-nesting
+// ceiling enforced when no bounded::Context is supplied (parse_source and
+// compile_source, backing bowfin check and bowfin verify). Set to 64 (double
+// AdmissionLimits::MAX at 32) so every accepted program completes downstream
+// type checking, ownership analysis, MIR lowering, and verification with
+// generous stack headroom on standard 2 MiB dev-profile Rust worker threads.
+// Bounded execution paths (prepare_execution) continue to enforce their
+// stricter configured AdmissionLimits::traversal_depth (24 default, 32 max)
+// unchanged.
+const UNBOUNDED_PARSER_DEPTH_CAP: usize = 64;
 
 // RAII recursion depth guard covering recursive parser entry points. When an
 // explicit bounded::Context is active, this delegates directly to
@@ -109,9 +113,10 @@ impl<'a> Parser<'a> {
     }
 
     // Validate constructed AST expression height, preserving bounded::Context
-    // limits verbatim when active and otherwise capping iterative left-spine
-    // binary chains and composite expressions at UNBOUNDED_PARSER_DEPTH_CAP so
-    // downstream AST traversals and Drop never overflow the call stack.
+    // limits verbatim when active and otherwise seeding visit_unbounded from
+    // the active enclosing fallback_depth so enclosing if, while, match, and
+    // initializer blocks share one combined UNBOUNDED_PARSER_DEPTH_CAP budget
+    // with iterative binary operator spines and composite expressions.
     fn check_expression_depth(&self, expression: &Expr) -> Result<(), ParseError> {
         if let Some(context) = self.context {
             return context
@@ -152,7 +157,10 @@ impl<'a> Parser<'a> {
             }
             Ok(())
         }
-        visit_unbounded(expression, 1).map_err(|_| {
+        let initial_depth = self
+            .fallback_depth
+            .map_or(1, |counter| counter.get().max(1));
+        visit_unbounded(expression, initial_depth).map_err(|_| {
             self.error(format!(
                 "expression nesting depth exceeds maximum supported limit ({UNBOUNDED_PARSER_DEPTH_CAP})"
             ))
@@ -625,7 +633,7 @@ impl<'a> Parser<'a> {
 
     // Outline match-arm parsing into its own stack frame so deeply nested if
     // and while blocks do not allocate match temporaries in unoptimized debug
-    // builds across all 128 permitted parser recursion frames.
+    // builds across all 64 permitted parser recursion frames.
     #[inline(never)]
     fn parse_match_statement(
         &mut self,
@@ -655,7 +663,7 @@ impl<'a> Parser<'a> {
                 tag,
                 binding,
                 pattern_span: Span {
-                    end: pattern_end,
+                    end,
                     ..pattern_start
                 },
                 body,
@@ -1134,6 +1142,15 @@ impl<'a> Parser<'a> {
     // statements while enforcing bounded-admission expression depth limits on
     // both the synthesized target read and the enclosing addition expression.
     fn synthesize_compound_add(&self, left: Expr, right: Expr) -> Result<Expr, ParseError> {
+        // Account for the expression-level frame when bounded::Context is None
+        // so desugared += assignments share the exact same combined depth
+        // ceiling as explicit x = x + rhs expressions without altering
+        // bounded::Context traversal_depth accounting when Some.
+        let _depth = if self.context.is_none() {
+            Some(self.enter_depth()?)
+        } else {
+            None
+        };
         self.check_expression_depth(&left)?;
         let span = Span {
             end: right.span.end,
