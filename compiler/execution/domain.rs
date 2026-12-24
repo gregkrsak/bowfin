@@ -306,7 +306,7 @@ impl Abort {
                 ErrorKind::Frontend {
                     phase: "effects",
                     message: format!(
-                        "approved private abort in `{}` requires declared cleanup effect `{}`",
+                        "approved private abort in {} requires declared cleanup effect {}",
                         function.name,
                         missing.name()
                     ),
