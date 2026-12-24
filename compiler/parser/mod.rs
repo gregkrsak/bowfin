@@ -663,7 +663,7 @@ impl<'a> Parser<'a> {
                 tag,
                 binding,
                 pattern_span: Span {
-                    end,
+                    end: pattern_end,
                     ..pattern_start
                 },
                 body,
