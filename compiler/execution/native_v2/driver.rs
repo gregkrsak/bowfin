@@ -265,14 +265,14 @@ impl ScratchWorkspace {
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => {
                     return Err(NativeBuildError::Toolchain(format!(
-                        "failed to create native build scratch workspace `{}`: {err}",
+                        "failed to create native build scratch workspace '{}': {err}",
                         dir.display()
                     )));
                 }
             }
         }
         Err(NativeBuildError::Toolchain(format!(
-            "failed to create native build scratch workspace in `{}`: exhausted exclusive creation attempts",
+            "failed to create native build scratch workspace in '{}': exhausted exclusive creation attempts",
             base_dir.display()
         )))
     }
@@ -291,8 +291,8 @@ fn compile_native_executable(
 ) -> Result<(), NativeBuildError> {
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
         return Err(NativeBuildError::Toolchain(
-            "Stage N2A executable linking requires an `x86_64-unknown-linux-gnu` host \
-             (use `--emit-llvm` or `--emit-c` for offline source inspection)"
+            "Stage N2A executable linking requires an x86_64-unknown-linux-gnu host \
+             (use --emit-llvm or --emit-c for offline source inspection)"
                 .to_owned(),
         ));
     }
@@ -308,12 +308,10 @@ fn compile_native_executable(
     let rt_h = scratch.dir.join("bowfin_rt_v2.h");
     let rt_c = scratch.dir.join("bowfin_rt_v2.c");
     let rt_obj = scratch.dir.join("bowfin_rt_v2.o");
-    fs::write(&rt_h, BOWFIN_RT_V2_H).map_err(|e| {
-        NativeBuildError::Toolchain(format!("failed to stage `bowfin_rt_v2.h`: {e}"))
-    })?;
-    fs::write(&rt_c, BOWFIN_RT_V2_C).map_err(|e| {
-        NativeBuildError::Toolchain(format!("failed to stage `bowfin_rt_v2.c`: {e}"))
-    })?;
+    fs::write(&rt_h, BOWFIN_RT_V2_H)
+        .map_err(|e| NativeBuildError::Toolchain(format!("failed to stage bowfin_rt_v2.h: {e}")))?;
+    fs::write(&rt_c, BOWFIN_RT_V2_C)
+        .map_err(|e| NativeBuildError::Toolchain(format!("failed to stage bowfin_rt_v2.c: {e}")))?;
 
     let module_obj = scratch.dir.join("bowfin_module_v2.o");
     match backend {
@@ -603,7 +601,7 @@ fn write_file_atomically_with_seq(
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(NativeBuildError::Toolchain(format!(
-                    "failed to write output artifact `{}`: {err}",
+                    "failed to write output artifact '{}': {err}",
                     output_path.display()
                 )));
             }
@@ -611,7 +609,7 @@ fn write_file_atomically_with_seq(
     }
     let Some((staging, mut file)) = opened else {
         return Err(NativeBuildError::Toolchain(format!(
-            "failed to write output artifact `{}`: exhausted exclusive staging attempts",
+            "failed to write output artifact '{}': exhausted exclusive staging attempts",
             output_path.display()
         )));
     };
@@ -632,7 +630,7 @@ fn write_file_atomically_with_seq(
     if let Err(err) = write_res {
         let _ = fs::remove_file(&staging);
         return Err(NativeBuildError::Toolchain(format!(
-            "failed to write output artifact `{}`: {err}",
+            "failed to write output artifact '{}': {err}",
             output_path.display()
         )));
     }
@@ -677,7 +675,7 @@ fn resolve_pinned_llc_with_env(
     }
 
     Err(
-        "pinned LLVM 18 static compiler (`llc-18`) not found; install `llvm-18` or specify `--llc <path>` / `BOWFIN_LLC`"
+        "pinned LLVM 18 static compiler (llc-18) not found; install llvm-18 or specify --llc <path> / BOWFIN_LLC"
             .to_owned(),
     )
 }
@@ -687,15 +685,10 @@ fn verify_llc_candidate(cand: &Path, require_llvm_18: bool) -> Result<(), String
         .arg("--version")
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| {
-            format!(
-                "unable to execute `llc` candidate `{}`: {e}",
-                cand.display()
-            )
-        })?;
+        .map_err(|e| format!("unable to execute llc candidate '{}': {e}", cand.display()))?;
     if !out.status.success() {
         return Err(format!(
-            "`llc` candidate `{}` exited with non-zero status on `--version`",
+            "llc candidate '{}' exited with non-zero status on --version",
             cand.display()
         ));
     }
@@ -707,25 +700,25 @@ fn verify_llc_candidate(cand: &Path, require_llvm_18: bool) -> Result<(), String
     let lower = text.to_ascii_lowercase();
     if lower.contains("clang version") {
         return Err(format!(
-            "`llc` candidate `{}` is a Clang frontend; Stage N2A Direct LLVM forbids Clang",
+            "llc candidate '{}' is a Clang frontend; Stage N2A Direct LLVM forbids Clang",
             cand.display()
         ));
     }
     if !text.contains("LLVM version") || !text.contains("Registered Targets:") {
         return Err(format!(
-            "`llc` candidate `{}` did not report an authentic LLVM `llc --version` banner",
+            "llc candidate '{}' did not report an authentic LLVM llc --version banner",
             cand.display()
         ));
     }
     if !text.contains("x86-64") {
         return Err(format!(
-            "`llc` candidate `{}` does not list `x86-64` in Registered Targets",
+            "llc candidate '{}' does not list x86-64 in Registered Targets",
             cand.display()
         ));
     }
     if require_llvm_18 && !text.contains("LLVM version 18.") {
         return Err(format!(
-            "`llc` candidate `{}` is not pinned LLVM 18",
+            "llc candidate '{}' is not pinned LLVM 18",
             cand.display()
         ));
     }
@@ -767,7 +760,7 @@ fn resolve_authentic_gcc_with_env(
     }
 
     Err(
-        "authentic GNU `gcc` (non-Clang) not found; install `gcc` or specify `--gcc <path>` / `BOWFIN_GCC`"
+        "authentic GNU gcc (non-Clang) not found; install gcc or specify --gcc <path> / BOWFIN_GCC"
             .to_owned(),
     )
 }
@@ -775,7 +768,7 @@ fn resolve_authentic_gcc_with_env(
 fn verify_gcc_candidate(cand: &Path) -> Result<(), String> {
     if cand.file_name().and_then(|s| s.to_str()) == Some("cc") {
         return Err(format!(
-            "`gcc` candidate `{}` uses generic `cc` alias; Stage N2A requires authentic GNU `gcc`",
+            "gcc candidate '{}' uses generic cc alias; Stage N2A requires authentic GNU gcc",
             cand.display()
         ));
     }
@@ -784,15 +777,10 @@ fn verify_gcc_candidate(cand: &Path) -> Result<(), String> {
         .arg("-v")
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| {
-            format!(
-                "unable to execute `gcc` candidate `{}`: {e}",
-                cand.display()
-            )
-        })?;
+        .map_err(|e| format!("unable to execute gcc candidate '{}': {e}", cand.display()))?;
     if !v_out.status.success() {
         return Err(format!(
-            "`gcc` candidate `{}` exited with non-zero status on `-v`",
+            "gcc candidate '{}' exited with non-zero status on -v",
             cand.display()
         ));
     }
@@ -807,7 +795,7 @@ fn verify_gcc_candidate(cand: &Path) -> Result<(), String> {
         || v_text.contains("apple llvm")
     {
         return Err(format!(
-            "`gcc` candidate `{}` is not authentic GNU `gcc` (Clang/`cc` substitution is forbidden)",
+            "gcc candidate '{}' is not authentic GNU gcc (Clang/cc substitution is forbidden)",
             cand.display()
         ));
     }
@@ -818,20 +806,20 @@ fn verify_gcc_candidate(cand: &Path) -> Result<(), String> {
         .output()
         .map_err(|e| {
             format!(
-                "unable to probe predefined macros on `gcc` candidate `{}`: {e}",
+                "unable to probe predefined macros on gcc candidate '{}': {e}",
                 cand.display()
             )
         })?;
     if !dm_out.status.success() {
         return Err(format!(
-            "`gcc` candidate `{}` failed predefined C macro probe",
+            "gcc candidate '{}' failed predefined C macro probe",
             cand.display()
         ));
     }
     let macros = String::from_utf8_lossy(&dm_out.stdout);
     if !macros.contains("#define __GNUC__") || macros.contains("#define __clang__") {
         return Err(format!(
-            "`gcc` candidate `{}` defines `__clang__` or lacks `__GNUC__`",
+            "gcc candidate '{}' defines __clang__ or lacks __GNUC__",
             cand.display()
         ));
     }
@@ -928,7 +916,7 @@ mod tests {
         assert!(llc_clang_err.contains("Clang frontend"));
         let gcc_clang_err = resolve_authentic_gcc_with_env(Some(&fake_clang), None)
             .expect_err("reject clang as gcc");
-        assert!(gcc_clang_err.contains("not authentic GNU `gcc`"));
+        assert!(gcc_clang_err.contains("not authentic GNU gcc"));
 
         // 2. Fake wrapper hiding `clang` in `-v` but defining `__clang__` in `-dM -E` must be rejected.
         let sneaky_clang = write_script(
@@ -946,7 +934,7 @@ mod tests {
         );
         let cc_err =
             resolve_authentic_gcc_with_env(Some(&cc_alias), None).expect_err("reject cc alias");
-        assert!(cc_err.contains("generic `cc` alias"));
+        assert!(cc_err.contains("generic cc alias"));
 
         // 4. Mock LLVM 16 `llc` is rejected under default LLVM 18 requirement,
         //    but accepted when explicitly supplied via `--llc` or `BOWFIN_LLC`.
