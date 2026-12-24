@@ -153,7 +153,7 @@ fn non_copy_read_materialization_is_rejected_in_every_value_context() {
             ));
             assert_eq!(
                 error.message,
-                "cannot move non-Copy value `Ticket` out through borrowed reference"
+                "cannot move non-Copy value Ticket out through borrowed reference"
             );
             assert!(error.required.contains("only Copy referents"));
         }
@@ -165,7 +165,7 @@ fn non_copy_replacement_is_an_ownership_error_without_destruction() {
     let error = ownership_error(body);
     assert!(error
         .message
-        .contains("cannot replace non-Copy value `Ticket`"));
+        .contains("cannot replace non-Copy value Ticket"));
     assert!(error
         .message
         .contains("before destruction semantics are defined"));
@@ -179,7 +179,7 @@ fn transferred_mutable_parameters_cannot_be_read_or_written() {
     for operation in ["let after = *value;", "*value = replacement;"] {
         let body = format!("fn bad(value: &mut Percent, replacement: Percent) -> Percent {{ let before = *value; let moved = read_mut(value); {operation} return moved; }}");
         let error = ownership_error(&body);
-        assert_eq!(error.message, "use of moved value `value`");
+        assert_eq!(error.message, "use of moved value value");
         assert!(error.known[0].contains("by-value parameter"));
     }
 }
@@ -187,8 +187,8 @@ fn transferred_mutable_parameters_cannot_be_read_or_written() {
 fn moved_from_local_reference_cannot_be_read_or_written() {
     for operation in ["let predecessor_result = *first;", "*first = replacement;"] {
         let error = ownership_error(&format!("fn bad(value: Percent, replacement: Percent) -> Percent {{ let mut owned = value; let first = &mut owned; let second = first; {operation} return owned; }}"));
-        assert_eq!(error.message, "use of moved value `first`");
-        assert!(error.known[0].contains("into local `second`"));
+        assert_eq!(error.message, "use of moved value first");
+        assert!(error.known[0].contains("into local second"));
     }
 }
 #[test]
@@ -322,7 +322,7 @@ fn future_read_or_write_preserves_exclusive_owner_conflicts() {
         let error = ownership_error(&format!("fn bad(value: Percent, replacement: Percent) -> Percent {{ let mut owned = value; let access = &mut owned; let copy = owned; {future} return copy; }}"));
         assert_eq!(
             error.message,
-            "cannot use `owned` while it is exclusively borrowed"
+            "cannot use owned while it is exclusively borrowed"
         );
     }
 }
@@ -352,7 +352,7 @@ fn direct_owner_rhs_conflicts_even_on_the_last_write() {
 #[test]
 fn rhs_cannot_transfer_the_handle_and_then_write_through_it() {
     let error = ownership_error("fn bad(value: &mut Percent) -> Percent { *value = read_mut(value); return true_percent(*value); } fn true_percent(value: Percent) -> Percent { return value; }");
-    assert_eq!(error.message, "use of moved value `value`");
+    assert_eq!(error.message, "use of moved value value");
     assert!(error.known[0].contains("by-value parameter"));
 }
 #[test]
