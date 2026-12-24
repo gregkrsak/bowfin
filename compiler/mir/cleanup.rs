@@ -159,3 +159,194 @@ mod tests {
         assert!(f.validate().is_err());
     }
 }
+
+#[cfg(test)]
+mod issue_226_coverage_tests {
+    use super::*;
+    use crate::effects::{custody, Declaration, EffectSet};
+    use crate::{compile_source, hir};
+
+    // Verify fail-closed MIR validation across malformed cleanup flow tables,
+    // inconsistent MIR effect declarations, foreign cleanup effect witness
+    // attachment, pure no-temporary early exit, and temporary lowering plus
+    // de-arming across IfValue, RecordConstruct, Unary, Binary, Match, If, and While.
+    #[test]
+    fn issue_226_mir_cleanup_temporaries_and_effect_validation_guards() {
+        // 1. Cleanup flow validation fail-closed checks: block correspondence,
+        // duplicate lexical owner declaration, and foreign initialization scope.
+        let res_prog = hir::resources::fixture();
+        res_prog.validate_record_expressions().unwrap();
+        crate::ownership::check(&res_prog).unwrap();
+        let clean_mir = lower_with_origins(&res_prog).unwrap().0;
+        let base_fn = clean_mir
+            .functions()
+            .iter()
+            .find(|f| {
+                f.cleanup
+                    .as_ref()
+                    .is_some_and(|c| !c.scopes.is_empty() && !c.blocks.is_empty())
+            })
+            .expect("function with cleanup scopes")
+            .clone();
+        assert_eq!(base_fn.validate(), Ok(()));
+
+        // Block count mismatch between cleanup::Flow and MirFunction.
+        let mut bad_blocks = base_fn.clone();
+        bad_blocks.cleanup.as_mut().unwrap().blocks.pop();
+        assert_eq!(bad_blocks.validate(), Err("cleanup block correspondence"));
+
+        // Duplicate LocalId inside a single lexical cleanup Scope.
+        let mut dup_owner_fn = base_fn.clone();
+        let sample_local = hir::LocalId(0);
+        let scope0 = &mut dup_owner_fn.cleanup.as_mut().unwrap().scopes[0];
+        scope0.owners.push(sample_local);
+        scope0.owners.push(sample_local);
+        assert_eq!(
+            dup_owner_fn.validate(),
+            Err("duplicate lexical owner declaration")
+        );
+
+        // Initialization referencing an out-of-bounds ScopeId.
+        let init_prog = hir::resources::fixture_with("fn sample(){let a=acquire();}");
+        init_prog.validate_record_expressions().unwrap();
+        crate::ownership::check(&init_prog).unwrap();
+        let mut init_mir = lower_with_origins(&init_prog).unwrap().0;
+        let sample_mir_fn = init_mir
+            .functions
+            .iter_mut()
+            .find(|f| {
+                f.cleanup
+                    .as_ref()
+                    .is_some_and(|c| c.blocks.iter().any(|b| !b.initialize.is_empty()))
+            })
+            .expect("sample function with owner initialization");
+        for blk in &mut sample_mir_fn.cleanup.as_mut().unwrap().blocks {
+            if let Some(init) = blk.initialize.first_mut() {
+                init.scope = cleanup::ScopeId(999);
+                break;
+            }
+        }
+        assert_eq!(
+            sample_mir_fn.validate(),
+            Err("foreign initialization scope")
+        );
+
+        // 2. Invalid MIR effect declaration (non-empty set with missing origins)
+        // fails closed in MirFunction::validate.
+        let eff_prog = compile_source("fn f() effects io {}").unwrap();
+        let mut eff_mir = lower(&eff_prog);
+        let mut io_only = EffectSet::EMPTY;
+        io_only.insert(crate::effects::Effect::Io);
+        let invalid_span = crate::lexer::Span {
+            line: 0,
+            column: 1,
+            start: 0,
+            end: 1,
+        };
+        eff_mir.functions[0].effects = Declaration::synthetic(io_only, invalid_span);
+        assert_eq!(
+            eff_mir.functions[0].validate(),
+            Err("invalid MIR effect declaration")
+        );
+
+        // 3. Attaching a cleanup effect witness for an unknown FunctionId fails
+        // closed with a PlanError::Integrity guard.
+        let foreign_site = custody::Site {
+            function: hir::FunctionId(9999),
+            holder: custody::Holder::Place(hir::Place::Local(hir::LocalId(0))),
+            plan: crate::hir::resources::CleanupType::Record(hir::RecordId(0)),
+            effects: io_only,
+            kind: custody::Kind::Fallthrough,
+            origin: eff_prog.functions()[0].span(),
+        };
+        let attach_err = attach_cleanup_effects(&mut eff_mir, &[foreign_site])
+            .expect_err("foreign cleanup witness must fail closed");
+        assert_eq!(
+            attach_err,
+            hir::resources::PlanError::Integrity("foreign cleanup effect witness function")
+        );
+
+        // 4. Direct temporaries::Flow::lower early Ok(None) on a pure program
+        // with zero cleanup plans, zero Result types, and no trusted catalog.
+        let pure_prog =
+            compile_source("type P = range 0..10; fn add_one(v: P) -> P { return v + 1; }")
+                .unwrap();
+        let pure_fn = pure_prog.functions()[0].as_ordinary().unwrap();
+        assert_eq!(
+            temporaries::Flow::lower(&pure_prog, &pure_fn.body, &[None]),
+            Ok(None)
+        );
+
+        // 5. Lowering a Result-and-LSEC program exercising temporary regions and
+        // de-arming across IfValue, RecordConstruct, Unary, Binary, Match, If,
+        // and While statements, and validating every resulting MirFunction.
+        let complex_src = "
+type Val = range 0..50;
+record Pair { a: Val, b: Val }
+linear record Ticket { id: Val }
+
+function drop_ticket(t: Ticket) {
+    let Ticket { id } = t;
+    let _u = id;
+}
+
+function check_res(r: Result<success: Val, failure: Val>) -> bool {
+    match r {
+        Ok(v) => { return v <= 25; }
+        Error(e) => { return e == 0; }
+    }
+}
+
+function mk_val(v: Val) -> Val {
+    return v;
+}
+
+function step(allow: bool, v: Val) -> Result<success: Val, failure: Val> {
+    if allow {
+        return Ok(v);
+    }
+    return Error(mk_val(1));
+}
+
+function exercise(flag: bool, incoming: Ticket) -> Result<success: Pair, failure: Val> {
+    on error drop_ticket(incoming);
+    let init_a = if check_res(Ok(mk_val(5))) { mk_val(5) } else { mk_val(2) };
+    let mut current = Pair {
+        a: init_a,
+        b: 3
+    };
+    let cond_a = !check_res(Error(mk_val(1))) && (check_res(Ok(mk_val(2))) == check_res(Ok(mk_val(3))));
+    if cond_a {
+        let next_a = if flag { mk_val(10) } else { mk_val(12) };
+        current.a = next_a;
+    } else {
+        current.b = 8;
+    }
+    while flag {
+        if !check_res(Ok(mk_val(10))) {
+            current.a += 1;
+        }
+        break;
+    }
+    let chosen_ticket = if flag { incoming } else { incoming };
+    let Ticket { id } = chosen_ticket;
+    let gate = step(flag, id) or return;
+    let probed = step(true, gate);
+    match probed {
+        Ok(v) => {
+            current = Pair { a: v, b: current.b };
+        }
+        Error(e) => {
+            return Error(e);
+        }
+    }
+    return Ok(current);
+}
+";
+        let complex_prog = compile_source(complex_src).expect("compile complex MIR fixture");
+        let lowered = lower(&complex_prog);
+        for mir_fn in lowered.functions() {
+            assert_eq!(mir_fn.validate(), Ok(()));
+        }
+    }
+}

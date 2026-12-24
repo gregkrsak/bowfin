@@ -355,3 +355,729 @@ fn postcondition_subtraction_cannot_bypass_nominal_compatibility() {
         fails(&source, "incompatible named range types");
     }
 }
+
+const ISSUE_226_LSEC_HEADER: &str = "// Shared domain types and helpers for LSEC Part A (#186b) tests.
+type Code = range 0..1000;
+type Step = range 0..20 of Code;
+type ErrCode = range 1..9;
+type LifoGuard = range 1..1;
+
+// Affine state bus mutated in straight-line code and inside on error handlers.
+record Bus {
+    last_aborted: Step,
+    aborted_count: Step,
+    committed_count: Step,
+    pings: Step
+}
+
+// Affine helper record used to test companion-argument moves and borrows.
+record Plain {
+    tag: Step
+}
+
+// Opt-in must-consume linear handle record.
+linear record TxSlot {
+    id: Step
+}
+
+function mk_code(c: Code) -> Code {
+    return c;
+}
+
+function mk_step(s: Step) -> Step {
+    return s;
+}
+
+function mk_err(e: ErrCode) -> ErrCode {
+    return e;
+}
+
+function ping_bus(bus: &mutable Bus) {
+    bus.pings += 1;
+}
+
+function read_bus_pings(bus: &Bus) -> Step {
+    return bus.pings;
+}
+
+function claim_slot(bus: &mutable Bus, allow: bool, id: Step, fail_code: ErrCode) -> Result<success: TxSlot, failure: ErrCode> {
+    bus.pings += 1;
+    if allow {
+        return Ok(TxSlot { id: id });
+    }
+    return Error(fail_code);
+}
+
+function step_gate(bus: &mutable Bus, allow: bool, fail_code: ErrCode) -> Result<success: Code, failure: ErrCode> {
+    bus.pings += 1;
+    if allow {
+        return Ok(mk_code(10));
+    }
+    return Error(fail_code);
+}
+
+function commit_slot(bus: &mutable Bus, slot: TxSlot) {
+    let TxSlot { id: _id } = slot;
+    bus.committed_count += 1;
+}
+
+function fallible_commit_slot(bus: &mutable Bus, slot: TxSlot, fail_now: bool) -> Result<success: Code, failure: ErrCode> {
+    let TxSlot { id: _id } = slot;
+    if fail_now {
+        bus.last_aborted = mk_step(19);
+        return Error(mk_err(5));
+    }
+    bus.committed_count += 1;
+    return Ok(mk_code(42));
+}
+
+function mk_lifo(v: LifoGuard) -> LifoGuard {
+    return v;
+}
+
+function check_lifo_guard(v: LifoGuard) {
+    let _v = v;
+}
+
+// Infallible consuming compensation checking exact expected_prev LIFO predecessor.
+function abort_checked(bus: &mutable Bus, slot: TxSlot, expected_prev: Step) {
+    if bus.last_aborted == expected_prev {
+        check_lifo_guard(mk_lifo(1));
+    } else {
+        check_lifo_guard(mk_lifo(1) + mk_lifo(1));
+    }
+    let TxSlot { id: slot_id } = slot;
+    bus.last_aborted = slot_id;
+    bus.aborted_count += 1;
+}
+
+function abort_plain(slot: TxSlot) {
+    let TxSlot { id } = slot;
+    let _used = id;
+}
+
+function abort_with_shared_bus(bus_ref: &Bus, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    let _seen = bus_ref.pings + id;
+}
+
+function abort_with_companion(companion: Plain, slot: TxSlot) {
+    let Plain { tag } = companion;
+    let TxSlot { id } = slot;
+    let _sum = tag + id;
+}
+
+function take_plain(p: Plain) {
+    let _t = p.tag;
+}
+";
+
+// Issue 226 coverage regression suite for ownership, linear parameter LSEC
+// compensation, branch-divergence orderings, block-local companion escape
+// detection across all nested expression kinds, and reuse-after-move transfer
+// descriptions. Every rendered diagnostic is checked for zero Markdown bytes.
+#[test]
+fn issue_226_ownership_linear_parameter_lsec_branch_divergence_and_transfer_diagnostics() {
+    use bowfin_compiler::execution::{
+        execute, prepare_execution, AdmissionLimits, ExecutionLimits,
+    };
+    use bowfin_compiler::{compile_source, FrontendError};
+
+    // 1. Positive linear-parameter on error arming, error-path LIFO execution,
+    // and happy-path static de-arming via explicit record destructuring.
+    let param_lsec_src = format!(
+        "{ISSUE_226_LSEC_HEADER}
+function consume_param_with_on_error(
+    incoming: TxSlot,
+    allow_first: bool,
+    allow_second: bool
+) -> Result<success: Code, failure: ErrCode> {{
+    let mutable bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    on error abort_checked(&mutable bus, incoming, 0);
+    let first_ack = step_gate(&mutable bus, allow_first, 6) or return;
+    let TxSlot {{ id }} = incoming;
+    bus.committed_count += 1;
+    let second_ack = step_gate(&mutable bus, allow_second, 7) or return;
+    return Ok(first_ack + second_ack + id + bus.committed_count + bus.aborted_count);
+}}
+
+function run_param_lsec_happy() -> Result<success: Code, failure: ErrCode> {{
+    let slot = TxSlot {{ id: 5 }};
+    return consume_param_with_on_error(slot, true, true);
+}}
+
+function run_param_lsec_armed_err() -> Result<success: Code, failure: ErrCode> {{
+    let slot = TxSlot {{ id: 8 }};
+    return consume_param_with_on_error(slot, false, true);
+}}
+
+function run_param_lsec_dearmed_err() -> Result<success: Code, failure: ErrCode> {{
+    let slot = TxSlot {{ id: 8 }};
+    return consume_param_with_on_error(slot, true, false);
+}}
+"
+    );
+
+    let limits = AdmissionLimits {
+        tokens: 2048,
+        frontend_work: 10_000_000_000_000_000,
+        working_storage: 1_073_741_824,
+        diagnostic_storage: 4_194_304,
+        ..AdmissionLimits::default()
+    };
+    let exec =
+        prepare_execution(&param_lsec_src, limits).expect("prepare linear-parameter LSEC fixture");
+    for (entry_name, expected) in [
+        ("run_param_lsec_happy", "Ok(Code(26))"),
+        ("run_param_lsec_armed_err", "Error(ErrCode(6))"),
+        ("run_param_lsec_dearmed_err", "Error(ErrCode(7))"),
+    ] {
+        let entry = exec.entry(entry_name).expect(entry_name);
+        let value = execute(&exec, entry, ExecutionLimits::default()).expect(entry_name);
+        let rendered = exec.render_result(&value, 4096).expect("render result");
+        assert_eq!(rendered, expected, "{entry_name}");
+    }
+
+    // 2. Negative branch-divergence diagnostics covering Ordering::Less (else-only
+    // armed), Ordering::Equal (both arms armed with different compensation handlers),
+    // and RecordDestructure as the final statement of a divergent linear branch.
+    let helper_defs = "
+function abort_with_step_val(step_val: Step, s: TxSlot) {
+    let TxSlot { id } = s;
+    let _v = step_val + id;
+}
+
+function abort_with_flag(flag_val: bool, s: TxSlot) {
+    let TxSlot { id } = s;
+    if flag_val {
+        let _v = id;
+    }
+}
+";
+
+    let lsec_negative_cases: &[(&str, &str, &str)] = &[
+        (
+            "else_only_arms_outer_linear_ordering_less",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        ping_bus(&mutable bus);
+    } else {
+        on error abort_checked(&mutable bus, s, 0);
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "conditional branches disagree on armed on error compensations at branch join",
+        ),
+        (
+            "both_arms_arm_different_handlers_ordering_equal",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        on error abort_checked(&mutable bus, s, 0);
+    } else {
+        on error abort_plain(s);
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "conditional branches disagree on armed on error compensations at branch join",
+        ),
+        (
+            "divergent_linear_branch_ending_with_record_destructure",
+            "function bad(flag: bool) {
+    let s = TxSlot { id: 3 };
+    let p = Plain { tag: 2 };
+    if flag {
+        let Plain { tag } = p;
+        let _u = tag;
+    } else {
+        let TxSlot { id } = s;
+        let _u = id;
+    }
+}",
+            "unconsumed linear binding s of type TxSlot on conditional branch; sibling branch consumes it",
+        ),
+        (
+            "escape_via_copy_field_read",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        abort_plain(s);
+        return Error(mk_err(1));
+    } else {
+        let local_plain = Plain { tag: 4 };
+        on error abort_with_step_val(local_plain.tag, s);
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "captures block-local value local_plain that goes out of scope at block exit",
+        ),
+        (
+            "escape_via_scalar_deref",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        abort_plain(s);
+        return Error(mk_err(1));
+    } else {
+        let local_step = mk_step(4);
+        let local_ref = &local_step;
+        on error abort_with_step_val(*local_ref, s);
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "captures block-local value local_ref that goes out of scope at block exit",
+        ),
+        (
+            "escape_via_copy_reference_field_read",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        abort_plain(s);
+        return Error(mk_err(1));
+    } else {
+        let local_plain = Plain { tag: 4 };
+        let local_pref = &local_plain;
+        on error abort_with_step_val(local_pref.tag, s);
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "captures block-local value local_pref that goes out of scope at block exit",
+        ),
+        (
+            "escape_via_record_construct",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        abort_plain(s);
+        return Error(mk_err(1));
+    } else {
+        let local_step = mk_step(4);
+        on error abort_with_companion(Plain { tag: local_step }, s);
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "captures block-local value local_step that goes out of scope at block exit",
+        ),
+        (
+            "escape_via_nested_call",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        abort_plain(s);
+        return Error(mk_err(1));
+    } else {
+        let local_step = mk_step(4);
+        on error abort_with_step_val(mk_step(local_step), s);
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "captures block-local value local_step that goes out of scope at block exit",
+        ),
+        (
+            "escape_via_unary_not",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        abort_plain(s);
+        return Error(mk_err(1));
+    } else {
+        let local_flag = true;
+        on error abort_with_flag(!local_flag, s);
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "captures block-local value local_flag that goes out of scope at block exit",
+        ),
+        (
+            "escape_via_binary_addition",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        abort_plain(s);
+        return Error(mk_err(1));
+    } else {
+        let local_step = mk_step(4);
+        on error abort_with_step_val(mk_step(1) + local_step, s);
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "captures block-local value local_step that goes out of scope at block exit",
+        ),
+    ];
+
+    for &(label, snippet, expected_msg) in lsec_negative_cases {
+        let src = format!("{ISSUE_226_LSEC_HEADER}\n{helper_defs}\n{snippet}\n");
+        let err = compile_source(&src).expect_err(label);
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains('\x60') && !rendered.contains('*'),
+            "{label}: unexpected Markdown formatting in diagnostic: {rendered}"
+        );
+        let FrontendError::Ownership(diags) = err else {
+            panic!("{label}: expected Ownership error, got {rendered}");
+        };
+        assert!(
+            diags[0].message.contains(expected_msg)
+                || diags[0].known.iter().any(|k| k.contains(expected_msg)),
+            "{label}: expected '{expected_msg}' in {:?}",
+            diags[0]
+        );
+    }
+
+    // 3. Move-transfer diagnostics covering Transfer::Propagate, Transfer::ResultPayload,
+    // and short-circuit evaluation after a prior conditional branch move.
+    let transfer_cases: &[(&str, &str, &str)] = &[
+        (
+            "reuse_after_or_return_propagate",
+            "type Code = range 0..10;
+record Boxed { v: Code }
+function mk_res() -> Result<success: Boxed, failure: Code> {
+    return Ok(Boxed { v: 1 });
+}
+function bad() -> Result<success: Boxed, failure: Code> {
+    let outcome = mk_res();
+    let unpacked = outcome or return;
+    let _again = outcome or return;
+    return Ok(unpacked);
+}",
+            "by or return into success local",
+        ),
+        (
+            "reuse_after_result_payload_wrap",
+            "type Code = range 0..10;
+record Boxed { v: Code }
+function id_res(r: Result<success: Boxed, failure: Code>) -> Result<success: Boxed, failure: Code> {
+    return r;
+}
+function wrap_ok(b: Boxed) -> Result<success: Boxed, failure: Code> {
+    let res = id_res(Ok(b));
+    let _dup = b;
+    return res;
+}",
+            "into a Result payload",
+        ),
+        (
+            "short_circuit_move_after_conditional_branch_move",
+            "type Code = range 0..10;
+record Boxed { v: Code }
+function eat(b: Boxed) -> bool {
+    return b.v == 1;
+}
+function bad(flag: bool) -> bool {
+    let item = Boxed { v: 1 };
+    if flag {
+        let _gone = eat(item);
+    }
+    return flag && eat(item);
+}",
+            "may have been moved",
+        ),
+    ];
+
+    for &(label, src, expected_note) in transfer_cases {
+        let err = compile_source(src).expect_err(label);
+        let FrontendError::Ownership(diags) = err else {
+            panic!("{label}: expected Ownership error");
+        };
+        assert!(
+            diags[0].message.contains(expected_note)
+                || diags[0].known.iter().any(|k| k.contains(expected_note)),
+            "{label}: expected '{expected_note}' in {:?}",
+            diags[0]
+        );
+    }
+}
+
+// Issue 226 verifier coverage suite exercising verify::verify, all multi-field
+// RequiresClause and EnsuresClause variants (literal bounds, coupled sum bounds,
+// floor depletion with amount on the left, both state_first orientations of
+// coupled sum replenishment, literal deltas, group addition, level-2 polytope
+// affine crossovers), counterexample diagnostics, and harness call diagnostics.
+#[test]
+fn issue_226_verifier_clause_forms_counterexamples_and_harness_diagnostics() {
+    use bowfin_compiler::{
+        compile_source,
+        verify::{verify, verify_report},
+    };
+
+    // 1. Sound multi-field verified contracts and top-level harness sequence
+    // exercising literal preconditions, coupled group bounds, literal delta
+    // postconditions, group addition postconditions, and level-2 crossovers.
+    let sound_src = "
+type Unit = range 0..20;
+type Step = range 0..6 of Unit;
+record Tank {
+    a: Unit,
+    b: Unit
+}
+
+// Exercises FieldAtMostLiteral, AmountAtLeastLiteral, AmountAtMostLiteral,
+// GroupAtLeastLiteral, GroupAtMostLiteral, GroupAmountAtMost, and level-2
+// group affine crossover vertices alongside GroupAddAmount and FieldAtMostLiteral
+// and GroupAtMostLiteral postconditions.
+verified function topped_transfer(t: &mut Tank, amount: Step)
+    requires t.a <= 10
+        && 1 <= amount
+        && amount <= 4
+        && 4 <= t.a + t.b
+        && t.a + t.b <= 12
+        && amount <= t.a + t.b
+        && t.a + t.b + amount <= 16
+        && amount + t.a + t.b <= 16
+    ensures t.a == old(t.a) + amount
+        && t.a <= 14
+        && t.a + t.b == old(t.a) + old(t.b) + amount
+        && t.a + t.b <= 16
+{
+    t.a += amount;
+}
+
+// Exercises GroupFloorDepletion with amount_on_left == true.
+verified function floor_left_pull(t: &mut Tank, amount: Step)
+    requires amount <= t.a && amount <= t.a + t.b - 2
+    ensures t.a == old(t.a) - amount
+{
+    t.a -= amount;
+}
+
+// Exercises FieldSubLiteral, FieldAddLiteral, GroupSubLiteral, and GroupAddLiteral
+// plus top-level harness state updates for literal-delta functional postconditions.
+verified function fixed_step_down(t: &mut Tank, amount: Step)
+    requires 2 <= t.a && 1 <= t.b && amount <= 6
+    ensures t.a == old(t.a) - 2
+        && t.b == old(t.b) - 1
+        && t.a + t.b == old(t.a) + old(t.b) - 3
+{
+    t.a -= 2;
+    t.b -= 1;
+}
+
+verified function fixed_step_up(t: &mut Tank, amount: Step)
+    requires t.a <= 15 && t.b <= 15 && amount <= 6
+    ensures t.a == old(t.a) + 2
+        && t.b == old(t.b) + 3
+        && t.a + t.b == old(t.a) + old(t.b) + 5
+{
+    t.a += 2;
+    t.b += 3;
+}
+
+let mut tank = Tank { a: 6, b: 4 };
+topped_transfer(&mut tank, 2);
+floor_left_pull(&mut tank, 3);
+fixed_step_down(&mut tank, 1);
+fixed_step_up(&mut tank, 1);
+";
+    let sound_prog = compile_source(sound_src).expect("compile sound verifier suite");
+    assert!(
+        verify(&sound_prog).is_empty(),
+        "verify() convenience entrypoint"
+    );
+    let sound_rep = verify_report(&sound_prog);
+    assert!(
+        sound_rep.diagnostics.is_empty(),
+        "{:?}",
+        sound_rep.diagnostics
+    );
+    assert_eq!(sound_rep.functions_proven, 4);
+    assert_eq!(sound_rep.calls_checked, 4);
+    assert_eq!(sound_rep.final_values.get("tank.a"), Some(&5));
+    assert_eq!(sound_rep.final_values.get("tank.b"), Some(&6));
+
+    // 2. Unprovable multi-field postconditions exercising counterexample formatting
+    // across allRequiresClause known-premise arms and EnsuresClause failure branches.
+    let counterexample_cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "field_at_least_literal_post_fail",
+            "t.a <= 10 && 1 <= amount && amount <= 5 && 3 <= t.a + t.b && t.a + t.b <= 15 && amount <= t.a",
+            "5 <= t.a",
+            "t.a -= amount;",
+        ),
+        (
+            "field_at_most_literal_post_fail",
+            "amount <= t.a + t.b && t.a + t.b + amount <= 18 && amount + t.a + t.b <= 18 && t.a <= 12",
+            "t.a <= 8",
+            "t.a += amount;",
+        ),
+        (
+            "group_at_most_literal_post_fail",
+            "amount <= t.a && amount <= t.a + t.b - 1 && t.a + t.b + amount <= 18",
+            "t.a + t.b <= 10",
+            "t.b += amount;",
+        ),
+        (
+            "group_add_literal_mismatch_post_fail",
+            "t.a <= 15 && t.b <= 15",
+            "t.a + t.b == old(t.a) + old(t.b) + 4",
+            "t.a += 2;",
+        ),
+    ];
+
+    for &(label, req, ens, stmt) in counterexample_cases {
+        let bad_src = format!(
+            "
+type Unit = range 0..20;
+type Step = range 0..5 of Unit;
+record Tank {{ a: Unit, b: Unit }}
+verified function bad_post(t: &mut Tank, amount: Step)
+    requires {req}
+    ensures {ens}
+{{
+    {stmt}
+}}
+"
+        );
+        let prog = compile_source(&bad_src).expect(label);
+        let diags = verify(&prog);
+        assert_eq!(diags.len(), 1, "{label}");
+        assert_eq!(
+            diags[0].message, "postcondition cannot be established",
+            "{label}"
+        );
+    }
+
+    // 3. Failing top-level harness calls exercising every RequiresClause failure
+    // diagnostic formatter arm (FieldSumAtMost state_first==false, FieldAtLeastLiteral,
+    // FieldAtMostLiteral, AmountAtLeastLiteral, AmountAtMostLiteral, GroupAtLeastLiteral,
+    // GroupAtMostLiteral, GroupAmountAtMost, GroupFloorDepletion amount_on_left==true,
+    // and GroupSumAtMost state_first==true and state_first==false).
+    type HarnessFailureRow<'a> = (&'a str, &'a str, &'a str, (i64, i64), i64, &'a str);
+    let harness_failures: &[HarnessFailureRow<'_>] = &[
+        (
+            "field_sum_amount_first",
+            "record One { a: Unit }",
+            "requires amount + s.a <= 10 ensures s.a == old(s.a) + amount { s.a += amount; }",
+            (8, 0),
+            5,
+            "5 + 8 <= 10 is false",
+        ),
+        (
+            "field_at_least_literal",
+            "record Tank { a: Unit, b: Unit }",
+            "requires 5 <= s.a ensures s.a == old(s.a) - 1 { s.a -= 1; }",
+            (3, 4),
+            1,
+            "5 <= 3 is false",
+        ),
+        (
+            "field_at_most_literal",
+            "record Tank { a: Unit, b: Unit }",
+            "requires s.a <= 10 ensures s.a == old(s.a) + 1 { s.a += 1; }",
+            (12, 4),
+            1,
+            "12 <= 10 is false",
+        ),
+        (
+            "amount_at_least_literal",
+            "record Tank { a: Unit, b: Unit }",
+            "requires 3 <= amount && s.a <= 10 ensures s.a == old(s.a) + 1 { s.a += 1; }",
+            (4, 4),
+            1,
+            "3 <= 1 is false",
+        ),
+        (
+            "amount_at_most_literal",
+            "record Tank { a: Unit, b: Unit }",
+            "requires amount <= 2 && s.a <= 10 ensures s.a == old(s.a) + 1 { s.a += 1; }",
+            (4, 4),
+            5,
+            "5 <= 2 is false",
+        ),
+        (
+            "group_at_least_literal",
+            "record Tank { a: Unit, b: Unit }",
+            "requires 10 <= s.a + s.b && 1 <= s.a ensures s.a == old(s.a) - 1 { s.a -= 1; }",
+            (3, 4),
+            1,
+            "10 <= 3 + 4 is false",
+        ),
+        (
+            "group_at_most_literal",
+            "record Tank { a: Unit, b: Unit }",
+            "requires s.a + s.b <= 10 && s.a <= 15 ensures s.a == old(s.a) + 1 { s.a += 1; }",
+            (7, 6),
+            1,
+            "7 + 6 <= 10 is false",
+        ),
+        (
+            "group_amount_at_most",
+            "record Tank { a: Unit, b: Unit }",
+            "requires amount <= s.a + s.b && amount <= s.a ensures s.a == old(s.a) - amount { s.a -= amount; }",
+            (2, 1),
+            5,
+            "5 <= 2 + 1 is false",
+        ),
+        (
+            "group_floor_depletion_amount_left",
+            "record Tank { a: Unit, b: Unit }",
+            "requires amount <= s.a && amount <= s.a + s.b - 4 ensures s.a == old(s.a) - amount { s.a -= amount; }",
+            (4, 2),
+            3,
+            "3 <= 4 + 2 - 4 is false",
+        ),
+        (
+            "group_sum_at_most_state_first",
+            "record Tank { a: Unit, b: Unit }",
+            "requires s.a + s.b + amount <= 12 && s.a + amount <= 20 ensures s.a == old(s.a) + amount { s.a += amount; }",
+            (6, 5),
+            4,
+            "6 + 5 + 4 <= 12 is false",
+        ),
+        (
+            "group_sum_at_most_amount_first",
+            "record Tank { a: Unit, b: Unit }",
+            "requires amount + s.a + s.b <= 12 && s.a + amount <= 20 ensures s.a == old(s.a) + amount { s.a += amount; }",
+            (6, 5),
+            4,
+            "4 + 6 + 5 <= 12 is false",
+        ),
+    ];
+
+    for &(label, rec_decl, fn_tail, (init_a, init_b), call_amt, expected_conc) in harness_failures {
+        let is_single = rec_decl.contains("One");
+        let rec_name = if is_single { "One" } else { "Tank" };
+        let binding_init = if is_single {
+            format!("One {{ a: {init_a} }}")
+        } else {
+            format!("Tank {{ a: {init_a}, b: {init_b} }}")
+        };
+        let src = format!(
+            "
+type Unit = range 0..20;
+{rec_decl}
+verified function step_fn(s: &mut {rec_name}, amount: Unit)
+    {fn_tail}
+let mut inst = {binding_init};
+step_fn(&mut inst, {call_amt});
+"
+        );
+        let prog = compile_source(&src).expect(label);
+        let rep = verify_report(&prog);
+        assert_eq!(rep.functions_proven, 1, "{label}: {:?}", rep.diagnostics);
+        assert_eq!(rep.calls_checked, 0, "{label}");
+        assert_eq!(
+            rep.diagnostics[0].message, "precondition cannot be established",
+            "{label}"
+        );
+        assert_eq!(rep.diagnostics[0].conclusion, expected_conc, "{label}");
+    }
+}
