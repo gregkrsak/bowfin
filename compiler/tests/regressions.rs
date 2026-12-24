@@ -333,11 +333,11 @@ fn distinct_named_ranges_are_rejected_regardless_of_numeric_bounds() {
         let diagnostic = &result.diagnostics[0];
         assert_eq!(
             diagnostic.message,
-            "incompatible named range types for <=: `Amount` and `Percent`"
+            "incompatible named range types for <=: Amount and Percent"
         );
         let text = diagnostic.render("nominal.bow", &source);
-        assert!(text.contains("range `Percent`"));
-        assert!(text.contains("range `Amount`"));
+        assert!(text.contains("range Percent"));
+        assert!(text.contains("range Amount"));
         assert!(text.contains(
             "does not permit implicit arithmetic or comparison between distinct named range types"
         ));
@@ -1080,4 +1080,190 @@ step_fn(&mut inst, {call_amt});
         );
         assert_eq!(rep.diagnostics[0].conclusion, expected_conc, "{label}");
     }
+}
+
+// Verify Issue #233 and Issue #234: unbounded public frontend entry points
+// (parse_source and compile_source, when bounded::Context is None) enforce a
+// conservative fail-closed recursion and expression-nesting cap (128) across
+// 4,000-deep parentheses, 4,000-deep unary chains, 3,000-deep statement blocks,
+// 3,000-deep conditional initializers, 4,000-term left-associative binary
+// spines, and 4,000-deep call/constructor chains without overflowing a 2 MiB
+// worker stack, while keeping prepare_execution's stricter bounded limits
+// (24 default, 32 max) unchanged and emitting zero Markdown backticks.
+#[test]
+fn issue_233_unbounded_parser_recursion_and_expression_depth_cap_fails_closed() {
+    use bowfin_compiler::diagnostics::Diagnostic;
+    use bowfin_compiler::execution::{prepare_execution, AdmissionLimits, ErrorKind};
+    use bowfin_compiler::{compile_source, parse_source, FrontendError};
+
+    let worker = std::thread::Builder::new()
+        .name("issue-233-2mib-stack-guard".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            // 1. 4,000-deep nested parentheses in ordinary and verified functions.
+            let deep_parens_expr = format!("{}true{}", "(".repeat(4_000), ")".repeat(4_000));
+            let ord_parens = format!("function deep() -> bool {{ return {deep_parens_expr}; }}");
+            let ver_parens = format!(
+                "type P = range 0..100;
+record R {{ v: P }}
+verified function f(s: &mutable R, a: P) requires {}a <= s.v{} ensures s.v == old(s.v) - a {{ s.v -= a; }}",
+                "(".repeat(4_000),
+                ")".repeat(4_000)
+            );
+
+            // 2. 4,000-deep unary negation chain.
+            let deep_unary = format!(
+                "function deep_not() -> bool {{ return {}true; }}",
+                "!".repeat(4_000)
+            );
+
+            // 3. 3,000-deep nested blocks across if, else, and while statements.
+            let deep_if_blocks = format!(
+                "function deep_if() {{ {}let x = true;{} }}",
+                "if true { ".repeat(3_000),
+                " }".repeat(3_000)
+            );
+            let deep_while_blocks = format!(
+                "function deep_while() {{ {}break;{} }}",
+                "while true { ".repeat(3_000),
+                " }".repeat(3_000)
+            );
+
+            // 4. 3,000-deep nested conditional let initializers.
+            let mut deep_init_src = String::from("function deep_init() -> bool { let x = ");
+            for _ in 0..3_000 {
+                deep_init_src.push_str("if true { ");
+            }
+            deep_init_src.push_str("true");
+            for _ in 0..3_000 {
+                deep_init_src.push_str(" } else { false }");
+            }
+            deep_init_src.push_str("; return x; }");
+
+            // 5. 4,000-term iterative left-associative binary addition spine.
+            let mut binary_spine = String::from(
+                "type P = range 0..100;
+function deep_add() -> P { return 0",
+            );
+            for _ in 0..4_000 {
+                binary_spine.push_str(" + 0");
+            }
+            binary_spine.push_str("; }");
+
+            // 6. 4,000-deep nested function call chain and Result constructor chain.
+            let deep_calls = format!(
+                "function id(v: bool) -> bool {{ return v; }}
+function deep_call() -> bool {{ return {}true{}; }}",
+                "id(".repeat(4_000),
+                ")".repeat(4_000)
+            );
+            let deep_ok = format!(
+                "type E = range 1..5;
+function deep_res() -> bool {{ let r = {}true{}; return true; }}",
+                "Ok(".repeat(4_000),
+                ")".repeat(4_000)
+            );
+
+            for (label, source, expected_substring) in [
+                ("ordinary_4000_parens", &ord_parens, "parser recursion depth exceeds maximum supported nesting limit (128)"),
+                ("verified_4000_parens", &ver_parens, "parser recursion depth exceeds maximum supported nesting limit (128)"),
+                ("ordinary_4000_unary_not", &deep_unary, "parser recursion depth exceeds maximum supported nesting limit (128)"),
+                ("ordinary_3000_if_blocks", &deep_if_blocks, "parser recursion depth exceeds maximum supported nesting limit (128)"),
+                ("ordinary_3000_while_blocks", &deep_while_blocks, "parser recursion depth exceeds maximum supported nesting limit (128)"),
+                ("ordinary_3000_if_initializers", &deep_init_src, "parser recursion depth exceeds maximum supported nesting limit (128)"),
+                ("ordinary_4000_binary_add_spine", &binary_spine, "expression nesting depth exceeds maximum supported limit (128)"),
+                ("ordinary_4000_nested_calls", &deep_calls, "parser recursion depth exceeds maximum supported nesting limit (128)"),
+                ("ordinary_4000_nested_ok", &deep_ok, "parser recursion depth exceeds maximum supported nesting limit (128)"),
+            ] {
+                for (entry_label, err) in [
+                    ("parse_source", parse_source(source).expect_err(label)),
+                    ("compile_source", compile_source(source).expect_err(label)),
+                ] {
+                    let FrontendError::Parse(parse_err) = err else {
+                        panic!("{label} ({entry_label}): expected FrontendError::Parse, got {err}");
+                    };
+                    assert!(
+                        parse_err.message.contains(expected_substring),
+                        "{label} ({entry_label}): unexpected message: {}",
+                        parse_err.message
+                    );
+                    assert!(
+                        !parse_err.message.contains('\x60'),
+                        "{label} ({entry_label}): message contains backtick: {}",
+                        parse_err.message
+                    );
+                    assert!(parse_err.span.start <= parse_err.span.end);
+                    assert!(parse_err.span.end <= source.len());
+
+                    let rendered = Diagnostic::semantic(
+                        parse_err.span,
+                        parse_err.message,
+                        "use only the supported Bowfin subset and exact prototype syntax",
+                    )
+                    .render("deep_case.bow", "function deep() {}");
+                    assert!(
+                        !rendered.contains('\x60'),
+                        "{label} ({entry_label}): rendered diagnostic contains backtick"
+                    );
+                }
+            }
+
+            // 7. Moderate nesting well below 128 continues to compile cleanly via
+            // compile_source, while prepare_execution's stricter default traversal_depth
+            // (24) remains completely unchanged when bounded::Context is Some.
+            // 23 nested if blocks + 1 outer function block + 2 expression frames
+            // for return true; reaches parser traversal depth 26 (> 24 default, <= 32 max).
+            let depth_23_blocks = format!(
+                "function moderate() -> bool {{ {}return true;{} return false; }}",
+                "if true { ".repeat(23),
+                " }".repeat(23)
+            );
+            assert!(
+                compile_source(&depth_23_blocks).is_ok(),
+                "23-deep blocks must remain accepted by compile_source under the 128 cap"
+            );
+            let bounded_err = prepare_execution(&depth_23_blocks, AdmissionLimits::default())
+                .err()
+                .expect("23-deep blocks (depth 26) must still fail closed at default bounded traversal_depth 24");
+            assert!(
+                matches!(
+                    bounded_err.kind,
+                    ErrorKind::ConfiguredLimit("parser traversal depth")
+                ),
+                "unexpected bounded error kind: {:?}",
+                bounded_err.kind
+            );
+
+            let max_32_limits = AdmissionLimits {
+                traversal_depth: 32,
+                ..AdmissionLimits::default()
+            };
+            assert!(
+                prepare_execution(&depth_23_blocks, max_32_limits).is_ok(),
+                "23-deep blocks (depth 26) must remain admitted when bounded traversal_depth is 32"
+            );
+            // 30 nested if blocks + 1 outer function block + 2 expression frames
+            // reaches parser traversal depth 33 (> 32 max, <= 128 unbounded cap).
+            let depth_30_blocks = format!(
+                "function over_32() -> bool {{ {}return true;{} return false; }}",
+                "if true { ".repeat(30),
+                " }".repeat(30)
+            );
+            assert!(
+                compile_source(&depth_30_blocks).is_ok(),
+                "30-deep blocks (depth 33) must compile under compile_source (128 cap)"
+            );
+            let over_32_err = prepare_execution(&depth_30_blocks, max_32_limits)
+                .err()
+                .expect("30-deep blocks (depth 33) must still fail closed at max bounded traversal_depth 32");
+            assert!(matches!(
+                over_32_err.kind,
+                ErrorKind::ConfiguredLimit("parser traversal depth")
+            ));
+        })
+        .expect("spawn 2 MiB worker thread");
+
+    worker
+        .join()
+        .expect("2 MiB worker must complete without panic or stack overflow");
 }
