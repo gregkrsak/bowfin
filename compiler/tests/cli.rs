@@ -1823,3 +1823,124 @@ fn issue_219_help_profiles_normalized_usage_and_order_independent_flags() {
     let _ = fs::remove_file(&commentless_path);
     let _ = fs::remove_dir(&dir);
 }
+
+// Verify Issue #222 user-facing CLI wording across bowfin --help and all
+// bowfin build diagnostic paths:
+// 1. Top-level bowfin --help reports Stage N2B-2 under build Options with zero
+//    Stage N2B-2a strings and zero Markdown formatting.
+// 2. Invoking bowfin build without --experimental-native exits 2 and reports
+//    Stage N2B-2 on stderr.
+// 3. Native admission rejections (4096-byte BowfinAbiV2 value-ceiling rejection
+//    across both --emit-c and --emit-llvm) exit 1 and report Stage N2B-2 in
+//    both the error header and the help hint with zero Stage N2B-2a strings or
+//    Markdown backticks, and compiler/main.rs retains zero stale Stage N2B-2a
+//    literals across all diagnostic branches.
+#[test]
+fn issue_222_cli_help_and_native_build_diagnostics_report_stage_n2b2() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let main_source = include_str!("../main.rs");
+    assert!(
+        !main_source.contains("Stage N2B-2a"),
+        "compiler/main.rs must not contain stale Stage N2B-2a user-facing strings"
+    );
+    assert!(
+        main_source.contains(
+            "help: Stage N2B-2 (--experimental-native) supports ordinary functions, explicit effects, and the sensor-demo linear Sensor profile;"
+        ),
+        "compiler/main.rs must carry Stage N2B-2 wording on the resource/profile admission help branch"
+    );
+
+    let help_out = run(&["--help"]);
+    assert_eq!(help_out.status.code(), Some(0));
+    assert!(help_out.stderr.is_empty());
+    let help_stdout = String::from_utf8(help_out.stdout).unwrap();
+    assert!(
+        help_stdout.contains(
+            "  --experimental-native              Enable experimental Stage N2B-2 native compilation (required)\n"
+        ),
+        "{help_stdout}"
+    );
+    assert!(!help_stdout.contains("Stage N2B-2a"), "{help_stdout}");
+    assert!(!help_stdout.contains('\x60'), "{help_stdout}");
+
+    let ordinary = example("ordinary_run.bow");
+    let missing_flag = run(&["build", &ordinary, "--function", "demo", "--emit-c"]);
+    assert_eq!(missing_flag.status.code(), Some(2));
+    assert!(missing_flag.stdout.is_empty());
+    let missing_stderr = String::from_utf8(missing_flag.stderr).unwrap();
+    assert_eq!(
+        missing_stderr,
+        "error: native compilation is experimental in Stage N2B-2; pass --experimental-native (or use 'bowfin run' for interpreter execution)\n"
+    );
+    assert!(!missing_stderr.contains("Stage N2B-2a"));
+    assert!(!missing_stderr.contains('\x60'));
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("bowfin-issue-222-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    // An oversized 4344-byte nested Result value exceeding the 4096-byte
+    // BowfinAbiV2 ceiling triggers native admission rejection and reports
+    // Stage N2B-2 in both the error header and the help hint.
+    let l1 = "Result<success: Row16, failure: Row16>";
+    let l2 = format!("Result<success: {l1}, failure: {l1}>");
+    let l3 = format!("Result<success: {l2}, failure: {l2}>");
+    let l4 = format!("Result<success: {l3}, failure: {l3}>");
+    let l5 = format!("Result<success: {l4}, failure: {l4}>");
+    let oversized_path = dir.join("oversized_n2b2.bow");
+    fs::write(
+        &oversized_path,
+        format!(
+            "// Oversized 4344-byte Result fixture for Stage N2B-2 CLI diagnostic check.\ntype Small = range 0..10;\nrecord Row16 {{ f0: Small, f1: Small, f2: Small, f3: Small, f4: Small, f5: Small, f6: Small, f7: Small, f8: Small, f9: Small, f10: Small, f11: Small, f12: Small, f13: Small, f14: Small, f15: Small }}\nfunction mk() -> Row16 {{ return Row16 {{ f0: 1, f1: 1, f2: 1, f3: 1, f4: 1, f5: 1, f6: 1, f7: 1, f8: 1, f9: 1, f10: 1, f11: 1, f12: 1, f13: 1, f14: 1, f15: 1 }}; }}\nfunction drop_l1(x: {l1}) -> bool {{ match x {{ Ok(a) => {{ return a.f0 == 1; }} Error(b) => {{ return b.f0 == 1; }} }} }}\nfunction drop_l2(x: {l2}) -> bool {{ match x {{ Ok(a) => {{ return drop_l1(a); }} Error(b) => {{ return drop_l1(b); }} }} }}\nfunction drop_l3(x: {l3}) -> bool {{ match x {{ Ok(a) => {{ return drop_l2(a); }} Error(b) => {{ return drop_l2(b); }} }} }}\nfunction drop_l4(x: {l4}) -> bool {{ match x {{ Ok(a) => {{ return drop_l3(a); }} Error(b) => {{ return drop_l3(b); }} }} }}\nfunction wide() -> {l5} {{ return Ok(Ok(Ok(Ok(Ok(mk()))))); }}\nfunction demo() -> bool {{ if false {{ match wide() {{ Ok(a) => {{ return drop_l4(a); }} Error(b) => {{ return drop_l4(b); }} }} }} return true; }}\n"
+        ),
+    )
+    .unwrap();
+    let oversized_str = oversized_path.to_str().unwrap();
+
+    for (emit_flag, out_file) in [("--emit-llvm", "never_b.ll"), ("--emit-c", "never_b.c")] {
+        let out_path = dir.join(out_file);
+        let rej_abi = run(&[
+            "build",
+            oversized_str,
+            "--function",
+            "demo",
+            "--experimental-native",
+            emit_flag,
+            out_path.to_str().unwrap(),
+            "--max-tokens",
+            "2048",
+            "--max-frontend-work",
+            "10000000000000000",
+            "--max-admission-storage",
+            "1073741824",
+            "--max-diagnostic-storage",
+            "4194304",
+        ]);
+        assert_eq!(rej_abi.status.code(), Some(1));
+        assert!(rej_abi.stdout.is_empty());
+        assert!(!out_path.exists());
+        let rej_abi_err = String::from_utf8(rej_abi.stderr).unwrap();
+        assert!(
+            rej_abi_err.contains(&format!(
+                "error: Stage N2B-2 native admission rejected '{oversized_str}' (entry 'demo'):"
+            )),
+            "{rej_abi_err}"
+        );
+        assert!(
+            rej_abi_err.contains(
+                "help: Stage N2B-2 (--experimental-native) compiles ordinary functions within the 4096-byte BowfinAbiV2 value ceiling;"
+            ),
+            "{rej_abi_err}"
+        );
+        assert!(!rej_abi_err.contains("Stage N2B-2a"), "{rej_abi_err}");
+        assert!(!rej_abi_err.contains('\x60'), "{rej_abi_err}");
+    }
+
+    let _ = fs::remove_file(&oversized_path);
+    let _ = fs::remove_dir(&dir);
+}
