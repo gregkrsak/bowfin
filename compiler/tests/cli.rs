@@ -2136,9 +2136,34 @@ function deep() {{
         " }".repeat(3_000)
     );
 
-    for (name, src) in [
-        ("deep_parens.bow", deep_parens_src.as_str()),
-        ("deep_blocks.bow", deep_blocks_src.as_str()),
+    let combined_block_spine_src = format!(
+        "// Issue 233 combined block and binary expression spine CLI fixture.
+type P = range 0..100;
+function deep_combined(a: P) -> P {{
+    {}return a{};{}
+}}
+",
+        "if true { ".repeat(30),
+        " + 0".repeat(40),
+        " } else { return a; }".repeat(30)
+    );
+
+    for (name, src, expected_msg) in [
+        (
+            "deep_parens.bow",
+            deep_parens_src.as_str(),
+            "parser recursion depth exceeds maximum supported nesting limit (64)",
+        ),
+        (
+            "deep_blocks.bow",
+            deep_blocks_src.as_str(),
+            "parser recursion depth exceeds maximum supported nesting limit (64)",
+        ),
+        (
+            "combined_block_spine.bow",
+            combined_block_spine_src.as_str(),
+            "expression nesting depth exceeds maximum supported limit (64)",
+        ),
     ] {
         let path = dir.join(name);
         fs::write(&path, src).unwrap();
@@ -2149,9 +2174,7 @@ function deep() {{
             assert!(out.stdout.is_empty(), "{subcommand} {name}");
             let stderr = String::from_utf8(out.stderr).unwrap();
             assert!(
-                stderr.contains(
-                    "parser recursion depth exceeds maximum supported nesting limit (128)"
-                ),
+                stderr.contains(expected_msg),
                 "{subcommand} {name}: {stderr}"
             );
             assert!(
