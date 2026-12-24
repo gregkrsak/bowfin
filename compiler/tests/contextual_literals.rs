@@ -55,7 +55,7 @@ fn each_boundary_rejects_bounds_at_exact_literal_span() {
     let (s, span) = bad(
         "fn f() -> P { return ((101)); }",
         "Type",
-        "literal outside named range `P`",
+        "literal outside named range P",
     );
     assert_eq!(&s[span.start..span.end], "((101))");
 }
