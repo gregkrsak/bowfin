@@ -296,22 +296,22 @@ fn m1_canonical_machine_names_grant_no_operations_or_extra_roots() {
         (
             "fn demo()->bool{let unused=sensor_open();return true;}",
             Grants::NONE,
-            "trusted operation `sensor_open` is not granted",
+            "trusted operation sensor_open is not granted",
         ),
         (
             "fn read(sensor:&Sensor)->Result<success:Reading,failure:SensorError>effects io{return sensor_read(sensor);}fn demo(){}",
             Grants::NONE,
-            "trusted operation `sensor_read` is not granted",
+            "trusted operation sensor_read is not granted",
         ),
         (
             "fn finish(sensor:Sensor)->Result<success:FinishReceipt,failure:SensorError>effects io{return sensor_finish(sensor);}fn demo(){}",
             Grants::NONE,
-            "trusted operation `sensor_finish` is not granted",
+            "trusted operation sensor_finish is not granted",
         ),
         (
             "fn demo()->bool{let unused=sensor_open();return true;}",
             release_denied,
-            "trusted operation `sensor_open` is not granted",
+            "trusted operation sensor_open is not granted",
         ),
     ] {
         let error = prepare_execution_with_profile(
