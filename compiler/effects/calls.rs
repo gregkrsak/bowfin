@@ -168,10 +168,19 @@ impl Collector<'_> {
                     function,
                     arguments,
                     span,
+                }
+                | ValueStatement::OnError {
+                    function,
+                    arguments,
+                    span,
+                    ..
                 } => {
                     self.call(Callee::Source(*function), *span, arguments);
                 }
-                ValueStatement::Let { initializer, .. } => self.expression(initializer),
+                ValueStatement::Let { initializer, .. }
+                | ValueStatement::RecordDestructure { initializer, .. } => {
+                    self.expression(initializer)
+                }
                 ValueStatement::Assign { value, .. }
                 | ValueStatement::DerefAssign { value, .. }
                 | ValueStatement::CopyFieldAssign { value, .. }

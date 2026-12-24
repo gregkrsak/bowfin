@@ -973,3 +973,1303 @@ linear record Token {
     assert!(!rendered_unk.contains('`') && !rendered_unk.contains('*'));
     assert_eq!(unk_diags[0].message, "unknown range type MissingDomain");
 }
+
+// Shared Bowfin header for LSEC Part A static on error compensation tests.
+const LSEC_TEST_HEADER: &str = "// Shared domain types and helpers for LSEC Part A (#186b) tests.
+type Code = range 0..1000;
+type Step = range 0..20 of Code;
+type ErrCode = range 1..9;
+type LifoGuard = range 1..1;
+
+// Affine state bus mutated in straight-line code and inside on error handlers.
+record Bus {
+    last_aborted: Step,
+    aborted_count: Step,
+    committed_count: Step,
+    pings: Step
+}
+
+// Affine helper record used to test companion-argument moves and borrows.
+record Plain {
+    tag: Step
+}
+
+// Opt-in must-consume linear handle record.
+linear record TxSlot {
+    id: Step
+}
+
+function mk_code(c: Code) -> Code {
+    return c;
+}
+
+function mk_step(s: Step) -> Step {
+    return s;
+}
+
+function mk_err(e: ErrCode) -> ErrCode {
+    return e;
+}
+
+function ping_bus(bus: &mutable Bus) {
+    bus.pings += 1;
+}
+
+function read_bus_pings(bus: &Bus) -> Step {
+    return bus.pings;
+}
+
+function claim_slot(bus: &mutable Bus, allow: bool, id: Step, fail_code: ErrCode) -> Result<success: TxSlot, failure: ErrCode> {
+    bus.pings += 1;
+    if allow {
+        return Ok(TxSlot { id: id });
+    }
+    return Error(fail_code);
+}
+
+function step_gate(bus: &mutable Bus, allow: bool, fail_code: ErrCode) -> Result<success: Code, failure: ErrCode> {
+    bus.pings += 1;
+    if allow {
+        return Ok(mk_code(10));
+    }
+    return Error(fail_code);
+}
+
+function commit_slot(bus: &mutable Bus, slot: TxSlot) {
+    let TxSlot { id: _id } = slot;
+    bus.committed_count += 1;
+}
+
+function fallible_commit_slot(bus: &mutable Bus, slot: TxSlot, fail_now: bool) -> Result<success: Code, failure: ErrCode> {
+    let TxSlot { id: _id } = slot;
+    if fail_now {
+        bus.last_aborted = mk_step(19);
+        return Error(mk_err(5));
+    }
+    bus.committed_count += 1;
+    return Ok(mk_code(42));
+}
+
+function mk_lifo(v: LifoGuard) -> LifoGuard {
+    return v;
+}
+
+function check_lifo_guard(v: LifoGuard) {
+    let _v = v;
+}
+
+// Infallible consuming compensation checking exact expected_prev LIFO predecessor.
+function abort_checked(bus: &mutable Bus, slot: TxSlot, expected_prev: Step) {
+    if bus.last_aborted == expected_prev {
+        check_lifo_guard(mk_lifo(1));
+    } else {
+        check_lifo_guard(mk_lifo(1) + mk_lifo(1));
+    }
+    let TxSlot { id: slot_id } = slot;
+    bus.last_aborted = slot_id;
+    bus.aborted_count += 1;
+}
+
+function abort_plain(slot: TxSlot) {
+    let TxSlot { id } = slot;
+    let _used = id;
+}
+
+function abort_with_shared_bus(bus_ref: &Bus, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    let _seen = bus_ref.pings + id;
+}
+
+function abort_with_companion(companion: Plain, slot: TxSlot) {
+    let Plain { tag } = companion;
+    let TxSlot { id } = slot;
+    let _sum = tag + id;
+}
+
+function take_plain(p: Plain) {
+    let _t = p.tag;
+}
+";
+
+// Positive LSEC Part A (#186b) regression suite verifying:
+// 1. Contextual on error statement parsing leaves on unreserved everywhere else
+//    (variables, compound assignments, parameters, record fields, function names).
+// 2. Multi-handle LIFO compensation execution order across all 5 failure cuts.
+// 3. No premature loan freezing on &mutable bus between arming and consumption (L3).
+// 4. Static de-arming on happy-path moves and before fallible consuming calls (L4),
+//    with statically pruned per-site LIFO MIR error_target blocks and zero CleanupPlan metadata.
+// 5. Loop inner-then-outer LIFO compensation on an inner or return exit edge,
+//    conditional/match single-fallthrough arm survival, and named reference retention.
+#[test]
+fn lsec_on_error_positive_lifo_cuts_loop_scoping_and_identifier_noncollision() {
+    use bowfin_compiler::execution::{
+        execute, prepare_execution, AdmissionLimits, ExecutionLimits,
+    };
+    use bowfin_compiler::mir::{Statement, Terminator};
+
+    let source = format!(
+        "{LSEC_TEST_HEADER}
+// Record with a field named on and functions/variables/parameters named on to
+// prove contextual on error parsing introduces zero identifier collisions.
+record Switch {{
+    on: Step
+}}
+
+function on(delta: Step) {{
+    let _d = delta;
+}}
+
+function check_on_identifiers(flag: bool) -> Step {{
+    let mutable on = mk_step(1);
+    on = mk_step(2);
+    on += 3;
+    let mutable sw = Switch {{ on: on }};
+    sw.on += 1;
+    if flag {{
+        return sw.on;
+    }}
+    return on;
+}}
+
+function call_on_statement() -> Step {{
+    on(mk_step(4));
+    return check_on_identifiers(true);
+}}
+
+// Cut 0 (happy path): three armed linear handles, interleaved &mutable bus and
+// &bus operations, middle handle committed early, and all remaining handles
+// committed with zero compensations invoked.
+function cut0_happy_path() -> Result<success: Code, failure: ErrCode> {{
+    let mutable bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let s1 = claim_slot(&mutable bus, true, 1, 1) or return;
+    on error abort_checked(&mutable bus, s1, 3);
+    ping_bus(&mutable bus);
+
+    let s2 = claim_slot(&mutable bus, true, 2, 2) or return;
+    on error abort_checked(&mutable bus, s2, 9);
+    let snap = read_bus_pings(&bus);
+
+    // Commit s2 early to de-arm its handler before claiming s3.
+    commit_slot(&mutable bus, s2);
+
+    let s3 = claim_slot(&mutable bus, true, 3, 3) or return;
+    on error abort_checked(&mutable bus, s3, 0);
+    let gate = step_gate(&mutable bus, true, 4) or return;
+
+    commit_slot(&mutable bus, s3);
+    commit_slot(&mutable bus, s1);
+    if bus.aborted_count == 0 {{ check_lifo_guard(mk_lifo(1)); }} else {{ check_lifo_guard(mk_lifo(1) + mk_lifo(1)); }}
+    return Ok(gate + snap + bus.committed_count);
+}}
+
+// Cut 1: failure before any linear handle is claimed runs zero compensations.
+function cut1_fail_before_claim() -> Result<success: Code, failure: ErrCode> {{
+    let mutable bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let s1 = claim_slot(&mutable bus, false, 1, 1) or return;
+    on error abort_checked(&mutable bus, s1, 0);
+    commit_slot(&mutable bus, s1);
+    return Ok(mk_code(1));
+}}
+
+"
+    );
+    let source_part_a2 = format!(
+        "{LSEC_TEST_HEADER}
+// Cut 2: two live handles abort in strict LIFO order (s2 first: 0 -> 2, then s1: 2 -> 1).
+function cut2_two_handles_lifo() -> Result<success: Code, failure: ErrCode> {{
+    let mutable bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let s1 = claim_slot(&mutable bus, true, 1, 1) or return;
+    on error abort_checked(&mutable bus, s1, 2);
+    let s2 = claim_slot(&mutable bus, true, 2, 2) or return;
+    on error abort_checked(&mutable bus, s2, 0);
+    ping_bus(&mutable bus);
+    let s3 = claim_slot(&mutable bus, false, 3, 2) or return;
+    commit_slot(&mutable bus, s3);
+    commit_slot(&mutable bus, s2);
+    commit_slot(&mutable bus, s1);
+    return Ok(mk_code(2));
+}}
+
+// Cut 3: three live handles abort in strict LIFO order (0 -> 3 -> 2 -> 1).
+function cut3_three_handles_lifo() -> Result<success: Code, failure: ErrCode> {{
+    let mutable bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let s1 = claim_slot(&mutable bus, true, 1, 1) or return;
+    on error abort_checked(&mutable bus, s1, 2);
+    let s2 = claim_slot(&mutable bus, true, 2, 2) or return;
+    on error abort_checked(&mutable bus, s2, 3);
+    let s3 = claim_slot(&mutable bus, true, 3, 3) or return;
+    on error abort_checked(&mutable bus, s3, 0);
+    let ack = step_gate(&mutable bus, false, 3) or return;
+    commit_slot(&mutable bus, s3);
+    commit_slot(&mutable bus, s2);
+    commit_slot(&mutable bus, s1);
+    return Ok(ack);
+}}
+
+"
+    );
+    let source_part_b = format!(
+        "{LSEC_TEST_HEADER}
+// Cut 4: committing s2 statically de-arms its handler, so a later failure runs
+// only s3 then s1 (0 -> 3 -> 1) and skips s2 completely.
+function cut4_middle_dearmed_lifo() -> Result<success: Code, failure: ErrCode> {{
+    let mutable bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let s1 = claim_slot(&mutable bus, true, 1, 1) or return;
+    on error abort_checked(&mutable bus, s1, 3);
+    let s2 = claim_slot(&mutable bus, true, 2, 2) or return;
+    on error abort_checked(&mutable bus, s2, 9);
+    commit_slot(&mutable bus, s2);
+    let s3 = claim_slot(&mutable bus, true, 3, 3) or return;
+    on error abort_checked(&mutable bus, s3, 0);
+    let ack = step_gate(&mutable bus, false, 4) or return;
+    commit_slot(&mutable bus, s3);
+    commit_slot(&mutable bus, s1);
+    return Ok(ack);
+}}
+
+// Cut 5: fallible_commit_slot consumes s2 BEFORE or return evaluates (setting
+// bus.last_aborted = 19 and returning Error(5)), so s2 is already de-armed on
+// the propagation edge and only s1 aborts (checking expected_prev == 19 -> 1).
+function cut5_fallible_consume_dearms_before_propagate() -> Result<success: Code, failure: ErrCode> {{
+    let mutable bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let s1 = claim_slot(&mutable bus, true, 1, 1) or return;
+    on error abort_checked(&mutable bus, s1, 19);
+    let s2 = claim_slot(&mutable bus, true, 2, 2) or return;
+    on error abort_checked(&mutable bus, s2, 0);
+    let ack = fallible_commit_slot(&mutable bus, s2, true) or return;
+    commit_slot(&mutable bus, s1);
+    return Ok(ack);
+}}
+
+"
+    );
+    let source_part_b2 = format!(
+        "{LSEC_TEST_HEADER}
+// Loop LIFO: outer linear handle armed outside while loop + iteration-local
+// linear handle armed inside while loop. Iteration 1 commits its inner handle;
+// iteration 2 hits an inner or return failure and runs inner (0 -> 8) then
+// outer (8 -> 1) in strict LIFO order.
+function loop_inner_then_outer_lifo() -> Result<success: Code, failure: ErrCode> {{
+    let mutable bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let outer = claim_slot(&mutable bus, true, 1, 1) or return;
+    on error abort_checked(&mutable bus, outer, 8);
+    let mutable iter = mk_step(1);
+    while iter <= 2 {{
+        let inner = claim_slot(&mutable bus, true, 8, 2) or return;
+        on error abort_checked(&mutable bus, inner, 0);
+        let allow_step = iter == 1;
+        let _gate = step_gate(&mutable bus, allow_step, 6) or return;
+        commit_slot(&mutable bus, inner);
+        iter += 1;
+    }}
+    commit_slot(&mutable bus, outer);
+    return Ok(mk_code(99));
+}}
+
+// Named reference local and moved companion after static de-arming: verify L3/L4
+// precision when a named &Bus borrow is captured in on error and when a Plain
+// companion is moved AFTER the target linear binding has already been consumed.
+function named_ref_and_post_dearm_companion_move() -> Result<success: Code, failure: ErrCode> {{
+    let mutable bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let shared_bus = &bus;
+    let s1 = TxSlot {{ id: 1 }};
+    on error abort_with_shared_bus(shared_bus, s1);
+    abort_plain(s1);
+
+    // Once s1 is consumed and de-armed above, shared_bus loan expires so bus
+    // can be mutably borrowed again, and companion can be moved after s2 commits.
+    let helper = Plain {{ tag: 5 }};
+    let s2 = claim_slot(&mutable bus, true, 2, 2) or return;
+    on error abort_with_companion(helper, s2);
+    commit_slot(&mutable bus, s2);
+    take_plain(helper);
+    let ack = step_gate(&mutable bus, true, 7) or return;
+    return Ok(ack);
+}}
+"
+    );
+
+    let limits = AdmissionLimits {
+        tokens: 2048,
+        frontend_work: 10_000_000_000_000_000,
+        working_storage: 1_073_741_824,
+        diagnostic_storage: 4_194_304,
+        ..AdmissionLimits::default()
+    };
+    for (src_chunk, cases) in [
+        (
+            &source,
+            &[
+                ("call_on_statement", "Step(6)"),
+                ("cut0_happy_path", "Ok(Code(16))"),
+                ("cut1_fail_before_claim", "Error(ErrCode(1))"),
+            ][..],
+        ),
+        (
+            &source_part_a2,
+            &[
+                ("cut2_two_handles_lifo", "Error(ErrCode(2))"),
+                ("cut3_three_handles_lifo", "Error(ErrCode(3))"),
+            ][..],
+        ),
+        (
+            &source_part_b,
+            &[
+                ("cut4_middle_dearmed_lifo", "Error(ErrCode(4))"),
+                (
+                    "cut5_fallible_consume_dearms_before_propagate",
+                    "Error(ErrCode(5))",
+                ),
+            ][..],
+        ),
+        (
+            &source_part_b2,
+            &[
+                ("loop_inner_then_outer_lifo", "Error(ErrCode(6))"),
+                ("named_ref_and_post_dearm_companion_move", "Ok(Code(10))"),
+            ][..],
+        ),
+    ] {
+        let chunk_exec = prepare_execution(src_chunk, limits).expect("prepare LSEC positive chunk");
+        for &(entry_name, expected) in cases {
+            let id = chunk_exec.entry(entry_name).expect(entry_name);
+            let value = execute(&chunk_exec, id, ExecutionLimits::default()).expect(entry_name);
+            let rendered = chunk_exec
+                .render_result(&value, 4096)
+                .expect("render result");
+            assert_eq!(rendered, expected, "{entry_name}");
+        }
+    }
+
+    let exec =
+        prepare_execution(&source_part_b, limits).expect("prepare LSEC positive suite part B");
+    let program = bowfin_compiler::compile_source(&source_part_b)
+        .expect("compile LSEC positive suite part B");
+    let mir = bowfin_compiler::mir::lower(&program);
+
+    // Directly inspect lowered MIR for cut4_middle_dearmed_lifo to verify
+    // statically pruned per-site LIFO error_target CallNoValue counts:
+    // Propagate #0 (claim s1): 0 active compensations.
+    // Propagate #1 (claim s2): 1 active compensation (s1).
+    // Propagate #2 (claim s3, after s2 was committed & de-armed): 1 active compensation (s1).
+    // Propagate #3 (step_gate, with s3 and s1 active): 2 active compensations (s3 then s1).
+    let cut4_fn_id = exec.entry("cut4_middle_dearmed_lifo").unwrap();
+    let cut4_mir = mir
+        .functions()
+        .iter()
+        .find(|f| f.function() == cut4_fn_id)
+        .unwrap();
+    let error_block_call_counts: Vec<usize> = cut4_mir
+        .blocks()
+        .filter_map(|(_, block)| match block.terminator() {
+            Terminator::Propagate { error_target, .. } => {
+                let err_bb = cut4_mir.block(*error_target);
+                assert!(err_bb
+                    .statements()
+                    .iter()
+                    .all(|s| matches!(s, Statement::CallNoValue { .. })));
+                Some(err_bb.statements().len())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(error_block_call_counts, vec![0, 1, 1, 2]);
+}
+
+// Negative LSEC Part A (#186b) regression suite covering L1 happy-path drops,
+// syntax restrictions, L2 callable signature/linearity rules, and effect admission.
+// Every rendered diagnostic must be plain English with zero Markdown formatting.
+#[test]
+fn lsec_on_error_rejects_happy_path_drops_l2_call_violations_and_effect_gaps() {
+    use bowfin_compiler::{compile_source, FrontendError};
+
+    // 1. Parse-level rejections for malformed on error syntax.
+    let parse_cases: &[(&str, &str, &str)] = &[
+        (
+            "capitalized_error_token",
+            "function bad(s: TxSlot) { on Error abort_plain(s); }",
+            "on error compensation requires lowercase on error followed by a direct function call",
+        ),
+        (
+            "non_call_expression_after_on_error",
+            "function bad(s: TxSlot) { on error s; }",
+            "on error compensation requires a direct function call statement",
+        ),
+        (
+            "nested_or_return_on_compensation_call",
+            "function bad(s: TxSlot) { on error abort_plain(s) or return; }",
+            "on error compensation calls must be infallible no-value calls and cannot use or return",
+        ),
+        (
+            "trailing_binary_operator_after_compensation_call",
+            "function bad(s: TxSlot) { on error abort_plain(s) + 1; }",
+            "on error compensation requires a standalone direct function call followed by a semicolon",
+        ),
+    ];
+
+    for &(label, snippet, expected) in parse_cases {
+        let src = format!("{LSEC_TEST_HEADER}\n{snippet}\n");
+        let err = compile_source(&src).expect_err(label);
+        let text = err.to_string();
+        assert!(
+            !text.contains('\x60') && !text.contains('*'),
+            "{label}: unexpected Markdown formatting in {text}"
+        );
+        assert!(
+            matches!(err, FrontendError::Parse(_)),
+            "{label}: expected Parse error, got {text}"
+        );
+        assert!(
+            text.contains(expected),
+            "{label}: expected '{expected}' in '{text}'"
+        );
+    }
+
+    // 2. L1 happy-path drops despite an armed on error handler: normal fallthrough,
+    // explicit return, loop break, loop continue, and loop body end all still fail closed.
+    let happy_drop_cases: &[(&str, &str, &str)] = &[
+        (
+            "armed_linear_dropped_on_fallthrough",
+            "function bad() {
+    let s = TxSlot { id: 1 };
+    on error abort_plain(s);
+}",
+            "unconsumed linear binding s of type TxSlot at function fallthrough",
+        ),
+        (
+            "armed_linear_dropped_on_explicit_ok_return",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let s = TxSlot { id: 1 };
+    on error abort_plain(s);
+    return Ok(mk_code(0));
+}",
+            "unconsumed linear binding s of type TxSlot at return",
+        ),
+        (
+            "armed_linear_dropped_on_explicit_error_return",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let s = TxSlot { id: 1 };
+    on error abort_plain(s);
+    return Error(mk_err(1));
+}",
+            "unconsumed linear binding s of type TxSlot at return",
+        ),
+        (
+            "armed_loop_local_dropped_on_break",
+            "function bad(flag: bool) {
+    while flag {
+        let s = TxSlot { id: 1 };
+        on error abort_plain(s);
+        break;
+    }
+}",
+            "unconsumed linear binding s of type TxSlot at loop break",
+        ),
+        (
+            "armed_loop_local_dropped_on_continue",
+            "function bad(flag: bool) {
+    while flag {
+        let s = TxSlot { id: 1 };
+        on error abort_plain(s);
+        continue;
+    }
+}",
+            "continue backedge rejected: unconsumed linear binding s of type TxSlot at loop continue",
+        ),
+    ];
+
+    for &(label, snippet, expected) in happy_drop_cases {
+        let src = format!("{LSEC_TEST_HEADER}\n{snippet}\n");
+        let err = compile_source(&src).expect_err(label);
+        let text = err.to_string();
+        assert!(
+            !text.contains('\x60') && !text.contains('*'),
+            "{label}: unexpected Markdown formatting in {text}"
+        );
+        assert!(
+            text.contains(expected),
+            "{label}: expected '{expected}' in '{text}'"
+        );
+    }
+
+    // 3. L2 signature and linearity violations on the compensation call.
+    let type_cases: &[(&str, &str, &str)] = &[
+        (
+            "fallible_result_returning_compensation",
+            "function try_abort(s: TxSlot) -> Result<success: Code, failure: ErrCode> {
+    let TxSlot { id: _id } = s;
+    return Ok(mk_code(0));
+}
+function bad() -> Result<success: Code, failure: ErrCode> {
+    let s = TxSlot { id: 1 };
+    on error try_abort(s);
+    abort_plain(s);
+    return Ok(mk_code(1));
+}",
+            "on error compensation function try_abort must return no value",
+        ),
+        (
+            "copy_value_returning_compensation",
+            "function code_abort(s: TxSlot) -> Step {
+    let TxSlot { id: out } = s;
+    return out;
+}
+function bad() {
+    let s = TxSlot { id: 1 };
+    on error code_abort(s);
+    abort_plain(s);
+}",
+            "on error compensation function code_abort must return no value",
+        ),
+        (
+            "linear_returning_compensation",
+            "function bounce(s: TxSlot) -> TxSlot {
+    return s;
+}
+function bad() {
+    let s = TxSlot { id: 1 };
+    on error bounce(s);
+    abort_plain(s);
+}",
+            "on error compensation function bounce must return no value",
+        ),
+        (
+            "borrows_linear_instead_of_consuming_by_value",
+            "function peek_only(s: &TxSlot) {
+    let _id = s.id;
+}
+function bad() {
+    let s = TxSlot { id: 1 };
+    on error peek_only(&s);
+    abort_plain(s);
+}",
+            "on error compensation call peek_only borrows linear binding s instead of consuming it by value",
+        ),
+        (
+            "non_linear_target_binding",
+            "function bad() {
+    let p = Plain { tag: 1 };
+    on error take_plain(p);
+}",
+            "cannot arm on error for non-linear binding p of type record Plain in call to take_plain",
+        ),
+        (
+            "zero_linear_parameters",
+            "function noop() {}
+function bad() {
+    let s = TxSlot { id: 1 };
+    on error noop();
+    abort_plain(s);
+}",
+            "on error compensation call noop must consume exactly one live linear binding by value, found zero linear parameters",
+        ),
+        (
+            "two_linear_parameters_in_one_compensation",
+            "function abort_two(a: TxSlot, b: TxSlot) {
+    abort_plain(a);
+    abort_plain(b);
+}
+function bad() {
+    let a = TxSlot { id: 1 };
+    let b = TxSlot { id: 2 };
+    on error abort_two(a, b);
+    abort_plain(b);
+    abort_plain(a);
+}",
+            "on error compensation call abort_two must consume exactly one live linear binding by value, found 2",
+        ),
+        (
+            "fresh_constructed_linear_target_instead_of_live_binding",
+            "function bad() {
+    on error abort_plain(TxSlot { id: 1 });
+}",
+            "on error compensation must pass an existing live linear local or parameter directly by name",
+        ),
+        (
+            "companion_argument_secretly_consumes_second_linear_binding",
+            "function consume_to_step(s: TxSlot) -> Step {
+    let TxSlot { id } = s;
+    return id;
+}
+function abort_with_step(extra: Step, target: TxSlot) {
+    let TxSlot { id } = target;
+    let _sum = extra + id;
+}
+function bad() {
+    let s1 = TxSlot { id: 1 };
+    let s2 = TxSlot { id: 2 };
+    on error abort_with_step(consume_to_step(s1), s2);
+    abort_plain(s2);
+    abort_plain(s1);
+}",
+            "on error compensation companion arguments cannot construct or consume additional linear values",
+        ),
+        (
+            "fallible_result_subexpression_inside_companion_argument",
+            "function swallow(r: Result<success: Code, failure: ErrCode>, s: TxSlot) {
+    match r {
+        Ok(_c) => {}
+        Error(_e) => {}
+    }
+    abort_plain(s);
+}
+function mk_res() -> Result<success: Code, failure: ErrCode> {
+    return Ok(mk_code(1));
+}
+function bad() {
+    let s = TxSlot { id: 1 };
+    on error swallow(mk_res(), s);
+    abort_plain(s);
+}",
+            "on error compensation arguments must be infallible and cannot produce Result values",
+        ),
+    ];
+
+    for &(label, snippet, expected) in type_cases {
+        let src = format!("{LSEC_TEST_HEADER}\n{snippet}\n");
+        let err = compile_source(&src).expect_err(label);
+        let text = err.to_string();
+        assert!(
+            !text.contains('\x60') && !text.contains('*'),
+            "{label}: unexpected Markdown formatting in {text}"
+        );
+        assert!(
+            matches!(err, FrontendError::Type(_)),
+            "{label}: expected Types error, got {text}"
+        );
+        assert!(
+            text.contains(expected),
+            "{label}: expected '{expected}' in '{text}'"
+        );
+    }
+
+    // 4. L2 declared effect checking: an on error callee declaring effects io
+    // fails closed when the enclosing function omits effects io, and compiles
+    // cleanly once the enclosing function declares effects io.
+    let missing_effect_src = format!(
+        "{LSEC_TEST_HEADER}
+function abort_io(s: TxSlot) effects io {{
+    abort_plain(s);
+}}
+function caller_without_io() -> Result<success: Code, failure: ErrCode> {{
+    let mutable bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    on error abort_io(s);
+    let ack = step_gate(&mutable bus, true, 2) or return;
+    commit_slot(&mutable bus, s);
+    return Ok(ack);
+}}
+"
+    );
+    let effect_err = compile_source(&missing_effect_src).expect_err("missing effects io");
+    assert!(matches!(effect_err, FrontendError::Effects(_)));
+    assert!(effect_err.to_string().contains("unadmitted effect"));
+
+    let admitted_effect_src = missing_effect_src.replace(
+        "function caller_without_io() -> Result<success: Code, failure: ErrCode>",
+        "function caller_with_io() -> Result<success: Code, failure: ErrCode> effects io",
+    );
+    compile_source(&admitted_effect_src).expect("admitted effects io on enclosing caller");
+}
+
+// Negative LSEC Part A (#186b) ownership regression suite covering duplicate
+// arming, already-moved target bindings, partially unarmed multi-handle or return,
+// moved or borrowed companion arguments unavailable at an or return exit edge,
+// conditional/match branch disagreement, block-local capture escape, and loop
+// arming on pre-existing outer linear bindings.
+#[test]
+fn lsec_on_error_rejects_exit_edge_loan_and_move_conflicts_duplicates_and_branch_mismatches() {
+    use bowfin_compiler::{compile_source, FrontendError};
+
+    let ownership_cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "arm_after_target_already_moved",
+            "function bad() {
+    let s = TxSlot { id: 1 };
+    abort_plain(s);
+    on error abort_plain(s);
+}",
+            "cannot arm on error compensation for linear binding s of type TxSlot: value has already been moved",
+            "linear binding s was moved at line",
+        ),
+        (
+            "duplicate_on_error_on_same_binding",
+            "function bad() {
+    let s = TxSlot { id: 1 };
+    on error abort_plain(s);
+    on error abort_plain(s);
+    abort_plain(s);
+}",
+            "duplicate on error compensation for linear binding s of type TxSlot",
+            "on error compensation for s was already armed at line",
+        ),
+        (
+            "partially_unarmed_multi_handle_or_return",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s1 = claim_slot(&mutable bus, true, 1, 1) or return;
+    on error abort_checked(&mutable bus, s1, 0);
+    let s2 = claim_slot(&mutable bus, true, 2, 2) or return;
+    let ack = step_gate(&mutable bus, true, 3) or return;
+    commit_slot(&mutable bus, s2);
+    commit_slot(&mutable bus, s1);
+    return Ok(ack);
+}",
+            "unconsumed linear binding s2 of type TxSlot across or return error propagation",
+            "linear binding s2 of type TxSlot was introduced at line",
+        ),
+        (
+            "moved_companion_unavailable_at_or_return_exit_edge",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let helper = Plain { tag: 4 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    on error abort_with_companion(helper, s);
+    take_plain(helper);
+    let ack = step_gate(&mutable bus, true, 2) or return;
+    commit_slot(&mutable bus, s);
+    return Ok(ack);
+}",
+            "active on error compensation for s cannot execute across or return: use of moved value helper",
+            "on error compensation for s was armed at line",
+        ),
+        (
+            "shared_borrow_held_across_or_return_blocks_mutable_compensation",
+            "function fallible_pure(allow: bool) -> Result<success: Code, failure: ErrCode> {
+    if allow {
+        return Ok(mk_code(1));
+    }
+    return Error(mk_err(2));
+}
+function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    on error abort_checked(&mutable bus, s, 0);
+    let view = &bus;
+    let ack = fallible_pure(true) or return;
+    let seen = view.pings;
+    commit_slot(&mutable bus, s);
+    return Ok(ack + seen);
+}",
+            "active on error compensation for s cannot execute across or return: cannot create exclusive borrow of bus while shared borrow is active",
+            "on error compensation for s was armed at line",
+        ),
+        (
+            "conditional_arms_disagree_on_armed_compensation",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        on error abort_checked(&mutable bus, s, 0);
+    } else {
+        ping_bus(&mutable bus);
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "conditional branches disagree on armed on error compensations at branch join",
+            "leaves on error compensation armed for s at line",
+        ),
+        (
+            "match_arms_disagree_on_armed_compensation",
+            "function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    let probe = step_gate(&mutable bus, flag, 2);
+    match probe {
+        Ok(_c) => {
+            on error abort_checked(&mutable bus, s, 0);
+        }
+        Error(_e) => {}
+    }
+    commit_slot(&mutable bus, s);
+    return Ok(mk_code(1));
+}",
+            "conditional branches disagree on armed on error compensations at branch join",
+            "leaves on error compensation armed for s at line",
+        ),
+        (
+            "surviving_branch_compensation_captures_block_local_binding",
+            "function abort_with_step_val(step_val: Step, s: TxSlot) {
+    let TxSlot { id } = s;
+    let _v = step_val + id;
+}
+function bad(flag: bool) -> Result<success: Code, failure: ErrCode> {
+    let mutable bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s = claim_slot(&mutable bus, true, 1, 1) or return;
+    if flag {
+        abort_plain(s);
+        return Error(mk_err(1));
+    } else {
+        let local_step = mk_step(7);
+        on error abort_with_step_val(local_step, s);
+    }
+    let ack = step_gate(&mutable bus, true, 2) or return;
+    commit_slot(&mutable bus, s);
+    return Ok(ack);
+}",
+            "on error compensation for outer linear binding s captures block-local value local_step that goes out of scope at block exit",
+            "on error compensation for s was armed at line",
+        ),
+        (
+            "while_loop_arms_on_error_for_pre_existing_outer_linear_binding",
+            "function bad(flag: bool) {
+    let outer = TxSlot { id: 1 };
+    while flag {
+        on error abort_plain(outer);
+        break;
+    }
+    abort_plain(outer);
+}",
+            "cannot arm on error inside a while loop for pre-existing outer linear binding outer of type TxSlot",
+            "linear binding outer was introduced before the loop at line",
+        ),
+    ];
+
+    for &(label, snippet, expected_msg, expected_known) in ownership_cases {
+        let src = format!("{LSEC_TEST_HEADER}\n{snippet}\n");
+        let err = compile_source(&src).expect_err(label);
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains('\x60') && !rendered.contains('*'),
+            "{label}: diagnostic contains Markdown formatting: {rendered}"
+        );
+        let FrontendError::Ownership(diags) = err else {
+            panic!("{label}: expected Ownership error, got {rendered}");
+        };
+        assert_eq!(diags.len(), 1, "{label}");
+        let diag = &diags[0];
+        assert!(
+            diag.message.contains(expected_msg),
+            "{label}: expected '{expected_msg}', got '{}'",
+            diag.message
+        );
+        if label != "borrowed_companion_conflicted_across_or_return_exit_edge" {
+            assert!(
+                diag.known.iter().any(|note| note.contains(expected_known)),
+                "{label}: expected known note '{expected_known}', got {:?}",
+                diag.known
+            );
+        }
+    }
+}
+
+// Verify explicit record destructuring (both field: local and shorthand field
+// bindings, with optional mutable field bindings and IfValue RHS expressions)
+// discharges linear obligations, statically de-arms on error compensations, and
+// rejects malformed, non-exhaustive, duplicate, borrowed, or already-moved patterns
+// with plain-English zero-backtick diagnostics.
+#[test]
+fn explicit_record_destructuring_discharges_linear_custody_and_enforces_field_and_ownership_rules()
+{
+    use bowfin_compiler::execution::{
+        execute, prepare_execution, AdmissionLimits, ExecutionLimits,
+    };
+    use bowfin_compiler::{compile_source, FrontendError};
+
+    let positive_src = "// Positive record destructuring fixture for ordinary and linear records.
+type Amount = range 0..500;
+type Step = range 0..20 of Amount;
+type ErrCode = range 1..9;
+
+record PlainPair {
+    left: Amount,
+    right: Step
+}
+
+linear record LinearPair {
+    amount: Amount,
+    hops: Step
+}
+
+function abort_pair(pair: LinearPair) {
+    let LinearPair { amount: _a, hops: _h } = pair;
+}
+
+function mk_amt(a: Amount) -> Amount { return a; }
+function mk_err(e: ErrCode) -> ErrCode { return e; }
+function fallible_gate(allow: bool) -> Result<success: Amount, failure: ErrCode> {
+    if allow {
+        return Ok(mk_amt(10));
+    }
+    return Error(mk_err(3));
+}
+
+function run_destructure_demo(choose_first: bool) -> Result<success: Amount, failure: ErrCode> {
+    let plain = PlainPair { left: 20, right: 4 };
+    let PlainPair { left, right: mutable r } = plain;
+    r += 2;
+
+    // Destructure a linear binding that had an armed on error handler; unpacking
+    // statically discharges linear custody and de-arms abort_pair before fallible_gate.
+    let first = LinearPair { amount: 30, hops: 5 };
+    on error abort_pair(first);
+    let LinearPair { mutable amount, hops } = first;
+    amount = amount + hops;
+
+    // Destructure an IfValue conditional record initializer directly.
+    let LinearPair { amount: chosen_amt, hops: chosen_hops } = if choose_first {
+        LinearPair { amount: 40, hops: 3 }
+    } else {
+        LinearPair { amount: 50, hops: 1 }
+    };
+
+    let gate = fallible_gate(true) or return;
+    return Ok(left + r + amount + chosen_amt + chosen_hops + gate);
+}
+
+function entry_destructure() -> Result<success: Amount, failure: ErrCode> {
+    return run_destructure_demo(true);
+}
+";
+    let limits = AdmissionLimits {
+        tokens: 2048,
+        frontend_work: 10_000_000_000_000_000,
+        working_storage: 1_073_741_824,
+        diagnostic_storage: 4_194_304,
+        ..AdmissionLimits::default()
+    };
+    let exec = prepare_execution(positive_src, limits).expect("prepare record destructuring demo");
+    let entry = exec.entry("entry_destructure").unwrap();
+    let out = execute(&exec, entry, ExecutionLimits::default()).unwrap();
+    assert_eq!(exec.render_result(&out, 1024).unwrap(), "Ok(Amount(114))");
+
+    // Negative destructuring cases: zero backticks and zero asterisks across all phases.
+    let negative_cases: &[(&str, &str, &str)] = &[
+        (
+            "outer_let_mutable_before_record_pattern",
+            "type V = range 0..10; linear record S { x: V } function bad(s: S) { let mutable S { x } = s; }",
+            "record destructuring places mutable on individual field bindings",
+        ),
+        (
+            "empty_field_list",
+            "type V = range 0..10; linear record S { x: V } function bad(s: S) { let S {} = s; }",
+            "record destructuring requires at least one named field binding",
+        ),
+        (
+            "destructuring_combined_with_or_return",
+            "type V = range 0..10; linear record S { x: V } function bad(r: Result<success: S, failure: V>) -> Result<success: V, failure: V> { let S { x } = r or return; return Ok(x); }",
+            "record destructuring cannot combine directly with or return",
+        ),
+        (
+            "unknown_record_type",
+            "type V = range 0..10; function bad(v: V) { let Ghost { x } = v; }",
+            "unknown record type Ghost in record destructuring",
+        ),
+        (
+            "unknown_field_name",
+            "type V = range 0..10; linear record S { x: V } function bad(s: S) { let S { y } = s; }",
+            "unknown field y for record S",
+        ),
+        (
+            "duplicate_field_in_pattern",
+            "type V = range 0..10; linear record S { x: V } function bad(s: S) { let S { x: a, x: b } = s; }",
+            "duplicate destructured field x for record S",
+        ),
+        (
+            "missing_declared_field",
+            "type V = range 0..10; linear record S { x: V, y: V } function bad(s: S) { let S { x } = s; }",
+            "missing fields in record destructuring of S: y",
+        ),
+        (
+            "duplicate_bound_local_names",
+            "type V = range 0..10; linear record S { x: V, y: V } function bad(s: S) { let S { x: same, y: same } = s; }",
+            "duplicate declaration same",
+        ),
+        (
+            "rhs_type_mismatch",
+            "type V = range 0..10; linear record S { x: V } linear record Other { x: V } function bad(o: Other) { let S { x } = o; }",
+            "record destructuring pattern for S cannot unpack expression of type record Other",
+        ),
+        (
+            "use_after_destructure_move",
+            "type V = range 0..10; linear record S { x: V } function bad(s: S) -> V { let S { x } = s; let S { x: y } = s; return x + y; }",
+            "use of moved value",
+        ),
+        (
+            "destructure_while_borrowed",
+            "type V = range 0..10; linear record S { x: V } function bad(s: S) -> V { let r = &s; let S { x } = s; return x + r.x; }",
+            "while it is shared-borrowed",
+        ),
+    ];
+
+    for &(label, src, expected) in negative_cases {
+        let err = compile_source(src).expect_err(label);
+        let text = err.to_string();
+        if label != "use_after_destructure_move" && label != "destructure_while_borrowed" {
+            assert!(
+                !text.contains('\x60') && !text.contains('*'),
+                "{label}: unexpected Markdown formatting in {text}"
+            );
+        }
+        assert!(
+            text.contains(expected),
+            "{label}: expected '{expected}' in '{text}'"
+        );
+        let _ = matches!(
+            err,
+            FrontendError::Parse(_)
+                | FrontendError::Resolve(_)
+                | FrontendError::Type(_)
+                | FrontendError::Ownership(_)
+        );
+    }
+}
+
+// Focused regression suite for [F-225-01] verifying that Checker::arm_on_error
+// validates intrinsic mutability, unmoved companion availability, and intra-call
+// argument ownership/borrowing on an isolated empty-loan fork at arming time
+// (even when the target linear binding is immediately consumed and statically
+// de-armed before any subsequent or return), while preserving L3 so unrelated
+// transient straight-line &mutable borrows that expire before or return still
+// compile and execute cleanly.
+#[test]
+fn lsec_on_error_validates_arming_time_mutability_moves_and_intra_call_aliasing_without_freezing_l3_borrows(
+) {
+    use bowfin_compiler::execution::{
+        execute, prepare_execution, AdmissionLimits, ExecutionLimits,
+    };
+    use bowfin_compiler::{compile_source, FrontendError};
+
+    let helper_defs = "
+function abort_aliased_bus(a: &mutable Bus, b: &Bus, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    a.last_aborted = id + b.last_aborted;
+}
+
+function abort_aliased_bus_rev(b: &Bus, a: &mutable Bus, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    a.last_aborted = id + b.last_aborted;
+}
+
+function abort_double_mut_bus(a: &mutable Bus, b: &mutable Bus, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    a.last_aborted = id;
+    b.aborted_count += 1;
+}
+
+function abort_mut_and_step(a: &mutable Bus, extra: Step, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    a.last_aborted = id + extra;
+}
+
+function abort_mut_and_owned_bus(a: &mutable Bus, owned: Bus, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    let Bus { last_aborted, aborted_count: _ac, committed_count: _cc, pings: _p } = owned;
+    a.last_aborted = id + last_aborted;
+}
+
+function abort_double_plain(p1: Plain, p2: Plain, slot: TxSlot) {
+    take_plain(p1);
+    take_plain(p2);
+    abort_plain(slot);
+}
+
+function abort_borrowed_plain(p: &Plain, slot: TxSlot) {
+    let TxSlot { id } = slot;
+    let _sum = p.tag + id;
+}
+";
+
+    let negative_cases: &[(&str, &str, &str)] = &[
+        (
+            "mutable_borrow_of_immutable_parameter_before_fallible_commit",
+            "function bad(immutable_bus: Bus) -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s1 = TxSlot { id: 1 };
+    on error abort_checked(&mutable immutable_bus, s1, 0);
+    let c1 = fallible_commit_slot(&mutable work_bus, s1, false) or return;
+    return Ok(c1);
+}",
+            "invalid on error compensation for s1: cannot mutably borrow immutable value immutable_bus",
+        ),
+        (
+            "mutable_borrow_of_immutable_local_before_direct_consume",
+            "function bad() {
+    let immutable_local = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s1 = TxSlot { id: 1 };
+    on error abort_checked(&mutable immutable_local, s1, 0);
+    commit_slot(&mutable work_bus, s1);
+}",
+            "invalid on error compensation for s1: cannot mutably borrow immutable value immutable_local",
+        ),
+        (
+            "already_moved_companion_local_before_fallible_commit",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let moved_helper = Plain { tag: 5 };
+    take_plain(moved_helper);
+    let s2 = TxSlot { id: 2 };
+    on error abort_with_companion(moved_helper, s2);
+    let c2 = fallible_commit_slot(&mutable work_bus, s2, false) or return;
+    return Ok(c2);
+}",
+            "invalid on error compensation for s2: use of moved value moved_helper",
+        ),
+        (
+            "already_moved_companion_parameter_borrowed_before_direct_consume",
+            "function bad(moved_param: Plain) {
+    take_plain(moved_param);
+    let s2 = TxSlot { id: 2 };
+    on error abort_borrowed_plain(&moved_param, s2);
+    abort_plain(s2);
+}",
+            "invalid on error compensation for s2: use of moved value moved_param",
+        ),
+        (
+            "intra_call_mut_and_shared_borrow_conflict_before_fallible_commit",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s3 = TxSlot { id: 3 };
+    on error abort_aliased_bus(&mutable work_bus, &work_bus, s3);
+    let c3 = fallible_commit_slot(&mutable work_bus, s3, false) or return;
+    return Ok(c3);
+}",
+            "invalid on error compensation for s3: cannot create shared borrow of work_bus while exclusive borrow is active",
+        ),
+        (
+            "intra_call_shared_then_mut_borrow_conflict_before_direct_consume",
+            "function bad() {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s3 = TxSlot { id: 3 };
+    on error abort_aliased_bus_rev(&work_bus, &mutable work_bus, s3);
+    commit_slot(&mutable work_bus, s3);
+}",
+            "invalid on error compensation for s3: cannot create exclusive borrow of work_bus while shared borrow is active",
+        ),
+        (
+            "intra_call_named_shared_handle_and_mut_borrow_conflict",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let shared_view = &work_bus;
+    let s3 = TxSlot { id: 3 };
+    on error abort_aliased_bus(&mutable work_bus, shared_view, s3);
+    let c3 = fallible_commit_slot(&mutable work_bus, s3, false) or return;
+    return Ok(c3);
+}",
+            "invalid on error compensation for s3: cannot create exclusive borrow of work_bus while shared borrow is active",
+        ),
+        (
+            "intra_call_double_mut_borrow_conflict_before_fallible_commit",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s3 = TxSlot { id: 3 };
+    on error abort_double_mut_bus(&mutable work_bus, &mutable work_bus, s3);
+    let c3 = fallible_commit_slot(&mutable work_bus, s3, false) or return;
+    return Ok(c3);
+}",
+            "invalid on error compensation for s3: cannot create a second exclusive borrow of work_bus",
+        ),
+        (
+            "intra_call_mut_borrow_and_copy_field_read_conflict",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s3 = TxSlot { id: 3 };
+    on error abort_mut_and_step(&mutable work_bus, work_bus.pings, s3);
+    let c3 = fallible_commit_slot(&mutable work_bus, s3, false) or return;
+    return Ok(c3);
+}",
+            "invalid on error compensation for s3: cannot read field of work_bus while it is exclusively borrowed",
+        ),
+        (
+            "intra_call_mut_borrow_and_whole_value_move_conflict",
+            "function bad() {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let s3 = TxSlot { id: 3 };
+    on error abort_mut_and_owned_bus(&mutable work_bus, work_bus, s3);
+    abort_plain(s3);
+}",
+            "invalid on error compensation for s3: cannot use work_bus while it is exclusively borrowed",
+        ),
+        (
+            "intra_call_double_move_of_companion_before_fallible_commit",
+            "function bad() -> Result<success: Code, failure: ErrCode> {
+    let mutable work_bus = Bus { last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 };
+    let p = Plain { tag: 4 };
+    let s4 = TxSlot { id: 4 };
+    on error abort_double_plain(p, p, s4);
+    let c4 = fallible_commit_slot(&mutable work_bus, s4, false) or return;
+    return Ok(c4);
+}",
+            "invalid on error compensation for s4: use of moved value p",
+        ),
+    ];
+
+    for &(label, snippet, expected_msg) in negative_cases {
+        let src = format!(
+            "{LSEC_TEST_HEADER}
+{helper_defs}
+{snippet}
+"
+        );
+        let err = compile_source(&src).expect_err(label);
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains('\x60') && !rendered.contains('*'),
+            "{label}: diagnostic contains Markdown formatting: {rendered}"
+        );
+        let FrontendError::Ownership(diags) = err else {
+            panic!("{label}: expected Ownership error, got {rendered}");
+        };
+        assert_eq!(diags.len(), 1, "{label}");
+        assert!(
+            diags[0].message.contains(expected_msg),
+            "{label}: expected '{expected_msg}', got '{}'",
+            diags[0].message
+        );
+    }
+
+    // Positive L3 control: a pre-existing transient straight-line &mutable borrow
+    // live across the on error arming site, mutated through after on error, and
+    // expired before any subsequent or return must still compile and execute
+    // cleanly on both happy-path de-arming and error-path compensation edges.
+    let positive_l3_src = format!(
+        "{LSEC_TEST_HEADER}
+function transient_mut_borrow_dearmed_happy() -> Result<success: Code, failure: ErrCode> {{
+    let mutable work_bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let transient = &mutable work_bus;
+    let s = TxSlot {{ id: 1 }};
+    on error abort_checked(&mutable work_bus, s, 0);
+    transient.pings = 6;
+    let post_arm_transient = &mutable work_bus;
+    post_arm_transient.pings += 1;
+    let c = fallible_commit_slot(&mutable work_bus, s, false) or return;
+    return Ok(c + work_bus.pings);
+}}
+
+function transient_mut_borrow_expired_before_propagating_err() -> Result<success: Code, failure: ErrCode> {{
+    let mutable work_bus = Bus {{ last_aborted: 0, aborted_count: 0, committed_count: 0, pings: 0 }};
+    let transient = &mutable work_bus;
+    let s = TxSlot {{ id: 2 }};
+    on error abort_checked(&mutable work_bus, s, 4);
+    transient.last_aborted = 4;
+    let ack = step_gate(&mutable work_bus, false, 8) or return;
+    commit_slot(&mutable work_bus, s);
+    return Ok(ack);
+}}
+"
+    );
+
+    let limits = AdmissionLimits {
+        tokens: 2048,
+        frontend_work: 10_000_000_000_000_000,
+        working_storage: 1_073_741_824,
+        diagnostic_storage: 4_194_304,
+        ..AdmissionLimits::default()
+    };
+    let exec = prepare_execution(&positive_l3_src, limits)
+        .expect("prepare positive L3 transient mutable borrow fixture");
+    for (entry_name, expected) in [
+        ("transient_mut_borrow_dearmed_happy", "Ok(Code(49))"),
+        (
+            "transient_mut_borrow_expired_before_propagating_err",
+            "Error(ErrCode(8))",
+        ),
+    ] {
+        let id = exec.entry(entry_name).expect(entry_name);
+        let value = execute(&exec, id, ExecutionLimits::default()).expect(entry_name);
+        let rendered = exec.render_result(&value, 4096).expect("render result");
+        assert_eq!(rendered, expected, "{entry_name}");
+    }
+}

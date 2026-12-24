@@ -156,6 +156,9 @@ impl Checker<'_> {
             Action::Propagate { local, operation },
         )?;
         let mut failure = self.clone();
+        // Simulate active LIFO on error compensations before checking that every
+        // live linear obligation and Result outcome is discharged on the error edge.
+        failure.simulate_exit_compensations(operation.syntax.phrase)?;
         failure.remaining = FutureUses::new();
         failure.expire();
         failure.check_outcome_exit(|_| true, operation.syntax.phrase)?;
@@ -245,6 +248,7 @@ impl Checker<'_> {
                 ));
             }
             let place = Place::Local(arm.binding);
+            state.in_scope_places.insert(place);
             if ownership_kind(declaration.ty) == OwnershipKind::Move {
                 state.states.insert(place, State::Available);
             }

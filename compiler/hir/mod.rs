@@ -525,6 +525,15 @@ pub enum ValueStatement {
         arguments: Vec<TypedExpr>,
         span: Span,
     },
+    // Typed liveness-scoped error compensation call targeting a single live
+    // linear local or parameter. Fires only on subsequent or return error edges
+    // in reverse arming order until target is statically consumed.
+    OnError {
+        target: Place,
+        function: FunctionId,
+        arguments: Vec<TypedExpr>,
+        span: Span,
+    },
     Break {
         span: Span,
     },
@@ -576,10 +585,28 @@ pub enum ValueStatement {
         propagation: Option<Propagation>,
         span: Span,
     },
+    // Typed record destructuring statement moving an owned record or linear
+    // record into scrutinee_local and unpacking every declared field into its
+    // corresponding bound local. Lowers directly to Let + CopyFieldRead in MIR.
+    RecordDestructure {
+        record: RecordId,
+        scrutinee_local: LocalId,
+        initializer: TypedExpr,
+        fields: Vec<DestructureField>,
+        span: Span,
+    },
     Return {
         value: TypedExpr,
         span: Span,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestructureField {
+    pub field: FieldId,
+    pub local: LocalId,
+    pub ty: ValueType,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

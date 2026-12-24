@@ -275,6 +275,78 @@ impl Program {
                     }
                     self.record_expression(function, initializer, true, true)?
                 }
+                ValueStatement::RecordDestructure {
+                    record,
+                    scrutinee_local,
+                    initializer,
+                    fields,
+                    span,
+                } => {
+                    let invalid = |message| {
+                        Box::new(Diagnostic::semantic(
+                            *span,
+                            message,
+                            "canonical record destructuring requires an exact source record RHS and complete one-to-one Copy-field local bindings",
+                        ))
+                    };
+                    let Some(record_decl) = self.records.get(record.0).filter(|r| r.id == *record)
+                    else {
+                        return Err(invalid("record destructuring references an invalid record"));
+                    };
+                    if self
+                        .resources
+                        .leaves
+                        .iter()
+                        .any(|leaf| leaf.record == *record)
+                    {
+                        return Err(invalid(
+                            "primitive resource leaf records cannot be destructured",
+                        ));
+                    }
+                    let Some(scrutinee) = self.locals.get(scrutinee_local.0).filter(|l| {
+                        l.id == *scrutinee_local && l.function == function && !l.mutable
+                    }) else {
+                        return Err(invalid(
+                            "record destructuring has an invalid scrutinee local",
+                        ));
+                    };
+                    if scrutinee.ty != ValueType::Record(*record)
+                        || initializer.ty != ExprType::Record(*record)
+                        || fields.len() != record_decl.fields.len()
+                    {
+                        return Err(invalid("record destructuring type or field count mismatch"));
+                    }
+                    for (index, entry) in fields.iter().enumerate() {
+                        if !record_decl.fields.contains(&entry.field)
+                            || fields[..index]
+                                .iter()
+                                .any(|prev| prev.field == entry.field || prev.local == entry.local)
+                            || entry.local == *scrutinee_local
+                        {
+                            return Err(invalid(
+                                "record destructuring has duplicate or foreign fields",
+                            ));
+                        }
+                        let Some(range_id) = self.record_field(*record, entry.field) else {
+                            return Err(invalid(
+                                "record destructuring field must be a canonical named range",
+                            ));
+                        };
+                        let Some(bound_local) = self
+                            .locals
+                            .get(entry.local.0)
+                            .filter(|l| l.id == entry.local && l.function == function)
+                        else {
+                            return Err(invalid("record destructuring has an invalid bound local"));
+                        };
+                        if bound_local.ty != ValueType::Range(range_id)
+                            || entry.ty != ValueType::Range(range_id)
+                        {
+                            return Err(invalid("record destructuring bound local type mismatch"));
+                        }
+                    }
+                    self.record_expression(function, initializer, true, true)?;
+                }
                 ValueStatement::Assign { local, value, span } => {
                     self.record_expression(function, value, true, false)?;
                     let invalid = || {
@@ -305,6 +377,179 @@ impl Program {
                 ValueStatement::CallNoValue { arguments, .. } => {
                     for value in arguments {
                         self.record_expression(function, value, true, false)?;
+                    }
+                }
+                ValueStatement::OnError {
+                    target,
+                    function: callee_id,
+                    arguments,
+                    span,
+                } => {
+                    // Enforce canonical L2 typed-HIR structural invariants on every
+                    // liveness-scoped error compensation statement: ordinary no-value
+                    // callee, exact parameter arity, unique linear parameter receiving
+                    // the enclosing function's target place directly by value, and
+                    // infallible non-linear companion arguments.
+                    let invalid = |message| {
+                        Box::new(Diagnostic::semantic(
+                            *span,
+                            message,
+                            "canonical on error compensation requires an ordinary no-value callee consuming exactly one current-function linear binding",
+                        ))
+                    };
+                    let callee = self
+                        .functions
+                        .get(callee_id.0)
+                        .filter(|entry| entry.id() == *callee_id)
+                        .and_then(Function::as_ordinary)
+                        .ok_or_else(|| invalid("on error compensation references an invalid or non-ordinary callee"))?;
+                    if callee.return_type.is_some() || arguments.len() != callee.parameters.len() {
+                        return Err(invalid("on error compensation callee must be no-value with matching argument count"));
+                    }
+                    let target_ty = match target {
+                        Place::Parameter(id) => self
+                            .parameters
+                            .get(id.0)
+                            .filter(|p| {
+                                p.id == *id
+                                    && p.function == function
+                                    && self
+                                        .functions
+                                        .get(function.0)
+                                        .and_then(Function::as_ordinary)
+                                        .is_some_and(|f| {
+                                            f.id == function && f.parameters.contains(id)
+                                        })
+                            })
+                            .and_then(|p| match p.ty {
+                                ParameterType::Value(ty) => Some(ty),
+                                _ => None,
+                            }),
+                        Place::Local(id) => self
+                            .locals
+                            .get(id.0)
+                            .filter(|l| l.id == *id && l.function == function)
+                            .map(|l| l.ty),
+                    }
+                    .ok_or_else(|| {
+                        invalid("on error compensation targets a foreign or invalid place")
+                    })?;
+                    if !self.is_linear_type(target_ty) {
+                        return Err(invalid(
+                            "on error compensation target place must have a linear type",
+                        ));
+                    }
+                    fn expr_has_result_or_trusted(expr: &TypedExpr) -> bool {
+                        if matches!(expr.ty, ExprType::Result(_))
+                            || matches!(expr.kind, ExprKind::TrustedCall { .. })
+                        {
+                            return true;
+                        }
+                        match &expr.kind {
+                            ExprKind::ResultConstruct { payload, .. }
+                            | ExprKind::Unary {
+                                operand: payload, ..
+                            } => expr_has_result_or_trusted(payload),
+                            ExprKind::RecordConstruct { fields, .. } => fields
+                                .iter()
+                                .any(|entry| expr_has_result_or_trusted(&entry.value)),
+                            ExprKind::IfValue {
+                                condition,
+                                then_value,
+                                else_value,
+                            } => {
+                                expr_has_result_or_trusted(condition)
+                                    || expr_has_result_or_trusted(then_value)
+                                    || expr_has_result_or_trusted(else_value)
+                            }
+                            ExprKind::Call { arguments, .. }
+                            | ExprKind::TrustedCall { arguments, .. } => {
+                                arguments.iter().any(expr_has_result_or_trusted)
+                            }
+                            ExprKind::Binary { left, right, .. } => {
+                                expr_has_result_or_trusted(left)
+                                    || expr_has_result_or_trusted(right)
+                            }
+                            _ => false,
+                        }
+                    }
+                    fn expr_has_linear(program: &Program, expr: &TypedExpr) -> bool {
+                        let self_linear = match expr.ty {
+                            ExprType::Record(id) => program.is_linear_record(id),
+                            ExprType::Resource(id) => {
+                                program.is_linear_type(ValueType::Resource(id))
+                            }
+                            _ => false,
+                        };
+                        if self_linear {
+                            return true;
+                        }
+                        match &expr.kind {
+                            ExprKind::ResultConstruct { payload, .. }
+                            | ExprKind::Unary {
+                                operand: payload, ..
+                            } => expr_has_linear(program, payload),
+                            ExprKind::RecordConstruct { fields, .. } => fields
+                                .iter()
+                                .any(|entry| expr_has_linear(program, &entry.value)),
+                            ExprKind::IfValue {
+                                condition,
+                                then_value,
+                                else_value,
+                            } => {
+                                expr_has_linear(program, condition)
+                                    || expr_has_linear(program, then_value)
+                                    || expr_has_linear(program, else_value)
+                            }
+                            ExprKind::Call { arguments, .. }
+                            | ExprKind::TrustedCall { arguments, .. } => {
+                                arguments.iter().any(|arg| expr_has_linear(program, arg))
+                            }
+                            ExprKind::Binary { left, right, .. } => {
+                                expr_has_linear(program, left) || expr_has_linear(program, right)
+                            }
+                            _ => false,
+                        }
+                    }
+                    let mut linear_positions = 0usize;
+                    for (argument, param_id) in arguments.iter().zip(&callee.parameters) {
+                        let param_ty = self
+                            .parameters
+                            .get(param_id.0)
+                            .filter(|p| p.id == *param_id && p.function == *callee_id)
+                            .and_then(|p| match p.ty {
+                                ParameterType::Value(ty) => Some(ty),
+                                _ => None,
+                            })
+                            .ok_or_else(|| {
+                                invalid("on error compensation parameter metadata is invalid")
+                            })?;
+                        if argument.ty != ExprType::from(param_ty)
+                            || expr_has_result_or_trusted(argument)
+                        {
+                            return Err(invalid(
+                                "on error compensation argument fails type or infallibility rules",
+                            ));
+                        }
+                        if self.is_linear_type(param_ty) {
+                            linear_positions += 1;
+                            let direct_place = match argument.kind {
+                                ExprKind::Local(id) => Some(Place::Local(id)),
+                                ExprKind::Parameter(id) => Some(Place::Parameter(id)),
+                                _ => None,
+                            };
+                            if direct_place != Some(*target) {
+                                return Err(invalid("on error compensation linear argument must directly name target"));
+                            }
+                        } else if expr_has_linear(self, argument) {
+                            return Err(invalid("on error compensation companion argument cannot introduce or consume linear values"));
+                        }
+                        self.record_expression(function, argument, true, false)?;
+                    }
+                    if linear_positions != 1 {
+                        return Err(invalid(
+                            "on error compensation must consume exactly one linear parameter",
+                        ));
                     }
                 }
                 ValueStatement::If {
