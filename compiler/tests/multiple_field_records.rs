@@ -124,12 +124,12 @@ fn canonical_orders_spans_and_direct_read_representation_survive_to_mir() {
 }
 #[test]
 fn static_diagnostics_have_frozen_order_and_occurrence_spans() {
-    let (s,span)=bad("fn f(p: Percent) -> Triple { return Triple { last: p, unknown: missing, first: p, first: p }; }", "Resolve", "unknown field `unknown`");
+    let (s,span)=bad("fn f(p: Percent) -> Triple { return Triple { last: p, unknown: missing, first: p, first: p }; }", "Resolve", "unknown field unknown");
     assert_eq!(span.start, s.rfind("unknown:").unwrap());
     let (s, span) = bad(
         "fn f(p: Percent) -> Triple { return Triple { last: p, last: missing, unknown: p }; }",
         "Resolve",
-        "duplicate initializer field `last`",
+        "duplicate initializer field last",
     );
     assert_eq!(span.start, s.rfind("last:").unwrap());
     bad(
@@ -140,7 +140,7 @@ fn static_diagnostics_have_frozen_order_and_occurrence_spans() {
     let (s, span) = bad(
         "record Bad { a: Percent, b: Percent, a: Voltage }",
         "Resolve",
-        "duplicate declaration `a`",
+        "duplicate declaration a",
     );
     assert_eq!(span.start, s.rfind("a: Voltage").unwrap());
 }
@@ -182,7 +182,7 @@ fn declarations_reject_unsupported_types_and_empty_shapes() {
     bad(
         "record Bad { first: Ticket, second: Percent }",
         "Resolve",
-        "unknown range type `Ticket`",
+        "unknown range type Ticket",
     );
     bad("record Bad {}", "Parse", "at least one");
 }

@@ -204,7 +204,7 @@ fn unknown_constructor_valid_signature() {
     bad(
         "fn f(p: Percent) -> Battery { return Missing { charge: p }; }",
         "Resolve",
-        "unknown record construction `Missing`",
+        "unknown record construction Missing",
     );
 }
 #[test]
@@ -212,7 +212,7 @@ fn unknown_field() {
     bad(
         "fn f(p: Percent) -> Battery { return Battery { missing: p }; }",
         "Resolve",
-        "unknown field `missing`",
+        "unknown field missing",
     );
 }
 #[test]
@@ -220,7 +220,7 @@ fn wrong_other_record_field() {
     bad(
         "fn f(p: Percent) -> Battery { return Battery { level: p }; }",
         "Resolve",
-        "unknown field `level`",
+        "unknown field level",
     );
 }
 #[test]
@@ -484,7 +484,7 @@ fn constructor_diagnostic_is_at_identifier_with_otherwise_valid_signature() {
     let error = bowfin_compiler::resolve::resolve(&a).unwrap_err();
     assert!(error[0]
         .message
-        .contains("unknown record construction `Missing`"));
+        .contains("unknown record construction Missing"));
     assert_eq!(error[0].span.start, source.find("Missing").unwrap());
     assert_eq!(error[0].span.end - error[0].span.start, "Missing".len());
 }
@@ -558,7 +558,7 @@ fn public_ast_cannot_hide_conditional_value_beneath_construction() {
 fn declaration_boundary_does_not_authorize_record_or_bool_fields() {
     let source="type Percent = range 0..100; record Battery { charge: Percent } record Outer { inner: Battery }";
     assert!(
-        matches!(compile_source(source),Err(FrontendError::Resolve(e)) if e[0].message.contains("unknown range type `Battery`"))
+        matches!(compile_source(source),Err(FrontendError::Resolve(e)) if e[0].message.contains("unknown range type Battery"))
     );
     assert!(matches!(
         compile_source("record Bad { value: bool }"),
