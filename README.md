@@ -219,7 +219,7 @@ Bowfin is an early-stage language project. CI workflows report regression and do
 
 | Live on `prod` today | Next on the roadmap |
 |---|---|
-| ✅ Executable frontend, ownership/borrowing, and deterministic cleanup | 🔜 External non-`sensor-demo` host profiles, linear must-consume custody enforcement, and artifact signing/association controls |
+| ✅ Executable frontend, ownership/borrowing, opt-in linear must-consume custody, and static `on error` compensation | 🔜 External non-`sensor-demo` host profiles and artifact signing/association controls |
 | ✅ Contract verification (`bowfin verify`) and bounded MIR interpreter (`bowfin run`) | 🔜 Optimization passes beyond `-O0` and broader verifier integration |
 | ✅ Experimental Stage N2B-2 native compiler (`BowfinAbiV2` v4, Direct LLVM 18 + Restricted C17, `sensor-demo` custody & PIC `.so` sessions, Sentinel 0 fault/fuel-cut matrix, hardened PIE Linux x86-64) | 🔜 Additional native platforms in the [Native Target Roadmap](docs/TARGET_ROADMAP.md) (including embedded ARM Cortex-M4F) |
 | ✅ 75 canonical explicit examples (`examples/*.bow`) and [Sentinel 0](docs/SENTINEL.md) sensor-monitoring reference app | 🔜 Standard library, package ecosystem, and self-hosting |
