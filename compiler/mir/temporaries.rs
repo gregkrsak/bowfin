@@ -103,7 +103,8 @@ impl Flow {
             return Ok(None);
         }
         let mut flow = Self::default();
-        flow.body(p, body, plans)?;
+        let mut compensations = Vec::new();
+        flow.body(p, body, plans, &mut compensations)?;
         // At most one MIR point per retained expression site: initializer
         // conditions and leaves replace, rather than duplicate, the root.
         #[cfg(test)]
@@ -365,11 +366,37 @@ impl Flow {
         Ok(())
     }
 
+    fn call_no_value_region(
+        &mut self,
+        p: &hir::Program,
+        function: FunctionId,
+        arguments: &[TypedExpr],
+        span: Span,
+        plans: &[Option<hir::resources::CleanupPlan>],
+    ) -> Result<(), PlanError> {
+        let evaluation = self.evaluations;
+        self.evaluations += 1;
+        if arguments.iter().any(|e| Self::bearing(e, plans)) {
+            let r = self.region(None, Destination::NoValue(function), span)?;
+            self.regions[r.0].evaluation = Some(evaluation);
+            let f = p
+                .function(function)
+                .as_ordinary()
+                .expect("ordinary statement call");
+            for (e, parameter) in arguments.iter().zip(&f.parameters) {
+                let root = self.expression(p, e, r, Destination::Parameter(*parameter), plans)?;
+                self.root(r, root)?;
+            }
+        }
+        Ok(())
+    }
+
     fn body(
         &mut self,
         p: &hir::Program,
         body: &[ValueStatement],
         plans: &[Option<hir::resources::CleanupPlan>],
+        compensations: &mut Vec<LoweredCompensation>,
     ) -> Result<(), PlanError> {
         for s in body {
             match s {
@@ -379,8 +406,18 @@ impl Flow {
                     span,
                 } => {
                     self.full(p, &[scrutinee], Destination::Match, *span, plans)?;
+                    dearm_moved_places(scrutinee, compensations);
+                    let saved = compensations.clone();
+                    let mut survivor = None;
                     for arm in arms {
-                        self.body(p, &arm.body, plans)?;
+                        let mut arm_comps = saved.clone();
+                        self.body(p, &arm.body, plans, &mut arm_comps)?;
+                        if falls_through(&arm.body) {
+                            survivor = Some(arm_comps);
+                        }
+                    }
+                    if let Some(next) = survivor {
+                        *compensations = next;
                     }
                 }
                 ValueStatement::Let {
@@ -388,28 +425,60 @@ impl Flow {
                     initializer,
                     span,
                     propagation,
-                } => self.full(
-                    p,
-                    &[initializer],
+                } => {
+                    self.full(
+                        p,
+                        &[initializer],
+                        if propagation.is_some() {
+                            Destination::Match
+                        } else {
+                            Destination::Local(*local)
+                        },
+                        *span,
+                        plans,
+                    )?;
+                    dearm_moved_places(initializer, compensations);
                     if propagation.is_some() {
-                        Destination::Match
-                    } else {
-                        Destination::Local(*local)
-                    },
-                    *span,
-                    plans,
-                )?,
-                ValueStatement::Assign { local, value, span } => self.full(
-                    p,
-                    &[value],
-                    if matches!(value.ty, ExprType::Record(_)) {
-                        Destination::Replacement(*local)
-                    } else {
-                        Destination::Assign(*local)
-                    },
-                    *span,
-                    plans,
-                )?,
+                        for comp in compensations.iter().rev() {
+                            self.call_no_value_region(
+                                p,
+                                comp.function,
+                                &comp.arguments,
+                                comp.span,
+                                plans,
+                            )?;
+                        }
+                    }
+                }
+                ValueStatement::RecordDestructure {
+                    scrutinee_local,
+                    initializer,
+                    span,
+                    ..
+                } => {
+                    self.full(
+                        p,
+                        &[initializer],
+                        Destination::Local(*scrutinee_local),
+                        *span,
+                        plans,
+                    )?;
+                    dearm_moved_places(initializer, compensations);
+                }
+                ValueStatement::Assign { local, value, span } => {
+                    self.full(
+                        p,
+                        &[value],
+                        if matches!(value.ty, ExprType::Record(_)) {
+                            Destination::Replacement(*local)
+                        } else {
+                            Destination::Assign(*local)
+                        },
+                        *span,
+                        plans,
+                    )?;
+                    dearm_moved_places(value, compensations);
+                }
                 ValueStatement::CopyFieldAssign {
                     owner,
                     record,
@@ -417,13 +486,16 @@ impl Flow {
                     value,
                     span,
                     ..
-                } => self.full(
-                    p,
-                    &[value],
-                    Destination::Field(*owner, *record, *field),
-                    *span,
-                    plans,
-                )?,
+                } => {
+                    self.full(
+                        p,
+                        &[value],
+                        Destination::Field(*owner, *record, *field),
+                        *span,
+                        plans,
+                    )?;
+                    dearm_moved_places(value, compensations);
+                }
                 ValueStatement::CopyReferenceFieldAssign {
                     reference,
                     record,
@@ -431,52 +503,56 @@ impl Flow {
                     value,
                     span,
                     ..
-                } => self.full(
-                    p,
-                    &[value],
-                    Destination::ReferenceField(*reference, *record, *field),
-                    *span,
-                    plans,
-                )?,
+                } => {
+                    self.full(
+                        p,
+                        &[value],
+                        Destination::ReferenceField(*reference, *record, *field),
+                        *span,
+                        plans,
+                    )?;
+                    dearm_moved_places(value, compensations);
+                }
                 ValueStatement::DerefAssign {
                     reference,
                     value,
                     span,
-                } => self.full(
-                    p,
-                    &[value],
-                    Destination::Dereference(*reference),
-                    *span,
-                    plans,
-                )?,
+                } => {
+                    self.full(
+                        p,
+                        &[value],
+                        Destination::Dereference(*reference),
+                        *span,
+                        plans,
+                    )?;
+                    dearm_moved_places(value, compensations);
+                }
                 ValueStatement::Return { value, span } => {
-                    self.full(p, &[value], Destination::Return, *span, plans)?
+                    self.full(p, &[value], Destination::Return, *span, plans)?;
+                    dearm_moved_places(value, compensations);
                 }
                 ValueStatement::CallNoValue {
                     function,
                     arguments,
                     span,
                 } => {
-                    let evaluation = self.evaluations;
-                    self.evaluations += 1;
-                    if arguments.iter().any(|e| Self::bearing(e, plans)) {
-                        let r = self.region(None, Destination::NoValue(*function), *span)?;
-                        self.regions[r.0].evaluation = Some(evaluation);
-                        let f = p
-                            .function(*function)
-                            .as_ordinary()
-                            .expect("ordinary statement call");
-                        for (e, parameter) in arguments.iter().zip(&f.parameters) {
-                            let root = self.expression(
-                                p,
-                                e,
-                                r,
-                                Destination::Parameter(*parameter),
-                                plans,
-                            )?;
-                            self.root(r, root)?;
-                        }
+                    self.call_no_value_region(p, *function, arguments, *span, plans)?;
+                    for argument in arguments {
+                        dearm_moved_places(argument, compensations);
                     }
+                }
+                ValueStatement::OnError {
+                    target,
+                    function,
+                    arguments,
+                    span,
+                } => {
+                    compensations.push(LoweredCompensation {
+                        target: *target,
+                        function: *function,
+                        arguments: arguments.clone(),
+                        span: *span,
+                    });
                 }
                 ValueStatement::If {
                     condition,
@@ -485,8 +561,16 @@ impl Flow {
                     span,
                 } => {
                     self.full(p, &[condition], Destination::Condition, *span, plans)?;
-                    self.body(p, then_body, plans)?;
-                    self.body(p, else_body, plans)?;
+                    dearm_moved_places(condition, compensations);
+                    let mut then_comps = compensations.clone();
+                    let mut else_comps = compensations.clone();
+                    self.body(p, then_body, plans, &mut then_comps)?;
+                    self.body(p, else_body, plans, &mut else_comps)?;
+                    if falls_through(then_body) {
+                        *compensations = then_comps;
+                    } else if falls_through(else_body) {
+                        *compensations = else_comps;
+                    }
                 }
                 ValueStatement::While {
                     condition,
@@ -494,7 +578,9 @@ impl Flow {
                     span,
                 } => {
                     self.full(p, &[condition], Destination::Condition, *span, plans)?;
-                    self.body(p, body, plans)?;
+                    dearm_moved_places(condition, compensations);
+                    let mut body_comps = compensations.clone();
+                    self.body(p, body, plans, &mut body_comps)?;
                 }
                 _ => {}
             }

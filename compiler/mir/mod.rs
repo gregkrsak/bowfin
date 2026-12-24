@@ -205,7 +205,7 @@ impl MirFunction {
                         if initializer.ty != hir::ExprType::Result(operation.inner)
                             || ok_target == error_target
                             || !matches!(f.blocks.get(ok_target.0).and_then(|b|b.statements.first()),Some(Statement::BindResult {result,tag:hir::ResultTag::Ok,local:l,match_origin,pattern_origin}) if *result==operation.inner && l==local && *match_origin==operation.span && *pattern_origin==operation.syntax.binding)
-                            || !matches!(f.blocks.get(error_target.0),Some(BasicBlock {statements,terminator:Terminator::ForwardError {operation:out}}) if statements.is_empty() && out==operation)
+                            || !matches!(f.blocks.get(error_target.0),Some(BasicBlock {statements,terminator:Terminator::ForwardError {operation:out}}) if statements.iter().all(|s| matches!(s, Statement::CallNoValue { .. })) && out==operation)
                         {
                             return Err("invalid propagation dispatch or transfer".into());
                         }
@@ -556,7 +556,7 @@ fn lower_internal(
             let protected_return=f.return_type.is_some_and(bearing);
             let record_locals = if has_replacements { program.locals.iter().filter(|l| l.function == f.id && matches!(l.ty, hir::ValueType::Record(id) if !program.is_linear_record(id))).map(|l| l.id).collect() } else { resource_locals.clone() };
             let cleanup=(!resource_locals.is_empty() || !parameters.is_empty() || protected_return || has_replacements).then_some(cleanup::Flow {parameters,protected_return,..cleanup::Flow::default()});
-            let mut builder = Builder {temporaries: flows.next().flatten(), next_evaluation: 0, next_scope: 0, blocks:Vec::new(),loop_targets:Vec::new(),origins:Vec::new(),cleanup,resource_locals,record_locals,active_scopes:Vec::new()};
+            let mut builder = Builder {temporaries: flows.next().flatten(), next_evaluation: 0, next_scope: 0, blocks:Vec::new(),loop_targets:Vec::new(),origins:Vec::new(),cleanup,resource_locals,record_locals,active_scopes:Vec::new(),compensations:Vec::new()};
             let entry = builder.reserve();
             if let Some((tail, statements)) = builder.body(entry, &f.body, f.span) {
                 assert!(
@@ -609,7 +609,9 @@ fn value_statement_span(statement: &ValueStatement) -> Span {
         | ValueStatement::Break { span }
         | ValueStatement::Continue { span }
         | ValueStatement::CallNoValue { span, .. }
+        | ValueStatement::OnError { span, .. }
         | ValueStatement::Let { span, .. }
+        | ValueStatement::RecordDestructure { span, .. }
         | ValueStatement::Return { span, .. }
         | ValueStatement::Assign { span, .. }
         | ValueStatement::DerefAssign { span, .. }
@@ -627,6 +629,65 @@ struct InitializerDestination {
     join: BasicBlockId,
 }
 
+// Lowered representation of an active liveness-scoped error compensation call
+// shared between MIR temporary-region planning and CFG block construction.
+#[derive(Debug, Clone)]
+pub(crate) struct LoweredCompensation {
+    pub(crate) target: Place,
+    pub(crate) function: FunctionId,
+    pub(crate) arguments: Vec<TypedExpr>,
+    pub(crate) span: Span,
+}
+
+// Statically de-arm any compensation whose target linear place is moved by value
+// inside expr. Borrows and Copy-field reads refer to Place directly without
+// producing ExprKind::Local or ExprKind::Parameter value nodes.
+pub(crate) fn dearm_moved_places(expr: &TypedExpr, active: &mut Vec<LoweredCompensation>) {
+    if active.is_empty() {
+        return;
+    }
+    match &expr.kind {
+        hir::ExprKind::Local(id) => active.retain(|comp| comp.target != Place::Local(*id)),
+        hir::ExprKind::Parameter(id) => active.retain(|comp| comp.target != Place::Parameter(*id)),
+        hir::ExprKind::ResultConstruct { payload, .. }
+        | hir::ExprKind::Unary {
+            operand: payload, ..
+        } => dearm_moved_places(payload, active),
+        hir::ExprKind::RecordConstruct { fields, .. } => {
+            for entry in fields {
+                dearm_moved_places(&entry.value, active);
+            }
+        }
+        hir::ExprKind::IfValue {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            dearm_moved_places(condition, active);
+            dearm_moved_places(then_value, active);
+            dearm_moved_places(else_value, active);
+        }
+        hir::ExprKind::Call { arguments, .. } | hir::ExprKind::TrustedCall { arguments, .. } => {
+            for argument in arguments {
+                dearm_moved_places(argument, active);
+            }
+        }
+        hir::ExprKind::Binary { left, right, .. } => {
+            dearm_moved_places(left, active);
+            dearm_moved_places(right, active);
+        }
+        hir::ExprKind::CopyFieldRead { .. }
+        | hir::ExprKind::CopyReferenceFieldRead { .. }
+        | hir::ExprKind::BoolLiteral(_)
+        | hir::ExprKind::IntegerLiteral(_)
+        | hir::ExprKind::FormedRangeLiteral(_)
+        | hir::ExprKind::Deref { .. }
+        | hir::ExprKind::Borrow { .. }
+        | hir::ExprKind::FieldAccess(_)
+        | hir::ExprKind::OldField(_) => {}
+    }
+}
+
 struct Builder {
     temporaries: Option<temporaries::Flow>,
     next_evaluation: usize,
@@ -638,6 +699,7 @@ struct Builder {
     resource_locals: Vec<LocalId>,
     record_locals: Vec<LocalId>,
     origins: Vec<Option<Origin>>,
+    compensations: Vec<LoweredCompensation>,
 }
 impl Builder {
     fn temporary_region(&mut self, statement: &ValueStatement) -> Option<temporaries::RegionId> {
@@ -646,6 +708,7 @@ impl Builder {
             ValueStatement::ReturnNoValue { .. }
                 | ValueStatement::Break { .. }
                 | ValueStatement::Continue { .. }
+                | ValueStatement::OnError { .. }
         ) {
             return None;
         }
@@ -910,9 +973,11 @@ impl Builder {
             let span = match statement {
                 ValueStatement::ReturnNoValue { span }
                 | ValueStatement::CallNoValue { span, .. }
+                | ValueStatement::OnError { span, .. }
                 | ValueStatement::Break { span }
                 | ValueStatement::Continue { span }
                 | ValueStatement::Let { span, .. }
+                | ValueStatement::RecordDestructure { span, .. }
                 | ValueStatement::CopyReferenceFieldAssign { span, .. }
                 | ValueStatement::CopyFieldAssign { span, .. }
                 | ValueStatement::Assign { span, .. }
@@ -941,8 +1006,15 @@ impl Builder {
                         ..
                     },
                     ..
+                } | ValueStatement::RecordDestructure {
+                    initializer: TypedExpr {
+                        kind: hir::ExprKind::IfValue { .. },
+                        ..
+                    },
+                    ..
                 } | ValueStatement::If { .. }
                     | ValueStatement::While { .. }
+                    | ValueStatement::OnError { .. }
             ) {
                 self.temporary_point(
                     current,
@@ -961,6 +1033,7 @@ impl Builder {
                 ValueStatement::Match {
                     scrutinee, arms, ..
                 } => {
+                    dearm_moved_places(scrutinee, &mut self.compensations);
                     let hir::ExprType::Result(result) = scrutinee.ty else {
                         unreachable!("checked Result match");
                     };
@@ -989,7 +1062,10 @@ impl Builder {
                         },
                         origin,
                     );
+                    let saved_compensations = self.compensations.clone();
+                    let mut survivor_compensations = None;
                     for (arm, target) in arms.iter().zip(targets) {
+                        self.compensations = saved_compensations.clone();
                         let binding = Statement::BindResult {
                             result,
                             tag: arm.tag,
@@ -1000,6 +1076,7 @@ impl Builder {
                         if let Some((end, body)) =
                             self.body_with_binding(target, &arm.body, arm.span, Some(binding))
                         {
+                            survivor_compensations = Some(self.compensations.clone());
                             self.finish(
                                 end,
                                 body,
@@ -1009,6 +1086,9 @@ impl Builder {
                                 origin,
                             );
                         }
+                    }
+                    if let Some(next_compensations) = survivor_compensations {
+                        self.compensations = next_compensations;
                     }
                     current = join?;
                 }
@@ -1022,7 +1102,26 @@ impl Builder {
                     arguments,
                     span,
                 } => {
+                    for argument in arguments {
+                        dearm_moved_places(argument, &mut self.compensations);
+                    }
                     statements.push(Statement::CallNoValue {
+                        function: *function,
+                        arguments: arguments.clone(),
+                        span: *span,
+                    });
+                }
+                ValueStatement::OnError {
+                    target,
+                    function,
+                    arguments,
+                    span,
+                } => {
+                    // Arming on error emits zero runtime statements or drop flags;
+                    // active entries materialize only inside subsequent Propagate
+                    // error_target blocks while target remains live.
+                    self.compensations.push(LoweredCompensation {
+                        target: *target,
                         function: *function,
                         arguments: arguments.clone(),
                         span: *span,
@@ -1048,6 +1147,10 @@ impl Builder {
                     span,
                     propagation,
                 } => {
+                    // De-arm any linear bindings consumed by initializer before
+                    // constructing a Propagate error_target block so a fallible
+                    // consuming call never invokes the armed handler if it returns Error.
+                    dearm_moved_places(initializer, &mut self.compensations);
                     if let Some(operation) = propagation {
                         let success = self.reserve();
                         let failure = self.reserve();
@@ -1070,10 +1173,36 @@ impl Builder {
                                 kind: OriginKind::ResultPropagation,
                             },
                         );
+                        let mut failure_statements = Vec::with_capacity(self.compensations.len());
+                        let active_lifo: Vec<LoweredCompensation> =
+                            self.compensations.iter().rev().cloned().collect();
+                        for comp in active_lifo {
+                            let comp_eval = self.next_evaluation;
+                            self.next_evaluation += 1;
+                            let comp_region = self.temporaries.as_ref().and_then(|flow| {
+                                flow.regions
+                                    .iter()
+                                    .find(|region| region.evaluation == Some(comp_eval))
+                                    .map(|region| region.id)
+                            });
+                            self.temporary_point(
+                                failure,
+                                failure_statements.len(),
+                                comp_region,
+                                None,
+                                true,
+                                true,
+                            );
+                            failure_statements.push(Statement::CallNoValue {
+                                function: comp.function,
+                                arguments: comp.arguments,
+                                span: comp.span,
+                            });
+                        }
                         self.exiting(failure, 0, operation.syntax.phrase);
                         self.finish(
                             failure,
-                            Vec::new(),
+                            failure_statements,
                             Terminator::ForwardError {
                                 operation: *operation,
                             },
@@ -1115,6 +1244,57 @@ impl Builder {
                         });
                     }
                 }
+                ValueStatement::RecordDestructure {
+                    record,
+                    scrutinee_local,
+                    initializer,
+                    fields,
+                    span,
+                } => {
+                    // Lower explicit record destructuring directly to existing MIR
+                    // Statement::Let + ExprKind::CopyFieldRead nodes so Machine,
+                    // NativePlanV2, emit_c, and emit_llvm remain 100% untouched.
+                    dearm_moved_places(initializer, &mut self.compensations);
+                    if matches!(initializer.kind, hir::ExprKind::IfValue { .. }) {
+                        let join = self.reserve();
+                        self.initialize(
+                            current,
+                            std::mem::take(&mut statements),
+                            initializer,
+                            InitializerDestination {
+                                local: *scrutinee_local,
+                                span: *span,
+                                join,
+                            },
+                            region.zip(root),
+                            true,
+                        );
+                        current = join;
+                    } else {
+                        self.initialization(current, statements.len(), *scrutinee_local, *span);
+                        statements.push(Statement::Let {
+                            local: *scrutinee_local,
+                            initializer: initializer.clone(),
+                            span: *span,
+                        });
+                    }
+                    for entry in fields {
+                        self.initialization(current, statements.len(), entry.local, entry.span);
+                        statements.push(Statement::Let {
+                            local: entry.local,
+                            initializer: TypedExpr {
+                                kind: hir::ExprKind::CopyFieldRead {
+                                    owner: Place::Local(*scrutinee_local),
+                                    record: *record,
+                                    field: entry.field,
+                                },
+                                ty: hir::ExprType::from(entry.ty),
+                                span: entry.span,
+                            },
+                            span: entry.span,
+                        });
+                    }
+                }
                 ValueStatement::CopyReferenceFieldAssign {
                     reference,
                     record,
@@ -1124,6 +1304,7 @@ impl Builder {
                     field_span,
                     span,
                 } => {
+                    dearm_moved_places(value, &mut self.compensations);
                     statements.push(Statement::CopyReferenceFieldAssign {
                         reference: *reference,
                         record: *record,
@@ -1143,6 +1324,7 @@ impl Builder {
                     value,
                     span,
                 } => {
+                    dearm_moved_places(value, &mut self.compensations);
                     statements.push(Statement::CopyFieldAssign {
                         owner: *owner,
                         record: *record,
@@ -1154,6 +1336,7 @@ impl Builder {
                     });
                 }
                 ValueStatement::Assign { local, value, span } => {
+                    dearm_moved_places(value, &mut self.compensations);
                     if let hir::ExprType::Record(record) = value.ty {
                         let owning_scope = self
                             .cleanup
@@ -1189,14 +1372,19 @@ impl Builder {
                     reference,
                     value,
                     span,
-                } => statements.push(Statement::DerefAssign {
-                    reference: *reference,
-                    value: value.clone(),
-                    span: *span,
-                }),
+                } => {
+                    dearm_moved_places(value, &mut self.compensations);
+                    statements.push(Statement::DerefAssign {
+                        reference: *reference,
+                        value: value.clone(),
+                        span: *span,
+                    });
+                }
                 ValueStatement::While {
                     condition, body, ..
                 } => {
+                    dearm_moved_places(condition, &mut self.compensations);
+                    let saved_compensations = self.compensations.clone();
                     let origin = Origin {
                         span,
                         kind: OriginKind::While,
@@ -1230,6 +1418,7 @@ impl Builder {
                         self.loop_targets.pop().map(|(h, e, _)| (h, e)),
                         Some((header, exit))
                     );
+                    self.compensations = saved_compensations;
                     current = exit;
                 }
                 ValueStatement::If {
@@ -1238,6 +1427,8 @@ impl Builder {
                     else_body,
                     ..
                 } => {
+                    dearm_moved_places(condition, &mut self.compensations);
+                    let saved_compensations = self.compensations.clone();
                     let origin = Origin {
                         span,
                         kind: OriginKind::If,
@@ -1264,7 +1455,9 @@ impl Builder {
                         },
                         origin,
                     );
+                    let mut survivor_compensations = None;
                     if let Some((end, body)) = self.body(then_target, then_body, span) {
+                        survivor_compensations = Some(self.compensations.clone());
                         self.finish(
                             end,
                             body,
@@ -1274,8 +1467,12 @@ impl Builder {
                             origin,
                         );
                     }
+                    self.compensations = saved_compensations.clone();
                     if let Some(target) = else_target {
                         if let Some((end, body)) = self.body(target, else_body, span) {
+                            if survivor_compensations.is_none() {
+                                survivor_compensations = Some(self.compensations.clone());
+                            }
                             self.finish(
                                 end,
                                 body,
@@ -1285,11 +1482,17 @@ impl Builder {
                                 origin,
                             );
                         }
+                    } else if survivor_compensations.is_none() {
+                        survivor_compensations = Some(saved_compensations);
+                    }
+                    if let Some(next_compensations) = survivor_compensations {
+                        self.compensations = next_compensations;
                     }
                     let join = join?;
                     current = join;
                 }
                 ValueStatement::Return { value, .. } => {
+                    dearm_moved_places(value, &mut self.compensations);
                     self.exiting(current, 0, span);
                     self.finish(
                         current,

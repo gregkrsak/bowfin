@@ -422,6 +422,38 @@ fn statements(
                 }
                 expression(p, f, initializer, c, 1, true, true)?;
             }
+            ValueStatement::RecordDestructure {
+                record,
+                scrutinee_local,
+                initializer,
+                fields,
+                ..
+            } => {
+                let Some(record_decl) = p.records.get(record.0).filter(|r| r.id == *record) else {
+                    return Err(bad());
+                };
+                if p.resources.leaves.iter().any(|leaf| leaf.record == *record)
+                    || place(p, f, Place::Local(*scrutinee_local))? != ValueType::Record(*record)
+                    || p.local(*scrutinee_local).mutable
+                    || initializer.ty != ExprType::Record(*record)
+                    || fields.len() != record_decl.fields.len()
+                {
+                    return Err(bad());
+                }
+                for (index, entry) in fields.iter().enumerate() {
+                    let field_ty = ValueType::Range(field(p, *record, entry.field)?);
+                    if entry.ty != field_ty
+                        || place(p, f, Place::Local(entry.local))? != field_ty
+                        || entry.local == *scrutinee_local
+                        || fields[..index]
+                            .iter()
+                            .any(|prev| prev.field == entry.field || prev.local == entry.local)
+                    {
+                        return Err(bad());
+                    }
+                }
+                expression(p, f, initializer, c, 1, true, true)?;
+            }
             ValueStatement::Assign { local, value, .. } => {
                 let target_ty = place(p, f, Place::Local(*local))?;
                 if p.is_linear_type(target_ty)
@@ -495,6 +527,99 @@ fn statements(
                         return Err(bad());
                     }
                     expression(p, f, a, c, 1, true, false)?;
+                }
+            }
+            ValueStatement::OnError {
+                target,
+                function,
+                arguments,
+                ..
+            } => {
+                // Validate typed-HIR execution admission for on error compensation:
+                // target must belong to the current function with a linear type,
+                // callee must be an ordinary no-value function consuming target
+                // at its unique linear parameter slot, and companion arguments
+                // cannot evaluate Result values, trusted operations, or linear values.
+                let target_ty = place(p, f, *target)?;
+                if !p.is_linear_type(target_ty) {
+                    return Err(bad());
+                }
+                let callee = p
+                    .functions()
+                    .get(function.0)
+                    .filter(|v| v.id() == *function)
+                    .and_then(|v| v.as_ordinary())
+                    .ok_or_else(bad)?;
+                if callee.return_type.is_some() || arguments.len() != callee.parameters.len() {
+                    return Err(bad());
+                }
+                fn has_fallible_or_linear(
+                    p: &hir::Program,
+                    e: &TypedExpr,
+                    check_linear: bool,
+                ) -> bool {
+                    if matches!(e.ty, ExprType::Result(_))
+                        || matches!(e.kind, ExprKind::TrustedCall { .. })
+                    {
+                        return true;
+                    }
+                    if check_linear
+                        && (matches!(e.ty, ExprType::Record(id) if p.is_linear_record(id))
+                            || matches!(e.ty, ExprType::Resource(id) if p.is_linear_type(ValueType::Resource(id))))
+                    {
+                        return true;
+                    }
+                    match &e.kind {
+                        ExprKind::ResultConstruct { payload, .. }
+                        | ExprKind::Unary {
+                            operand: payload, ..
+                        } => has_fallible_or_linear(p, payload, check_linear),
+                        ExprKind::RecordConstruct { fields, .. } => fields
+                            .iter()
+                            .any(|entry| has_fallible_or_linear(p, &entry.value, check_linear)),
+                        ExprKind::IfValue {
+                            condition,
+                            then_value,
+                            else_value,
+                        } => {
+                            has_fallible_or_linear(p, condition, check_linear)
+                                || has_fallible_or_linear(p, then_value, check_linear)
+                                || has_fallible_or_linear(p, else_value, check_linear)
+                        }
+                        ExprKind::Call { arguments, .. }
+                        | ExprKind::TrustedCall { arguments, .. } => arguments
+                            .iter()
+                            .any(|arg| has_fallible_or_linear(p, arg, check_linear)),
+                        ExprKind::Binary { left, right, .. } => {
+                            has_fallible_or_linear(p, left, check_linear)
+                                || has_fallible_or_linear(p, right, check_linear)
+                        }
+                        _ => false,
+                    }
+                }
+                let mut linear_count = 0usize;
+                for (a, parameter) in arguments.iter().zip(&callee.parameters) {
+                    let param_ty = place(p, *function, Place::Parameter(*parameter))?;
+                    if a.ty != ExprType::from(param_ty) || has_fallible_or_linear(p, a, false) {
+                        return Err(bad());
+                    }
+                    if p.is_linear_type(param_ty) {
+                        linear_count += 1;
+                        let direct = match a.kind {
+                            ExprKind::Local(id) => Some(Place::Local(id)),
+                            ExprKind::Parameter(id) => Some(Place::Parameter(id)),
+                            _ => None,
+                        };
+                        if direct != Some(*target) {
+                            return Err(bad());
+                        }
+                    } else if has_fallible_or_linear(p, a, true) {
+                        return Err(bad());
+                    }
+                    expression(p, f, a, c, 1, true, false)?;
+                }
+                if linear_count != 1 {
+                    return Err(bad());
                 }
             }
             ValueStatement::ReturnNoValue { .. }

@@ -21,11 +21,13 @@ use crate::{
 fn statement_span(statement: &ValueStatement) -> Span {
     match statement {
         ValueStatement::Let { span, .. }
+        | ValueStatement::RecordDestructure { span, .. }
         | ValueStatement::Assign { span, .. }
         | ValueStatement::DerefAssign { span, .. }
         | ValueStatement::CopyFieldAssign { span, .. }
         | ValueStatement::CopyReferenceFieldAssign { span, .. }
         | ValueStatement::CallNoValue { span, .. }
+        | ValueStatement::OnError { span, .. }
         | ValueStatement::If { span, .. }
         | ValueStatement::Match { span, .. }
         | ValueStatement::While { span, .. }
@@ -78,12 +80,16 @@ fn count_statements(statements: &[ValueStatement], uses: &mut FutureUses) {
                     count_statements(&arm.body, uses);
                 }
             }
-            ValueStatement::CallNoValue { arguments, .. } => {
+            ValueStatement::CallNoValue { arguments, .. }
+            | ValueStatement::OnError { arguments, .. } => {
                 for argument in arguments {
                     count_expression(argument, uses);
                 }
             }
-            ValueStatement::Let { initializer, .. } => count_expression(initializer, uses),
+            ValueStatement::Let { initializer, .. }
+            | ValueStatement::RecordDestructure { initializer, .. } => {
+                count_expression(initializer, uses)
+            }
             ValueStatement::CopyFieldAssign { value, .. }
             | ValueStatement::Return { value, .. }
             | ValueStatement::Assign { value, .. } => count_expression(value, uses),
@@ -304,12 +310,16 @@ fn reference_uses(body: &[ValueStatement]) -> BTreeSet<Place> {
                     statements(then_body, uses);
                     statements(else_body, uses);
                 }
-                ValueStatement::CallNoValue { arguments, .. } => {
+                ValueStatement::CallNoValue { arguments, .. }
+                | ValueStatement::OnError { arguments, .. } => {
                     for argument in arguments {
                         expression(argument, uses);
                     }
                 }
-                ValueStatement::Let { initializer, .. } => expression(initializer, uses),
+                ValueStatement::Let { initializer, .. }
+                | ValueStatement::RecordDestructure { initializer, .. } => {
+                    expression(initializer, uses)
+                }
                 ValueStatement::CopyFieldAssign { value, .. }
                 | ValueStatement::Assign { value, .. }
                 | ValueStatement::Return { value, .. } => expression(value, uses),
@@ -675,6 +685,70 @@ impl<'a> Initializers<'a> {
                         return Err(*span);
                     }
                 }
+                ValueStatement::RecordDestructure {
+                    record,
+                    scrutinee_local,
+                    initializer,
+                    fields,
+                    span,
+                } => {
+                    let Some(record_decl) =
+                        program.records().get(record.0).filter(|r| r.id == *record)
+                    else {
+                        return Err(*span);
+                    };
+                    if program
+                        .resources
+                        .leaves
+                        .iter()
+                        .any(|leaf| leaf.record == *record)
+                        || fields.len() != record_decl.fields.len()
+                    {
+                        return Err(*span);
+                    }
+                    let scrutinee_decl = program
+                        .locals()
+                        .get(scrutinee_local.0)
+                        .filter(|l| {
+                            l.id == *scrutinee_local
+                                && l.function == self.function
+                                && !l.mutable
+                                && l.ty == ValueType::Record(*record)
+                        })
+                        .ok_or(*span)?;
+                    if initializer.ty != ExprType::from(scrutinee_decl.ty)
+                        || self.arm_bindings.contains(scrutinee_local)
+                        || self.entries.insert(*scrutinee_local, initializer).is_some()
+                    {
+                        return Err(*span);
+                    }
+                    for (index, entry) in fields.iter().enumerate() {
+                        if !record_decl.fields.contains(&entry.field)
+                            || fields[..index]
+                                .iter()
+                                .any(|prev| prev.field == entry.field || prev.local == entry.local)
+                        {
+                            return Err(entry.span);
+                        }
+                        let expected_ty = program.field(entry.field).ty;
+                        let bound_decl = program
+                            .locals()
+                            .get(entry.local.0)
+                            .filter(|l| {
+                                l.id == entry.local
+                                    && l.function == self.function
+                                    && l.ty == expected_ty
+                                    && entry.ty == expected_ty
+                                    && matches!(expected_ty, ValueType::Range(_))
+                            })
+                            .ok_or(entry.span)?;
+                        if self.entries.contains_key(&bound_decl.id)
+                            || !self.arm_bindings.insert(bound_decl.id)
+                        {
+                            return Err(entry.span);
+                        }
+                    }
+                }
                 ValueStatement::If {
                     then_body,
                     else_body,
@@ -686,6 +760,7 @@ impl<'a> Initializers<'a> {
                 ValueStatement::While { body, .. } => self.statements(program, body)?,
                 ValueStatement::ReturnNoValue { .. }
                 | ValueStatement::CallNoValue { .. }
+                | ValueStatement::OnError { .. }
                 | ValueStatement::Break { .. }
                 | ValueStatement::Continue { .. }
                 | ValueStatement::CopyFieldAssign { .. }
@@ -785,6 +860,14 @@ struct Checker<'a> {
     // Every obligation must be discharged by an explicit whole-value move on
     // every reachable control-flow path before scope exit, return, or propagation.
     linear: BTreeMap<Place, LinearObligation>,
+    // LIFO stack of armed liveness-scoped error compensation handlers pushed in
+    // arming order. Consuming a linear place statically removes its entry here,
+    // and every or return exit edge simulates active entries in reverse order.
+    compensations: Vec<ArmedCompensation>,
+    // Set of parameters and lexically visible local bindings currently in scope,
+    // preventing armed compensations on outer bindings from escaping a nested
+    // conditional or match arm while referencing block-local bindings.
+    in_scope_places: BTreeSet<Place>,
     outcome_trail: Option<Rc<std::cell::RefCell<Vec<outcomes::Witness>>>>,
 }
 
@@ -795,6 +878,20 @@ struct Checker<'a> {
 struct LinearObligation {
     ty: ValueType,
     origin: Span,
+}
+
+// Records an active on error compensation handler bound to a live linear place.
+// Direct borrow expressions inside arguments do not create loans at arming time
+// (L3); named reference handles in referenced_places keep their provenance live
+// until target is statically de-armed on move (L4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArmedCompensation {
+    target: Place,
+    function: FunctionId,
+    arguments: Vec<TypedExpr>,
+    referenced_places: BTreeSet<Place>,
+    arming_loop_scope: Option<LoopScope>,
+    span: Span,
 }
 impl<'a> Checker<'a> {
     fn new(program: &'a Program, function: &'a ValueFunction) -> Self {
@@ -816,6 +913,8 @@ impl<'a> Checker<'a> {
             cleanup_custody: None,
             outcomes: BTreeMap::new(),
             linear: BTreeMap::new(),
+            compensations: Vec::new(),
+            in_scope_places: BTreeSet::new(),
             outcome_trail: None,
         };
         if checker.initializers.invalid.is_some() {
@@ -828,6 +927,7 @@ impl<'a> Checker<'a> {
         for id in &function.parameters {
             if let ParameterType::Value(ty) = program.parameter(*id).ty {
                 let place = Place::Parameter(*id);
+                checker.in_scope_places.insert(place);
                 checker.initialize_outcome(place, ty, program.parameter(*id).span);
                 if !is_primitive_release {
                     checker.initialize_linear(place, ty, program.parameter(*id).span);
@@ -957,6 +1057,14 @@ impl<'a> Checker<'a> {
             } => {
                 self.call_statement(*function, arguments, *span)?;
             }
+            ValueStatement::OnError {
+                target,
+                function,
+                arguments,
+                span,
+            } => {
+                self.arm_on_error(*target, *function, arguments, *span)?;
+            }
             ValueStatement::Continue { span } => return self.continue_edge(*span),
             ValueStatement::Break { span } => return self.break_edge(*span),
             ValueStatement::While {
@@ -987,6 +1095,7 @@ impl<'a> Checker<'a> {
                     self.expression(initializer, Transfer::Local(*local))?
                 };
                 let place = Place::Local(*local);
+                self.in_scope_places.insert(place);
                 let local_ty = self.program.local(*local).ty;
                 self.initialize_outcome(place, local_ty, initializer.span);
                 let linear_origin = propagation.map_or(*span, |mode| mode.syntax.binding);
@@ -1006,6 +1115,27 @@ impl<'a> Checker<'a> {
                             LoanOrigin::LocalBinding(*local);
                     }
                     self.handles.insert(place, loan);
+                }
+            }
+            ValueStatement::RecordDestructure {
+                scrutinee_local,
+                initializer,
+                fields,
+                ..
+            } => {
+                // Consume the whole record or linear record RHS into the private
+                // destructuring carrier, discharging its LinearObligation and any
+                // armed on error handler before introducing each unpacked field local.
+                self.expression(initializer, Transfer::Local(*scrutinee_local))?;
+                for entry in fields {
+                    let field_place = Place::Local(entry.local);
+                    self.in_scope_places.insert(field_place);
+                    let field_ty = self.program.local(entry.local).ty;
+                    self.initialize_outcome(field_place, field_ty, entry.span);
+                    self.initialize_linear(field_place, field_ty, entry.span);
+                    if ownership_kind(field_ty) == OwnershipKind::Move {
+                        self.states.insert(field_place, State::Available);
+                    }
                 }
             }
             ValueStatement::CopyReferenceFieldAssign {
@@ -1439,6 +1569,7 @@ impl<'a> Checker<'a> {
         self.function == header.function
             && self.outcomes == header.outcomes
             && self.linear == header.linear
+            && self.compensations == header.compensations
             && self
                 .states
                 .iter()
@@ -1746,6 +1877,10 @@ impl<'a> Checker<'a> {
             .retain(|place, _| header.handles.contains_key(place));
         self.linear
             .retain(|place, _| header.states.contains_key(place));
+        self.in_scope_places
+            .retain(|place| header.in_scope_places.contains(place));
+        self.compensations
+            .retain(|comp| header.in_scope_places.contains(&comp.target));
     }
     fn conditional(
         &mut self,
@@ -1797,6 +1932,7 @@ impl<'a> Checker<'a> {
                     branch_end,
                     "at block exit",
                 )?;
+                branch.check_compensation_block_exit(&self.in_scope_places, branch_end)?;
                 if let Some(custody) = &mut branch.cleanup_custody {
                     let origin = body.last().map(statement_span).unwrap_or(span);
                     custody.retire(
@@ -1905,6 +2041,18 @@ impl<'a> Checker<'a> {
         }
         self.linear
             .retain(|place, _| then_state.linear.contains_key(place));
+        // All falling-through arms must leave identical active compensation stacks
+        // so downstream or return sites lower statically with zero runtime drop flags.
+        if then_state.compensations != else_state.compensations {
+            return Err(self.compensation_branch_divergence_diagnostic(
+                &then_state.compensations,
+                &else_state.compensations,
+                then_span,
+                else_span,
+                span,
+            ));
+        }
+        self.compensations = then_state.compensations.clone();
         self.outcomes = then_state
             .outcomes
             .iter()
@@ -2436,12 +2584,16 @@ impl<'a> Checker<'a> {
         let remaining = &self.remaining;
         let states = &self.states;
         let recurrent = &self.recurrent;
+        let compensations = &self.compensations;
         self.loans.retain(|id, loan| {
             loan.held > 0
                 || recurrent.iter().any(|frame| frame.contains(id))
                 || handles.iter().any(|(place, handle)| {
                     handle == id
-                        && remaining.get(place).copied().unwrap_or(0) > 0
+                        && (remaining.get(place).copied().unwrap_or(0) > 0
+                            || compensations
+                                .iter()
+                                .any(|comp| comp.referenced_places.contains(place)))
                         // ConditionalMove is unusable, but can carry an active
                         // loan on a path where the handle was not transferred.
                         && !matches!(
@@ -2559,6 +2711,10 @@ impl<'a> Checker<'a> {
         if ownership_kind(self.metadata(place).1) == OwnershipKind::Move {
             self.states.insert(place, State::Moved { span, transfer });
             self.linear.remove(&place);
+            // Static de-arming (L4): moving a linear binding immediately removes
+            // any armed on error compensation so subsequent or return sites route
+            // without runtime drop flags.
+            self.compensations.retain(|comp| comp.target != place);
             if matches!(self.metadata(place).1, ValueType::Result(_)) {
                 let ty = match self.metadata(place).1 {
                     ValueType::Result(ty) => ty,
@@ -2624,6 +2780,362 @@ impl<'a> Checker<'a> {
             }
             .into());
         }
+        Ok(())
+    }
+
+    // Arm an on error compensation handler for a currently live linear place
+    // without freezing borrowed companion capabilities in straight-line code (L3).
+    fn arm_on_error(
+        &mut self,
+        target: Place,
+        function: FunctionId,
+        arguments: &[TypedExpr],
+        span: Span,
+    ) -> OwnershipResult {
+        let Some(target_ty) = self
+            .checked_type(target)
+            .filter(|ty| self.program.is_linear_type(*ty))
+        else {
+            return Err(self.provenance_error(span));
+        };
+        let Some(callee) = self
+            .program
+            .functions()
+            .get(function.0)
+            .filter(|entry| entry.id() == function)
+            .and_then(|entry| entry.as_ordinary())
+        else {
+            return Err(self.provenance_error(span));
+        };
+        if callee.return_type.is_some() || arguments.len() != callee.parameters.len() {
+            return Err(self.provenance_error(span));
+        }
+
+        if !self.linear.contains_key(&target) {
+            if let Some(
+                State::Moved { span: moved_at, .. } | State::ConditionalMove { span: moved_at },
+            ) = self.states.get(&target)
+            {
+                let (name, _) = self.metadata(target);
+                let kind = self.linear_binding_kind(target);
+                let type_name = self.linear_type_name(target_ty);
+                return Err(Diagnostic {
+                    message: format!(
+                        "cannot arm on error compensation for {kind} {name} of type {type_name}: value has already been moved"
+                    ),
+                    span,
+                    required: "arm on error while the linear binding is still live and unconsumed".into(),
+                    known: vec![format!(
+                        "{kind} {name} was moved at line {}, column {}",
+                        moved_at.line, moved_at.column
+                    )],
+                    conclusion:
+                        "ownership checking stopped; this program has not been established valid"
+                            .into(),
+                }
+                .into());
+            }
+            return Err(self.provenance_error(span));
+        }
+
+        if let Some(existing) = self.compensations.iter().find(|comp| comp.target == target) {
+            let (name, _) = self.metadata(target);
+            let kind = self.linear_binding_kind(target);
+            let type_name = self.linear_type_name(target_ty);
+            return Err(
+                Diagnostic {
+                    message: format!(
+                        "duplicate on error compensation for {kind} {name} of type {type_name}"
+                    ),
+                    span,
+                    required:
+                        "arm at most one active on error compensation per live linear binding"
+                            .into(),
+                    known: vec![format!(
+                        "on error compensation for {name} was already armed at line {}, column {}",
+                        existing.span.line, existing.span.column
+                    )],
+                    conclusion:
+                        "ownership checking stopped; this program has not been established valid"
+                            .into(),
+                }
+                .into(),
+            );
+        }
+
+        if self
+            .loop_scope
+            .as_ref()
+            .is_some_and(|scope| scope.header_places.contains(&target))
+        {
+            let obligation = self.linear[&target];
+            let (name, _) = self.metadata(target);
+            let kind = self.linear_binding_kind(target);
+            let type_name = self.linear_type_name(target_ty);
+            return Err(Diagnostic {
+                message: format!(
+                    "cannot arm on error inside a while loop for pre-existing outer {kind} {name} of type {type_name}"
+                ),
+                span,
+                required: "arm on error for outer linear bindings before entering the while loop; loop bodies may arm on error only for iteration-local linear bindings".into(),
+                known: vec![format!(
+                    "{kind} {name} was introduced before the loop at line {}, column {}",
+                    obligation.origin.line, obligation.origin.column
+                )],
+                conclusion:
+                    "ownership checking stopped; this program has not been established valid"
+                        .into(),
+            }
+            .into());
+        }
+
+        fn expr_places_valid(checker: &Checker<'_>, expr: &TypedExpr) -> bool {
+            match &expr.kind {
+                ExprKind::Local(id) => checker.in_scope_places.contains(&Place::Local(*id)),
+                ExprKind::Parameter(id) => checker.in_scope_places.contains(&Place::Parameter(*id)),
+                ExprKind::Borrow { place, .. } => checker.in_scope_places.contains(place),
+                ExprKind::CopyFieldRead { owner, .. } => checker.in_scope_places.contains(owner),
+                ExprKind::Deref { reference }
+                | ExprKind::CopyReferenceFieldRead { reference, .. } => {
+                    checker.in_scope_places.contains(reference)
+                }
+                ExprKind::RecordConstruct { fields, .. } => fields
+                    .iter()
+                    .all(|entry| expr_places_valid(checker, &entry.value)),
+                ExprKind::IfValue {
+                    condition,
+                    then_value,
+                    else_value,
+                } => {
+                    expr_places_valid(checker, condition)
+                        && expr_places_valid(checker, then_value)
+                        && expr_places_valid(checker, else_value)
+                }
+                ExprKind::Call { arguments, .. } => {
+                    arguments.iter().all(|arg| expr_places_valid(checker, arg))
+                }
+                ExprKind::Unary { operand, .. } => expr_places_valid(checker, operand),
+                ExprKind::Binary { left, right, .. } => {
+                    expr_places_valid(checker, left) && expr_places_valid(checker, right)
+                }
+                ExprKind::BoolLiteral(_)
+                | ExprKind::IntegerLiteral(_)
+                | ExprKind::FormedRangeLiteral(_) => true,
+                ExprKind::TrustedCall { .. }
+                | ExprKind::ResultConstruct { .. }
+                | ExprKind::FieldAccess(_)
+                | ExprKind::OldField(_) => false,
+            }
+        }
+
+        let mut linear_matches = 0usize;
+        for (argument, param_id) in arguments.iter().zip(&callee.parameters) {
+            let ParameterType::Value(param_ty) = self.program.parameter(*param_id).ty else {
+                return Err(self.provenance_error(span));
+            };
+            if argument.ty != ExprType::from(param_ty) || !expr_places_valid(self, argument) {
+                return Err(self.provenance_error(span));
+            }
+            if self.program.is_linear_type(param_ty) {
+                linear_matches += 1;
+                let direct = match argument.kind {
+                    ExprKind::Local(id) => Some(Place::Local(id)),
+                    ExprKind::Parameter(id) => Some(Place::Parameter(id)),
+                    _ => None,
+                };
+                if direct != Some(target) {
+                    return Err(self.provenance_error(span));
+                }
+            }
+        }
+        if linear_matches != 1 {
+            return Err(self.provenance_error(span));
+        }
+
+        let mut uses = FutureUses::new();
+        for argument in arguments {
+            count_expression(argument, &mut uses);
+        }
+        let referenced_places: BTreeSet<Place> = uses.into_keys().collect();
+        // Verify any named reference binding captured directly by the handler is
+        // currently available and carries live provenance before retention begins.
+        for &place in &referenced_places {
+            if self.handles.contains_key(&place) {
+                self.available(place, span)?;
+                self.live_handle(place, span)?;
+            }
+        }
+
+        self.compensations.push(ArmedCompensation {
+            target,
+            function,
+            arguments: arguments.to_vec(),
+            referenced_places,
+            arming_loop_scope: self.loop_scope.clone(),
+            span,
+        });
+        Ok(())
+    }
+
+    // Ensure no surviving armed compensation on an outer linear binding captures
+    // a block-local binding that goes out of lexical scope when a branch exits.
+    fn check_compensation_block_exit(
+        &self,
+        outer_places: &BTreeSet<Place>,
+        span: Span,
+    ) -> OwnershipResult {
+        fn find_escaping_place(expr: &TypedExpr, outer_places: &BTreeSet<Place>) -> Option<Place> {
+            match &expr.kind {
+                ExprKind::Local(id) => {
+                    let place = Place::Local(*id);
+                    (!outer_places.contains(&place)).then_some(place)
+                }
+                ExprKind::Parameter(id) => {
+                    let place = Place::Parameter(*id);
+                    (!outer_places.contains(&place)).then_some(place)
+                }
+                ExprKind::Borrow { place, .. } => (!outer_places.contains(place)).then_some(*place),
+                ExprKind::CopyFieldRead { owner, .. } => {
+                    (!outer_places.contains(owner)).then_some(*owner)
+                }
+                ExprKind::Deref { reference }
+                | ExprKind::CopyReferenceFieldRead { reference, .. } => {
+                    (!outer_places.contains(reference)).then_some(*reference)
+                }
+                ExprKind::RecordConstruct { fields, .. } => fields
+                    .iter()
+                    .find_map(|entry| find_escaping_place(&entry.value, outer_places)),
+                ExprKind::IfValue {
+                    condition,
+                    then_value,
+                    else_value,
+                } => find_escaping_place(condition, outer_places)
+                    .or_else(|| find_escaping_place(then_value, outer_places))
+                    .or_else(|| find_escaping_place(else_value, outer_places)),
+                ExprKind::Call { arguments, .. } => arguments
+                    .iter()
+                    .find_map(|arg| find_escaping_place(arg, outer_places)),
+                ExprKind::Unary { operand, .. } => find_escaping_place(operand, outer_places),
+                ExprKind::Binary { left, right, .. } => find_escaping_place(left, outer_places)
+                    .or_else(|| find_escaping_place(right, outer_places)),
+                _ => None,
+            }
+        }
+
+        for comp in &self.compensations {
+            for argument in &comp.arguments {
+                if let Some(local_place) = find_escaping_place(argument, outer_places) {
+                    let (target_name, _) = self.metadata(comp.target);
+                    let (escaped_name, _) = self.metadata(local_place);
+                    return Err(Diagnostic {
+                        message: format!(
+                            "on error compensation for outer linear binding {target_name} captures block-local value {escaped_name} that goes out of scope at block exit"
+                        ),
+                        span,
+                        required: "arm on error using bindings that remain in scope for the entire lifetime of the target linear binding".into(),
+                        known: vec![format!(
+                            "on error compensation for {target_name} was armed at line {}, column {}",
+                            comp.span.line, comp.span.column
+                        )],
+                        conclusion:
+                            "ownership checking stopped; this program has not been established valid"
+                                .into(),
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Build a plain-English diagnostic when falling-through conditional or match
+    // arms disagree on which on error compensations are armed at the join.
+    fn compensation_branch_divergence_diagnostic(
+        &self,
+        then_comps: &[ArmedCompensation],
+        else_comps: &[ArmedCompensation],
+        then_span: Span,
+        else_span: Span,
+        join_span: Span,
+    ) -> Box<Diagnostic> {
+        let mut known = Vec::new();
+        for comp in then_comps {
+            if !else_comps.contains(comp) {
+                let (name, _) = self.metadata(comp.target);
+                known.push(format!(
+                    "one branch leaves on error compensation armed for {name} at line {}, column {}",
+                    comp.span.line, comp.span.column
+                ));
+            }
+        }
+        for comp in else_comps {
+            if !then_comps.contains(comp) {
+                let (name, _) = self.metadata(comp.target);
+                known.push(format!(
+                    "sibling branch leaves on error compensation armed for {name} at line {}, column {}",
+                    comp.span.line, comp.span.column
+                ));
+            }
+        }
+        let report_span = match then_comps.len().cmp(&else_comps.len()) {
+            std::cmp::Ordering::Less => then_span,
+            std::cmp::Ordering::Greater => else_span,
+            std::cmp::Ordering::Equal => join_span,
+        };
+        Diagnostic {
+            message: "conditional branches disagree on armed on error compensations at branch join"
+                .into(),
+            span: report_span,
+            required: "arm on error for pre-existing linear bindings before the conditional or match so all falling-through paths share one static compensation schedule without runtime drop flags".into(),
+            known,
+            conclusion: "ownership checking stopped; this program has not been established valid"
+                .into(),
+        }
+        .into()
+    }
+
+    // Simulate executing all active armed on error compensations in strict LIFO
+    // order (most recently armed first) along an or return error propagation edge.
+    pub(super) fn simulate_exit_compensations(
+        &mut self,
+        propagation_span: Span,
+    ) -> OwnershipResult {
+        if self.compensations.is_empty() {
+            return Ok(());
+        }
+        let saved_loop_scope = self.loop_scope.clone();
+        let active: Vec<ArmedCompensation> = self.compensations.iter().rev().cloned().collect();
+        for comp in &active {
+            for argument in &comp.arguments {
+                count_expression(argument, &mut self.remaining);
+            }
+        }
+        for comp in active {
+            self.loop_scope = comp.arming_loop_scope.clone();
+            self.compensations
+                .retain(|entry| entry.target != comp.target);
+            if let Err(mut diag) = self.call_statement(comp.function, &comp.arguments, comp.span) {
+                let (target_name, _) = self.metadata(comp.target);
+                diag.span = propagation_span;
+                diag.message = format!(
+                    "active on error compensation for {} cannot execute across or return: {}",
+                    target_name,
+                    diag.message.replace('\x60', "")
+                );
+                diag.required = diag.required.replace('\x60', "");
+                for note in &mut diag.known {
+                    *note = note.replace('\x60', "");
+                }
+                diag.known.push(format!(
+                    "on error compensation for {} was armed at line {}, column {}",
+                    target_name, comp.span.line, comp.span.column
+                ));
+                self.loop_scope = saved_loop_scope;
+                return Err(diag);
+            }
+            self.expire();
+        }
+        self.loop_scope = saved_loop_scope;
         Ok(())
     }
 
@@ -3869,6 +4381,8 @@ mod tests {
         assert_eq!(actual.terminal_return, before.terminal_return);
         assert_eq!(actual.replacement_target, before.replacement_target);
         assert_eq!(actual.recurrent, before.recurrent);
+        assert_eq!(actual.compensations, before.compensations);
+        assert_eq!(actual.in_scope_places, before.in_scope_places);
         assert_eq!(actual.targets.len(), before.targets.len());
         for (actual, before) in actual.targets.iter().zip(&before.targets) {
             assert_eq!(actual.outside, before.outside);

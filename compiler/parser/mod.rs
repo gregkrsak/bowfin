@@ -547,29 +547,124 @@ impl Parser<'_> {
                 if mutable {
                     self.advance();
                 }
-                let binding = self.peek().span;
-                let name = self.expect_ident()?;
-                self.expect(&TokenKind::Equal)?;
-                let initializer = self.parse_initializer()?;
-                let propagation = if matches!(self.peek_kind(), TokenKind::Ident(name) if name == "or")
+                if matches!(self.peek_kind(), TokenKind::Ident(_))
+                    && self.lookahead_is(1, &TokenKind::LBrace)
                 {
-                    let phrase = self.advance().span;
-                    let end = self.expect(&TokenKind::Return)?.span.end;
-                    Some(crate::ast::PropagationSyntax {
-                        phrase: Span { end, ..phrase },
-                        binding,
-                    })
+                    // Explicit record destructuring: let RecordName { f1: x1, f2 } = expr;
+                    if mutable {
+                        return Err(self.error(
+                            "record destructuring places mutable on individual field bindings such as let RecordName { field: mutable local } = value; or let RecordName { mutable field } = value;"
+                                .into(),
+                        ));
+                    }
+                    let record_span = self.peek().span;
+                    let record = self.expect_ident()?;
+                    self.expect(&TokenKind::LBrace)?;
+                    if self.at(&TokenKind::RBrace) {
+                        return Err(self.error(
+                            "record destructuring requires at least one named field binding".into(),
+                        ));
+                    }
+                    let mut fields = Vec::new();
+                    loop {
+                        let entry_mut = self.at(&TokenKind::Mut);
+                        if entry_mut {
+                            self.advance();
+                        }
+                        if !matches!(self.peek_kind(), TokenKind::Ident(_)) {
+                            return Err(self.error(
+                                "record destructuring requires a field name inside braces".into(),
+                            ));
+                        }
+                        let field_span = self.peek().span;
+                        let field = self.expect_ident()?;
+                        let (binding, binding_mut, binding_span) = if self.at(&TokenKind::Colon) {
+                            if entry_mut {
+                                return Err(self.error(
+                                    "place mutable after the colon before the bound local name: field: mutable local"
+                                        .into(),
+                                ));
+                            }
+                            self.advance();
+                            let bind_mut = self.at(&TokenKind::Mut);
+                            if bind_mut {
+                                self.advance();
+                            }
+                            if !matches!(self.peek_kind(), TokenKind::Ident(_)) {
+                                return Err(self.error(
+                                    "record destructuring requires a local binding name after ':'"
+                                        .into(),
+                                ));
+                            }
+                            let bspan = self.peek().span;
+                            let bname = self.expect_ident()?;
+                            (bname, bind_mut, bspan)
+                        } else {
+                            (field.clone(), entry_mut, field_span)
+                        };
+                        fields.push(crate::ast::RecordFieldBinding {
+                            field,
+                            binding,
+                            mutable: binding_mut,
+                            field_span,
+                            binding_span,
+                        });
+                        if self.at(&TokenKind::RBrace) {
+                            break;
+                        }
+                        if !self.at(&TokenKind::Comma) {
+                            return Err(self.error(
+                                "record destructuring requires ',' between field bindings and a closing brace"
+                                    .into(),
+                            ));
+                        }
+                        self.advance();
+                        if self.at(&TokenKind::RBrace) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RBrace)?;
+                    self.expect(&TokenKind::Equal)?;
+                    let initializer = self.parse_initializer()?;
+                    if matches!(self.peek_kind(), TokenKind::Ident(word) if word == "or") {
+                        return Err(self.error(
+                            "record destructuring cannot combine directly with or return; bind the Result first with let value = call() or return; and then destructure value"
+                                .into(),
+                        ));
+                    }
+                    let end = self.expect(&TokenKind::Semicolon)?.span.end;
+                    body.push(ValueStatement::RecordDestructure {
+                        record,
+                        record_span,
+                        fields,
+                        initializer,
+                        span: Span { end, ..span },
+                    });
                 } else {
-                    None
-                };
-                let end = self.expect(&TokenKind::Semicolon)?.span.end;
-                body.push(ValueStatement::Let {
-                    name,
-                    mutable,
-                    initializer,
-                    propagation,
-                    span: Span { end, ..span },
-                });
+                    let binding = self.peek().span;
+                    let name = self.expect_ident()?;
+                    self.expect(&TokenKind::Equal)?;
+                    let initializer = self.parse_initializer()?;
+                    let propagation = if matches!(self.peek_kind(), TokenKind::Ident(name) if name == "or")
+                    {
+                        let phrase = self.advance().span;
+                        let end = self.expect(&TokenKind::Return)?.span.end;
+                        Some(crate::ast::PropagationSyntax {
+                            phrase: Span { end, ..phrase },
+                            binding,
+                        })
+                    } else {
+                        None
+                    };
+                    let end = self.expect(&TokenKind::Semicolon)?.span.end;
+                    body.push(ValueStatement::Let {
+                        name,
+                        mutable,
+                        initializer,
+                        propagation,
+                        span: Span { end, ..span },
+                    });
+                }
             } else if self.at(&TokenKind::Star) {
                 let reference = self.parse_deref_target()?;
                 let target_span = Span {
@@ -604,6 +699,54 @@ impl Parser<'_> {
                 body.push(ValueStatement::DerefAssign {
                     reference,
                     value,
+                    span: Span { end, ..span },
+                });
+            } else if matches!(self.peek_kind(), TokenKind::Ident(word) if word == "on")
+                && matches!(
+                    self.tokens.get(self.current + 1).map(|token| &token.kind),
+                    Some(TokenKind::ReservedResult(_) | TokenKind::Error)
+                )
+            {
+                // Contextual statement parsing for liveness-scoped error compensation:
+                // recognize on error callee(args); only when the identifier on is
+                // immediately followed by a reserved Result-family token, leaving on
+                // completely unreserved as a variable, parameter, field, or function name.
+                self.advance();
+                if !matches!(self.peek_kind(), TokenKind::ReservedResult(word) if word == "error") {
+                    return Err(self.error(
+                        "on error compensation requires lowercase on error followed by a direct function call"
+                            .into(),
+                    ));
+                }
+                self.advance();
+                if !matches!(self.peek_kind(), TokenKind::Ident(_))
+                    || !self.lookahead_is(1, &TokenKind::LParen)
+                {
+                    return Err(self.error(
+                        "on error compensation requires a direct function call statement such as on error release_handle(handle);"
+                            .into(),
+                    ));
+                }
+                let call = self.parse_primary()?;
+                let ExprKind::Call { callee, arguments } = call.kind else {
+                    unreachable!("named on error call prefix")
+                };
+                if matches!(self.peek_kind(), TokenKind::Ident(word) if word == "or") {
+                    return Err(self.error(
+                        "on error compensation calls must be infallible no-value calls and cannot use or return"
+                            .into(),
+                    ));
+                }
+                if !self.at(&TokenKind::Semicolon) {
+                    return Err(self.error(
+                        "on error compensation requires a standalone direct function call followed by a semicolon"
+                            .into(),
+                    ));
+                }
+                let end = self.advance().span.end;
+                body.push(ValueStatement::OnError {
+                    callee,
+                    arguments,
                     span: Span { end, ..span },
                 });
             } else if matches!(self.peek_kind(), TokenKind::Ident(_))

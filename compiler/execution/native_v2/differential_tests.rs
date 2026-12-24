@@ -3783,3 +3783,411 @@ fn three_way_issue_186a_linear_must_consume_custody_and_fuel_sweep() {
         }
     }
 }
+
+// Multi-handle LSEC Part A (#186b) static on error compensation fixture exercising
+// all 5 failure injection cuts plus inner/outer while-loop LIFO error propagation
+// across Direct LLVM IR (-O0), Restricted C17 (-O0), and the reference Machine
+// interpreter with zero runtime drop flags and zero backend changes.
+const ISSUE_186B_LSEC_HEADER: &str = r#"
+// Domain ranges and exact LIFO order canary guard for 3-way LSEC parity.
+type Amount = range 0..1000;
+type Step = range 0..30 of Amount;
+type ErrCode = range 1..9;
+type LifoGuard = range 1..1;
+
+record TxBus {
+    last_aborted: Step,
+    aborted: Step,
+    committed: Step,
+    pings: Step
+}
+
+linear record TxSlot {
+    id: Step,
+    weight: Amount
+}
+
+function mk_step(s: Step) -> Step {
+    return s;
+}
+
+function mk_err(e: ErrCode) -> ErrCode {
+    return e;
+}
+
+function ping_bus(bus: &mutable TxBus) {
+    bus.pings += 1;
+}
+
+function read_pings(bus: &TxBus) -> Step {
+    return bus.pings;
+}
+
+function claim_tx(bus: &mutable TxBus, allow: bool, id: Step, weight: Amount, fail_code: ErrCode) -> Result<success: TxSlot, failure: ErrCode> {
+    bus.pings += 1;
+    if allow {
+        return Ok(TxSlot { id: id, weight: weight });
+    }
+    return Error(fail_code);
+}
+
+function send_frame(bus: &mutable TxBus, allow: bool, payload: Amount, fail_code: ErrCode) -> Result<success: Amount, failure: ErrCode> {
+    bus.pings += 1;
+    if allow {
+        return Ok(payload + bus.pings);
+    }
+    return Error(fail_code);
+}
+
+function commit_tx(bus: &mutable TxBus, slot: TxSlot) -> Amount {
+    let TxSlot { id, weight } = slot;
+    bus.committed += 1;
+    return weight + id;
+}
+
+function commit_tx_void(bus: &mutable TxBus, slot: TxSlot) {
+    let TxSlot { id: _id, weight: _w } = slot;
+    bus.committed += 1;
+}
+
+function try_commit_tx(bus: &mutable TxBus, slot: TxSlot, fail_commit: bool) -> Result<success: Amount, failure: ErrCode> {
+    let TxSlot { id, weight } = slot;
+    let w = weight + id;
+    if fail_commit {
+        bus.last_aborted = mk_step(25);
+        return Error(mk_err(5));
+    }
+    bus.committed += 1;
+    return Ok(w);
+}
+
+function mk_lifo(v: LifoGuard) -> LifoGuard {
+    return v;
+}
+
+function check_lifo_guard(v: LifoGuard) {
+    let _v = v;
+}
+
+function abort_tx_checked(bus: &mutable TxBus, slot: TxSlot, expected_prev: Step) {
+    if bus.last_aborted == expected_prev {
+        check_lifo_guard(mk_lifo(1));
+    } else {
+        check_lifo_guard(mk_lifo(1) + mk_lifo(1));
+    }
+    let TxSlot { id: slot_id, weight: _w } = slot;
+    bus.last_aborted = slot_id;
+    bus.aborted += 1;
+}
+"#;
+
+const ISSUE_186B_LSEC_CUTS_A: &str = r#"
+// Cut 0: happy path claiming 3 linear handles, mutating &mutable bus in straight-line
+// code while handlers are armed (L3), de-arming middle handle s2 early (L4), and
+// committing all remaining handles with zero compensations executed (L1).
+function root_lsec_cut0_all_commit_ok() -> Result<success: Amount, failure: ErrCode> {
+    let mutable bus = TxBus { last_aborted: 0, aborted: 0, committed: 0, pings: 0 };
+    let s1 = claim_tx(&mutable bus, true, 1, 10, 1) or return;
+    on error abort_tx_checked(&mutable bus, s1, 3);
+    ping_bus(&mutable bus);
+
+    let s2 = claim_tx(&mutable bus, true, 2, 20, 2) or return;
+    on error abort_tx_checked(&mutable bus, s2, 9);
+    let seen = read_pings(&bus);
+    let c2 = commit_tx(&mutable bus, s2);
+
+    let s3 = claim_tx(&mutable bus, true, 3, 30, 3) or return;
+    on error abort_tx_checked(&mutable bus, s3, 0);
+    let frame = send_frame(&mutable bus, true, 40, 4) or return;
+
+    let c3 = commit_tx(&mutable bus, s3);
+    let c1 = commit_tx(&mutable bus, s1);
+    if bus.aborted == 0 { check_lifo_guard(mk_lifo(1)); } else { check_lifo_guard(mk_lifo(1) + mk_lifo(1)); }
+    return Ok(c1 + c2 + c3 + frame + seen + bus.committed);
+}
+
+// Cut 1: error before first linear claim runs zero compensations.
+function root_lsec_cut1_before_first_claim_err() -> Result<success: Amount, failure: ErrCode> {
+    let mutable bus = TxBus { last_aborted: 0, aborted: 0, committed: 0, pings: 0 };
+    let s1 = claim_tx(&mutable bus, false, 1, 10, 1) or return;
+    on error abort_tx_checked(&mutable bus, s1, 0);
+    return Ok(commit_tx(&mutable bus, s1));
+}
+
+"#;
+
+const ISSUE_186B_LSEC_CUTS_A2: &str = r#"
+// Cut 2: 2 live handles abort in strict LIFO order (0 -> 2 -> 1) when 3rd claim fails.
+function root_lsec_cut2_two_handles_lifo_err() -> Result<success: Amount, failure: ErrCode> {
+    let mutable bus = TxBus { last_aborted: 0, aborted: 0, committed: 0, pings: 0 };
+    let s1 = claim_tx(&mutable bus, true, 1, 10, 1) or return;
+    on error abort_tx_checked(&mutable bus, s1, 2);
+    let s2 = claim_tx(&mutable bus, true, 2, 20, 2) or return;
+    on error abort_tx_checked(&mutable bus, s2, 0);
+    ping_bus(&mutable bus);
+    let s3 = claim_tx(&mutable bus, false, 3, 30, 2) or return;
+    commit_tx_void(&mutable bus, s3);
+    commit_tx_void(&mutable bus, s2);
+    return Ok(commit_tx(&mutable bus, s1));
+}
+
+// Cut 3: 3 live handles abort in strict LIFO order (0 -> 3 -> 2 -> 1) on send failure.
+function root_lsec_cut3_three_handles_lifo_err() -> Result<success: Amount, failure: ErrCode> {
+    let mutable bus = TxBus { last_aborted: 0, aborted: 0, committed: 0, pings: 0 };
+    let s1 = claim_tx(&mutable bus, true, 1, 10, 1) or return;
+    on error abort_tx_checked(&mutable bus, s1, 2);
+    let s2 = claim_tx(&mutable bus, true, 2, 20, 2) or return;
+    on error abort_tx_checked(&mutable bus, s2, 3);
+    let s3 = claim_tx(&mutable bus, true, 3, 30, 3) or return;
+    on error abort_tx_checked(&mutable bus, s3, 0);
+    let frame = send_frame(&mutable bus, false, 40, 3) or return;
+    commit_tx_void(&mutable bus, s3);
+    commit_tx_void(&mutable bus, s2);
+    let c1 = commit_tx(&mutable bus, s1);
+    return Ok(c1 + frame);
+}
+"#;
+
+const ISSUE_186B_LSEC_CUTS_B: &str = r#"
+// Cut 4: middle handle s2 commits and de-arms before s3 is claimed, so send failure
+// runs s3 then s1 (0 -> 3 -> 1) while skipping de-armed s2.
+function root_lsec_cut4_partial_commit_dearms_middle_err() -> Result<success: Amount, failure: ErrCode> {
+    let mutable bus = TxBus { last_aborted: 0, aborted: 0, committed: 0, pings: 0 };
+    let s1 = claim_tx(&mutable bus, true, 1, 10, 1) or return;
+    on error abort_tx_checked(&mutable bus, s1, 3);
+    let s2 = claim_tx(&mutable bus, true, 2, 20, 2) or return;
+    on error abort_tx_checked(&mutable bus, s2, 9);
+    commit_tx_void(&mutable bus, s2);
+    let s3 = claim_tx(&mutable bus, true, 3, 30, 3) or return;
+    on error abort_tx_checked(&mutable bus, s3, 0);
+    let frame = send_frame(&mutable bus, false, 40, 4) or return;
+    commit_tx_void(&mutable bus, s3);
+    let c1 = commit_tx(&mutable bus, s1);
+    return Ok(c1 + frame);
+}
+
+// Cut 5: fallible consuming call try_commit_tx consumes s2 BEFORE or return evaluates
+// (setting last_aborted = 25 and returning Error(5)), so s2 is already de-armed on
+// the propagation edge and only s1 aborts (25 -> 1).
+function root_lsec_cut5_fallible_commit_dearms_before_propagate_err() -> Result<success: Amount, failure: ErrCode> {
+    let mutable bus = TxBus { last_aborted: 0, aborted: 0, committed: 0, pings: 0 };
+    let s1 = claim_tx(&mutable bus, true, 1, 10, 1) or return;
+    on error abort_tx_checked(&mutable bus, s1, 25);
+    let s2 = claim_tx(&mutable bus, true, 2, 20, 2) or return;
+    on error abort_tx_checked(&mutable bus, s2, 0);
+    let committed = try_commit_tx(&mutable bus, s2, true) or return;
+    let c1 = commit_tx(&mutable bus, s1);
+    return Ok(c1 + committed);
+}
+
+// Cut 6 (loop LIFO): outer handle armed outside while loop + inner handle armed
+// inside while loop. Iteration 1 commits inner handle; iteration 2 fails inside
+// the loop and aborts inner (0 -> 7) followed by outer (7 -> 1).
+function root_lsec_loop_inner_outer_lifo_err() -> Result<success: Amount, failure: ErrCode> {
+    let mutable bus = TxBus { last_aborted: 0, aborted: 0, committed: 0, pings: 0 };
+    let outer = claim_tx(&mutable bus, true, 1, 10, 1) or return;
+    on error abort_tx_checked(&mutable bus, outer, 7);
+    let mutable round = mk_step(1);
+    while round <= 2 {
+        let inner = claim_tx(&mutable bus, true, 7, 15, 2) or return;
+        on error abort_tx_checked(&mutable bus, inner, 0);
+        let ok_now = round == 1;
+        let _frame = send_frame(&mutable bus, ok_now, 5, 6) or return;
+        commit_tx_void(&mutable bus, inner);
+        round += 1;
+    }
+    return Ok(commit_tx(&mutable bus, outer));
+}
+"#;
+
+// Verify suffix-deduplicated MIR error_target lowering, zero CleanupPlan / zero
+// parameter-cleanup overhead, deterministic Direct LLVM IR and Restricted C17
+// emission, zero-backtick C17 comments, and exact reference interpreter outcomes
+// across all 7 LSEC Part A (#186b) multi-handle and loop roots.
+#[test]
+fn issue_186b_lsec_on_error_emits_deduplicated_lifo_error_blocks_and_deterministic_code() {
+    let limits = AdmissionLimits {
+        tokens: 2048,
+        frontend_work: 10_000_000_000_000_000,
+        working_storage: 1_073_741_824,
+        diagnostic_storage: 4_194_304,
+        ..AdmissionLimits::default()
+    };
+    let src_a = format!("{ISSUE_186B_LSEC_HEADER}\n{ISSUE_186B_LSEC_CUTS_A}");
+    let src_a2 = format!("{ISSUE_186B_LSEC_HEADER}\n{ISSUE_186B_LSEC_CUTS_A2}");
+    let src_b = format!("{ISSUE_186B_LSEC_HEADER}\n{ISSUE_186B_LSEC_CUTS_B}");
+    let exec_a = prepare_execution(&src_a, limits).expect("prepare Issue 186b fixture A");
+    let exec_a2 = prepare_execution(&src_a2, limits).expect("prepare Issue 186b fixture A2");
+    let exec_b = prepare_execution(&src_b, limits).expect("prepare Issue 186b fixture B");
+
+    for exec in [&exec_a, &exec_a2, &exec_b] {
+        assert!(
+            exec.cleanup_plans.is_empty()
+                && exec.mir.functions().iter().all(|f| f.cleanup.is_none()),
+            "Issue 186b LSEC Part A must not synthesize CleanupPlan or MIR cleanup::Flow metadata"
+        );
+    }
+
+    let cut4_id = exec_b
+        .entry("root_lsec_cut4_partial_commit_dearms_middle_err")
+        .unwrap();
+    let cut4_mir = exec_b
+        .mir
+        .functions()
+        .iter()
+        .find(|f| f.function() == cut4_id)
+        .unwrap();
+    let cut4_err_counts: Vec<usize> = cut4_mir
+        .blocks()
+        .filter_map(|(_, block)| match block.terminator() {
+            crate::mir::Terminator::Propagate { error_target, .. } => {
+                Some(cut4_mir.block(*error_target).statements().len())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cut4_err_counts, vec![0, 1, 1, 2]);
+
+    let suites: &[(&CheckedExecutable, &[(&str, &str)])] = &[
+        (
+            &exec_a,
+            &[
+                ("root_lsec_cut0_all_commit_ok", "Ok(Amount(117))"),
+                ("root_lsec_cut1_before_first_claim_err", "Error(ErrCode(1))"),
+            ],
+        ),
+        (
+            &exec_a2,
+            &[
+                ("root_lsec_cut2_two_handles_lifo_err", "Error(ErrCode(2))"),
+                ("root_lsec_cut3_three_handles_lifo_err", "Error(ErrCode(3))"),
+            ],
+        ),
+        (
+            &exec_b,
+            &[
+                (
+                    "root_lsec_cut4_partial_commit_dearms_middle_err",
+                    "Error(ErrCode(4))",
+                ),
+                (
+                    "root_lsec_cut5_fallible_commit_dearms_before_propagate_err",
+                    "Error(ErrCode(5))",
+                ),
+                ("root_lsec_loop_inner_outer_lifo_err", "Error(ErrCode(6))"),
+            ],
+        ),
+    ];
+
+    for &(exec, roots) in suites {
+        for &(root, expected_render) in roots {
+            let entry = exec.entry(root).expect("entry id");
+            let val = execute(exec, entry, ExecutionLimits::default()).expect("interpreter run");
+            let rendered = exec.render_result(&val, 4096).expect("render result");
+            assert_eq!(rendered, expected_render, "{root}");
+
+            let prepared = prepare_named_native_module_v2(exec, root).expect("prepare native v2");
+            assert!(
+                prepared.plan().trusted_profile.is_none()
+                    && prepared
+                        .plan()
+                        .functions
+                        .iter()
+                        .all(|f| f.cleanup_params_lifo.is_empty()),
+                "Issue 186b LSEC Part A must leave NativePlanV2 cleanup tables empty"
+            );
+
+            let ir_a = prepared.emit_llvm_ir().expect("emit llvm A");
+            let ir_b = prepared.emit_llvm_ir().expect("emit llvm B");
+            assert_eq!(ir_a, ir_b, "{root}: non-deterministic LLVM IR");
+
+            let c_a = prepared.emit_c17().expect("emit c17 A");
+            let c_b = prepared.emit_c17().expect("emit c17 B");
+            assert_eq!(c_a, c_b, "{root}: non-deterministic C17");
+            assert!(
+                !c_a.contains('\x60'),
+                "{root}: emitted C17 contains backtick"
+            );
+
+            audit_llvm_ir_zero_libc_and_abi(&ir_a, prepared.plan(), root);
+            audit_c17_zero_libc_and_abi(&c_a, prepared.plan(), root);
+        }
+    }
+}
+
+// Verify live 3-way native differential parity (Interpreter == Direct LLVM IR -O0 ==
+// Restricted C17 -O0) and exhaustive step-by-step fuel exhaustion parity across all
+// 7 LSEC Part A (#186b) multi-handle LIFO cuts, static de-arming cuts, and while-loop
+// inner/outer LIFO error propagation roots.
+#[test]
+#[ignore = "requires authentic llc (BOWFIN_LLC / llc-18 / llc) and gcc (BOWFIN_GCC / gcc); run with --ignored"]
+fn three_way_issue_186b_lsec_on_error_lifo_cuts_and_fuel_sweep() {
+    let tc = AuthenticToolchain::resolve_and_stage("issue186b-lsec");
+    let limits = AdmissionLimits {
+        tokens: 2048,
+        frontend_work: 10_000_000_000_000_000,
+        working_storage: 1_073_741_824,
+        diagnostic_storage: 4_194_304,
+        ..AdmissionLimits::default()
+    };
+    let src_a = format!("{ISSUE_186B_LSEC_HEADER}\n{ISSUE_186B_LSEC_CUTS_A}");
+    let src_a2 = format!("{ISSUE_186B_LSEC_HEADER}\n{ISSUE_186B_LSEC_CUTS_A2}");
+    let src_b = format!("{ISSUE_186B_LSEC_HEADER}\n{ISSUE_186B_LSEC_CUTS_B}");
+    let exec_a = prepare_execution(&src_a, limits).expect("prepare Issue 186b fixture A");
+    let exec_a2 = prepare_execution(&src_a2, limits).expect("prepare Issue 186b fixture A2");
+    let exec_b = prepare_execution(&src_b, limits).expect("prepare Issue 186b fixture B");
+
+    let suites: &[(&CheckedExecutable, &[&str])] = &[
+        (
+            &exec_a,
+            &[
+                "root_lsec_cut0_all_commit_ok",
+                "root_lsec_cut1_before_first_claim_err",
+            ],
+        ),
+        (
+            &exec_a2,
+            &[
+                "root_lsec_cut2_two_handles_lifo_err",
+                "root_lsec_cut3_three_handles_lifo_err",
+            ],
+        ),
+        (
+            &exec_b,
+            &[
+                "root_lsec_cut4_partial_commit_dearms_middle_err",
+                "root_lsec_cut5_fallible_commit_dearms_before_propagate_err",
+                "root_lsec_loop_inner_outer_lifo_err",
+            ],
+        ),
+    ];
+
+    for &(exec, roots) in suites {
+        for &root in roots {
+            let exact_fuel = verify_root_default_exact_and_n_minus_1_fuel(
+                &tc,
+                exec,
+                root,
+                &format!("issue186b_{root}"),
+            );
+            let entry = exec.entry(root).unwrap();
+            let prepared = prepare_named_native_module_v2(exec, root).unwrap();
+            let (llvm_bin, c_bin) =
+                tc.compile_both_backends(&prepared, &format!("issue186b_{root}_sweep"));
+            for step_budget in 1..=exact_fuel {
+                assert_three_way_run(
+                    exec,
+                    prepared.plan(),
+                    entry,
+                    &llvm_bin,
+                    &c_bin,
+                    ExecutionLimits {
+                        steps: step_budget,
+                        ..ExecutionLimits::default()
+                    },
+                    &format!("issue186b_{root}@sweep_{step_budget}_of_{exact_fuel}"),
+                );
+            }
+        }
+    }
+}

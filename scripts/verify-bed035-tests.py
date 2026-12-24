@@ -382,6 +382,34 @@ ISSUE_222_ADDITIONS_COUNT = 1
 ISSUE_222_ADDITIONS_SHA256 = "dfb39ce2f1db52f8ebb4312bd35a6a79b9a6b79f00ad67f3677b639dd525ab1d"
 ISSUE_222_COMPLETE_COUNT = 2867
 ISSUE_222_COMPLETE_SHA256 = "7987d4db84a0c89bc4bee96fde5fc64ac5ec87bdcf54170ff086c00560bd4eb9"
+
+# Classified post-Issue-#222 regression and 3-way native differential controls
+# for Issue #186 Slice 2 (#186b, completing Issue #186): LSEC Part A static
+# on error compensation, exit-edge LIFO borrow/availability verification,
+# static de-arming on consumption, suffix-deduplicated MIR error_target blocks,
+# and explicit record destructuring elimination lowered to Let + CopyFieldRead
+# with zero backend changes. Peeled prior to Issue #222 projection so every
+# predecessor manifest and SHA-256 digest stays byte-identical while hash-pinning
+# the complete live 39-target workspace inventory.
+ISSUE_186B_ADDITIONS = {
+    "lib.rs::execution::native_v2::differential_tests::issue_186b_lsec_on_error_emits_deduplicated_lifo_error_blocks_and_deterministic_code": "issue_186b_lsec_on_error_emission_and_mir_dedup",
+    "tests/cli.rs::cli_runs_lsec_on_error_compensations_and_renders_plain_english_diagnostics": "issue_186b_lsec_on_error_cli",
+    "tests/ownership.rs::explicit_record_destructuring_discharges_linear_custody_and_enforces_field_and_ownership_rules": "issue_186b_explicit_record_destructuring_linear_elimination",
+    "tests/ownership.rs::lsec_on_error_positive_lifo_cuts_loop_scoping_and_identifier_noncollision": "issue_186b_lsec_on_error_positive_lifo_and_noncollision",
+    "tests/ownership.rs::lsec_on_error_rejects_exit_edge_loan_and_move_conflicts_duplicates_and_branch_mismatches": "issue_186b_lsec_on_error_exit_edge_and_branch_rejections",
+    "tests/ownership.rs::lsec_on_error_rejects_happy_path_drops_l2_call_violations_and_effect_gaps": "issue_186b_lsec_on_error_l1_l2_and_effects_rejections",
+}
+ISSUE_186B_ADDITIONS_COUNT = 6
+ISSUE_186B_ADDITIONS_SHA256 = "4f999a5dc83a4870c5621b2ade0f38f3f4c4500cf554f1ffa645ff100374db5d"
+ISSUE_186B_IGNORED_ADDITIONS = {
+    "lib.rs::execution::native_v2::differential_tests::three_way_issue_186b_lsec_on_error_lifo_cuts_and_fuel_sweep": "issue_186b_three_way_lsec_on_error_lifo_and_fuel_sweep",
+}
+ISSUE_186B_IGNORED_ADDITIONS_COUNT = 1
+ISSUE_186B_IGNORED_ADDITIONS_SHA256 = "110238decf1ba30bed6bfde79015cba7de43f0849ec70d2f03125d8b3a3d4714"
+ISSUE_186B_LIVE_IGNORED_COUNT = 22
+ISSUE_186B_LIVE_IGNORED_SHA256 = "b601c2e02a83f7e291238a37d494a6b0a44519fdf656337891a0b715a92614e4"
+ISSUE_186B_COMPLETE_COUNT = 2873
+ISSUE_186B_COMPLETE_SHA256 = "464da6101df1cc86d504b18934bfa7dee6c30d7b6d4d12452d911f5a2546672d"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -499,7 +527,47 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Issue-#222 active test inventory
+# First verify and hash-pin the live post-Issue-#186b active and ignored test
+# inventories across all 39 Cargo targets before projecting out the classified
+# LSEC Part A and record-destructuring controls to recover the exact Issue #222
+# baseline inventory.
+issue_186b_complete_actual = dict(actual)
+issue_186b_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_186B_ADDITIONS) == ISSUE_186B_ADDITIONS_COUNT, "unexpected Issue #186b addition definition count"
+assert inventory_digest(ISSUE_186B_ADDITIONS) == ISSUE_186B_ADDITIONS_SHA256, "changed Issue #186b addition inventory"
+assert all(issue_186b_complete_actual.get(identity) == "ok" for identity in ISSUE_186B_ADDITIONS), "missing or failing Issue #186b active control"
+assert not (set(ISSUE_186B_ADDITIONS) & (stage_n1_ignored | issue_186b_live_ignored)), "Issue #186b active and ignored inventories overlap"
+
+assert len(ISSUE_186B_IGNORED_ADDITIONS) == ISSUE_186B_IGNORED_ADDITIONS_COUNT, "unexpected Issue #186b ignored addition definition count"
+assert inventory_digest(ISSUE_186B_IGNORED_ADDITIONS) == ISSUE_186B_IGNORED_ADDITIONS_SHA256, "changed Issue #186b ignored addition inventory"
+assert set(ISSUE_186B_IGNORED_ADDITIONS) <= issue_186b_live_ignored, "missing Issue #186b ignored control"
+assert len(issue_186b_live_ignored) == ISSUE_186A_LIVE_IGNORED_COUNT + ISSUE_186B_IGNORED_ADDITIONS_COUNT == ISSUE_186B_LIVE_IGNORED_COUNT, "unexpected live Issue #186b ignored control count"
+assert inventory_digest(issue_186b_live_ignored) == ISSUE_186B_LIVE_IGNORED_SHA256, "changed live Issue #186b ignored control inventory"
+
+assert len(issue_186b_complete_actual) == ISSUE_222_COMPLETE_COUNT + ISSUE_186B_ADDITIONS_COUNT == ISSUE_186B_COMPLETE_COUNT, "unexpected Issue #186b complete test count"
+assert inventory_digest(issue_186b_complete_actual) == ISSUE_186B_COMPLETE_SHA256, "changed Issue #186b complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_186b_complete_actual.items()
+    if identity not in ISSUE_186B_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_186B_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+ignored_groups = [
+    [(name, outcome) for name, outcome in ig_group if target + "::" + name not in ISSUE_186B_IGNORED_ADDITIONS]
+    for target, ig_group in zip(targets, ignored_groups)
+]
+stage_n2a_ignored = {
+    identity
+    for identity in issue_186b_live_ignored
+    if identity not in ISSUE_186B_IGNORED_ADDITIONS
+}
+summaries = [len(group) for group in groups]
+
+# Verify and hash-pin the projected post-Issue-#222 active test inventory
 # across all 39 Cargo targets before projecting out the classified CLI
 # Stage N2B-2 wording regression control to recover the exact Issue #219
 # baseline inventory.
@@ -1353,3 +1421,19 @@ for identity, classification in sorted(ISSUE_222_ADDITIONS.items()):
     print(f"Issue #222 control: {identity}; class={classification}")
 print(f"Issue #222 additions SHA-256: {inventory_digest(ISSUE_222_ADDITIONS)}")
 print(f"Issue #222 live complete inventory SHA-256: {inventory_digest(issue_222_complete_actual)}")
+
+assert not (set(issue_222_complete_actual) & set(ISSUE_186B_ADDITIONS)), "Issue #186b addition substitutes a predecessor identity"
+assert set(issue_186b_complete_actual) == set(issue_222_complete_actual) | set(ISSUE_186B_ADDITIONS), "unexpected or missing Issue #186b complete-profile identity"
+print(
+    f"Issue #186 Slice 2 (#186b) complete-profile reconciliation: {ISSUE_222_COMPLETE_COUNT} exact Issue #222 predecessors + "
+    f"{ISSUE_186B_ADDITIONS_COUNT} classified LSEC/destructuring active additions = "
+    f"{ISSUE_186B_COMPLETE_COUNT} passed across {ISSUE_198_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_186B_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_186B_ADDITIONS.items()):
+    print(f"Issue #186b control: {identity}; class={classification}")
+for identity, classification in sorted(ISSUE_186B_IGNORED_ADDITIONS.items()):
+    print(f"Issue #186b ignored control: {identity}; class={classification}")
+print(f"Issue #186b additions SHA-256: {inventory_digest(ISSUE_186B_ADDITIONS)}")
+print(f"Issue #186b live ignored controls SHA-256: {inventory_digest(issue_186b_live_ignored)}")
+print(f"Issue #186b live complete inventory SHA-256: {inventory_digest(issue_186b_complete_actual)}")
