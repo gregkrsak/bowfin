@@ -1096,7 +1096,8 @@ function root_resource_result_cleanup() -> Result<success: Reading, failure: Sen
     // Verify offline fail-closed unit guards across ABI arithmetic overflow,
     // all RejectionReason labels, error Display implementations across admit,
     // driver, custody_view, session, emit_c, emit_llvm, and native_v2, root
-    // resource egress admission rejections, interior-NUL shared-object paths,
+    // resource egress admission rejections, nonexistent shared-object paths
+    // exercising NativeSessionError::ArtifactIo (shared-object I/O failure),
     // ActualCustodyView correspondence mismatch reporting, and emitter plan
     // header and scalar/cleanup invariant guards.
     #[test]
@@ -1205,7 +1206,8 @@ fn valid_sensor_root() -> Result<success: FinishReceipt, failure: SensorError> e
             .contains("native admission rejected"));
 
         // 3. Display coverage for NativeBuildError, CustodyViewError, and NativeSessionError,
-        // plus interior-NUL shared-object path rejection on Unix.
+        // plus passing a nonexistent shared-object path to exercise
+        // NativeSessionError::ArtifactIo (shared-object I/O failure).
         assert!(
             NativeBuildError::Execution(ExecutionError::integrity("exec err"))
                 .to_string()
