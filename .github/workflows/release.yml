@@ -13,6 +13,8 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -43,7 +45,7 @@ jobs:
             echo "Could not read version from compiler/Cargo.toml" >&2
             exit 1
           fi
-          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_EVENT_NAME:-}" == "push" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
             if [ "$TAG_VER" != "$CARGO_VER" ]; then
               echo "Tag ${GITHUB_REF_NAME} does not match compiler/Cargo.toml version ${CARGO_VER}" >&2
@@ -80,10 +82,10 @@ jobs:
         run: |
           set -euo pipefail
           STAGE="bowfin-${{ steps.meta.outputs.version }}-${{ matrix.target }}"
-          mkdir -p "dist/${STAGE}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/"
-          cp LICENSE NOTICE README.md "dist/${STAGE}/"
-          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          mkdir -p "staging-pkg/${STAGE}" dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "staging-pkg/${STAGE}/"
+          cp LICENSE NOTICE README.md "staging-pkg/${STAGE}/"
+          tar -C staging-pkg -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
@@ -91,8 +93,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $stage = "bowfin-${{ steps.meta.outputs.version }}-${{ matrix.target }}"
-          $dir = Join-Path "dist" $stage
+          $dir = Join-Path "staging-pkg" $stage
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" -Destination $dir
           Copy-Item "LICENSE", "NOTICE", "README.md" -Destination $dir
           Compress-Archive -Path $dir -DestinationPath "dist/$stage.zip" -Force
@@ -101,15 +104,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/bowfin-*.*
+          path: dist/bowfin-${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.archive }}
           if-no-files-found: error
 
-  publish:
-    name: checksum and publish
+  checksum:
+    name: checksum
     needs: build
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -122,7 +125,14 @@ jobs:
         run: |
           set -euo pipefail
           cd artifacts
-          sha256sum bowfin-* | sort -k 2 > SHA256SUMS.txt
+          shopt -s nullglob
+          ARCHIVES=(bowfin-*.tar.gz bowfin-*.zip)
+          if [ "${#ARCHIVES[@]}" -ne 3 ]; then
+            echo "Expected 3 release archives, found ${#ARCHIVES[@]}" >&2
+            ls -la
+            exit 1
+          fi
+          sha256sum "${ARCHIVES[@]}" | sort -k 2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
@@ -133,14 +143,35 @@ jobs:
           path: artifacts/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Publish GitHub Pre-release on v* tags
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish:
+    name: publish pre-release
+    needs: checksum
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Verify archives and publish GitHub Pre-release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
+          (cd artifacts && sha256sum -c SHA256SUMS.txt)
+          shopt -s nullglob
+          ARCHIVES=(artifacts/bowfin-*.tar.gz artifacts/bowfin-*.zip)
+          if [ "${#ARCHIVES[@]}" -ne 3 ]; then
+            echo "Expected 3 release archives, found ${#ARCHIVES[@]}" >&2
+            exit 1
+          fi
           cat << 'NOTES' > release-notes.md
           Early technical preview of the Bowfin compiler (`Goldfish`).
 
@@ -154,7 +185,8 @@ jobs:
           - Full frontend (`check`), static verifier (`verify`), and Reference Machine Interpreter (`run`) work across Linux, macOS, and Windows.
           - Experimental Stage N2B-2 native compilation (`Direct LLVM` and `Restricted C17`) is currently verified on `x86_64` Linux.
           NOTES
-          gh release create "$TAG" artifacts/bowfin-* artifacts/SHA256SUMS.txt \
+          gh release create "$TAG" "${ARCHIVES[@]}" artifacts/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
             --prerelease \
             --title "Bowfin ${TAG} (Goldfish)" \
             --notes-file release-notes.md
