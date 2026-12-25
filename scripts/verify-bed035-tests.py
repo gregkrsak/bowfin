@@ -462,6 +462,36 @@ ISSUE_233_234_ADDITIONS_COUNT = 3
 ISSUE_233_234_ADDITIONS_SHA256 = "b71cbc839b297e592bdbca36c3cd5c7529a8d22b2076651e7858ac1039756399"
 ISSUE_233_234_COMPLETE_COUNT = 2885
 ISSUE_233_234_COMPLETE_SHA256 = "8b4a41824efa2d3b3c46769b5b80245c2a33b7237c9475c77cd5042827980a20"
+
+# Classified post-Issues-#233/#234 two-tier fuzzing controls for Issue #228
+# (zero-dependency SplitMix64 Tier 1 frontend crash, determinism, and
+# zero-backtick diagnostic fuzzer in new integration target tests/frontend_fuzz.rs,
+# raising the live Cargo target count from 39 to 40, plus Tier 2 offline and
+# toolchain-backed 3-way native shared-object differential fuzzer controls under
+# execution::native_v2::differential_fuzz_tests). Peeled prior to Issues #233/#234
+# projection so every predecessor manifest, target count, and SHA-256 digest
+# stays byte-identical while hash-pinning the complete live 40-target active and
+# 24-test Stage N2 ignored workspace inventories.
+ISSUE_228_NEW_TARGET = "tests/frontend_fuzz.rs"
+ISSUE_228_EXPECTED_TARGETS = 40
+ISSUE_228_ADDITIONS = {
+    "lib.rs::execution::native_v2::differential_fuzz_tests::tier2_offline_skeleton_families_admit_emit_zero_backticks_and_reject_mutations": "issue_228_tier2_offline_skeleton_families_emission_and_negative_mutations",
+    "tests/frontend_fuzz.rs::tier1_frontend_boundary_and_adversarial_input_fuzz_invariants": "issue_228_tier1_frontend_boundary_and_adversarial_fuzz",
+    "tests/frontend_fuzz.rs::tier1_frontend_examples_corpus_splicing_and_truncation_fuzz_invariants": "issue_228_tier1_frontend_examples_corpus_mutation_fuzz",
+    "tests/frontend_fuzz.rs::tier1_frontend_grammar_and_semantic_mutation_fuzz_invariants": "issue_228_tier1_frontend_grammar_and_semantic_mutation_fuzz",
+    "tests/frontend_fuzz.rs::tier1_prng_seed_and_env_configuration_are_deterministic": "issue_228_tier1_splitmix64_prng_and_env_controls",
+}
+ISSUE_228_ADDITIONS_COUNT = 5
+ISSUE_228_ADDITIONS_SHA256 = "d8b76cda64afb6d6dd242c9fe201f1041b659ce3c70f4c297bbf79364cabed91"
+ISSUE_228_IGNORED_ADDITIONS = {
+    "lib.rs::execution::native_v2::differential_fuzz_tests::three_way_tier2_differential_fuzzer_across_all_four_skeleton_families": "issue_228_tier2_three_way_native_shared_object_differential_fuzzer",
+}
+ISSUE_228_IGNORED_ADDITIONS_COUNT = 1
+ISSUE_228_IGNORED_ADDITIONS_SHA256 = "0f8aab83cf0c92597e7af2b7b7139483203e57d151eba9982928b74986da05c5"
+ISSUE_228_LIVE_IGNORED_COUNT = 24
+ISSUE_228_LIVE_IGNORED_SHA256 = "feeb724226b3a9459874cb3b087def75f88e6d3193389931a0c46069377826f9"
+ISSUE_228_COMPLETE_COUNT = 2890
+ISSUE_228_COMPLETE_SHA256 = "68415522c87fe58941b707ae61f5a012d6ad4ed18d3d31e8d428bb1cbf3bab9f"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -579,7 +609,73 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Issues-#233/#234 active test
+# First verify and hash-pin the live post-Issue-#228 active and ignored test
+# inventories across all 40 Cargo targets (including new integration test target
+# tests/frontend_fuzz.rs) before peeling Issue #228's active controls, Tier 2
+# ignored differential fuzzer control, and new target to recover the exact
+# 39-target Issues #233/#234 baseline inventory.
+issue_228_complete_actual = dict(actual)
+issue_228_live_ignored = set(stage_n2a_ignored)
+issue_228_targets = list(targets)
+assert ISSUE_228_NEW_TARGET in issue_228_targets, "missing Issue #228 integration target tests/frontend_fuzz.rs"
+assert len(issue_228_targets) == len(set(issue_228_targets)) == ISSUE_228_EXPECTED_TARGETS, "unexpected live post-Issue-#228 Cargo target count"
+assert {
+    identity
+    for identity in issue_228_complete_actual
+    if identity.startswith(ISSUE_228_NEW_TARGET + "::")
+} == {
+    identity
+    for identity in ISSUE_228_ADDITIONS
+    if identity.startswith(ISSUE_228_NEW_TARGET + "::")
+}, "unclassified or missing test identity in tests/frontend_fuzz.rs"
+assert len(ISSUE_228_ADDITIONS) == ISSUE_228_ADDITIONS_COUNT, "unexpected Issue #228 addition definition count"
+assert inventory_digest(ISSUE_228_ADDITIONS) == ISSUE_228_ADDITIONS_SHA256, "changed Issue #228 addition inventory"
+assert all(issue_228_complete_actual.get(identity) == "ok" for identity in ISSUE_228_ADDITIONS), "missing or failing Issue #228 active control"
+assert not (set(ISSUE_228_ADDITIONS) & (stage_n1_ignored | issue_228_live_ignored)), "Issue #228 active and ignored inventories overlap"
+
+assert len(ISSUE_228_IGNORED_ADDITIONS) == ISSUE_228_IGNORED_ADDITIONS_COUNT, "unexpected Issue #228 ignored addition definition count"
+assert inventory_digest(ISSUE_228_IGNORED_ADDITIONS) == ISSUE_228_IGNORED_ADDITIONS_SHA256, "changed Issue #228 ignored addition inventory"
+assert set(ISSUE_228_IGNORED_ADDITIONS) <= issue_228_live_ignored, "missing Issue #228 Tier 2 ignored control"
+assert len(issue_228_live_ignored) == ISSUE_226_LIVE_IGNORED_COUNT + ISSUE_228_IGNORED_ADDITIONS_COUNT == ISSUE_228_LIVE_IGNORED_COUNT, "unexpected live Issue #228 ignored control count"
+assert inventory_digest(issue_228_live_ignored) == ISSUE_228_LIVE_IGNORED_SHA256, "changed live Issue #228 ignored control inventory"
+
+assert len(issue_228_complete_actual) == ISSUE_233_234_COMPLETE_COUNT + ISSUE_228_ADDITIONS_COUNT == ISSUE_228_COMPLETE_COUNT, "unexpected Issue #228 complete test count"
+assert inventory_digest(issue_228_complete_actual) == ISSUE_228_COMPLETE_SHA256, "changed Issue #228 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_228_complete_actual.items()
+    if identity not in ISSUE_228_ADDITIONS
+}
+projected_228_targets = []
+projected_228_groups = []
+projected_228_ignored_groups = []
+for target, group, ig_group in zip(targets, groups, ignored_groups):
+    if target == ISSUE_228_NEW_TARGET:
+        assert not ig_group, "unexpected ignored test in tests/frontend_fuzz.rs"
+        continue
+    projected_228_targets.append(target)
+    projected_228_groups.append([
+        (name, outcome)
+        for name, outcome in group
+        if target + "::" + name not in ISSUE_228_ADDITIONS
+    ])
+    projected_228_ignored_groups.append([
+        (name, outcome)
+        for name, outcome in ig_group
+        if target + "::" + name not in ISSUE_228_IGNORED_ADDITIONS
+    ])
+targets = projected_228_targets
+groups = projected_228_groups
+ignored_groups = projected_228_ignored_groups
+stage_n2a_ignored = {
+    identity
+    for identity in issue_228_live_ignored
+    if identity not in ISSUE_228_IGNORED_ADDITIONS
+}
+summaries = [len(group) for group in groups]
+
+# Verify and hash-pin the projected post-Issues-#233/#234 active test
 # inventory across all 39 Cargo targets before projecting out the classified
 # parser-depth-cap and zero-backtick diagnostic controls to recover the exact
 # Issue #226 baseline inventory.
@@ -1581,3 +1677,19 @@ for identity, classification in sorted(ISSUE_233_234_ADDITIONS.items()):
     print(f"Issues #233/#234 control: {identity}; class={classification}")
 print(f"Issues #233/#234 additions SHA-256: {inventory_digest(ISSUE_233_234_ADDITIONS)}")
 print(f"Issues #233/#234 live complete inventory SHA-256: {inventory_digest(issue_233_234_complete_actual)}")
+
+assert not (set(issue_233_234_complete_actual) & set(ISSUE_228_ADDITIONS)), "Issue #228 addition substitutes a predecessor identity"
+assert set(issue_228_complete_actual) == set(issue_233_234_complete_actual) | set(ISSUE_228_ADDITIONS), "unexpected or missing Issue #228 complete-profile identity"
+print(
+    f"Issue #228 complete-profile reconciliation: {ISSUE_233_234_COMPLETE_COUNT} exact Issues #233/#234 predecessors + "
+    f"{ISSUE_228_ADDITIONS_COUNT} classified two-tier fuzzer active additions (1 new target {ISSUE_228_NEW_TARGET}) = "
+    f"{ISSUE_228_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_228_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_228_ADDITIONS.items()):
+    print(f"Issue #228 control: {identity}; class={classification}")
+for identity, classification in sorted(ISSUE_228_IGNORED_ADDITIONS.items()):
+    print(f"Issue #228 ignored control: {identity}; class={classification}")
+print(f"Issue #228 additions SHA-256: {inventory_digest(ISSUE_228_ADDITIONS)}")
+print(f"Issue #228 live ignored controls SHA-256: {inventory_digest(issue_228_live_ignored)}")
+print(f"Issue #228 live complete inventory SHA-256: {inventory_digest(issue_228_complete_actual)}")
