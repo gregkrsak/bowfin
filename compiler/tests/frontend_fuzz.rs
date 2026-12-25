@@ -13,7 +13,7 @@
 //! 3. Repository corpus mutations derived from examples/*.bow via UTF-8
 //!    boundary truncation, interior slice deletion, token duplication and
 //!    swapping, and cross-file token splicing.
-//! 4. Structural boundary probes (63, 64, 65, and 160 combined nesting depths,
+//! 4. Structural boundary probes (63, 64, 65, and 120+ combined nesting depths,
 //!    integer literal extremes, identifier length limits, comment boundaries)
 //!    and adversarial Unicode, control-character, delimiter, and operator inputs.
 //!
@@ -868,9 +868,65 @@ fn mutate_corpus_entry(corpus: &[(String, String)], rng: &mut SplitMix64) -> Str
     mutated.replace(BACKTICK_BYTE as char, "~")
 }
 
+// Fixed block-nesting counts paired with binary addition spine lengths to probe
+// combined block + expression depth neighbors below, at, and above
+// UNBOUNDED_PARSER_DEPTH_CAP (64) and bounded traversal_depth (24 default, 32 max).
+const COMBINED_IF_DEPTH_SAMPLES: &[usize] = &[0, 20, 30, 60, 61, 62, 65, 120];
+const COMBINED_ADD_TERM_SAMPLES: &[usize] = &[0, 1, 2, 4, 31, 32, 33, 40, 62, 63, 90];
+
+// Synthesize a valid Bowfin combined block-and-expression nesting probe that
+// binds mutable local acc from typed parameter seed (avoiding unsupported local
+// let type annotations) and wraps an iterative acc + 0 + ... + 0 assignment
+// inside if_depth nested conditional blocks.
+//
+// Exact combined parser depth accounting under UNBOUNDED_PARSER_DEPTH_CAP (64):
+// - Outer function body block enters depth 1; if_depth nested if blocks reach
+//   enclosing block depth 1 + if_depth.
+// - When add_terms == 0, parsing the lone RHS primary operand enters
+//   parse_expression_at (if_depth + 2) and parse_primary_at (if_depth + 3).
+// - When add_terms >= 1, parsing each binary + RHS operand enters
+//   parse_expression_at (if_depth + 2), parse_unary_at (if_depth + 3), and
+//   parse_primary_at (if_depth + 4), while visit_unbounded seeds at
+//   if_depth + 2 and descends add_terms binary edges to if_depth + 2 + add_terms.
+// Consequently, compile_source accepts the probe iff
+// if_depth + 2 + expr_span <= 64 (where expr_span is 1 for add_terms == 0 and
+// add_terms.max(2) for add_terms >= 1), and fails closed strictly on the
+// 64-level parser nesting cap above that threshold.
+fn build_combined_if_add_probe(if_depth: usize, add_terms: usize) -> String {
+    let mut src = String::from(
+        "// Nesting boundary probe.\ntype N = range 0..100;\nfunction probe(seed: N) -> N {\n    let mutable acc = seed;\n",
+    );
+    for _ in 0..if_depth {
+        src.push_str("    if true { ");
+    }
+    src.push_str("acc = acc");
+    for _ in 0..add_terms {
+        src.push_str(" + 0");
+    }
+    src.push(';');
+    for _ in 0..if_depth {
+        src.push_str(" }");
+    }
+    src.push_str("\n    return acc;\n}\n");
+    src
+}
+
+// Return true iff build_combined_if_add_probe(if_depth, add_terms) fits within
+// the 64-level combined parser recursion and expression nesting budget.
+const fn combined_if_add_probe_fits_64_cap(if_depth: usize, add_terms: usize) -> bool {
+    let expr_span = if add_terms == 0 {
+        1
+    } else if add_terms == 1 {
+        2
+    } else {
+        add_terms
+    };
+    if_depth + 2 + expr_span <= 64
+}
+
 // Build deterministic boundary probe inputs covering exact combined nesting
-// depth neighbors (63, 64, 65, 160), numeric range/literal extremes, identifier
-// length thresholds, and comment/whitespace corner cases.
+// depth neighbors (including 63, 64, 65, and 120+), numeric range/literal
+// extremes, identifier length thresholds, and comment/whitespace corner cases.
 fn deterministic_boundary_probes() -> Vec<String> {
     // Empty, whitespace-only, and comment-only files (with and without trailing newline).
     let mut probes = vec![
@@ -883,24 +939,9 @@ fn deterministic_boundary_probes() -> Vec<String> {
 
     // Combined block + expression depth neighbors around UNBOUNDED_PARSER_DEPTH_CAP (64)
     // and prepare_execution bounded traversal_depth (24 default, 32 max).
-    for if_depth in [0usize, 20, 30, 60, 61, 62, 65, 120] {
-        for add_terms in [0usize, 4, 31, 32, 33, 40, 90] {
-            let mut src = String::from(
-                "// Nesting boundary probe.\ntype N = range 0..100;\nfunction probe() -> N {\n    let mutable acc: N = 1;\n",
-            );
-            for _ in 0..if_depth {
-                src.push_str("    if true { ");
-            }
-            src.push_str("acc = acc");
-            for _ in 0..add_terms {
-                src.push_str(" + 0");
-            }
-            src.push(';');
-            for _ in 0..if_depth {
-                src.push_str(" }");
-            }
-            src.push_str("\n    return acc;\n}\n");
-            probes.push(src);
+    for &if_depth in COMBINED_IF_DEPTH_SAMPLES {
+        for &add_terms in COMBINED_ADD_TERM_SAMPLES {
+            probes.push(build_combined_if_add_probe(if_depth, add_terms));
         }
     }
 
@@ -1124,6 +1165,50 @@ fn tier1_prng_seed_and_env_configuration_are_deterministic() {
         let err = bad.expect_err("invalid fuzz env input must fail closed");
         assert!(!err.as_bytes().contains(&BACKTICK_BYTE));
     }
+
+    // Single-case BOWFIN_FUZZ_ONLY_CASE replay must synthesize the exact same
+    // grammar-mutation candidate bytes as the full sweep at every case index
+    // across all 16 semantic fault modes and across alternate seeds.
+    for seed_str in ["2112", "42"] {
+        let sweep_cfg =
+            FuzzConfig::parse_values(Some(seed_str), Some("50"), None).expect("sweep config");
+        let sweep_candidates = build_grammar_mutation_candidates(sweep_cfg);
+        assert_eq!(sweep_candidates.len(), 100);
+        for probe_idx in (0usize..32).chain([37, 50, 73, 95, 99]) {
+            let idx_text = probe_idx.to_string();
+            let replay_cfg = FuzzConfig::parse_values(Some(seed_str), Some("50"), Some(&idx_text))
+                .expect("single-case replay config");
+            let replay_candidates = build_grammar_mutation_candidates(replay_cfg);
+            assert_eq!(
+                replay_candidates.len(),
+                1,
+                "only_case replay must select exactly one candidate"
+            );
+            assert_eq!(
+                replay_candidates[0],
+                sweep_candidates[probe_idx],
+                "BOWFIN_FUZZ_ONLY_CASE={probe_idx} candidate diverged from full sweep under seed {seed_str}"
+            );
+        }
+    }
+}
+
+// Materialize the ordered (case_index, candidate_source) sequence for the Tier 1
+// grammar-and-semantic-mutation stream. Computing mutation_kind = case_index % 16
+// unconditionally from case_index guarantees that BOWFIN_FUZZ_ONLY_CASE single-case
+// replay evaluates the exact same candidate as the full multi-case sweep.
+fn build_grammar_mutation_candidates(config: FuzzConfig) -> Vec<(usize, String)> {
+    config
+        .case_indices(2)
+        .into_iter()
+        .map(|case_index| {
+            let mut rng = SplitMix64::for_case(config.seed, STREAM_GRAMMAR_TAG, case_index);
+            let valid = synthesize_valid_grammar_program(&mut rng);
+            let mutation_kind = case_index % 16;
+            let candidate = apply_semantic_fault_mutation(&valid, mutation_kind);
+            (case_index, candidate)
+        })
+        .collect()
 }
 
 // Fuzz compile_source, verify_report, mir::lower, and prepare_execution across
@@ -1134,15 +1219,7 @@ fn tier1_frontend_grammar_and_semantic_mutation_fuzz_invariants() {
     let mut accepted_count = 0usize;
     let mut rejected_count = 0usize;
 
-    for case_index in config.case_indices(2) {
-        let mut rng = SplitMix64::for_case(config.seed, STREAM_GRAMMAR_TAG, case_index);
-        let valid = synthesize_valid_grammar_program(&mut rng);
-        let mutation_kind = if config.only_case.is_some() {
-            rng.next_usize(16)
-        } else {
-            case_index % 16
-        };
-        let candidate = apply_semantic_fault_mutation(&valid, mutation_kind);
+    for (case_index, candidate) in build_grammar_mutation_candidates(config) {
         if verify_frontend_invariants(&candidate, config.seed, "grammar-mutation", case_index) {
             accepted_count += 1;
         } else {
@@ -1190,6 +1267,49 @@ fn tier1_frontend_boundary_and_adversarial_input_fuzz_invariants() {
         for (idx, probe) in deterministic_boundary_probes().iter().enumerate() {
             let _ = verify_frontend_invariants(probe, config.seed, "boundary-probe", idx);
         }
+
+        // Explicitly verify that every combined (if_depth, add_terms) boundary
+        // probe compiles all the way through compile_source when within the
+        // 64-level combined nesting cap (including exact-cap 64 cases such as
+        // (0, 62), (30, 32), (60, 1), (60, 2), and (61, 0)), and fails closed strictly on
+        // the 64-level nesting limit (never an early syntax error) when above 64.
+        let mut in_cap_accepted = 0usize;
+        let mut over_cap_rejected = 0usize;
+        for &if_depth in COMBINED_IF_DEPTH_SAMPLES {
+            for &add_terms in COMBINED_ADD_TERM_SAMPLES {
+                let probe = build_combined_if_add_probe(if_depth, add_terms);
+                if combined_if_add_probe_fits_64_cap(if_depth, add_terms) {
+                    let hir = compile_source(&probe).unwrap_or_else(|err| {
+                        panic!(
+                            "in-cap combined depth probe (if_depth={if_depth}, add_terms={add_terms}) unexpectedly failed compile_source: {err}"
+                        )
+                    });
+                    assert_eq!(hir.functions().len(), 1);
+                    in_cap_accepted += 1;
+                } else {
+                    match compile_source(&probe) {
+                        Err(FrontendError::Parse(parse_err)) => {
+                            assert!(
+                                parse_err.message
+                                    == "parser recursion depth exceeds maximum supported nesting limit (64)"
+                                    || parse_err.message
+                                        == "expression nesting depth exceeds maximum supported limit (64)",
+                                "over-cap combined depth probe (if_depth={if_depth}, add_terms={add_terms}) failed for wrong reason: {:?}",
+                                parse_err.message
+                            );
+                            over_cap_rejected += 1;
+                        }
+                        other => panic!(
+                            "over-cap combined depth probe (if_depth={if_depth}, add_terms={add_terms}) expected 64-cap ParseError, got {other:?}"
+                        ),
+                    }
+                }
+            }
+        }
+        assert!(
+            in_cap_accepted > 0 && over_cap_rejected > 0,
+            "combined depth matrix must exercise both in-cap and over-cap probes"
+        );
 
         // Verify that a raw 0x60 byte injected into source text fails closed in
         // the lexer without panicking and only echoes the single-quoted input
