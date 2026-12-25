@@ -104,14 +104,14 @@ fn selected_type_namespace_collisions_reject_before_signatures() {
                 &format!("type {name}=range 0..1; fn demo(){{}}"),
                 Grants::ALL
             ),
-            format!("duplicate declaration `{name}`")
+            format!("duplicate declaration {name}")
         );
         assert_eq!(
             rejected(
                 &format!("record {name} {{ value: Reading }} fn demo(){{}}"),
                 Grants::ALL
             ),
-            format!("duplicate declaration `{name}`")
+            format!("duplicate declaration {name}")
         );
     }
 }
@@ -121,7 +121,7 @@ fn selected_denied_operations_still_occupy_callable_namespace() {
     for name in ["sensor_open", "sensor_read"] {
         assert_eq!(
             rejected(&format!("fn {name}(){{}} fn demo(){{}}"), Grants::NONE),
-            format!("duplicate declaration `{name}`")
+            format!("duplicate declaration {name}")
         );
     }
 }
@@ -133,7 +133,7 @@ fn selected_denied_call_resolves_to_grant_failure_without_fallback() {
             "fn demo()->bool{let unused=sensor_open(); return true;}",
             Grants::NONE
         ),
-        "trusted operation `sensor_open` is not granted"
+        "trusted operation sensor_open is not granted"
     );
 }
 
@@ -148,7 +148,7 @@ fn acquisition_requires_its_exact_cleanup_only_release_grant() {
             "fn demo()->bool{let unused=sensor_open(); return true;}",
             grants
         ),
-        "trusted operation `sensor_open` is not granted"
+        "trusted operation sensor_open is not granted"
     );
 }
 
@@ -173,7 +173,7 @@ fn catalog_names_preserve_case_and_unselected_catalog_reserves_nothing() {
         "fn demo()->bool{let x=Sensor_Open();return true;}",
         Grants::ALL
     )
-    .contains("unknown function `Sensor_Open`"));
+    .contains("unknown function Sensor_Open"));
 }
 
 #[test]
@@ -323,7 +323,7 @@ fn residual_parameter_cleanup_requires_io_but_protected_relay_does_not() {
         "fn retire(sensor:Sensor)->bool{return true;} fn demo(){}",
         Grants::ALL,
     );
-    assert!(absent.contains("unadmitted effect `io`"), "{absent}");
+    assert!(absent.contains("unadmitted effect io"), "{absent}");
     prepare_execution_with_profile("fn retire(sensor:Sensor)->bool effects io{return true;} fn relay(sensor:Sensor)->Sensor{return sensor;} fn demo(){}",AdmissionLimits::default(),&selection(Grants::ALL)).unwrap();
 }
 
@@ -484,7 +484,7 @@ fn trusted_result_and_error_payloads_keep_nominal_identity_and_literal_rules() {
 #[test]
 fn trusted_io_contract_is_required_independently_of_operation_grants() {
     let source="fn bad(sensor:&Sensor)->Result<success:Reading,failure:SensorError>{return sensor_read(sensor);}fn demo(){}";
-    assert!(rejected(source, Grants::ALL).contains("unadmitted effect `io`"));
+    assert!(rejected(source, Grants::ALL).contains("unadmitted effect io"));
     let source = source.replace("SensorError>{", "SensorError>effects io{");
     assert_eq!(
         rejected(
@@ -494,7 +494,7 @@ fn trusted_io_contract_is_required_independently_of_operation_grants() {
                 ..Grants::ALL
             }
         ),
-        "trusted operation `sensor_read` is not granted"
+        "trusted operation sensor_read is not granted"
     );
 }
 

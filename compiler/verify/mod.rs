@@ -1944,7 +1944,7 @@ fn multifield_proof_failure(
         message: message.into(),
         span,
         required: format!(
-            "`{}` must preserve its field range and establish its postcondition for every input satisfying requires",
+            "{} must preserve its field range and establish its postcondition for every input satisfying requires",
             function.name
         ),
         known,
@@ -2255,7 +2255,7 @@ fn check_call(
             call.span,
             "record argument type mismatch",
             format!(
-                "expected `{}`, found `{}`; record types are distinct",
+                "expected {}, found {}; record types are distinct",
                 program.record(function.state_type).name,
                 program.record(binding.record_type).name
             ),
@@ -2265,7 +2265,7 @@ fn check_call(
         return Err(semantic_error(
             call.span,
             "cannot mutably borrow immutable binding",
-            format!("declare `{}` with `let mut` or `let mutable`", binding.name),
+            format!("declare {} with let mut or let mutable", binding.name),
         ));
     }
     let amount_range = program.range(function.amount_param.ty);
@@ -2406,7 +2406,7 @@ fn check_call(
                 call.span,
                 "modular harness call requires a functional postcondition for every mutated field",
                 format!(
-                    "add an ensures equality for `{}.{}` so modular callers have an exact post-call value",
+                    "add an ensures equality for {}.{} so modular callers have an exact post-call value",
                     program.parameter(function.state_param).name,
                     program.field(field_id).name
                 ),

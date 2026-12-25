@@ -275,7 +275,7 @@ pub(crate) fn check(program: &Program, sites: &[Site]) -> Result<(), Vec<Diagnos
                 .filter(|c| c.sensor == id)
                 .expect("checked resource cleanup witness");
             return Err(vec![Diagnostic::semantic(site.origin,
-                format!("unadmitted effect `{}` in `{}`: {:?} cleanup of `Sensor` derives from its complete canonical release contract (catalog {} row {}; no source declaration)", missing.name(), function.name, site.kind, crate::trusted::CATALOG, catalog.resource.origin.row),
+                format!("unadmitted effect {} in {}: {:?} cleanup of Sensor derives from its complete canonical release contract (catalog {} row {}; no source declaration)", missing.name(), function.name, site.kind, crate::trusted::CATALOG, catalog.resource.origin.row),
                 "admit the canonical cleanup summary at this realization; transferred and protected results remain excluded")]);
         }
         let CleanupType::Record(record_id) = site.plan else {
@@ -319,7 +319,7 @@ pub(crate) fn check(program: &Program, sites: &[Site]) -> Result<(), Vec<Diagnos
         let trace = if let Some((id, origin)) = release_origin(program, record_id, missing, &mut 16)
         {
             format!(
-                "release declaration `{}` at {}:{}",
+                "release declaration {} at {}:{}",
                 program.function(id).name(),
                 origin.line,
                 origin.column
@@ -331,7 +331,7 @@ pub(crate) fn check(program: &Program, sites: &[Site]) -> Result<(), Vec<Diagnos
         return Err(vec![Diagnostic::semantic(
             site.origin,
             format!(
-                "unadmitted effect `{}` in `{}`: {:?} cleanup of `{}` derives from its complete canonical release contract ({trace}; type declared at {}:{})",
+                "unadmitted effect {} in {}: {:?} cleanup of {} derives from its complete canonical release contract ({trace}; type declared at {}:{})",
                 missing.name(), function.name, site.kind, record.name, record.span.line, record.span.column
             ),
             "admit the canonical cleanup summary at this realization; transferred and protected results remain excluded",

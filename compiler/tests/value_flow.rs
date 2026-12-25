@@ -143,7 +143,7 @@ fn explicit_returns_are_required_and_cannot_be_implicit_tails() {
         assert!(
             type_error(&format!("fn bad(value: Percent) -> Percent {{ {body} }}"))
                 .message
-                .contains("require `return expression;`")
+                .contains("require 'return expression;'")
         );
     }
     for body in [
@@ -274,7 +274,7 @@ fn forward_calls_and_direct_and_indirect_recursion_resolve() {
     assert!(
         resolve_error("fn bad(value: Percent) -> Percent { return missing(value); }")
             .message
-            .contains("unknown function `missing`")
+            .contains("unknown function missing")
     );
 }
 

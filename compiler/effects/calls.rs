@@ -254,7 +254,7 @@ pub(crate) fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
                     .find(|e| !function.effects.set().contains(*e))
                     .unwrap();
                 return Err(vec![Diagnostic::semantic(site.origin,
-                    format!("unadmitted effect `{}` in `{}`: trusted call to `{}` uses its complete canonical contract (catalog {} row {}; no source declaration)",missing.name(),function.name,op.source_name.unwrap(),crate::trusted::CATALOG,op.origin.row),
+                    format!("unadmitted effect {} in {}: trusted call to {} uses its complete canonical contract (catalog {} row {}; no source declaration)",missing.name(),function.name,op.source_name.unwrap(),crate::trusted::CATALOG,op.origin.row),
                     "admit the complete operation effect set; profile grants do not replace source effects")]);
             }
             let Callee::Source(id) = site.callee else {
@@ -273,7 +273,7 @@ pub(crate) fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
             return Err(vec![Diagnostic::semantic(
                 site.origin,
                 format!(
-                    "unadmitted effect `{}` in `{}`: call to `{}` uses its complete declared contract (declaration at {}:{})",
+                    "unadmitted effect {} in {}: call to {} uses its complete declared contract (declaration at {}:{})",
                     missing.name(), function.name, callee.name, declaration.line, declaration.column
                 ),
                 "admit the callee's complete declared effect set; unused declared members remain caller-visible",

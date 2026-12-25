@@ -73,14 +73,14 @@ impl Declaration {
             let Some(effect) = Effect::resolve(&name.name) else {
                 return Err(Box::new(crate::diagnostics::Diagnostic::semantic(
                     name.span,
-                    format!("unknown effect identity `{}`", name.name),
+                    format!("unknown effect identity {}", name.name),
                     "use a canonical built-in effect identity",
                 )));
             };
             if !result.set.insert(effect) {
                 return Err(Box::new(crate::diagnostics::Diagnostic::semantic(
                     name.span,
-                    format!("duplicate effect identity `{}`", name.name),
+                    format!("duplicate effect identity {}", name.name),
                     "each effect identity may occur only once in a declaration",
                 )));
             }

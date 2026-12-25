@@ -91,7 +91,7 @@ accepted!(
 rejected!(
     unknown_field,
     "Type",
-    "unknown field `voltage`",
+    "unknown field voltage",
     "fn f(v: &Battery) -> Percent { return v.voltage; }"
 );
 rejected!(

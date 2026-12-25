@@ -133,7 +133,7 @@ impl Checker<'_> {
         if let Some((place, outcome)) = self.outcomes.iter().find(|(p, _)| exits(**p)) {
             return Err(self.diagnostic(
                 span,
-                format!("{}unresolved Result outcome `{}` at structured exit", if outcome.conditional.is_some() { "conditionally " } else { "" }, self.metadata(*place).0),
+                format!("{}unresolved Result outcome {} at structured exit", if outcome.conditional.is_some() { "conditionally " } else { "" }, self.metadata(*place).0),
                 "on every successful path, exhaustively match the Result, return it as the complete exact Result, or transfer it to an exact Result receiver; cleanup and conditional Move unavailability do not acknowledge an outcome",
                 Some(outcome.origin),
             ));

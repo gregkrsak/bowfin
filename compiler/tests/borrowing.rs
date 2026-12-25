@@ -91,7 +91,7 @@ fn future_shared_use_blocks_owner_move_at_the_move_site() {
     let error = ownership_error(&body);
     assert_eq!(
         error.message,
-        "cannot move `ticket` while it is shared-borrowed"
+        "cannot move ticket while it is shared-borrowed"
     );
     assert_eq!(&source(&body)[error.span.start..error.span.end], "ticket");
     assert!(error.known[0].contains("borrow began at line 6"));
@@ -131,21 +131,21 @@ fn overlapping_shared_and_exclusive_loans_conflict_in_both_orders() {
     let error = ownership_error(&example("let mut owned = ticket; let view = &owned; let access = &mut owned; let predecessor_ok = inspect(view); return owned;"));
     assert!(error
         .message
-        .contains("exclusive borrow of `owned` while shared borrow is active"));
+        .contains("exclusive borrow of owned while shared borrow is active"));
     let error = ownership_error(&example("let mut owned = ticket; let access = &mut owned; let view = &owned; let predecessor_ok = exclusive(access); return owned;"));
     assert!(error
         .message
-        .contains("shared borrow of `owned` while exclusive borrow is active"));
+        .contains("shared borrow of owned while exclusive borrow is active"));
     let error = ownership_error(&example("let mut owned = ticket; let first = &mut owned; let second = &mut owned; let predecessor_ok = exclusive(first); return owned;"));
     assert!(error.message.contains("second exclusive borrow"));
 }
 #[test]
 fn moved_reference_remains_moved_even_after_its_loan_ends() {
     let error = ownership_error(&example("let mut owned = ticket; let access = &mut owned; let predecessor_ok = exclusive(access); let recovered = owned; let bad = exclusive(access); return recovered;"));
-    assert_eq!(error.message, "use of moved value `access`");
-    assert!(error.known[0].contains("into by-value parameter `value`"));
+    assert_eq!(error.message, "use of moved value access");
+    assert!(error.known[0].contains("into by-value parameter value"));
     let error = ownership_error(&example("let mut owned = ticket; let first = &mut owned; let second = first; let bad = exclusive(first); return owned;"));
-    assert_eq!(error.message, "use of moved value `first`");
+    assert_eq!(error.message, "use of moved value first");
 }
 #[test]
 fn both_kinds_of_borrow_reject_a_moved_owner() {
@@ -168,7 +168,7 @@ fn copy_owners_allow_shared_reads_but_not_exclusive_reads() {
         let error = ownership_error(&format!("{decl} fn bad(value: {ty}) -> {ty} {{ let mut owned = value; let access = &mut owned; let copy = owned; let predecessor_ok = write(access); return copy; }}"));
         assert_eq!(
             error.message,
-            "cannot use `owned` while it is exclusively borrowed"
+            "cannot use owned while it is exclusively borrowed"
         );
         valid(&format!("{decl} fn good(value: {ty}) -> {ty} {{ let mut owned = value; let predecessor_ok = write(&mut owned); return owned; }}"));
     }
@@ -177,7 +177,7 @@ fn copy_owners_allow_shared_reads_but_not_exclusive_reads() {
 fn shared_parameters_are_copy_and_mutable_parameters_move() {
     valid("fn relay(value: &Ticket) -> bool { let first = inspect(value); return inspect(value); } fn relay_mut(value: &mut Ticket) -> bool { let next = value; return exclusive(next); }");
     let error = ownership_error("fn bad(value: &mut Ticket) -> bool { let first = exclusive(value); return exclusive(value); }");
-    assert_eq!(error.message, "use of moved value `value`");
+    assert_eq!(error.message, "use of moved value value");
 }
 #[test]
 fn two_shared_direct_arguments_may_overlap() {

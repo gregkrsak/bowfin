@@ -74,13 +74,13 @@ reject!(
     parameter_target,
     "fn f(a: Percent, b: Percent) -> Percent { a = b; return a; }",
     "Type",
-    "cannot assign parameter `a`"
+    "cannot assign parameter a"
 );
 reject!(
     unknown_target,
     "fn f(a: Percent) -> Percent { missing = a; return a; }",
     "Resolve",
-    "unknown assignment target `missing`"
+    "unknown assignment target missing"
 );
 reject!(
     target_before_declaration,
@@ -94,9 +94,9 @@ reject!(
     shared_reference_local,
     "fn f(a: Percent, b: Percent) -> bool { let view = &a; view = &b; return true; }",
     "Type",
-    "cannot reassign reference local `view`"
+    "cannot reassign reference local view"
 );
-reject!(mutable_reference_local, "fn f(a: Percent, b: Percent) -> bool { let mut first = a; let mut second = b; let access = &mut first; access = &mut second; return true; }", "Type", "cannot reassign reference local `access`");
+reject!(mutable_reference_local, "fn f(a: Percent, b: Percent) -> bool { let mut first = a; let mut second = b; let access = &mut first; access = &mut second; return true; }", "Type", "cannot reassign reference local access");
 accept!(
     owned_record_replacement,
     "fn f(a: Ticket, b: Ticket) -> Ticket { let mut current = a; current = b; return current; }"
@@ -105,7 +105,7 @@ reject!(
     nominal_range_mismatch,
     "fn f(a: Percent, b: Other) -> Percent { let mut current = a; current = b; return current; }",
     "Type",
-    "expected range `Percent`, found range `Other`"
+    "expected range Percent, found range Other"
 );
 reject!(
     literal_outside_established_range,
@@ -133,7 +133,7 @@ accept!(rhs_last_shared_call_hold_then_write, "fn read(a: &Percent) -> Percent {
 accept!(rhs_last_mutable_call_hold_then_write, "fn read(a: &mut Percent) -> Percent { return *a; } fn f(a: Percent) -> Percent { let mut current = a; let access = &mut current; current = read(access); return current; }");
 accept!(rhs_direct_borrow_call_then_write, "fn read(a: &mut Percent) -> Percent { return *a; } fn f(a: Percent) -> Percent { let mut current = a; current = read(&mut current); return current; }");
 accept!(rhs_direct_shared_call_then_write, "fn read(a: &Percent) -> Percent { return *a; } fn f(a: Percent) -> Percent { let mut current = a; current = read(&current); return current; }");
-reject!(post_assignment_shared_handle, "fn f(a: Percent, b: Percent) -> Percent { let mut current = a; let view = &current; current = b; return *view; }", "Ownership", "cannot assign `current` while it is borrowed");
+reject!(post_assignment_shared_handle, "fn f(a: Percent, b: Percent) -> Percent { let mut current = a; let view = &current; current = b; return *view; }", "Ownership", "cannot assign current while it is borrowed");
 reject!(post_assignment_mutable_handle, "fn f(a: Percent, b: Percent) -> Percent { let mut current = a; let access = &mut current; current = b; return *access; }", "Ownership", "conflicting borrow began");
 reject!(rhs_shared_use_with_future_continuation, "fn f(a: Percent) -> Percent { let mut current = a; let view = &current; current = *view; return *view; }", "Ownership", "cannot assign");
 accept!(sibling_only_reference_use, "fn f(flag: bool, a: Percent, b: Percent) -> Percent { let mut current = a; let view = &current; if flag { let observed = *view; } else { current = b; } return current; }");

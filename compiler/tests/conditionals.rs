@@ -208,7 +208,7 @@ fn condition_call_moves_before_split() {
         "if predicate(ticket) { let again = ticket; }",
         "if predicate(ticket) {} else { let again = ticket; }",
     ] {
-        error(&format!("fn predicate(value: Ticket) -> bool {{ return true; }} fn bad(ticket: Ticket) -> Ticket {{ {statements} return ticket; }}"), "Ownership", "use of moved value `ticket`");
+        error(&format!("fn predicate(value: Ticket) -> bool {{ return true; }} fn bad(ticket: Ticket) -> Ticket {{ {statements} return ticket; }}"), "Ownership", "use of moved value ticket");
     }
 }
 #[test]

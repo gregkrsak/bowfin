@@ -32,8 +32,8 @@ fn explicit_effect_contracts_check_transitively_without_changing_proof_scope() {
         assert_eq!(bad.status.code(), Some(1));
         assert!(bad.stdout.is_empty());
         let text = String::from_utf8(bad.stderr).unwrap();
-        assert!(text.contains("unadmitted effect `io`"));
-        assert!(text.contains("call to `middle`"));
+        assert!(text.contains("unadmitted effect io"));
+        assert!(text.contains("call to middle"));
     }
     let good = run(&[
         "run",
@@ -54,7 +54,7 @@ fn explicit_effect_contracts_check_transitively_without_changing_proof_scope() {
     assert!(bad.stdout.is_empty());
     assert!(String::from_utf8(bad.stderr)
         .unwrap()
-        .contains("unadmitted effect `io`"));
+        .contains("unadmitted effect io"));
 }
 
 #[test]
@@ -155,9 +155,9 @@ fn ownership_failure_exits_one_and_reports_both_move_sites() {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text.contains("use of moved value `ticket`"));
+        assert!(text.contains("use of moved value ticket"));
         assert!(text.contains("move_fail.bow:14:12"));
-        assert!(text.contains("into local `next` at line 12, column 16"));
+        assert!(text.contains("into local next at line 12, column 16"));
         assert!(text.contains("ownership checking stopped"));
     }
 }
@@ -184,7 +184,7 @@ fn borrowing_failure_reports_the_conflict_and_earlier_loan_location() {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text.contains("cannot move `ticket` while it is shared-borrowed"));
+        assert!(text.contains("cannot move ticket while it is shared-borrowed"));
         assert!(text.contains("borrow_fail.bow:20:17"));
         assert!(text.contains("borrow began at line 18, column 16"));
         assert!(text.contains("ownership checking stopped"));
@@ -213,7 +213,7 @@ fn non_copy_mutation_failure_explains_the_replacement_boundary() {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text.contains("cannot replace non-Copy value `Ticket`"));
+        assert!(text.contains("cannot replace non-Copy value Ticket"));
         assert!(text.contains("before destruction semantics are defined"));
         assert!(text.contains("deref_mutation_fail.bow:13:5"));
         assert!(text.contains("ownership checking stopped"));
@@ -239,7 +239,7 @@ fn conditional_move_failure_reports_prior_path_and_move_location() {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text.contains("`ticket` may have been moved on a previous control-flow path"));
+        assert!(text.contains("ticket may have been moved on a previous control-flow path"));
         assert!(text.contains("a move occurred at line 13"));
         assert!(text.contains("-->"));
     }
@@ -264,8 +264,9 @@ fn post_join_future_reference_reports_original_borrow_conflict() {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text
-            .contains("cannot create exclusive borrow of `owned` while shared borrow is active"));
+        assert!(
+            text.contains("cannot create exclusive borrow of owned while shared borrow is active")
+        );
         assert!(text.contains("the conflicting borrow began at line 12"));
         assert!(text.contains("-->"));
     }
@@ -302,7 +303,7 @@ fn local_reassignment_cli_reports_frontend_only_and_borrow_conflict() {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text.contains("cannot assign `current` while it is borrowed"));
+        assert!(text.contains("cannot assign current while it is borrowed"));
         assert!(text.contains("conflicting borrow began at line 11"));
         assert!(text.contains("local_reassignment_borrow_fail.bow:13:5"));
         assert!(text.contains("ownership checking stopped"));
@@ -364,7 +365,7 @@ fn iteration_local_move_cli_parity_and_nested_boundary_diagnostics() {
             assert!(output.stdout.is_empty());
             let text = String::from_utf8(output.stderr).unwrap();
             assert!(text.contains(&format!(
-                "cannot move pre-existing non-Copy value `{owner}` in while loop"
+                "cannot move pre-existing non-Copy value {owner} in while loop"
             )));
             assert!(text.contains("future generalized cyclic ownership analysis"));
             assert!(text.contains("-->"));
@@ -398,7 +399,7 @@ fn iteration_local_borrow_cli_parity_and_relative_reference_boundaries() {
             assert_eq!(output.status.code(), Some(1));
             assert!(output.stdout.is_empty());
             let text = String::from_utf8(output.stderr).unwrap();
-            assert!(text.contains("cannot move loop-carried mutable reference `access`"));
+            assert!(text.contains("cannot move loop-carried mutable reference access"));
             assert!(text.contains("unchanged provenance"));
             assert!(text.contains("-->"));
             assert!(text.contains("ownership checking stopped"));
@@ -426,7 +427,7 @@ fn stable_carried_reference_cli_parity_and_recurrent_conflict() {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text.contains("cannot assign `owned` while it is borrowed"));
+        assert!(text.contains("cannot assign owned while it is borrowed"));
         assert!(text.contains("-->"));
         assert!(text.contains("ownership checking stopped"));
     }
@@ -475,7 +476,7 @@ fn ordinary_record_cli_checks_preserve_the_proof_boundary() {
         for (name, message) in [
             (
                 "ordinary_record_move_fail.bow",
-                "use of moved value `battery`",
+                "use of moved value battery",
             ),
             (
                 "ordinary_record_condition_fail.bow",
@@ -507,7 +508,7 @@ fn multi_field_record_cli_preserves_whole_record_and_proof_boundaries() {
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8(output.stderr)
             .unwrap()
-            .contains("use of moved value `ticket`"));
+            .contains("use of moved value ticket"));
     }
 }
 
@@ -526,7 +527,7 @@ fn copy_field_assignment_cli_checks_and_lowers_without_execution_or_proof() {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text.contains("cannot assign `working.charge` while it is borrowed"));
+        assert!(text.contains("cannot assign working.charge while it is borrowed"));
         assert!(text.contains("the conflicting borrow began at line 17"));
     }
 }
@@ -572,7 +573,7 @@ fn exclusive_reference_field_write_cli_preserves_proof_scope_and_final_gate_diag
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text.contains("moved value `access`"));
+        assert!(text.contains("moved value access"));
         assert!(text.contains("reference_field_assignment_fail.bow"));
     }
 }
@@ -785,7 +786,7 @@ fn cli_renders_clear_unsupported_operator_diagnostics_in_contracts() {
         (
             "amount * 2 <= battery.charge",
             21,
-            "addition (`+`) and subtraction (`-`)",
+            "addition (+) and subtraction (-)",
         ),
     ] {
         let content = format!(
@@ -2092,5 +2093,203 @@ function bad(imm_bus: Bus) -> Result<success: Step, failure: ErrCode> {
     let _ = fs::remove_file(&valid_path);
     let _ = fs::remove_file(&invalid_path);
     let _ = fs::remove_file(&arm_invalid_path);
+    let _ = fs::remove_dir(&dir);
+}
+
+// Verify Issues #233 and #234 end-to-end through the bowfin CLI binary:
+// 1. 4,000-deep parentheses and 3,000-deep blocks fail closed cleanly with exit
+//    code 1 and a structured zero-backtick diagnostic under check and verify.
+// 2. Representative diagnostics across every frontend and verifier phase
+//    (lexer, parser, resolve, types, ownership, outcomes, effects, and verify)
+//    render zero Markdown backtick bytes (0x60) on stderr.
+#[test]
+fn issue_233_and_234_cli_deep_nesting_and_all_phase_diagnostics_contain_zero_backticks() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "bowfin-issues-233-234-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    let deep_parens_src = format!(
+        "// Issue 233 deep parenthesis CLI fixture.
+function deep() -> bool {{
+    return {}true{};
+}}
+",
+        "(".repeat(4_000),
+        ")".repeat(4_000)
+    );
+    let deep_blocks_src = format!(
+        "// Issue 233 deep statement-block CLI fixture.
+function deep() {{
+    {}let x = true;{}
+}}
+",
+        "if true { ".repeat(3_000),
+        " }".repeat(3_000)
+    );
+
+    let combined_block_spine_src = format!(
+        "// Issue 233 combined block and binary expression spine CLI fixture.
+type P = range 0..100;
+function deep_combined(a: P) -> P {{
+    {}return a{};{}
+}}
+",
+        "if true { ".repeat(30),
+        " + 0".repeat(40),
+        " } else { return a; }".repeat(30)
+    );
+
+    for (name, src, expected_msg) in [
+        (
+            "deep_parens.bow",
+            deep_parens_src.as_str(),
+            "parser recursion depth exceeds maximum supported nesting limit (64)",
+        ),
+        (
+            "deep_blocks.bow",
+            deep_blocks_src.as_str(),
+            "parser recursion depth exceeds maximum supported nesting limit (64)",
+        ),
+        (
+            "combined_block_spine.bow",
+            combined_block_spine_src.as_str(),
+            "expression nesting depth exceeds maximum supported limit (64)",
+        ),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, src).unwrap();
+        let path_str = path.to_str().unwrap();
+        for subcommand in ["check", "verify"] {
+            let out = run(&[subcommand, path_str]);
+            assert_eq!(out.status.code(), Some(1), "{subcommand} {name}");
+            assert!(out.stdout.is_empty(), "{subcommand} {name}");
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                stderr.contains(expected_msg),
+                "{subcommand} {name}: {stderr}"
+            );
+            assert!(
+                !stderr.contains('\x60'),
+                "{subcommand} {name} emitted backtick: {stderr}"
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    let phase_cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "lex_bad_char.bow",
+            "check",
+            "// Lexer invalid character fixture.
+#
+",
+            "unexpected character '#'",
+        ),
+        (
+            "parse_bad_op.bow",
+            "check",
+            "// Parser unsupported operator fixture.
+type P = range 0..10;
+function f(a: P, b: P) -> P { return a * b; }
+",
+            "only addition (+) and subtraction (-) are currently supported",
+        ),
+        (
+            "resolve_unknown_type.bow",
+            "check",
+            "// Resolver unknown range type fixture.
+record Bad { v: MissingRange }
+",
+            "unknown range type MissingRange",
+        ),
+        (
+            "types_immutable_assign.bow",
+            "check",
+            "// Typechecker immutable local assignment fixture.
+type P = range 0..10;
+function f(a: P) -> P { let x = a; x = a; return x; }
+",
+            "cannot assign immutable local x",
+        ),
+        (
+            "ownership_use_after_move.bow",
+            "check",
+            "// Ownership use-after-move fixture.
+type P = range 0..10;
+record Ticket { v: P }
+function consume(t: Ticket) {}
+function f(t: Ticket) { consume(t); consume(t); }
+",
+            "use of moved value t",
+        ),
+        (
+            "outcomes_unresolved_result.bow",
+            "check",
+            "// Unresolved Result outcome fixture.
+type P = range 0..10;
+type E = range 1..5;
+function produce(p: P) -> Result<success: P, failure: E> { return Ok(p); }
+function f(p: P) { let pending = produce(p); }
+",
+            "unresolved Result outcome",
+        ),
+        (
+            "effects_unadmitted.bow",
+            "check",
+            "// Unadmitted declared effect fixture.
+function leaf() effects io {}
+function caller() { leaf(); }
+",
+            "unadmitted effect io in caller: call to leaf",
+        ),
+        (
+            "verify_immutable_harness.bow",
+            "verify",
+            "// Verifier immutable harness binding fixture.
+type P = range 0..100;
+record Battery { charge: P }
+verified function drain(b: &mutable Battery, a: P)
+    requires a <= b.charge
+    ensures b.charge == old(b.charge) - a
+{
+    b.charge -= a;
+}
+let battery = Battery { charge: 80 };
+drain(&mutable battery, 10);
+",
+            "declare battery with let mut or let mutable",
+        ),
+    ];
+
+    for &(filename, subcommand, src, expected) in phase_cases {
+        let path = dir.join(filename);
+        fs::write(&path, src).unwrap();
+        let path_str = path.to_str().unwrap();
+        let out = run(&[subcommand, path_str]);
+        assert_eq!(out.status.code(), Some(1), "{filename}");
+        assert!(out.stdout.is_empty(), "{filename}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(expected),
+            "{filename}: expected '{expected}' in:
+{stderr}"
+        );
+        assert!(
+            !stderr.contains('\x60'),
+            "{filename}: stderr contained Markdown backtick:
+{stderr}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
     let _ = fs::remove_dir(&dir);
 }

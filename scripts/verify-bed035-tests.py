@@ -444,6 +444,24 @@ ISSUE_226_LIVE_IGNORED_COUNT = 23
 ISSUE_226_LIVE_IGNORED_SHA256 = "019d59255cc6b6e50d4ed5ce981130a25475f96a14911813a2615468506e9cef"
 ISSUE_226_COMPLETE_COUNT = 2882
 ISSUE_226_COMPLETE_SHA256 = "a4efec5f9f98dc2ce5656e2b441eb602a0df8259c8175f2042cfbcc3b246012e"
+
+# Classified post-Issue-#226 regression controls for Issues #233 and #234
+# (fail-closed 64-level combined block-recursion and expression-nesting depth
+# cap in parse_source and compile_source on 2 MiB worker stacks while keeping
+# bounded prepare_execution limits 24 and 32 unchanged, maximum-accepted 64-cap
+# full-pipeline 2 MiB boundary verification, and zero Markdown backtick bytes
+# across all frontend, verifier, and execution diagnostic strings). Peeled prior
+# to Issue #226 projection so every predecessor manifest and SHA-256 digest
+# stays byte-identical while hash-pinning the complete live 39-target inventory.
+ISSUE_233_234_ADDITIONS = {
+    "tests/cli.rs::issue_233_and_234_cli_deep_nesting_and_all_phase_diagnostics_contain_zero_backticks": "issue_233_234_cli_deep_nesting_and_zero_backtick_phase_diagnostics",
+    "tests/regressions.rs::issue_233_combined_block_and_expression_depth_boundary_fits_2mib_worker_stack": "issue_233_combined_block_and_expression_depth_boundary_2mib_stack_envelope",
+    "tests/regressions.rs::issue_233_unbounded_parser_recursion_and_expression_depth_cap_fails_closed": "issue_233_unbounded_parser_recursion_and_expression_depth_cap_2mib_stack_guard",
+}
+ISSUE_233_234_ADDITIONS_COUNT = 3
+ISSUE_233_234_ADDITIONS_SHA256 = "b71cbc839b297e592bdbca36c3cd5c7529a8d22b2076651e7858ac1039756399"
+ISSUE_233_234_COMPLETE_COUNT = 2885
+ISSUE_233_234_COMPLETE_SHA256 = "8b4a41824efa2d3b3c46769b5b80245c2a33b7237c9475c77cd5042827980a20"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -561,7 +579,30 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Issue-#226 active and ignored test
+# First verify and hash-pin the live post-Issues-#233/#234 active test
+# inventory across all 39 Cargo targets before projecting out the classified
+# parser-depth-cap and zero-backtick diagnostic controls to recover the exact
+# Issue #226 baseline inventory.
+issue_233_234_complete_actual = dict(actual)
+assert len(ISSUE_233_234_ADDITIONS) == ISSUE_233_234_ADDITIONS_COUNT, "unexpected Issues #233/#234 addition definition count"
+assert inventory_digest(ISSUE_233_234_ADDITIONS) == ISSUE_233_234_ADDITIONS_SHA256, "changed Issues #233/#234 addition inventory"
+assert all(issue_233_234_complete_actual.get(identity) == "ok" for identity in ISSUE_233_234_ADDITIONS), "missing or failing Issues #233/#234 active control"
+assert not (set(ISSUE_233_234_ADDITIONS) & (stage_n1_ignored | stage_n2a_ignored)), "Issues #233/#234 active and ignored inventories overlap"
+assert len(issue_233_234_complete_actual) == ISSUE_226_COMPLETE_COUNT + ISSUE_233_234_ADDITIONS_COUNT == ISSUE_233_234_COMPLETE_COUNT, "unexpected Issues #233/#234 complete test count"
+assert inventory_digest(issue_233_234_complete_actual) == ISSUE_233_234_COMPLETE_SHA256, "changed Issues #233/#234 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_233_234_complete_actual.items()
+    if identity not in ISSUE_233_234_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_233_234_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+summaries = [len(group) for group in groups]
+
+# Verify and hash-pin the projected post-Issue-#226 active and ignored test
 # inventories across all 39 Cargo targets before projecting out the classified
 # coverage-audit and dark-path regression controls to recover the exact
 # Issue #186b baseline inventory.
@@ -1527,3 +1568,16 @@ for identity, classification in sorted(ISSUE_226_IGNORED_ADDITIONS.items()):
 print(f"Issue #226 additions SHA-256: {inventory_digest(ISSUE_226_ADDITIONS)}")
 print(f"Issue #226 live ignored controls SHA-256: {inventory_digest(issue_226_live_ignored)}")
 print(f"Issue #226 live complete inventory SHA-256: {inventory_digest(issue_226_complete_actual)}")
+
+assert not (set(issue_226_complete_actual) & set(ISSUE_233_234_ADDITIONS)), "Issues #233/#234 addition substitutes a predecessor identity"
+assert set(issue_233_234_complete_actual) == set(issue_226_complete_actual) | set(ISSUE_233_234_ADDITIONS), "unexpected or missing Issues #233/#234 complete-profile identity"
+print(
+    f"Issues #233/#234 complete-profile reconciliation: {ISSUE_226_COMPLETE_COUNT} exact Issue #226 predecessors + "
+    f"{ISSUE_233_234_ADDITIONS_COUNT} classified parser-depth/zero-backtick active additions = "
+    f"{ISSUE_233_234_COMPLETE_COUNT} passed across {ISSUE_198_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_226_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_233_234_ADDITIONS.items()):
+    print(f"Issues #233/#234 control: {identity}; class={classification}")
+print(f"Issues #233/#234 additions SHA-256: {inventory_digest(ISSUE_233_234_ADDITIONS)}")
+print(f"Issues #233/#234 live complete inventory SHA-256: {inventory_digest(issue_233_234_complete_actual)}")

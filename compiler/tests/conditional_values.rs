@@ -53,8 +53,8 @@ accept!(same_record_both_paths, "fn f(flag: bool, a: Ticket) -> Ticket { let cho
 accept!(record_call_results, "fn id(a: Ticket) -> Ticket { return a; } fn f(flag: bool, a: Ticket, b: Ticket) -> Ticket { let chosen = if flag { id(a) } else { id(b) }; return chosen; }");
 accept!(statement_and_value_nesting, "fn f(flag: bool, a: Percent) -> Percent { if flag { let chosen = if flag { a } else { a }; let copy = chosen; } let chosen = if flag { a } else { a }; if chosen == a {} return chosen; }");
 accept!(copy_deref, "fn f(flag: bool, a: &Percent, b: &Percent) -> Percent { let chosen = if flag { *a } else { *b }; return chosen; }");
-reject!(range_nominal_identity, "fn f(flag: bool, a: Percent, b: Other) -> Percent { let chosen = if flag { a } else { b }; return chosen; }", "Type", "range `Percent` and range `Other`");
-reject!(record_nominal_identity, "fn f(flag: bool, a: Ticket, b: OtherTicket) -> Ticket { let chosen = if flag { a } else { b }; return chosen; }", "Type", "record `Ticket` and record `OtherTicket`");
+reject!(range_nominal_identity, "fn f(flag: bool, a: Percent, b: Other) -> Percent { let chosen = if flag { a } else { b }; return chosen; }", "Type", "range Percent and range Other");
+reject!(record_nominal_identity, "fn f(flag: bool, a: Ticket, b: OtherTicket) -> Ticket { let chosen = if flag { a } else { b }; return chosen; }", "Type", "record Ticket and record OtherTicket");
 reject!(mixed_bool_range, "fn f(flag: bool, a: Percent) -> Percent { let chosen = if flag { a } else { true }; return chosen; }", "Type", "same type");
 reject!(literal_range, "fn f(flag: bool, a: Percent) -> Percent { let chosen = if flag { a } else { 1 }; return chosen; }", "Type", "concrete owned type");
 reject!(
