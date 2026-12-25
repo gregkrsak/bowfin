@@ -56,7 +56,7 @@ const FRONTEND_REJECTED: [(&str, &str, &str); 30] = [
     (
         "borrow_fail",
         "ownership",
-        "cannot move `ticket` while it is shared-borrowed",
+        "cannot move ticket while it is shared-borrowed",
     ),
     (
         "conditional_value_move_fail",
@@ -66,25 +66,25 @@ const FRONTEND_REJECTED: [(&str, &str, &str); 30] = [
     (
         "contextual_range_literal_fail",
         "type",
-        "literal outside named range `Percent`",
+        "literal outside named range Percent",
     ),
     (
         "copy_field_assignment_fail",
         "ownership",
-        "cannot assign `working.charge` while it is borrowed",
+        "cannot assign working.charge while it is borrowed",
     ),
     (
         "deref_mutation_fail",
         "ownership",
-        "cannot replace non-Copy value `Ticket`",
+        "cannot replace non-Copy value Ticket",
     ),
     (
         "early_return_recurrent_fail",
         "ownership",
-        "cannot assign `owned` while it is borrowed",
+        "cannot assign owned while it is borrowed",
     ),
-    ("effects", "lex", "unexpected character `#`"),
-    ("explicit_effects_fail", "effects", "unadmitted effect `io`"),
+    ("effects", "lex", "unexpected character '#'"),
+    ("explicit_effects_fail", "effects", "unadmitted effect io"),
     (
         "if_move_fail",
         "ownership",
@@ -93,23 +93,23 @@ const FRONTEND_REJECTED: [(&str, &str, &str); 30] = [
     (
         "local_reassignment_borrow_fail",
         "ownership",
-        "cannot assign `current` while it is borrowed",
+        "cannot assign current while it is borrowed",
     ),
-    ("move_fail", "ownership", "use of moved value `ticket`"),
+    ("move_fail", "ownership", "use of moved value ticket"),
     (
         "multiple_field_record_move_fail",
         "ownership",
-        "use of moved value `ticket`",
+        "use of moved value ticket",
     ),
     (
         "no_value_call_fail",
         "ownership",
-        "use of moved value `ticket`",
+        "use of moved value ticket",
     ),
     (
         "no_value_recurrent_fail",
         "ownership",
-        "cannot assign `owned` while it is borrowed",
+        "cannot assign owned while it is borrowed",
     ),
     (
         "ordinary_record_condition_fail",
@@ -119,22 +119,22 @@ const FRONTEND_REJECTED: [(&str, &str, &str); 30] = [
     (
         "ordinary_record_move_fail",
         "ownership",
-        "use of moved value `battery`",
+        "use of moved value battery",
     ),
     (
         "path_sensitive_borrowing_fail",
         "ownership",
-        "cannot create exclusive borrow of `owned` while shared borrow is active",
+        "cannot create exclusive borrow of owned while shared borrow is active",
     ),
     (
         "reference_field_assignment_fail",
         "ownership",
-        "use of moved value `access`",
+        "use of moved value access",
     ),
     (
         "reference_field_reads_fail",
         "ownership",
-        "cannot assign `working.health` while it is borrowed",
+        "cannot assign working.health while it is borrowed",
     ),
     (
         "result_propagation_mismatch",
@@ -144,52 +144,52 @@ const FRONTEND_REJECTED: [(&str, &str, &str); 30] = [
     (
         "result_unhandled_fail",
         "ownership",
-        "unresolved Result outcome `pending`",
+        "unresolved Result outcome pending",
     ),
     (
         "while_break_recurrent_fail",
         "ownership",
-        "cannot assign `value` while it is borrowed",
+        "cannot assign value while it is borrowed",
     ),
     (
         "while_carried_move_fail",
         "ownership",
-        "cannot move pre-existing non-Copy value `ticket` in while loop",
+        "cannot move pre-existing non-Copy value ticket in while loop",
     ),
     (
         "while_carried_reference_fail",
         "ownership",
-        "cannot move loop-carried mutable reference `access`",
+        "cannot move loop-carried mutable reference access",
     ),
     (
         "while_continue_recurrent_fail",
         "ownership",
-        "cannot assign `value` while it is borrowed",
+        "cannot assign value while it is borrowed",
     ),
     (
         "while_move_fail",
         "ownership",
-        "cannot move pre-existing non-Copy value `ticket` in while loop",
+        "cannot move pre-existing non-Copy value ticket in while loop",
     ),
     (
         "while_nested_carried_move_fail",
         "ownership",
-        "cannot move pre-existing non-Copy value `outer` in while loop",
+        "cannot move pre-existing non-Copy value outer in while loop",
     ),
     (
         "while_nested_reference_fail",
         "ownership",
-        "cannot move loop-carried mutable reference `access`",
+        "cannot move loop-carried mutable reference access",
     ),
     (
         "while_recurrent_borrow_fail",
         "ownership",
-        "cannot assign `owned` while it is borrowed",
+        "cannot assign owned while it is borrowed",
     ),
     (
         "while_reference_fail",
         "ownership",
-        "cannot move loop-carried mutable reference `access`",
+        "cannot move loop-carried mutable reference access",
     ),
 ];
 
@@ -213,12 +213,12 @@ const SELECTED: [(&str, &str, Option<&str>); 5] = [
     (
         "sensor_finish_live_loan_fail",
         "sample",
-        Some("cannot move `sensor` while it is shared-borrowed"),
+        Some("cannot move sensor while it is shared-borrowed"),
     ),
     (
         "sensor_finish_reuse_fail",
         "sample",
-        Some("use of moved value `sensor`"),
+        Some("use of moved value sensor"),
     ),
     ("sentinel", "monitor", None),
     ("trusted_sensor", "sample", None),
@@ -1193,7 +1193,7 @@ fn m3_missing_paths_and_diagnostic_spans_remain_honest() {
                 assert_eq!(output.status.code(), Some(1));
                 assert!(output.stdout.is_empty());
                 let text = std::str::from_utf8(&output.stderr).unwrap();
-                assert!(text.contains("error: unknown value `missing`"));
+                assert!(text.contains("error: unknown value missing"));
                 assert!(text.contains(&format!("--> {}:2:12", path.display())));
                 assert!(text.contains("return missing;"));
             }

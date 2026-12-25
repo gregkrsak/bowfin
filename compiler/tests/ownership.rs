@@ -91,11 +91,11 @@ fn parameter_reuse_after_binding_reports_the_illegal_use_and_prior_move() {
     let body = "fn bad(ticket: Ticket) -> Ticket {\n    let next = ticket;\n    return ticket;\n}";
     let text = source(body);
     let diagnostic = moved(body);
-    assert_eq!(diagnostic.message, "use of moved value `ticket`");
+    assert_eq!(diagnostic.message, "use of moved value ticket");
     assert_eq!(&text[diagnostic.span.start..diagnostic.span.end], "ticket");
     assert_eq!(diagnostic.span.line, 4);
     assert_eq!(diagnostic.known.len(), 1);
-    assert!(diagnostic.known[0].contains("into local `next` at line 3, column 16"));
+    assert!(diagnostic.known[0].contains("into local next at line 3, column 16"));
     let rendered = diagnostic.render("move.bow", &text);
     assert!(rendered.contains("move.bow:4:12"));
     assert!(rendered.contains("ownership checking stopped"));
@@ -112,38 +112,38 @@ fn double_binding_consumption_stops_at_the_second_use() {
         diagnostic.span.start,
         source(body).find("let second = ticket").unwrap() + "let second = ".len()
     );
-    assert!(diagnostic.known[0].contains("into local `first`"));
+    assert!(diagnostic.known[0].contains("into local first"));
 }
 
 #[test]
 fn local_cannot_be_reused_after_transfer_to_another_local() {
     let diagnostic = moved("fn bad(ticket: Ticket) -> Ticket { let first = ticket; let second = first; return first; }");
-    assert_eq!(diagnostic.message, "use of moved value `first`");
-    assert!(diagnostic.known[0].contains("into local `second`"));
+    assert_eq!(diagnostic.message, "use of moved value first");
+    assert!(diagnostic.known[0].contains("into local second"));
 }
 
 #[test]
 fn record_arguments_are_consumed_even_when_the_result_is_copy() {
     let diagnostic = moved(&format!("{INSPECT} fn bad(ticket: Ticket) -> bool {{ let first = inspect(ticket); let second = inspect(ticket); return first; }}"));
-    assert_eq!(diagnostic.message, "use of moved value `ticket`");
-    assert!(diagnostic.known[0].contains("into by-value parameter `ticket`"));
+    assert_eq!(diagnostic.message, "use of moved value ticket");
+    assert!(diagnostic.known[0].contains("into by-value parameter ticket"));
     let diagnostic = moved(&format!("{INSPECT} fn bad(ticket: Ticket) -> Ticket {{ let first = ticket; let predecessor_result = inspect(first); return first; }}"));
-    assert_eq!(diagnostic.message, "use of moved value `first`");
+    assert_eq!(diagnostic.message, "use of moved value first");
     compile(&format!("{INSPECT} fn once(ticket: Ticket) -> bool {{ let predecessor_result = inspect(ticket); return predecessor_result; }}"));
 }
 
 #[test]
 fn call_result_can_be_bound_transferred_or_returned_directly() {
     compile(&format!("{IDENTITY} fn bound(ticket: Ticket) -> Ticket {{ let next = identity(ticket); return next; }} fn direct(ticket: Ticket) -> Ticket {{ return identity(ticket); }} fn chained(ticket: Ticket) -> Ticket {{ let first = identity(ticket); let second = first; return identity(second); }}"));
-    assert_eq!(moved(&format!("{IDENTITY} fn bad(ticket: Ticket) -> Ticket {{ let next = identity(ticket); return ticket; }}")).message, "use of moved value `ticket`");
-    assert_eq!(moved(&format!("{IDENTITY} fn bad(ticket: Ticket) -> Ticket {{ let first = identity(ticket); let second = identity(first); return first; }}")).message, "use of moved value `first`");
+    assert_eq!(moved(&format!("{IDENTITY} fn bad(ticket: Ticket) -> Ticket {{ let next = identity(ticket); return ticket; }}")).message, "use of moved value ticket");
+    assert_eq!(moved(&format!("{IDENTITY} fn bad(ticket: Ticket) -> Ticket {{ let first = identity(ticket); let second = identity(first); return first; }}")).message, "use of moved value first");
 }
 
 #[test]
 fn nested_calls_transfer_temporary_results_without_extra_places() {
     compile(&format!("{IDENTITY} fn outer(ticket: Ticket) -> Ticket {{ return identity(identity(identity(ticket))); }}"));
     let diagnostic = moved(&format!("{IDENTITY} fn bad(ticket: Ticket) -> Ticket {{ let first = identity(identity(ticket)); return ticket; }}"));
-    assert!(diagnostic.known[0].contains("into by-value parameter `ticket`"));
+    assert!(diagnostic.known[0].contains("into by-value parameter ticket"));
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn duplicate_consuming_arguments_report_the_later_source_occurrence() {
         diagnostic.span.start,
         source(&body).rfind("ticket);").unwrap()
     );
-    assert!(diagnostic.known[0].contains("into by-value parameter `first`"));
+    assert!(diagnostic.known[0].contains("into by-value parameter first"));
     compile(&format!("{choose} fn good(first: Ticket, second: Ticket) -> Ticket {{ return choose(first, second); }}"));
 }
 
@@ -185,7 +185,7 @@ fn nested_arguments_and_binary_call_children_are_checked_in_source_order() {
 fn forward_direct_and_indirect_recursive_record_calls_remain_structurally_valid() {
     compile("fn first(ticket: Ticket) -> Ticket { return second(ticket); } fn second(ticket: Ticket) -> Ticket { return first(ticket); } fn recurse(ticket: Ticket) -> Ticket { return recurse(ticket); }");
     let error = moved("fn bad(ticket: Ticket) -> Ticket { let next = later(ticket); return ticket; } fn later(ticket: Ticket) -> Ticket { return ticket; }");
-    assert_eq!(error.message, "use of moved value `ticket`");
+    assert_eq!(error.message, "use of moved value ticket");
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn name_and_type_errors_precede_ownership_errors() {
     assert!(compile_source(&source(body))
         .unwrap_err()
         .to_string()
-        .contains("use of moved value `ticket`"));
+        .contains("use of moved value ticket"));
 }
 
 #[test]
@@ -1996,12 +1996,10 @@ function entry_destructure() -> Result<success: Amount, failure: ErrCode> {
     for &(label, src, expected) in negative_cases {
         let err = compile_source(src).expect_err(label);
         let text = err.to_string();
-        if label != "use_after_destructure_move" && label != "destructure_while_borrowed" {
-            assert!(
-                !text.contains('\x60') && !text.contains('*'),
-                "{label}: unexpected Markdown formatting in {text}"
-            );
-        }
+        assert!(
+            !text.contains('\x60') && !text.contains('*'),
+            "{label}: unexpected Markdown formatting in {text}"
+        );
         assert!(
             text.contains(expected),
             "{label}: expected '{expected}' in '{text}'"

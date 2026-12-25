@@ -1944,7 +1944,7 @@ fn multifield_proof_failure(
         message: message.into(),
         span,
         required: format!(
-            "`{}` must preserve its field range and establish its postcondition for every input satisfying requires",
+            "{} must preserve its field range and establish its postcondition for every input satisfying requires",
             function.name
         ),
         known,
@@ -2255,7 +2255,7 @@ fn check_call(
             call.span,
             "record argument type mismatch",
             format!(
-                "expected `{}`, found `{}`; record types are distinct",
+                "expected {}, found {}; record types are distinct",
                 program.record(function.state_type).name,
                 program.record(binding.record_type).name
             ),
@@ -2265,7 +2265,7 @@ fn check_call(
         return Err(semantic_error(
             call.span,
             "cannot mutably borrow immutable binding",
-            format!("declare `{}` with `let mut` or `let mutable`", binding.name),
+            format!("declare {} with let mut or let mutable", binding.name),
         ));
     }
     let amount_range = program.range(function.amount_param.ty);
@@ -2406,7 +2406,7 @@ fn check_call(
                 call.span,
                 "modular harness call requires a functional postcondition for every mutated field",
                 format!(
-                    "add an ensures equality for `{}.{}` so modular callers have an exact post-call value",
+                    "add an ensures equality for {}.{} so modular callers have an exact post-call value",
                     program.parameter(function.state_param).name,
                     program.field(field_id).name
                 ),
@@ -3148,5 +3148,203 @@ verified function pull_a(array: &mut Array, amount: Spare)
             }
         }
         assert_eq!(checked_cases, 2_592);
+    }
+}
+
+#[cfg(test)]
+mod issue_226_coverage_tests {
+    use super::*;
+    use crate::hir::{FieldId, FunctionId, ParameterId, RangeTypeId, RecordId};
+
+    // Verify fail-closed HIR integrity guards in compiler/verify/mod across
+    // invalid/empty state records, invalid field/range IDs, foreign state
+    // parameters, duplicate/unknown harness binding initializers, ordinary
+    // function calls in top-level prototype harness, uninitialized field maps,
+    // and conflicting functional postcondition equalities.
+    #[test]
+    fn issue_226_verifier_hir_integrity_and_harness_overflow_guards_fail_closed() {
+        let base_src = "
+type Charge = range 0..100;
+record Battery {
+    a: Charge,
+    b: Charge
+}
+function ordinary_helper(b: &mut Battery, amount: Charge) {
+    b.a += 0;
+}
+verified function drain(battery: &mut Battery, amount: Charge)
+    requires amount <= battery.a
+    ensures battery.a == old(battery.a) - amount
+{
+    battery.a -= amount;
+}
+let mut cell = Battery { a: 50, b: 50 };
+drain(&mut cell, 10);
+";
+        let base = crate::compile_source(base_src).expect("compile verifier guard fixture");
+        assert!(verify(&base).is_empty());
+
+        // 1. Invalid RecordId on verified state fails closed.
+        let mut bad_rec = base.clone();
+        if let crate::hir::Function::Verified(vf) = &mut bad_rec.functions[1] {
+            vf.state_type = RecordId(999);
+        }
+        assert!(verify(&bad_rec)[0]
+            .message
+            .contains("invalid record state in prototype verifier"));
+
+        // 2. Empty record fields on verified state fails closed.
+        let mut empty_rec = base.clone();
+        empty_rec.records[0].fields.clear();
+        assert!(verify(&empty_rec)[0]
+            .message
+            .contains("unsupported empty record state in prototype verifier"));
+
+        // 3. Out-of-bounds FieldId on state record fails closed.
+        let mut bad_field = base.clone();
+        bad_field.records[0].fields[1] = FieldId(999);
+        assert!(verify(&bad_field)[0]
+            .message
+            .contains("invalid record field identity in prototype verifier"));
+
+        // 4. Out-of-bounds RangeTypeId on a state field fails closed.
+        let mut bad_range = base.clone();
+        bad_range.fields[0].ty = crate::hir::ValueType::Range(RangeTypeId(999));
+        assert!(verify(&bad_range)[0]
+            .message
+            .contains("invalid field range identity in prototype verifier"));
+
+        // 5. Statement mutating a foreign parameter (not function.state_param) fails closed.
+        let mut foreign_param = base.clone();
+        if let crate::hir::Function::Verified(vf) = &mut foreign_param.functions[1] {
+            vf.body[0].target.parameter = ParameterId(999);
+        }
+        assert!(verify(&foreign_param)[0]
+            .message
+            .contains("not yet supported by the prototype verifier"));
+
+        // 6. Unknown and duplicate field initializers in RecordBinding fail closed.
+        let mut unknown_init = base.clone();
+        unknown_init.bindings[0].fields[1].field = FieldId(999);
+        assert!(validate_binding(&unknown_init, &unknown_init.bindings[0])
+            .unwrap_err()
+            .message
+            .contains("unknown initializer field in prototype harness"));
+
+        let mut dup_init = base.clone();
+        dup_init.bindings[0].fields[1].field = dup_init.bindings[0].fields[0].field;
+        assert!(validate_binding(&dup_init, &dup_init.bindings[0])
+            .unwrap_err()
+            .message
+            .contains("duplicate initializer field in prototype harness"));
+
+        // 7. Calling an ordinary (non-verified) function from a top-level prototype
+        // harness call fails closed.
+        let mut call_ord = base.clone();
+        let ord_id: FunctionId = call_ord.functions[0].id();
+        for stmt in &mut call_ord.statements {
+            if let crate::hir::Statement::Call(call) = stmt {
+                call.function = ord_id;
+            }
+        }
+        let ord_rep = verify_report(&call_ord);
+        assert!(ord_rep.diagnostics[0]
+            .message
+            .contains("top-level prototype calls require a verified function"));
+
+        // 8. Missing field value in check_call state map fails closed with
+        // uninitialized record field diagnostic.
+        let base_call = base
+            .statements
+            .iter()
+            .find_map(|s| match s {
+                crate::hir::Statement::Call(c) => Some(c),
+                _ => None,
+            })
+            .expect("base Call statement");
+        let mut partial_values = std::collections::BTreeMap::new();
+        partial_values.insert((base.bindings[0].id, base.records[0].fields[0]), 50);
+        let uninit_err =
+            check_call(&base, base_call, &mut partial_values).expect_err("missing field b");
+        assert!(uninit_err
+            .message
+            .contains("uninitialized record field in prototype harness"));
+
+        // 9. Signed i64 overflow in harness functional postcondition evaluation and
+        // inconsistent postcondition equalities fail closed.
+        let overflow_sub_src = "
+type Wide = range -9223372036854775808..9223372036854775807;
+record Cell { a: Wide, b: Wide }
+verified function sub_step(c: &mut Cell, amount: Wide)
+    requires -9223372036854775808 <= c.a
+    ensures c.a == old(c.a) - amount
+{
+    c.a -= amount;
+}
+let mut cell = Cell { a: -9223372036854775807, b: 0 };
+sub_step(&mut cell, 5);
+";
+        let ov_prog = crate::compile_source(overflow_sub_src).expect("compile overflow fixture");
+        let ov_call = ov_prog
+            .statements
+            .iter()
+            .find_map(|s| match s {
+                crate::hir::Statement::Call(c) => Some(c),
+                _ => None,
+            })
+            .expect("overflow Call statement");
+        let mut ov_values = std::collections::BTreeMap::new();
+        ov_values.insert(
+            (ov_prog.bindings[0].id, ov_prog.records[0].fields[0]),
+            i64::MIN + 1,
+        );
+        ov_values.insert((ov_prog.bindings[0].id, ov_prog.records[0].fields[1]), 0);
+        let ov_err = check_call(&ov_prog, ov_call, &mut ov_values).expect_err("i64 sub overflow");
+        assert_eq!(ov_err.message, "subtraction overflow");
+
+        // Conflicting functional postconditions on the same field fail closed in
+        // check_call when computing the post-call harness state update.
+        let conflict_post_src = "
+type Wide = range 0..20;
+record Cell { a: Wide, b: Wide }
+verified function dual_eq(c: &mut Cell, amount: Wide)
+    requires c.a <= 10 && amount <= 5
+    ensures c.a == old(c.a) + 1 && c.a == old(c.a) + 2
+{
+    c.a += 1;
+}
+let mut cell = Cell { a: 5, b: 5 };
+dual_eq(&mut cell, 1);
+";
+        let conflict_prog =
+            crate::compile_source(conflict_post_src).expect("compile dual_eq fixture");
+        let conflict_call = conflict_prog
+            .statements
+            .iter()
+            .find_map(|s| match s {
+                crate::hir::Statement::Call(c) => Some(c),
+                _ => None,
+            })
+            .expect("conflict Call statement");
+        let mut conflict_vals = std::collections::BTreeMap::new();
+        conflict_vals.insert(
+            (
+                conflict_prog.bindings[0].id,
+                conflict_prog.records[0].fields[0],
+            ),
+            5,
+        );
+        conflict_vals.insert(
+            (
+                conflict_prog.bindings[0].id,
+                conflict_prog.records[0].fields[1],
+            ),
+            5,
+        );
+        let conflict_err = check_call(&conflict_prog, conflict_call, &mut conflict_vals)
+            .expect_err("conflicting functional postconditions must fail closed");
+        assert!(conflict_err
+            .message
+            .contains("inconsistent postcondition equalities for harness state update"));
     }
 }

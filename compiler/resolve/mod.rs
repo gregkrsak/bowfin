@@ -12,13 +12,13 @@ fn error(span: Span, message: impl Into<String>, detail: impl Into<String>) -> B
 fn duplicate(span: Span, name: &str) -> Box<Diagnostic> {
     error(
         span,
-        format!("duplicate declaration `{name}`"),
+        format!("duplicate declaration {name}"),
         "names must be unique in this prototype scope",
     )
 }
 fn unreserved(name: &str, span: Span) -> ResolutionResult<()> {
     if crate::lexer::reserved_result_family(name).is_some() {
-        return Err(error(span, format!("reserved Result-family identifier `{name}`"), "complete Result, Ok, Error, Err, and match spelling families are unavailable as user identifiers"));
+        return Err(error(span, format!("reserved Result-family identifier {name}"), "complete Result, Ok, Error, Err, and match spelling families are unavailable as user identifiers"));
     }
     Ok(())
 }
@@ -440,13 +440,13 @@ fn resolve_with(
             if is_non_range_type {
                 diagnostics.push(Diagnostic::semantic(
                     parent_span,
-                    format!("subrange parent `{parent_name}` is not a range type"),
+                    format!("subrange parent {parent_name} is not a range type"),
                     "a nominal subrange must refine a declared signed i64 range type",
                 ));
             } else {
                 diagnostics.push(Diagnostic::semantic(
                     parent_span,
-                    format!("unknown range type `{parent_name}`"),
+                    format!("unknown range type {parent_name}"),
                     "declare a signed i64 parent range type",
                 ));
             }
@@ -456,8 +456,8 @@ fn resolve_with(
             let child_name = resolver.program.ranges[child_id.0].name.clone();
             diagnostics.push(Diagnostic::semantic(
                 parent_span,
-                format!("cyclic subrange parent `{parent_name}`"),
-                format!("range `{child_name}` cannot declare itself as a parent range"),
+                format!("cyclic subrange parent {parent_name}"),
+                format!("range {child_name} cannot declare itself as a parent range"),
             ));
             continue;
         }
@@ -477,10 +477,8 @@ fn resolve_with(
             let child_name = resolver.program.ranges[child_id.0].name.clone();
             diagnostics.push(Diagnostic::semantic(
                 parent_span,
-                format!("cyclic subrange parent `{parent_name}`"),
-                format!(
-                    "subrange hierarchy for `{child_name}` forms a cycle through `{parent_name}`"
-                ),
+                format!("cyclic subrange parent {parent_name}"),
+                format!("subrange hierarchy for {child_name} forms a cycle through {parent_name}"),
             ));
             continue;
         }
@@ -494,7 +492,7 @@ fn resolve_with(
                 child_span,
                 "subrange bounds exceed parent range",
                 format!(
-                    "`{}` declares {}..{}, which must lie within parent `{}` ({}..{})",
+                    "{} declares {}..{}, which must lie within parent {} ({}..{})",
                     child.name, child.min, child.max, parent.name, parent.min, parent.max
                 ),
             ));
@@ -701,7 +699,7 @@ impl Resolver<'_> {
                             | crate::trusted::OperationClass::Completion
                     ) && !catalog.granted(catalog.operations[2].id))
                 {
-                    return Err(error(span, format!("trusted operation `{name}` is not granted"), "the exact selected operation and its fixed cleanup-only release require authority"));
+                    return Err(error(span, format!("trusted operation {name} is not granted"), "the exact selected operation and its fixed cleanup-only release require authority"));
                 }
                 return Ok(Some(op.id));
             }
@@ -739,7 +737,7 @@ impl Resolver<'_> {
         self.ranges.get(name).copied().ok_or_else(|| {
             error(
                 span,
-                format!("unknown range type `{name}`"),
+                format!("unknown range type {name}"),
                 "declare a signed i64 range type",
             )
         })
@@ -748,7 +746,7 @@ impl Resolver<'_> {
         self.records.get(name).copied().ok_or_else(|| {
             error(
                 span,
-                format!("unknown record type `{name}`"),
+                format!("unknown record type {name}"),
                 "declare a record with named-range fields",
             )
         })
@@ -894,7 +892,7 @@ impl Resolver<'_> {
         }
         Err(error(
             span,
-            format!("unknown value type `{name}`"),
+            format!("unknown value type {name}"),
             "use built-in bool, a declared named range, or an existing record type",
         ))
     }
@@ -995,11 +993,11 @@ impl Resolver<'_> {
             return Err(error(
                 access.span,
                 format!(
-                    "invalid field reference `{}.{}`",
+                    "invalid field reference {}.{}",
                     access.binding, access.field
                 ),
                 format!(
-                    "verified expressions may access only declared fields of state parameter `{state_name}`"
+                    "verified expressions may access only declared fields of state parameter {state_name}"
                 ),
             ));
         }
@@ -1018,10 +1016,10 @@ impl Resolver<'_> {
             return Err(error(
                 access.span,
                 format!(
-                    "invalid field reference `{}.{}`",
+                    "invalid field reference {}.{}",
                     access.binding, access.field
                 ),
-                format!("record `{}` declares fields: {available}", record_decl.name),
+                format!("record {} declares fields: {available}", record_decl.name),
             ));
         };
         let declaration = self.program.field(field_id);
@@ -1277,7 +1275,7 @@ impl Resolver<'_> {
                         None => {
                             return Err(error(
                                 *span,
-                                format!("unknown assignment target `{target}`"),
+                                format!("unknown assignment target {target}"),
                                 "assign a local declared earlier in the current lexical scope",
                             ))
                         }
@@ -1302,7 +1300,7 @@ impl Resolver<'_> {
                     if self.selected_call(callee, *span)?.is_some() {
                         return Err(error(*span, "trusted Result cannot be discarded as a no-value call", "bind or handle the exact Result outcome"));
                     }
-                    let function = self.functions.get(callee).copied().ok_or_else(|| error(*span, format!("unknown function `{callee}`"), "declare an ordinary function"))?;
+                    let function = self.functions.get(callee).copied().ok_or_else(|| error(*span, format!("unknown function {callee}"), "declare an ordinary function"))?;
                     if !self.ordinary[function.0] {
                         return Err(error(*span, "ordinary call statements require an ordinary no-value function", "verified functions retain their specialized call harness; mixed-assurance calls are unsupported"));
                     }
@@ -1461,7 +1459,7 @@ impl Resolver<'_> {
             Some(Reference::Local(id)) => Ok(hir::Place::Local(*id)),
             None => Err(error(
                 span,
-                format!("unknown value `{name}`"),
+                format!("unknown value {name}"),
                 "dereference an existing parameter or previously declared local in this function",
             )),
         }
@@ -1483,7 +1481,7 @@ impl Resolver<'_> {
             ast::ExprKind::Name(name) => match scope.values.get(name) {
                 Some(Reference::Parameter(id)) => ResolvedExprKind::Parameter(*id),
                 Some(Reference::Local(id)) => ResolvedExprKind::Local(*id),
-                None => return Err(error(expression.span, format!("unknown {} `{name}`", if scope.state.is_some() { "parameter" } else { "value" }), "parameters are visible at entry; locals must be declared before use in this function")),
+                None => return Err(error(expression.span, format!("unknown {} {name}", if scope.state.is_some() { "parameter" } else { "value" }), "parameters are visible at entry; locals must be declared before use in this function")),
             },
             ast::ExprKind::ResultConstruct { tag, payload, variant_span } => {
                 if scope.state.is_some() {
@@ -1501,20 +1499,20 @@ impl Resolver<'_> {
                 let place = match scope.values.get(target) {
                     Some(Reference::Parameter(id)) => hir::Place::Parameter(*id),
                     Some(Reference::Local(id)) => hir::Place::Local(*id),
-                    None => return Err(error(expression.span, format!("unknown value `{target}`"), "borrow an existing parameter or previously declared local")),
+                    None => return Err(error(expression.span, format!("unknown value {target}"), "borrow an existing parameter or previously declared local")),
                 };
                 ResolvedExprKind::Borrow { kind: *kind, place }
             }
             ast::ExprKind::RecordConstruct { record, fields, record_span } => {
                 if scope.state.is_some() { return Err(error(expression.span, "record construction is supported only in ordinary functions", "verified expressions retain their restricted proof grammar")); }
-                let record = self.records.get(record).copied().ok_or_else(|| error(*record_span, format!("unknown record construction `{record}`"), "construct a declared record"))?;
+                let record = self.records.get(record).copied().ok_or_else(|| error(*record_span, format!("unknown record construction {record}"), "construct a declared record"))?;
                 let declaration = self.program.record(record);
                 let mut selected = Vec::new();
                 let mut seen = HashSet::new();
                 // Establish membership and uniqueness before resolving any initializer.
                 for entry in fields {
-                    let field = declaration.fields.iter().copied().find(|id| self.program.field(*id).name == entry.name).ok_or_else(|| error(entry.span, format!("unknown field `{}` for record `{}`", entry.name, declaration.name), "initialize a declared field"))?;
-                    if !seen.insert(field) { return Err(error(entry.span, format!("duplicate initializer field `{}`", entry.name), "initialize every declared field exactly once")); }
+                    let field = declaration.fields.iter().copied().find(|id| self.program.field(*id).name == entry.name).ok_or_else(|| error(entry.span, format!("unknown field {} for record {}", entry.name, declaration.name), "initialize a declared field"))?;
+                    if !seen.insert(field) { return Err(error(entry.span, format!("duplicate initializer field {}", entry.name), "initialize every declared field exactly once")); }
                     selected.push(field);
                 }
                 let missing = declaration.fields.iter().filter(|id| !seen.contains(id)).map(|id| self.program.field(*id).name.as_str()).collect::<Vec<_>>();
@@ -1538,7 +1536,7 @@ impl Resolver<'_> {
                     let arguments = arguments.iter().map(|a| self.expression(a, scope, false)).collect::<ResolutionResult<Vec<_>>>()?;
                     return Ok(ResolvedExpr { kind: ResolvedExprKind::TrustedCall { operation, arguments }, span: expression.span });
                 }
-                let function = self.functions.get(callee).copied().ok_or_else(|| error(expression.span, format!("unknown function `{callee}`"), "declare an ordinary value function"))?;
+                let function = self.functions.get(callee).copied().ok_or_else(|| error(expression.span, format!("unknown function {callee}"), "declare an ordinary value function"))?;
                 if scope.state.is_some() || !self.ordinary[function.0] {
                     return Err(error(expression.span, "call expressions are supported only between ordinary value functions", "verified contracts/body expressions cannot call functions; mixed-assurance call rules remain open"));
                 }
@@ -1591,16 +1589,16 @@ impl Resolver<'_> {
                         return Err(error(
                             entry.span,
                             format!(
-                                "unknown initializer field `{}` for record `{}`",
+                                "unknown initializer field {} for record {}",
                                 entry.name, declaration.name
                             ),
-                            format!("record `{}` declares fields: {expected}", declaration.name),
+                            format!("record {} declares fields: {expected}", declaration.name),
                         ));
                     };
                     if !seen.insert(field) {
                         return Err(error(
                             entry.span,
-                            format!("duplicate initializer field `{}`", entry.name),
+                            format!("duplicate initializer field {}", entry.name),
                             "initialize every declared field of the record exactly once",
                         ));
                     }
@@ -1639,7 +1637,7 @@ impl Resolver<'_> {
                 let function = self.functions.get(&call.function).copied().ok_or_else(|| {
                     error(
                         call.span,
-                        format!("unknown function `{}`", call.function),
+                        format!("unknown function {}", call.function),
                         "declare a supported function",
                     )
                 })?;
@@ -1649,7 +1647,7 @@ impl Resolver<'_> {
                 let binding = self.bindings.get(&call.binding).copied().ok_or_else(|| {
                     error(
                         call.span,
-                        format!("unknown binding `{}`", call.binding),
+                        format!("unknown binding {}", call.binding),
                         "construct the record before this call",
                     )
                 })?;

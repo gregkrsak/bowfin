@@ -234,7 +234,7 @@ fn contracts_and_subtract_assignment_have_separate_type_obligations() {
     );
     type_error(
         &source("battery == battery", ENSURES, ""),
-        "record parameter `battery` is not a numeric expression",
+        "record parameter battery is not a numeric expression",
     );
 }
 
@@ -315,7 +315,7 @@ fn distinct_nominal_types_are_rejected_for_each_operator_and_assignment() {
                 .replace("amount: Percent", "amount: Other");
             type_error(
                 &text,
-                &format!("incompatible named range types for {operation}: `Percent` and `Other`"),
+                &format!("incompatible named range types for {operation}: Percent and Other"),
             );
         }
     }
@@ -516,7 +516,7 @@ fn unsupported_operators_emit_explicit_not_yet_supported_diagnostics_with_exact_
             ENSURES,
             "battery.charge -= amount;",
             "*",
-            Some("addition (`+`) and subtraction (`-`)"),
+            Some("addition (+) and subtraction (-)"),
         ),
         (
             "+amount <= battery.charge",
@@ -544,7 +544,7 @@ fn unsupported_operators_emit_explicit_not_yet_supported_diagnostics_with_exact_
             "battery.charge == old(battery.charge) - amount * 1",
             "battery.charge -= amount;",
             "*",
-            Some("addition (`+`) and subtraction (`-`)"),
+            Some("addition (+) and subtraction (-)"),
         ),
     ];
 
@@ -782,19 +782,19 @@ function run_demo(seed: Percent, delta: Percent) -> Percent {
             "true",
             "(battery.charge + amount) == 0",
             "",
-            "incompatible named range types for addition: `Percent` and `Other`",
+            "incompatible named range types for addition: Percent and Other",
         ),
         (
             "true",
             "(amount + battery.charge) == 0",
             "",
-            "incompatible named range types for addition: `Other` and `Percent`",
+            "incompatible named range types for addition: Other and Percent",
         ),
         (
             "true",
             "true",
             "battery.charge += amount;",
-            "incompatible named range types for add-assignment: `Percent` and `Other`",
+            "incompatible named range types for add-assignment: Percent and Other",
         ),
     ] {
         let distinct = source(requires, ensures, body)
@@ -820,11 +820,11 @@ function run_demo(seed: Percent, delta: Percent) -> Percent {
     // Verify mutability, shared-reference, and active-borrow rejections on desugared +=.
     type_error(
         "type P = range 0..100; fn f(a: P) -> P { let x = a; x += 1; return x; }",
-        "cannot assign immutable local `x`",
+        "cannot assign immutable local x",
     );
     type_error(
         "type P = range 0..100; record R { v: P } fn f(a: P) -> R { let rec = R { v: a }; rec.v += 1; return rec; }",
-        "cannot assign field of immutable local `rec`",
+        "cannot assign field of immutable local rec",
     );
     type_error(
         "type P = range 0..100; fn f(r: &P) { *r += 1; }",
@@ -1120,31 +1120,31 @@ function exercise(slots: Slots, step: Step, tiny: Tiny, other: OtherStep) -> Slo
     for (bad_decl, expected_msg) in [
         (
             "type Step = range 0..1 of Missing;",
-            "unknown range type `Missing`",
+            "unknown range type Missing",
         ),
         (
             "type Step = range 0..1 of bool;",
-            "subrange parent `bool` is not a range type",
+            "subrange parent bool is not a range type",
         ),
         (
             "type Step = range 0..1 of Result;",
-            "subrange parent `Result` is not a range type",
+            "subrange parent Result is not a range type",
         ),
         (
             "type Slots = range 0..8; record Boxed { v: Slots } type Bad = range 0..1 of Boxed;",
-            "subrange parent `Boxed` is not a range type",
+            "subrange parent Boxed is not a range type",
         ),
         (
             "type SelfLoop = range 0..1 of SelfLoop;",
-            "cyclic subrange parent `SelfLoop`",
+            "cyclic subrange parent SelfLoop",
         ),
         (
             "type A = range 0..1 of B; type B = range 0..1 of A;",
-            "cyclic subrange parent `A`",
+            "cyclic subrange parent A",
         ),
         (
             "type A = range 0..1 of B; type B = range 0..1 of C; type C = range 0..1 of A;",
-            "cyclic subrange parent `A`",
+            "cyclic subrange parent A",
         ),
         (
             "type Slots = range 0..8; type BadLow = range -1..2 of Slots;",
@@ -1171,7 +1171,7 @@ function exercise(slots: Slots, step: Step, tiny: Tiny, other: OtherStep) -> Slo
     assert!(
         bounds_diags[0]
             .required
-            .contains("`Wide` declares 0..12, which must lie within parent `Slots` (0..8)"),
+            .contains("Wide declares 0..12, which must lie within parent Slots (0..8)"),
         "{}",
         bounds_diags[0].required
     );
@@ -1193,23 +1193,23 @@ function take_step(x: Step) -> Step { return x; }
     for (snippet, expected_sub) in [
         (
             "function f(a: Slots, b: Step) -> Step { return b - a; }",
-            "incompatible named range types for subtraction: `Step` and `Slots`",
+            "incompatible named range types for subtraction: Step and Slots",
         ),
         (
             "function f(a: Step, b: PairStep) -> Slots { return a + b; }",
-            "incompatible named range types for addition: `Step` and `PairStep`",
+            "incompatible named range types for addition: Step and PairStep",
         ),
         (
             "function f(a: Step, b: PairStep) -> Step { return a - b; }",
-            "incompatible named range types for subtraction: `Step` and `PairStep`",
+            "incompatible named range types for subtraction: Step and PairStep",
         ),
         (
             "function f(a: Step, p: Percent) -> bool { return a <= p; }",
-            "incompatible named range types for <=: `Step` and `Percent`",
+            "incompatible named range types for <=: Step and Percent",
         ),
         (
             "function f(a: Slots, p: Percent) -> bool { return a == p; }",
-            "incompatible named range types for ==: `Slots` and `Percent`",
+            "incompatible named range types for ==: Slots and Percent",
         ),
         (
             "function f(b: Step) -> Slots { return b; }",
@@ -1440,7 +1440,7 @@ verified function bad_narrow(s: &mut TinyState, n: Slots)
     };
     assert_eq!(
         diags[0].message,
-        "incompatible named range types for subtract-assignment: `Step` and `Slots`"
+        "incompatible named range types for subtract-assignment: Step and Slots"
     );
 
     // 7. Regression guard for BOW185-M01: negative integer literal floors in both

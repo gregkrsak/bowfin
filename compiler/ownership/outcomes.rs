@@ -133,7 +133,7 @@ impl Checker<'_> {
         if let Some((place, outcome)) = self.outcomes.iter().find(|(p, _)| exits(**p)) {
             return Err(self.diagnostic(
                 span,
-                format!("{}unresolved Result outcome `{}` at structured exit", if outcome.conditional.is_some() { "conditionally " } else { "" }, self.metadata(*place).0),
+                format!("{}unresolved Result outcome {} at structured exit", if outcome.conditional.is_some() { "conditionally " } else { "" }, self.metadata(*place).0),
                 "on every successful path, exhaustively match the Result, return it as the complete exact Result, or transfer it to an exact Result receiver; cleanup and conditional Move unavailability do not acknowledge an outcome",
                 Some(outcome.origin),
             ));
@@ -275,5 +275,321 @@ impl Checker<'_> {
             after,
             span,
         )
+    }
+}
+
+#[cfg(test)]
+mod issue_226_coverage_tests {
+    use super::*;
+    use crate::{parse_source, resolve, types};
+
+    // Verify fail-closed ownership unit guards across bounded Result outcome
+    // witness exhaustion, malformed Result match HIR structures, missing Result
+    // outcome authority, direct linear replace_owned rejection, and malformed
+    // on error HIR arming invariants.
+    #[test]
+    fn issue_226_outcome_witness_limits_and_malformed_hir_guards_fail_closed() {
+        let src = "
+type Code = range 0..10;
+linear record Token { id: Code }
+record Boxed { id: Code }
+function retire_token(t: Token) {
+    let Token { id } = t;
+    let _u = id;
+}
+function ret_val(t: Token) -> Code {
+    let Token { id } = t;
+    return id;
+}
+function with_ref(r: &Boxed, t: Token) {
+    let Token { id } = t;
+    let _u = r.id + id;
+}
+function pair_tokens(a: Token, b: Token) {
+    let Token { id: ia } = a;
+    let Token { id: ib } = b;
+    let _u = ia + ib;
+}
+function plain_only(b: Boxed) {
+    let _u = b.id;
+}
+function mk_token() -> Token {
+    return Token { id: 1 };
+}
+function mk_code(c: Code) -> Code {
+    return c;
+}
+function mk_res() -> Result<success: Code, failure: Code> {
+    return Ok(mk_code(1));
+}
+function driver(flag: bool) -> Result<success: Code, failure: Code> {
+    let r = mk_res();
+    match r {
+        Ok(v) => { return Ok(v); }
+        Error(e) => { return Error(e); }
+    }
+}
+";
+        let ast = parse_source(src).expect("parse fixture");
+        let program = types::check(resolve::resolve(&ast).expect("resolve")).expect("typecheck");
+        let driver_fn = program
+            .functions()
+            .iter()
+            .filter_map(|f| f.as_ordinary())
+            .find(|f| f.name == "driver")
+            .expect("driver fn");
+        let span = driver_fn.span;
+
+        // 1. Bounded Result outcome witness count exhaustion records a Limit
+        // failure on bounded::Context and fails closed cleanly.
+        let ctx = crate::bounded::Context::new(crate::bounded::AdmissionLimits::default());
+        ctx.outcome_limit.set(1);
+        let mut limited_checker = Checker::new(&program, driver_fn);
+        limited_checker.context = Some(&ctx);
+        limited_checker.outcome_trail = Some(Rc::new(std::cell::RefCell::new(Vec::new())));
+        let limit_err = limited_checker.body(driver_fn).expect_err("exhaust limit");
+        assert_eq!(limit_err.message, "Result outcome witness count exhausted");
+        assert_eq!(
+            ctx.failure.get().map(|f| (f.kind, f.resource)),
+            Some((
+                crate::bounded::ResourceKind::Limit,
+                "Result outcome witness count"
+            ))
+        );
+
+        // 2. Malformed Result match HIR guards in match_result: single arm,
+        // duplicate arm tags, non-Result scrutinee, out-of-bounds LocalId, and
+        // wrong arm binding payload type.
+        let ValueStatement::Match {
+            scrutinee, arms, ..
+        } = &driver_fn.body[1]
+        else {
+            panic!("expected Match statement");
+        };
+        let empty_future = FutureUses::new();
+
+        let mut c_one_arm = Checker::new(&program, driver_fn);
+        c_one_arm
+            .statements(&driver_fn.body[..1], driver_fn.id)
+            .unwrap();
+        let err_one = c_one_arm
+            .match_result(scrutinee, &arms[..1], span, driver_fn.id, &empty_future)
+            .expect_err("1-arm match must fail");
+        assert_eq!(err_one.message, "invalid Result arm coverage");
+
+        let mut dup_arms = arms.clone();
+        dup_arms[1].tag = dup_arms[0].tag;
+        let mut c_dup = Checker::new(&program, driver_fn);
+        c_dup
+            .statements(&driver_fn.body[..1], driver_fn.id)
+            .unwrap();
+        let err_dup = c_dup
+            .match_result(scrutinee, &dup_arms, span, driver_fn.id, &empty_future)
+            .expect_err("duplicate arm tag must fail");
+        assert_eq!(err_dup.message, "invalid Result arm coverage");
+
+        let non_res_scrutinee = TypedExpr {
+            kind: ExprKind::BoolLiteral(true),
+            ty: ExprType::Bool,
+            span,
+        };
+        let mut c_non_res = Checker::new(&program, driver_fn);
+        let err_non_res = c_non_res
+            .match_result(&non_res_scrutinee, arms, span, driver_fn.id, &empty_future)
+            .expect_err("non-Result scrutinee must fail");
+        assert_eq!(err_non_res.message, "match requires a Result");
+
+        let mut oob_arms = arms.clone();
+        oob_arms[0].binding = LocalId(9999);
+        let mut c_oob = Checker::new(&program, driver_fn);
+        c_oob
+            .statements(&driver_fn.body[..1], driver_fn.id)
+            .unwrap();
+        let err_oob = c_oob
+            .match_result(scrutinee, &oob_arms, span, driver_fn.id, &empty_future)
+            .expect_err("OOB binding must fail");
+        assert_eq!(err_oob.message, "invalid Result binding");
+
+        // Point the arm binding at the bool parameter of driver to trigger
+        // payload type mismatch.
+        let bad_ty_arms = arms.clone();
+        let mut prog_bad_ty = program.clone();
+        let ok_binding_id = bad_ty_arms[0].binding;
+        prog_bad_ty.locals[ok_binding_id.0].ty = ValueType::Bool;
+        let driver_bad_ty = prog_bad_ty
+            .functions()
+            .iter()
+            .filter_map(|f| f.as_ordinary())
+            .find(|f| f.name == "driver")
+            .unwrap();
+        let mut c_bad_ty = Checker::new(&prog_bad_ty, driver_bad_ty);
+        c_bad_ty
+            .statements(&driver_bad_ty.body[..1], driver_bad_ty.id)
+            .unwrap();
+        let err_bad_ty = c_bad_ty
+            .match_result(
+                scrutinee,
+                &bad_ty_arms,
+                span,
+                driver_bad_ty.id,
+                &empty_future,
+            )
+            .expect_err("mismatched binding type must fail");
+        assert_eq!(err_bad_ty.message, "invalid Result binding type");
+
+        // 3. Consuming a Result local after clearing its outcome entry triggers
+        // the missing Result outcome authority invariant guard.
+        let mut c_no_auth = Checker::new(&program, driver_fn);
+        c_no_auth
+            .statements(&driver_fn.body[..1], driver_fn.id)
+            .unwrap();
+        let ValueStatement::Let { local: r_local, .. } = driver_fn.body[0] else {
+            panic!("expected Let");
+        };
+        c_no_auth.outcomes.clear();
+        let err_no_auth = c_no_auth
+            .consume(Place::Local(r_local), span, Transfer::Return(driver_fn.id))
+            .expect_err("missing Result outcome authority must fail");
+        assert_eq!(err_no_auth.message, "missing Result outcome authority");
+
+        // 4. Direct replace_owned on a linear local and malformed arm_on_error
+        // calls fail closed without panicking.
+        let linear_src = "
+type Code = range 0..10;
+linear record Token { id: Code }
+record Boxed { id: Code }
+function retire_token(t: Token) {
+    let Token { id } = t;
+    let _u = id;
+}
+function ret_val(t: Token) -> Code {
+    let Token { id } = t;
+    return id;
+}
+function pair_tokens(a: Token, b: Token) {
+    let Token { id: ia } = a;
+    let Token { id: ib } = b;
+    let _u = ia + ib;
+}
+function plain_only(b: Boxed) {
+    let _u = b.id;
+}
+function mk_token() -> Token {
+    return Token { id: 1 };
+}
+function holder() {
+    let mutable t1 = Token { id: 1 };
+    let t2 = Token { id: 2 };
+    let b = Boxed { id: 3 };
+    retire_token(t1);
+    retire_token(t2);
+    plain_only(b);
+}
+";
+        let lin_prog =
+            types::check(resolve::resolve(&parse_source(linear_src).unwrap()).unwrap()).unwrap();
+        let find_fn = |name: &str| {
+            lin_prog
+                .functions()
+                .iter()
+                .filter_map(|f| f.as_ordinary())
+                .find(|f| f.name == name)
+                .unwrap()
+        };
+        let holder_fn = find_fn("holder");
+        let retire_id = find_fn("retire_token").id;
+        let ret_val_id = find_fn("ret_val").id;
+        let pair_id = find_fn("pair_tokens").id;
+        let plain_id = find_fn("plain_only").id;
+        let mk_tok_id = find_fn("mk_token").id;
+
+        let mut c_lin = Checker::new(&lin_prog, holder_fn);
+        c_lin
+            .statements(&holder_fn.body[..3], holder_fn.id)
+            .unwrap();
+        let ValueStatement::Let { local: t1_id, .. } = holder_fn.body[0] else {
+            panic!("t1");
+        };
+        let ValueStatement::Let { local: t2_id, .. } = holder_fn.body[1] else {
+            panic!("t2");
+        };
+        let ValueStatement::Let { local: b_id, .. } = holder_fn.body[2] else {
+            panic!("b");
+        };
+        let tok_rec_id = lin_prog
+            .records()
+            .iter()
+            .find(|r| r.name == "Token")
+            .unwrap()
+            .id;
+        let box_rec_id = lin_prog
+            .records()
+            .iter()
+            .find(|r| r.name == "Boxed")
+            .unwrap()
+            .id;
+
+        let tok_expr_1 = TypedExpr {
+            kind: ExprKind::Local(t1_id),
+            ty: ExprType::Record(tok_rec_id),
+            span,
+        };
+        let tok_expr_2 = TypedExpr {
+            kind: ExprKind::Local(t2_id),
+            ty: ExprType::Record(tok_rec_id),
+            span,
+        };
+        let box_expr = TypedExpr {
+            kind: ExprKind::Local(b_id),
+            ty: ExprType::Record(box_rec_id),
+            span,
+        };
+
+        // Direct replace_owned on an immutable local hits provenance_error, while
+        // replace_owned on a mutable linear local hits linear_overwrite_diagnostic.
+        let mut c_immut = c_lin.clone();
+        assert!(c_immut.replace_owned(t2_id, &tok_expr_1, span).is_err());
+        let mut c_overwrite = c_lin.clone();
+        c_overwrite.linear.remove(&Place::Local(t1_id));
+        let ov_err = c_overwrite
+            .replace_owned(t1_id, &tok_expr_2, span)
+            .expect_err("linear replace_owned must fail closed");
+        assert!(ov_err.message.contains("cannot overwrite unconsumed"));
+
+        // Unknown FunctionId, value-returning callee, wrong argument count,
+        // non-direct linear call argument, zero linear arguments, and two linear
+        // arguments all fail closed in arm_on_error.
+        for (bad_callee, bad_args, bad_target) in [
+            (
+                FunctionId(999),
+                vec![tok_expr_1.clone()],
+                Place::Local(t1_id),
+            ),
+            (ret_val_id, vec![tok_expr_1.clone()], Place::Local(t1_id)),
+            (retire_id, Vec::new(), Place::Local(t1_id)),
+            (
+                retire_id,
+                vec![TypedExpr {
+                    kind: ExprKind::Call {
+                        function: mk_tok_id,
+                        arguments: Vec::new(),
+                    },
+                    ty: ExprType::Record(tok_rec_id),
+                    span,
+                }],
+                Place::Local(t1_id),
+            ),
+            (plain_id, vec![box_expr], Place::Local(t1_id)),
+            (
+                pair_id,
+                vec![tok_expr_1.clone(), tok_expr_2],
+                Place::Local(t1_id),
+            ),
+        ] {
+            let mut probe = c_lin.clone();
+            assert!(probe
+                .arm_on_error(bad_target, bad_callee, &bad_args, span)
+                .is_err());
+        }
     }
 }

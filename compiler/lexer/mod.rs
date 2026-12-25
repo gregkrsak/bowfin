@@ -516,7 +516,7 @@ pub(crate) fn lex_with_comments(
             ),
             _ => {
                 return Err(LexError {
-                    message: format!("unexpected character `{}`", b as char),
+                    message: format!("unexpected character '{}'", b as char),
                     span: Span {
                         line,
                         column,
@@ -656,7 +656,7 @@ mod tests {
         );
 
         let err = lex("a # b").unwrap_err();
-        assert_eq!(err.message, "unexpected character `#`");
+        assert_eq!(err.message, "unexpected character '#'");
         assert_eq!((err.span.start, err.span.end), (2, 3));
     }
 }

@@ -183,7 +183,7 @@ fn value_arguments(
     if arguments.len() != arity {
         return Err(Diagnostic::semantic(
             span,
-            format!("wrong argument count for `{name}`"),
+            format!("wrong argument count for {name}"),
             format!("expected {} arguments, found {}", arity, arguments.len()),
         )
         .into());
@@ -224,7 +224,7 @@ fn value_function(
     if return_type.is_some() && falls_through(&f.body) {
         return Err(Diagnostic::semantic(
             f.span,
-            "function may reach its closing brace without returning; value-returning Bowfin functions require `return expression;`",
+            "function may reach its closing brace without returning; value-returning Bowfin functions require 'return expression;'",
             "every structural function-completing path requires an explicit correctly typed return; while retains its false exit even for constant conditions; implicit block-tail returns are not supported",
         )
         .into());
@@ -470,7 +470,7 @@ fn value_statements(
                         format!(
                             "record destructuring pattern for {} cannot unpack expression of type {}",
                             program.record(*record).name,
-                            display_type(program, initializer.ty).replace('\x60', "")
+                            display_type(program, initializer.ty)
                         ),
                         "destructure an expression whose type is the exact named record or linear record",
                     )
@@ -544,7 +544,7 @@ fn value_statements(
                     _ => {
                         let local = match owner {
                             hir::Place::Local(id) => *id,
-                            hir::Place::Parameter(id) => return Err(Diagnostic::semantic(*owner_span, format!("cannot assign field of parameter `{}`", program.parameter(*id).name), "field assignment requires a directly named mutable owned record local; mutable owned parameters are unsupported").into()),
+                            hir::Place::Parameter(id) => return Err(Diagnostic::semantic(*owner_span, format!("cannot assign field of parameter {}", program.parameter(*id).name), "field assignment requires a directly named mutable owned record local; mutable owned parameters are unsupported").into()),
                         };
                         let ValueType::Record(record) = ty else {
                             return Err(Diagnostic::semantic(*owner_span, "field assignment requires an owned record local", format!("found {}", display_type(program, ty.into()))).into());
@@ -552,7 +552,7 @@ fn value_statements(
                         let target = program.local(local);
                         if !target.mutable {
                             return Err(Diagnostic::semantic(*owner_span,
-                                format!("cannot assign field of immutable local `{}`", target.name),
+                                format!("cannot assign field of immutable local {}", target.name),
                                 "field assignment requires a let mut / let mutable owned record local").into());
                         }
                         (record, Some(local))
@@ -568,7 +568,7 @@ fn value_statements(
                         Box::new(Diagnostic::semantic(
                             *field_span,
                             format!(
-                                "unknown field `{field_name}` for record `{}`",
+                                "unknown field {field_name} for record {}",
                                 program.record(record).name
                             ),
                             "assign a declared Copy field of the actual root record",
@@ -611,7 +611,7 @@ fn value_statements(
                 let local = match target {
                     hir::Place::Local(local) => *local,
                     hir::Place::Parameter(parameter) => {
-                        return Err(Diagnostic::semantic(*span, format!("cannot assign parameter `{}`", program.parameter(*parameter).name), "direct reassignment requires an ordinary local; mutable owned parameters are unsupported").into());
+                        return Err(Diagnostic::semantic(*span, format!("cannot assign parameter {}", program.parameter(*parameter).name), "direct reassignment requires an ordinary local; mutable owned parameters are unsupported").into());
                     }
                 };
                 let target = program.local(local);
@@ -622,12 +622,12 @@ fn value_statements(
                     target.ty,
                     ValueType::SharedRef(_) | ValueType::MutableRef(_)
                 ) {
-                    return Err(Diagnostic::semantic(*span, format!("cannot reassign reference local `{}`", target.name), "reference provenance replacement is unresolved; direct reassignment requires a mutable owned Copy local").into());
+                    return Err(Diagnostic::semantic(*span, format!("cannot reassign reference local {}", target.name), "reference provenance replacement is unresolved; direct reassignment requires a mutable owned Copy local").into());
                 }
                 if !target.mutable {
                     return Err(Diagnostic::semantic(
                         *span,
-                        format!("cannot assign immutable local `{}`", target.name),
+                        format!("cannot assign immutable local {}", target.name),
                         "direct reassignment requires a let mut / let mutable local",
                     )
                     .into());
@@ -674,7 +674,7 @@ fn value_statements(
             } => {
                 let callee = ordinary_callee(functions, *function, *span)?;
                 if callee.return_type.is_some() {
-                    return Err(Diagnostic::semantic(*span, format!("value-returning function `{}` cannot be called as a statement", callee.name), "values cannot be silently discarded; no-value ordinary calls alone are statements").into());
+                    return Err(Diagnostic::semantic(*span, format!("value-returning function {} cannot be called as a statement", callee.name), "values cannot be silently discarded; no-value ordinary calls alone are statements").into());
                 }
                 let arguments = call_arguments(program, functions, callee, arguments, *span)?;
                 hir::ValueStatement::CallNoValue {
@@ -728,7 +728,7 @@ fn check_on_error_statement(
             format!(
                 "on error compensation function {} must return no value, found {}",
                 callee.name,
-                display_type(program, ExprType::from(return_ty)).replace('\x60', "")
+                display_type(program, ExprType::from(return_ty))
             ),
             detail,
         )
@@ -875,7 +875,7 @@ fn check_on_error_statement(
                         format!(
                             "cannot arm on error for non-linear binding {} of type {} in call to {}",
                             binding_name,
-                            display_type(program, ExprType::from(binding_ty)).replace('\x60', ""),
+                            display_type(program, ExprType::from(binding_ty)),
                             callee.name
                         ),
                         "on error compensation applies only to linear bindings declared from a linear record type",
@@ -1009,9 +1009,9 @@ fn check_value(
         if *value < range.min || *value > range.max {
             return Err(Diagnostic::semantic(
                 expression.span,
-                format!("{boundary} literal outside named range `{}`", range.name),
+                format!("{boundary} literal outside named range {}", range.name),
                 format!(
-                    "value {value} is outside inclusive bounds {}..{} of range `{}`",
+                    "value {value} is outside inclusive bounds {}..{} of range {}",
                     range.min, range.max, range.name
                 ),
             )
@@ -1075,9 +1075,9 @@ fn display_type(program: &Program, ty: ExprType) -> String {
         ExprType::Result(id) => format!("Result type #{}", id.0),
         ExprType::Bool => "Bool".into(),
         ExprType::IntegerLiteral => "IntegerLiteral".into(),
-        ExprType::Range(id) => format!("range `{}`", program.range(id).name),
-        ExprType::Record(id) => format!("record `{}`", program.record(id).name),
-        ExprType::Resource(_) => "resource `Sensor`".into(),
+        ExprType::Range(id) => format!("range {}", program.range(id).name),
+        ExprType::Record(id) => format!("record {}", program.record(id).name),
+        ExprType::Resource(_) => "resource Sensor".into(),
         ExprType::SharedRef(ty) => format!("&{}", display_referent(program, ty)),
         ExprType::MutableRef(ty) => format!("&mut {}", display_referent(program, ty)),
     }
@@ -1099,11 +1099,11 @@ fn incompatible(
 ) -> Box<Diagnostic> {
     let message = match (left, right) {
         (ExprType::Range(a), ExprType::Range(b)) if a != b => format!(
-            "incompatible named range types for {operator}: `{}` and `{}`",
+            "incompatible named range types for {operator}: {} and {}",
             program.range(a).name,
             program.range(b).name
         ),
-        _ => format!("incompatible operand types for `{operator}`"),
+        _ => format!("incompatible operand types for {operator}"),
     };
     let rule = match operator {
         "&&" | "||" => "both operands must be Bool",
@@ -1312,7 +1312,7 @@ fn expression(
             let record = match ty {
                 ValueType::Record(id) => id,
                 ValueType::SharedRef(hir::ReferentType::Record(id)) | ValueType::MutableRef(hir::ReferentType::Record(id)) => id,
-                ValueType::SharedRef(_) | ValueType::MutableRef(_) => return Err(Diagnostic::semantic(*field_span, "reference field read requires a record referent", format!("the reference has type {}; its referent is not a record with field `{field_name}`", display_type(program, ty.into()))).into()),
+                ValueType::SharedRef(_) | ValueType::MutableRef(_) => return Err(Diagnostic::semantic(*field_span, "reference field read requires a record referent", format!("the reference has type {}; its referent is not a record with field {field_name}", display_type(program, ty.into()))).into()),
                 _ => return Err(Diagnostic::semantic(span, "field read requires an owned record parameter or local", format!("found {}", display_type(program, ty.into()))).into()),
             };
             let field = program
@@ -1325,7 +1325,7 @@ fn expression(
                     Box::new(Diagnostic::semantic(
                         *field_span,
                         format!(
-                            "unknown field `{field_name}` for record `{}`",
+                            "unknown field {field_name} for record {}",
                             program.record(record).name
                         ),
                         "read a declared field of the named record",
@@ -1362,7 +1362,7 @@ fn expression(
                     return Err(Diagnostic::semantic(
                         span,
                         format!(
-                            "record parameter `{}` is not a numeric expression",
+                            "record parameter {} is not a numeric expression",
                             parameter.name
                         ),
                         "use its declared constrained field",
@@ -1431,7 +1431,7 @@ fn expression(
         } => {
             let callee = ordinary_callee(functions, *function, span)?;
             let Some(return_type) = callee.return_type else {
-                return Err(Diagnostic::semantic(span, format!("no-value function `{}` cannot be used as an expression", callee.name), "NoValue calls produce no expression value; invoke them only as standalone call statements").into());
+                return Err(Diagnostic::semantic(span, format!("no-value function {} cannot be used as an expression", callee.name), "NoValue calls produce no expression value; invoke them only as standalone call statements").into());
             };
             let typed = call_arguments(program, functions, callee, arguments, span)?;
             let ty = value_type(return_type, callee.span)?.into();
@@ -1562,7 +1562,7 @@ mod tests {
             }
             let errors = check(resolved).unwrap_err();
             assert!(errors[0].message.contains("incompatible named range types"));
-            assert!(errors[0].message.contains("`display` and `display`"));
+            assert!(errors[0].message.contains("display and display"));
         }
     }
     #[test]

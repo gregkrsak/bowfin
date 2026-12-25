@@ -102,7 +102,7 @@ reject!(
     "reference activity is unsupported in while conditions"
 );
 accept!(inner_loop_uses_outer_created_reference, "fn run(flag: bool, value: Percent) -> Percent { while flag { let view = &value; while flag { let observed = *view; } } return value; }");
-reject!(inner_loop_transfers_outer_mutable_reference, "fn run(flag: bool, value: Percent) -> Percent { let mut current = value; while flag { let access = &mut current; while flag { let next = access; } } return current; }", "Ownership", "loop-carried mutable reference `access`");
+reject!(inner_loop_transfers_outer_mutable_reference, "fn run(flag: bool, value: Percent) -> Percent { let mut current = value; while flag { let access = &mut current; while flag { let next = access; } } return current; }", "Ownership", "loop-carried mutable reference access");
 reject!(inner_condition_outer_handle_rejected_as_condition, "fn run(flag: bool, value: Percent) -> Percent { while flag { let view = &value; while owner(*view) {} } return value; }", "Ownership", "unsupported in while conditions");
 reject!(live_shared_header_loan_blocks_new_mutable_borrow, "fn run(flag: bool, value: Percent) -> Percent { let mut current = value; let view = &current; while flag { let access = &mut current; } return *view; }", "Ownership", "while shared borrow is active");
 reject!(live_exclusive_header_loan_blocks_new_shared_borrow, "fn run(flag: bool, value: Percent) -> Percent { let mut current = value; let access = &mut current; while flag { let view = &current; } return *access; }", "Ownership", "while exclusive borrow is active");

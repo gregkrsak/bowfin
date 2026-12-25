@@ -157,8 +157,7 @@ fn equal_bounds_do_not_create_equal_range_identities() {
     };
     assert!(errors
         .iter()
-        .all(|error| error.message
-            == "incompatible named range types for <=: `Unused` and `Percent`"));
+        .all(|error| error.message == "incompatible named range types for <=: Unused and Percent"));
 }
 
 #[test]
@@ -183,7 +182,7 @@ fn parsing_preserves_unresolved_precondition_names_and_spans() {
     assert_eq!(access.field, "charge");
     assert!(access.span.end > access.span.start);
     let errors = resolve::resolve(&ast).unwrap_err();
-    assert!(errors[0].message.contains("unknown parameter `missing`"));
+    assert!(errors[0].message.contains("unknown parameter missing"));
     assert_eq!(errors[0].span, left.span);
     let state_only = SOURCE.replace(
         "requires amount <= battery.charge",
@@ -194,7 +193,7 @@ fn parsing_preserves_unresolved_precondition_names_and_spans() {
     };
     assert!(errors[0]
         .message
-        .contains("invalid field reference `other.charge`"));
+        .contains("invalid field reference other.charge"));
 }
 
 #[test]

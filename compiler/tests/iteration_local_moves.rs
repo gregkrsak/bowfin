@@ -81,16 +81,16 @@ accept!(sibling_loops_have_distinct_static_locals, "fn run(flag: bool) -> bool {
 accept!(constant_false_still_classifies_iteration_local, "fn run() -> bool { while false { let ticket = fresh(); let done = consume(ticket); } return true; }");
 accept!(constant_true_still_classifies_iteration_local, "fn run() -> bool { while true { let ticket = fresh(); let done = consume(ticket); } return true; }");
 
-reject!(carried_parameter_to_binding, "fn run(flag: bool, ticket: Ticket) -> bool { while flag { let moved = ticket; } return true; }", "Ownership", "pre-existing non-Copy value `ticket`");
-reject!(carried_local_to_call, "fn run(flag: bool) -> bool { let ticket = fresh(); while flag { let done = consume(ticket); } return true; }", "Ownership", "pre-existing non-Copy value `ticket`");
+reject!(carried_parameter_to_binding, "fn run(flag: bool, ticket: Ticket) -> bool { while flag { let moved = ticket; } return true; }", "Ownership", "pre-existing non-Copy value ticket");
+reject!(carried_local_to_call, "fn run(flag: bool) -> bool { let ticket = fresh(); while flag { let done = consume(ticket); } return true; }", "Ownership", "pre-existing non-Copy value ticket");
 reject!(carried_parameter_to_call, "fn run(flag: bool, ticket: Ticket) -> bool { while flag { let done = consume(ticket); } return true; }", "Ownership", "pre-existing-state boundary");
 reject!(carried_in_one_nested_branch, "fn run(flag: bool, ticket: Ticket) -> bool { while flag { if flag { let done = consume(ticket); } } return true; }", "Ownership", "pre-existing non-Copy");
 reject!(carried_in_both_nested_branches, "fn run(flag: bool, ticket: Ticket) -> bool { while flag { if flag { let done = consume(ticket); } else { let done = consume(ticket); } } return true; }", "Ownership", "pre-existing non-Copy");
 reject!(carried_in_nested_loop, "fn run(flag: bool, ticket: Ticket) -> bool { while flag { while flag { let done = consume(ticket); } } return true; }", "Ownership", "pre-existing non-Copy");
-reject!(outer_iteration_local_is_inner_carried, "fn run(flag: bool) -> bool { while flag { let ticket = fresh(); while flag { let done = consume(ticket); } } return true; }", "Ownership", "pre-existing non-Copy value `ticket`");
+reject!(outer_iteration_local_is_inner_carried, "fn run(flag: bool) -> bool { while flag { let ticket = fresh(); while flag { let done = consume(ticket); } } return true; }", "Ownership", "pre-existing non-Copy value ticket");
 reject!(outer_branch_local_is_inner_carried, "fn run(flag: bool) -> bool { while flag { if flag { let ticket = fresh(); while flag { let moved = ticket; } } } return true; }", "Ownership", "pre-existing non-Copy");
 reject!(outer_iteration_conditional_destination_is_inner_carried, "fn run(flag: bool) -> bool { while flag { let ticket = if flag { fresh() } else { fresh() }; while flag { let done = consume(ticket); } } return true; }", "Ownership", "pre-existing non-Copy");
-reject!(iteration_local_use_after_move, "fn run(flag: bool) -> bool { while flag { let ticket = fresh(); let moved = ticket; let done = consume(ticket); } return true; }", "Ownership", "use of moved value `ticket`");
+reject!(iteration_local_use_after_move, "fn run(flag: bool) -> bool { while flag { let ticket = fresh(); let moved = ticket; let done = consume(ticket); } return true; }", "Ownership", "use of moved value ticket");
 reject!(duplicate_argument_move, "fn run(flag: bool) -> bool { while flag { let ticket = fresh(); let done = pair(ticket, ticket); } return true; }", "Ownership", "use of moved value");
 reject!(joined_iteration_local_use, "fn run(flag: bool) -> bool { while flag { let ticket = fresh(); if flag { let done = consume(ticket); } let later = consume(ticket); } return true; }", "Ownership", "may have been moved");
 reject!(both_branch_moves_then_joined_use, "fn run(flag: bool) -> bool { while flag { let ticket = fresh(); if flag { let done = consume(ticket); } else { let done = consume(ticket); } let later = consume(ticket); } return true; }", "Ownership", "may have been moved");
@@ -106,7 +106,7 @@ reject!(
 reject!(branch_local_escapes_to_body, "fn run(flag: bool) -> bool { while flag { if flag { let ticket = fresh(); } let done = consume(ticket); } return true; }", "Resolve", "unknown value");
 reject!(ordered_locals_unchanged, "fn run(flag: bool) -> bool { while flag { let first = later; let later = fresh(); } return true; }", "Resolve", "unknown value");
 reject!(visible_shadowing_unchanged, "fn run(flag: bool, ticket: Ticket) -> bool { while flag { let ticket = fresh(); } return true; }", "Resolve", "duplicate");
-reject!(exact_record_identity_unchanged, "fn run(flag: bool) -> bool { while flag { let ticket = different(); let done = consume(ticket); } return true; }", "Type", "expected record `Ticket`, found record `Different`");
+reject!(exact_record_identity_unchanged, "fn run(flag: bool) -> bool { while flag { let ticket = different(); let done = consume(ticket); } return true; }", "Type", "expected record Ticket, found record Different");
 reject!(
     non_copy_condition_still_forbidden,
     "fn run(ticket: Ticket) -> bool { while consume(ticket) {} return true; }",
