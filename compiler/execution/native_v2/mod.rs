@@ -140,6 +140,8 @@ pub(in crate::execution) fn prepare_named_native_module_v2<'a>(
 }
 
 #[cfg(test)]
+mod differential_fuzz_tests;
+#[cfg(test)]
 mod differential_tests;
 #[cfg(test)]
 mod stage_n2b2b_tests;
