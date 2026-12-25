@@ -17,8 +17,11 @@
 </p>
 
 <p align="center">
-  <a href="https://bowfin-lang.com/">Website</a> ·
-  <a href="https://bowfin-lang.com/#start">Get Started</a> ·
+  <strong>Website:</strong>
+  <a href="https://bowfin-lang.com/">Home</a> ·
+  <a href="https://bowfin-lang.com/#start">Get Started</a>
+  <br>
+  <strong>GitHub:</strong>
   <a href="#a-quick-taste">Quick Taste</a> ·
   <a href="#try-bowfin-today">Try It Today</a> ·
   <a href="#one-language-with-escalating-assurance">Core Model</a> ·
