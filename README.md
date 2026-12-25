@@ -17,6 +17,8 @@
 </p>
 
 <p align="center">
+  <a href="https://bowfin-lang.com/">Website</a> ·
+  <a href="https://bowfin-lang.com/#start">Get Started</a> ·
   <a href="#a-quick-taste">Quick Taste</a> ·
   <a href="#try-bowfin-today">Try It Today</a> ·
   <a href="#one-language-with-escalating-assurance">Core Model</a> ·
@@ -105,6 +107,8 @@ The goal is engineering clarity—making visible what the compiler knows, what t
 
 ## Try Bowfin today
 
+**New to Bowfin?** Follow the guided macOS, Linux, and Windows install walkthrough at **[bowfin-lang.com/#start](https://bowfin-lang.com/#start)**, or see [compiler/README.md](compiler/README.md) for direct source-build instructions (a Rust toolchain is used to build the prototype binary; no Rust knowledge is needed to write Bowfin).
+
 With the `bowfin` binary installed, you can verify contracts, compile an ordinary or `sensor-demo` program to a standalone native Linux x86-64 binary, inspect emitted LLVM IR or C17 offline, or execute ordinary MIR through the reference interpreter:
 
 ```sh
@@ -127,8 +131,6 @@ bowfin build examples/ordinary_run.bow \
 # Execute directly through the cross-platform bounded MIR interpreter
 bowfin run examples/ordinary_run.bow --function demo
 ```
-
-*Building `bowfin` from source? See [compiler/README.md](compiler/README.md) for one-time source build instructions (requires a Rust toolchain to compile the prototype binary; no Rust knowledge is needed to write Bowfin).*
 
 > [!CAUTION]
 > **Honest experimental boundary (Stage N2B-2 — not production-ready)**
