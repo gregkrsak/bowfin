@@ -1,0 +1,195 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            bin: bowfin
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: bowfin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: bowfin.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' compiler/Cargo.toml | head -n 1)"
+          if [ -z "$CARGO_VER" ]; then
+            echo "Could not read version from compiler/Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME:-}" == "push" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "$TAG_VER" != "$CARGO_VER" ]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match compiler/Cargo.toml version ${CARGO_VER}" >&2
+              exit 1
+            fi
+          fi
+          echo "version=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install musl target on Linux
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -vV
+          cargo build --release --locked --target "${{ matrix.target }}" --bin bowfin
+
+      - name: Smoke test release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          "$BIN" --version
+          "$BIN" >/dev/null
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="bowfin-${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "staging-pkg/${STAGE}" dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "staging-pkg/${STAGE}/"
+          cp LICENSE NOTICE README.md "staging-pkg/${STAGE}/"
+          tar -C staging-pkg -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "bowfin-${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          $dir = Join-Path "staging-pkg" $stage
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" -Destination $dir
+          Copy-Item "LICENSE", "NOTICE", "README.md" -Destination $dir
+          Compress-Archive -Path $dir -DestinationPath "dist/$stage.zip" -Force
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/bowfin-${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  checksum:
+    name: checksum
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          shopt -s nullglob
+          ARCHIVES=(bowfin-*.tar.gz bowfin-*.zip)
+          if [ "${#ARCHIVES[@]}" -ne 3 ]; then
+            echo "Expected 3 release archives, found ${#ARCHIVES[@]}" >&2
+            ls -la
+            exit 1
+          fi
+          sha256sum "${ARCHIVES[@]}" | sort -k 2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    name: publish pre-release
+    needs: checksum
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Verify archives and publish GitHub Pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          (cd artifacts && sha256sum -c SHA256SUMS.txt)
+          shopt -s nullglob
+          ARCHIVES=(artifacts/bowfin-*.tar.gz artifacts/bowfin-*.zip)
+          if [ "${#ARCHIVES[@]}" -ne 3 ]; then
+            echo "Expected 3 release archives, found ${#ARCHIVES[@]}" >&2
+            exit 1
+          fi
+          cat << 'NOTES' > release-notes.md
+          Early technical preview of the Bowfin compiler (`Goldfish`).
+
+          ## What is included
+          - **Linux (x86_64, static musl):** self-contained binary with no glibc version dependency.
+          - **macOS (Apple Silicon arm64):** native binary. Because binaries are currently unsigned, macOS Gatekeeper may require right-clicking and choosing Open on first run.
+          - **Windows (x86_64):** native binary. Because binaries are currently unsigned, Windows SmartScreen may require clicking More info -> Run anyway on first run.
+          - **`SHA256SUMS.txt`:** SHA-256 checksums for every archive.
+
+          ## Current scope
+          - Full frontend (`check`), static verifier (`verify`), and Reference Machine Interpreter (`run`) work across Linux, macOS, and Windows.
+          - Experimental Stage N2B-2 native compilation (`Direct LLVM` and `Restricted C17`) is currently verified on `x86_64` Linux.
+          NOTES
+          gh release create "$TAG" "${ARCHIVES[@]}" artifacts/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --prerelease \
+            --title "Bowfin ${TAG} (Goldfish)" \
+            --notes-file release-notes.md
