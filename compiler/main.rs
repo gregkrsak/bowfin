@@ -7,9 +7,11 @@ use std::{
 
 #[cfg(test)]
 use bowfin_compiler::{ast, hir, lexer, parse_source_with_facts};
+// Import RELEASE_CODENAME from the compiler library crate root so CLI identity,
+// tests, and GitHub Actions workflows share one canonical codename definition.
 use bowfin_compiler::{
     compile_source_with_facts, diagnostics::Diagnostic, execution, source_facts, verify,
-    FrontendError,
+    FrontendError, RELEASE_CODENAME,
 };
 mod lint_reporting;
 mod run_reporting;
@@ -17,12 +19,10 @@ mod run_reporting;
 // Compile-time target identity; argv[0] cannot select a different implementation.
 const COMMAND: &str = env!("CARGO_BIN_NAME");
 
-// Compile-time Cargo package version rendered dynamically in --version, welcome,
-// and --help headers so CLI identity never drifts from compiler/Cargo.toml.
+// Compile-time Cargo package version rendered dynamically alongside
+// bowfin_compiler::RELEASE_CODENAME in --version, welcome, and --help headers
+// so CLI identity never drifts from compiler/Cargo.toml or compiler/lib.rs.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-// Canonical public release codename paired with the active Bowfin 0.0.x line.
-const RELEASE_CODENAME: &str = "Tetra";
 
 fn main() {
     if let Err(code) = run() {

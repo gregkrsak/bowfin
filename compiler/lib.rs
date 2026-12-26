@@ -25,6 +25,13 @@ use std::fmt;
 use ast::Program;
 use source_facts::{SourceFacts, SourcePrepared};
 
+/// Canonical public release codename paired with the active Bowfin package
+/// version in compiler/Cargo.toml. The verify and release GitHub Actions
+/// workflows parse this exact declaration line alongside compiler/Cargo.toml
+/// version as the single repository source of truth for release identity; keep
+/// it on a single top-level line in this exact format when updating codenames.
+pub const RELEASE_CODENAME: &str = "Tetra";
+
 #[derive(Debug)]
 pub enum FrontendError {
     Lex(lexer::LexError),

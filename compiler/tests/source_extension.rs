@@ -926,6 +926,13 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
             let output = invoke(binary, "run", &examples().join(format!("{name}.bow")), &selected_options(root, scenario));
             assert_result(&output, expected);
         }
+        // Derive the expected authority-account compiler prefix dynamically
+        // from CARGO_PKG_VERSION so corpus audit checks track manifest bumps
+        // automatically while migration_tests.rs retains pinned M1 fixtures.
+        let expected_audit_prefix = format!(
+            "authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/{}\n",
+            env!("CARGO_PKG_VERSION")
+        );
         for (name, root, finish) in [
             ("trusted_sensor", "sample", false),
             ("sensor_finish", "sample", true),
@@ -940,7 +947,7 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
             assert_eq!(output.status.code(), Some(0));
             assert!(output.stderr.is_empty());
             let text = String::from_utf8(output.stdout).unwrap();
-            assert!(text.starts_with("authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/0.0.2\n"));
+            assert!(text.starts_with(&expected_audit_prefix));
             assert!(text.contains(&format!("name={root}")));
             assert!(text.contains("cleanup-only-release="));
             assert_eq!(text.contains("possible finish protocol:"), finish);
