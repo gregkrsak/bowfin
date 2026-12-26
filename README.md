@@ -244,7 +244,7 @@ Three operating principles govern what ships in Bowfin and how we present it:
 2. **"When we design the compiler, we are engineers. When we present users with a product, we are not engineers."**
    Internal proofs and compiler mechanics stay rigorous under the hood, while installs, docs, and diagnostics speak plain English without leaking plumbing.
 3. **"If we haven't watched it work, we don't claim it works."**
-   Every shipped capability on `prod` is backed by live execution evidence, with no untested shortcuts or aspirational claims.
+   Every shipped capability is backed by live execution evidence, with no untested shortcuts or aspirational claims.
 
 ---
 
