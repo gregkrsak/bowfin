@@ -21,7 +21,7 @@ fn example(name: &str) -> String {
 
 #[test]
 fn m2_version_and_usage_identify_canonical_bowfin_command() {
-    let version = format!("Bowfin v{} (Goldfish)\n", env!("CARGO_PKG_VERSION"));
+    let version = format!("Bowfin v{} (Tetra)\n", env!("CARGO_PKG_VERSION"));
     for flag in ["--version", "-V"] {
         let output = invoke(&[flag]);
         assert_eq!(output.status.code(), Some(0));
@@ -122,7 +122,7 @@ fn m2_selected_results_and_audit_preserve_m1_authority() {
     );
     assert!(output.stderr.is_empty());
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/0.0.1\ncatalog=bowfin.sensor-demo.catalog.v1\nprofile=bowfin.sensor-demo.profile.v1\nassumptions=bowfin.sensor-demo.assumptions.v1\n"));
+    assert!(text.starts_with("authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/0.0.2\ncatalog=bowfin.sensor-demo.catalog.v1\nprofile=bowfin.sensor-demo.profile.v1\nassumptions=bowfin.sensor-demo.assumptions.v1\n"));
     assert!(text.contains("root: function=0 name=sample"));
     assert!(text.contains("cleanup-only-release="));
     assert!(!text.contains("klyxr."));
@@ -277,7 +277,7 @@ fn m2_actual_output_byte_neighbors_are_exact() {
 fn m2_cargo_metadata_selects_sole_canonical_bowfin_binary() {
     assert_eq!(env!("CARGO_PKG_NAME"), "bowfin-compiler");
     assert_eq!(env!("CARGO_CRATE_NAME"), "toolchain_identity");
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.0.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.0.2");
     assert_eq!(option_env!("CARGO_BIN_EXE_klyxr"), None);
     assert!(
         !Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -302,14 +302,14 @@ fn m2_cargo_metadata_selects_sole_canonical_bowfin_binary() {
 }
 
 // Verify that invoking `bowfin` with zero arguments exits 0 with empty stderr
-// and prints the exact Goldfish welcome banner derived dynamically from
+// and prints the exact Tetra welcome banner derived dynamically from
 // CARGO_PKG_VERSION, matching the `--version` / `-V` identity header.
 #[test]
 fn issue_207_no_args_welcome_banner_and_version_codename_are_exact() {
     let pkg_version = env!("CARGO_PKG_VERSION");
     let expected_welcome = format!(
         "\
-Bowfin v{pkg_version} (Goldfish)
+Bowfin v{pkg_version} (Tetra)
 Copyright (c) 2026 Greg M. Krsak
 Licensed under Apache-2.0 WITH LLVM-exception
 https://bowfin-lang.com/
@@ -335,7 +335,7 @@ Run 'bowfin --help' for all commands, options, and exit codes.\n"
     let version_out = invoke_expecting(&["--version"], 0);
     assert!(version_out.stderr.is_empty());
     let version_str = String::from_utf8(version_out.stdout).unwrap();
-    assert_eq!(version_str, format!("Bowfin v{pkg_version} (Goldfish)\n"));
+    assert_eq!(version_str, format!("Bowfin v{pkg_version} (Tetra)\n"));
     assert!(expected_welcome.starts_with(version_str.trim_end()));
     assert!(!expected_welcome.contains("Sturgeon"));
     assert!(!expected_welcome.contains("vertical-slice prototype"));
@@ -358,7 +358,7 @@ fn issue_207_help_reference_covers_every_main_flag_command_and_exit_code() {
     let profiles_help_text = String::from_utf8(profiles_out.stdout).unwrap();
 
     // Both help surfaces must open with the live Cargo package version header.
-    let expected_header = format!("Bowfin v{} (Goldfish)\n", env!("CARGO_PKG_VERSION"));
+    let expected_header = format!("Bowfin v{} (Tetra)\n", env!("CARGO_PKG_VERSION"));
     assert!(help_text.starts_with(&expected_header), "{help_text}");
     assert!(
         profiles_help_text.starts_with(&expected_header),

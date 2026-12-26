@@ -37,7 +37,7 @@ jobs:
 
       - name: Verify default Cargo command
         run: |
-          test "$(cargo run --locked --quiet -- --version)" = "Bowfin v0.0.1 (Goldfish)"
+          test "$(cargo run --locked --quiet -- --version)" = "Bowfin v0.0.2 (Tetra)"
 
       - name: Verify clean network clone and installed commands
         shell: bash
@@ -74,7 +74,7 @@ jobs:
             printf 'Installed check %s passed: ' "$label"
             cat "$M7_TEMP/$label.out"
           }
-          printf '%s\n' 'Bowfin v0.0.1 (Goldfish)' > "$M7_TEMP/bowfin-version.expected"
+          printf '%s\n' 'Bowfin v0.0.2 (Tetra)' > "$M7_TEMP/bowfin-version.expected"
           check_installed bowfin-version "$M7_TEMP/bowfin-version.expected" "$M7_INSTALL/bin/bowfin" --version
 
           cp "$M7_SOURCE/examples/ordinary_run.bow" "$M7_TEMP/ordinary.bow"
