@@ -22,7 +22,7 @@ const COMMAND: &str = env!("CARGO_BIN_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Canonical public release codename paired with the active Bowfin 0.0.x line.
-const RELEASE_CODENAME: &str = "Goldfish";
+const RELEASE_CODENAME: &str = "Tetra";
 
 fn main() {
     if let Err(code) = run() {
