@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(max-width: 767px)" srcset="./assets/readme-banner-mobile.png">
-    <img src="./assets/readme-banner.png" alt="Bowfin fish logo and wordmark — Systems programming you can reason about" width="100%">
+    <img src="./assets/readme-banner.png" alt="Bowfin fish logo and wordmark: Systems programming you can reason about" width="100%">
   </picture>
 </p>
 
@@ -37,13 +37,13 @@
 
 > **Memory safety is the beginning of the argument, not the end.**
 
-**Bowfin** is a systems programming language in development that combines **ownership-based memory safety**, **first-class contracts**, **explicit effects**, **domain-aware types**, and **incremental formal verification**—backed today by a verified frontend, a bounded MIR interpreter, and an experimental dual-backend native compiler for 64-bit Linux.
+**Bowfin** is a systems programming language in development that combines **ownership-based memory safety**, **first-class contracts**, **explicit effects**, **domain-aware types**, and **incremental formal verification**, backed today by a verified frontend, a bounded MIR interpreter, and an experimental dual-backend native compiler for 64-bit Linux.
 
 ---
 
 ## A quick taste
 
-Systems bugs rarely stop at invalid pointers. Real software has domain bounds, invariants, and operational rules that usually live in comments or review checklists. Bowfin puts them directly in the language—starting with [examples/battery.bow](examples/battery.bow):
+Systems bugs rarely stop at invalid pointers. Real software has domain bounds, invariants, and operational rules that usually live in comments or review checklists. Bowfin puts them directly in the language, starting with [examples/battery.bow](examples/battery.bow):
 
 <!-- canonical-battery-example:begin -->
 ```bowfin
@@ -104,7 +104,7 @@ known:
   </picture>
 </p>
 
-The goal is engineering clarity—making visible what the compiler knows, what the verifier proved, what the programmer assumed, and where the guarantees stop.
+The goal is engineering clarity: making visible what the compiler knows, what the verifier proved, what the programmer assumed, and where the guarantees stop.
 
 ---
 
@@ -136,7 +136,7 @@ bowfin run examples/ordinary_run.bow --function demo
 ```
 
 > [!CAUTION]
-> **Honest experimental boundary (Stage N2B-2 — not production-ready)**
+> **Honest experimental boundary (Stage N2B-2, not production-ready)**
 >
 > Native executable linking currently targets `x86_64-unknown-linux-gnu` at `-O0` for ordinary functions, explicit `effects` clauses, `Result` / `match` / `or return` propagation, resource-free owned Move record replacement, and retained linear `Sensor` custody under `--profile sensor-demo`, pairing Direct LLVM (pinned `llc-18`, no Clang frontend) and Restricted C17 (authentic GNU `gcc`) under 3-way differential parity against the reference interpreter.
 >
@@ -146,7 +146,7 @@ bowfin run examples/ordinary_run.bow --function demo
 
 ## One language with escalating assurance
 
-Verification is not a second language you graduate into—it is an assurance level you apply where consequences justify the cost. Alongside contracts, operational rules such as forbidden allocation or blocking become compiler-visible effects, and [documentation is reviewed as part of the program's human-facing contract](docs/DOCUMENTATION_POLICY.md).
+Verification is not a second language you graduate into; it is an assurance level you apply where consequences justify the cost. Alongside contracts, operational rules such as forbidden allocation or blocking become compiler-visible effects, and [documentation is reviewed as part of the program's human-facing contract](docs/DOCUMENTATION_POLICY.md).
 
 <p align="center">
   <picture>
@@ -212,7 +212,7 @@ Each systems and verification language draws the boundary between compiler guara
 - **C++:** Adds RAII, templates, and language-level runtime-checked C++26 contracts for high-performance systems, without compiler-enforced aliasing safety or an integrated verifier.
 - **Zig:** Optimizes for explicit C replacement with slice bounds checking, safety modes, and arbitrary bit-width integers, relying on `std.debug.assert` and allocator-passing idioms rather than static proof.
 - **Rust:** Proved that ownership and borrowing scale to general systems work; domain ranges, pre/postconditions, and formal verification live in library wrappers and external tools (Kani, Verus).
-- **Blood:** Pairs compile-time ownership/borrows, `linear` types, and capability-gated `std.Unsafe` (pre-alpha ownership checker) with compile-time `needs {}` service capabilities, typed `fails {}` error rows, runtime-checked `where` refinements and `requires`/`ensures` contracts, and BIR bounds/overflow abstract interpretation plus `pkg/verify` model checking—without static proof of user contracts (`anomalyco/blood` `v0.0.19`).
+- **Blood:** Pairs compile-time ownership/borrows, `linear` types, and capability-gated `std.Unsafe` (pre-alpha ownership checker) with compile-time `needs {}` service capabilities, typed `fails {}` error rows, runtime-checked `where` refinements and `requires`/`ensures` contracts, and BIR bounds/overflow abstract interpretation plus `pkg/verify` model checking, without static proof of user contracts (`anomalyco/blood` `v0.0.19`).
 - **Dafny:** Makes predicate subset types, `requires`/`ensures` contracts, heap framing, and Z3 SMT proof first-class, while targeting GC-managed host runtimes rather than ownership-controlled bare-metal systems.
 - **Ada/SPARK:** Set the industrial bar for first-class range types, SPARK contracts, dataflow aspects, and integrated proof (`GNATprove`); Bowfin brings that specification rigor to an ownership-native, modern systems syntax.
 
@@ -232,6 +232,19 @@ Bowfin is an early-stage language project. CI workflows report regression and do
 ### Go deeper in `docs/`
 
 [Documentation map](docs/README.md) · [Install & quickstart](compiler/README.md) · [Compiler engineering reference](compiler/REFERENCE.md) · [Documentation policy](docs/DOCUMENTATION_POLICY.md) · [Bounded execution](docs/BOUNDED_EXECUTION.md) · [Sentinel 0 reference app](docs/SENTINEL.md) · [Native target roadmap](docs/TARGET_ROADMAP.md) · [Design principles](docs/ai/DESIGN_PRINCIPLES.md) · [Language decisions](docs/ai/LANGUAGE_DECISIONS.md) · [Toolchain constraints](docs/ai/TOOLCHAIN_CONSTRAINTS.md)
+
+---
+
+## How we build Bowfin
+
+Three operating principles govern what ships in Bowfin and how we present it:
+
+1. **"Only widen the surface area when the bedrock doesn't move."**
+   New syntax, targets, and features wait until the existing core is quiet, tested, and free of known bugs.
+2. **"When we design the compiler, we are engineers. When we present users with a product, we are not engineers."**
+   Internal proofs and compiler mechanics stay rigorous under the hood, while installs, docs, and diagnostics speak plain English without leaking plumbing.
+3. **"If we haven't watched it work, we don't claim it works."**
+   Every shipped capability is backed by live execution evidence, with no untested shortcuts or aspirational claims.
 
 ---
 
