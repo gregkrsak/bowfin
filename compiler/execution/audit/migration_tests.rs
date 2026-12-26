@@ -27,7 +27,7 @@ const MAPPINGS: [(Field, &str, &str); 5] = [
     (
         Field::Compiler,
         "klyxr-compiler/0.0.1",
-        "bowfin-compiler/0.0.1",
+        "bowfin-compiler/0.0.2",
     ),
     (
         Field::Catalog,
@@ -57,7 +57,7 @@ const LEGACY_HEADER: &str = concat!(
 const CURRENT_HEADER: &str = concat!(
     "authority account v1\n",
     "target=bowfin.ordinary-mir.v1\n",
-    "compiler=bowfin-compiler/0.0.1\n",
+    "compiler=bowfin-compiler/0.0.2\n",
     "catalog=bowfin.sensor-demo.catalog.v1\n",
     "profile=bowfin.sensor-demo.profile.v1\n",
     "assumptions=bowfin.sensor-demo.assumptions.v1\n",
@@ -194,7 +194,7 @@ fn m1_unknown_wrong_role_and_neighbor_machine_identities_reject() {
         [
             "bowfin-compiler/unknown",
             "Bowfin-compiler/0.0.1",
-            "bowfin-compiler/0.0.2",
+            "bowfin-compiler/0.0.1",
             "bowfin-compiler/0.0.10",
         ],
         [

@@ -940,7 +940,7 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
             assert_eq!(output.status.code(), Some(0));
             assert!(output.stderr.is_empty());
             let text = String::from_utf8(output.stdout).unwrap();
-            assert!(text.starts_with("authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/0.0.1\n"));
+            assert!(text.starts_with("authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/0.0.2\n"));
             assert!(text.contains(&format!("name={root}")));
             assert!(text.contains("cleanup-only-release="));
             assert_eq!(text.contains("possible finish protocol:"), finish);

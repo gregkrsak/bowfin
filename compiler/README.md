@@ -95,7 +95,7 @@ bowfin --version
 ```
 You should see:
 ```text
-Bowfin v0.0.1 (Goldfish)
+Bowfin v0.0.2 (Tetra)
 ```
 
 > **Seeing `command not found` after restarting your terminal?**

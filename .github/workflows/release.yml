@@ -226,7 +226,7 @@ jobs:
             exit 1
           fi
           cat << 'NOTES' > release-notes.md
-          Early technical preview of the Bowfin compiler (`Goldfish`).
+          Early technical preview of the Bowfin compiler (`Tetra`).
 
           ## What is included
           - **Linux (x86_64, static musl):** self-contained binary with no glibc version dependency.
@@ -241,5 +241,5 @@ jobs:
           gh release create "$TAG" "${ARCHIVES[@]}" artifacts/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --prerelease \
-            --title "Bowfin ${TAG} (Goldfish)" \
+            --title "Bowfin ${TAG} (Tetra)" \
             --notes-file release-notes.md
