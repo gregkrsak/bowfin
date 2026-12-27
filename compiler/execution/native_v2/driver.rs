@@ -138,8 +138,7 @@ impl<'a> NativeBuildSession<'a> {
     }
 
     // Closed NativeTarget stamped into this admitted build session.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::execution) const fn target(&self) -> NativeTarget {
+    pub const fn target(&self) -> NativeTarget {
         self.prepared.target()
     }
 
@@ -183,9 +182,9 @@ pub fn admit_native_build<'a>(
     admit_native_build_for_target(executable, entry_name, NativeTarget::X86_64UnknownLinuxGnu)
 }
 
-// Admit entry_name over executable for an explicit closed NativeTarget without
-// exposing any unverified public CLI --target flag during Phase 1 of Issue #255.
-pub(in crate::execution) fn admit_native_build_for_target<'a>(
+// Admit entry_name over executable for an explicit closed NativeTarget, lower
+// NativePlanV2, and verify 1-to-1 MIR correspondence before invoking host tools.
+pub fn admit_native_build_for_target<'a>(
     executable: &'a CheckedExecutable,
     entry_name: &str,
     target: NativeTarget,
@@ -307,25 +306,19 @@ fn compile_native_executable(
     request: &NativeBuildRequest,
 ) -> Result<(), NativeBuildError> {
     let target = prepared.target();
-    match target.object_format() {
-        ObjectFormat::PeCoff => {
-            return Err(NativeBuildError::Toolchain(format!(
-                "PE-COFF executable linking for target {} is not yet enabled in Phase 1; use --emit-llvm or --emit-c for offline source inspection",
-                target.triple()
-            )));
-        }
-        ObjectFormat::Elf => {
-            if NativeTarget::host() != Some(target) {
-                return Err(NativeBuildError::Toolchain(format!(
-                    "Stage N2A executable linking for target {} requires a matching {} host (use --emit-llvm or --emit-c for offline source inspection)",
-                    target.triple(),
-                    target.triple()
-                )));
-            }
-        }
+    if NativeTarget::host() != Some(target) {
+        let host_desc = match NativeTarget::host() {
+            Some(host) => host.triple(),
+            None => "an unsupported host platform",
+        };
+        return Err(NativeBuildError::Toolchain(format!(
+            "Stage N2B-2 native executable linking for target {} requires a matching host platform (current host is {}; use --emit-llvm or --emit-c for offline cross-target emission)",
+            target.triple(),
+            host_desc
+        )));
     }
 
-    let gcc = resolve_authentic_gcc(request.gcc_override.as_deref())
+    let gcc = resolve_authentic_gcc_for_target(request.gcc_override.as_deref(), target)
         .map_err(NativeBuildError::Toolchain)?;
 
     let scratch = ScratchWorkspace::new(match backend {
@@ -380,28 +373,42 @@ fn compile_native_executable(
                 NativeBuildError::Toolchain(format!("failed to stage emitted Restricted C17: {e}"))
             })?;
 
-            compile_c17_object(
+            compile_c17_object_for_format(
                 &gcc,
+                target.object_format(),
                 &scratch.dir,
                 &c_path,
                 &module_obj,
+                &[],
                 "Restricted C17 module",
             )?;
         }
     }
 
-    compile_c17_object(
+    compile_c17_object_for_format(
         &gcc,
+        target.object_format(),
         &scratch.dir,
         &rt_c,
         &rt_obj,
+        &[],
         "bowfin_rt_v2 host runtime adapter",
     )?;
 
-    let staged_exe = scratch.dir.join("bowfin_native_exe");
+    let staged_exe = scratch
+        .dir
+        .join(format!("bowfin_native_exe{}", target.executable_suffix()));
+    let link_flags: &[&str] = match target.object_format() {
+        ObjectFormat::Elf => &["-m64", "-pie", "-Wl,-z,relro,-z,now,-z,noexecstack"],
+        ObjectFormat::PeCoff => &[
+            "-m64",
+            "-static",
+            "-Wl,--nxcompat,--dynamicbase,--high-entropy-va",
+        ],
+    };
     run_checked_tool(
         Command::new(&gcc)
-            .args(["-m64", "-pie", "-Wl,-z,relro,-z,now,-z,noexecstack"])
+            .args(link_flags)
             .arg(&module_obj)
             .arg(&rt_obj)
             .arg("-o")
@@ -429,7 +436,7 @@ pub(in crate::execution) fn compile_prepared_shared_object(
     match target.object_format() {
         ObjectFormat::PeCoff => {
             return Err(NativeBuildError::Toolchain(format!(
-                "PE-COFF shared-library linking for target {} is not yet enabled in Phase 1",
+                "PE-COFF shared-library linking for target {} is not yet enabled until Phase 3",
                 target.triple()
             )));
         }
@@ -444,7 +451,8 @@ pub(in crate::execution) fn compile_prepared_shared_object(
         }
     }
 
-    let gcc = resolve_authentic_gcc(gcc_override).map_err(NativeBuildError::Toolchain)?;
+    let gcc = resolve_authentic_gcc_for_target(gcc_override, target)
+        .map_err(NativeBuildError::Toolchain)?;
 
     let scratch = ScratchWorkspace::new(match backend {
         NativeBackend::Llvm => "so-llvm",
@@ -556,22 +564,43 @@ fn compile_c17_object_with_extra_args(
     extra_args: &[&str],
     unit_label: &str,
 ) -> Result<(), NativeBuildError> {
+    compile_c17_object_for_format(
+        gcc,
+        ObjectFormat::Elf,
+        include_dir,
+        src_path,
+        obj_path,
+        extra_args,
+        unit_label,
+    )
+}
+
+// Compile a C17 translation unit with authentic GNU gcc, including -fPIC on
+// ELF targets and omitting -fPIC on 64-bit Windows PE-COFF targets where x64
+// code is inherently RIP-relative and -fPIC triggers MinGW warnings under -Werror.
+fn compile_c17_object_for_format(
+    gcc: &Path,
+    object_format: ObjectFormat,
+    include_dir: &Path,
+    src_path: &Path,
+    obj_path: &Path,
+    extra_args: &[&str],
+    unit_label: &str,
+) -> Result<(), NativeBuildError> {
+    let mut cmd = Command::new(gcc);
+    cmd.args(["-std=c17", "-O0", "-m64"]);
+    if object_format == ObjectFormat::Elf {
+        cmd.arg("-fPIC");
+    }
+    cmd.args(["-fno-strict-aliasing", "-I"])
+        .arg(include_dir)
+        .args(extra_args)
+        .args(["-Wall", "-Wextra", "-Werror", "-c"])
+        .arg(src_path)
+        .arg("-o")
+        .arg(obj_path);
     run_checked_tool(
-        Command::new(gcc)
-            .args([
-                "-std=c17",
-                "-O0",
-                "-m64",
-                "-fPIC",
-                "-fno-strict-aliasing",
-                "-I",
-            ])
-            .arg(include_dir)
-            .args(extra_args)
-            .args(["-Wall", "-Wextra", "-Werror", "-c"])
-            .arg(src_path)
-            .arg("-o")
-            .arg(obj_path),
+        &mut cmd,
         &format!("authentic gcc C17 compilation ({unit_label})"),
     )
 }
@@ -693,6 +722,55 @@ pub(super) fn resolve_pinned_llc(cli_override: Option<&Path>) -> Result<PathBuf,
     resolve_pinned_llc_with_env(cli_override, env_override.as_deref().map(Path::new))
 }
 
+// Construct rustup llvm-tools-preview llc binary paths (<sysroot>/lib/rustlib/<host>/bin/llc[.exe])
+// from rustc --print sysroot and rustc -vV stdout strings.
+fn build_rustc_sysroot_llc_candidates(sysroot_stdout: &str, vv_stdout: &str) -> Vec<PathBuf> {
+    let sysroot = sysroot_stdout.trim();
+    if sysroot.is_empty() {
+        return Vec::new();
+    }
+    let Some(host) = vv_stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    else {
+        return Vec::new();
+    };
+    let bin_dir = Path::new(sysroot)
+        .join("lib")
+        .join("rustlib")
+        .join(host)
+        .join("bin");
+    if cfg!(windows) {
+        vec![bin_dir.join("llc.exe"), bin_dir.join("llc")]
+    } else {
+        vec![bin_dir.join("llc"), bin_dir.join("llc.exe")]
+    }
+}
+
+// Probe active rustc for its llvm-tools-preview bin directory when installed.
+fn probe_rustc_sysroot_llc_candidates() -> Vec<PathBuf> {
+    let (Ok(sysroot_out), Ok(vv_out)) = (
+        Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .stdin(Stdio::null())
+            .output(),
+        Command::new("rustc")
+            .arg("-vV")
+            .stdin(Stdio::null())
+            .output(),
+    ) else {
+        return Vec::new();
+    };
+    if !sysroot_out.status.success() || !vv_out.status.success() {
+        return Vec::new();
+    }
+    let sysroot_str = String::from_utf8_lossy(&sysroot_out.stdout);
+    let vv_str = String::from_utf8_lossy(&vv_out.stdout);
+    build_rustc_sysroot_llc_candidates(&sysroot_str, &vv_str)
+}
+
 fn resolve_pinned_llc_with_env(
     cli_override: Option<&Path>,
     env_override: Option<&Path>,
@@ -704,11 +782,12 @@ fn resolve_pinned_llc_with_env(
         return verify_llc_candidate(from_env, false).map(|()| from_env.to_path_buf());
     }
 
+    // 1. Probe explicit LLVM 18 binary names on PATH and standard Unix locations.
     for raw in [
         "llc-18",
+        "llc-18.exe",
         "/usr/bin/llc-18",
         "/usr/lib/llvm-18/bin/llc",
-        "llc",
     ] {
         let cand = Path::new(raw);
         if verify_llc_candidate(cand, true).is_ok() {
@@ -716,33 +795,35 @@ fn resolve_pinned_llc_with_env(
         }
     }
 
+    // 2. Probe <rustc --print sysroot>/lib/rustlib/<host>/bin/llc[.exe] from the
+    //    pinned Rust 1.80.0 llvm-tools-preview component before unversioned PATH llc.
+    for sysroot_cand in probe_rustc_sysroot_llc_candidates() {
+        if verify_llc_candidate(&sysroot_cand, true).is_ok() {
+            return Ok(sysroot_cand);
+        }
+    }
+
+    // 3. Fallback to unversioned llc on PATH, still enforcing LLVM major version 18.
+    for raw in ["llc", "llc.exe"] {
+        let cand = Path::new(raw);
+        if verify_llc_candidate(cand, true).is_ok() {
+            return Ok(cand.to_path_buf());
+        }
+    }
+
     Err(
-        "pinned LLVM 18 static compiler (llc-18) not found; install llvm-18 or specify --llc <path> / BOWFIN_LLC"
+        "pinned LLVM 18 static compiler (llc-18) not found; install llvm-18 / rustup llvm-tools-preview or specify --llc <path> / BOWFIN_LLC"
             .to_owned(),
     )
 }
 
-fn verify_llc_candidate(cand: &Path, require_llvm_18: bool) -> Result<(), String> {
-    let out = Command::new(cand)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("unable to execute llc candidate '{}': {e}", cand.display()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "llc candidate '{}' exited with non-zero status on --version",
-            cand.display()
-        ));
-    }
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+// Validate an llc --version banner string for authenticity, x86-64 target
+// registration, non-Clang identity, and optional pinned LLVM 18 major version.
+fn verify_llc_version_banner(cand: &Path, text: &str, require_llvm_18: bool) -> Result<(), String> {
     let lower = text.to_ascii_lowercase();
     if lower.contains("clang version") {
         return Err(format!(
-            "llc candidate '{}' is a Clang frontend; Stage N2A Direct LLVM forbids Clang",
+            "llc candidate '{}' is a Clang frontend; Stage N2B-2 Direct LLVM forbids Clang",
             cand.display()
         ));
     }
@@ -767,50 +848,190 @@ fn verify_llc_candidate(cand: &Path, require_llvm_18: bool) -> Result<(), String
     Ok(())
 }
 
-/// Resolve an authentic GNU `gcc` compiler/linker (rejecting `cc` inference and
-/// Clang/AppleClang wrappers via both `-v` and `-x c -E -dM -`).
-pub(super) fn resolve_authentic_gcc(cli_override: Option<&Path>) -> Result<PathBuf, String> {
-    let env_override = env::var_os("BOWFIN_GCC").filter(|v| !v.is_empty());
-    resolve_authentic_gcc_with_env(cli_override, env_override.as_deref().map(Path::new))
+fn verify_llc_candidate(cand: &Path, require_llvm_18: bool) -> Result<(), String> {
+    let out = Command::new(cand)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("unable to execute llc candidate '{}': {e}", cand.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "llc candidate '{}' exited with non-zero status on --version",
+            cand.display()
+        ));
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    verify_llc_version_banner(cand, &text, require_llvm_18)
 }
 
+// Resolve an authentic GNU gcc compiler and linker for the running host target.
+#[cfg(test)]
+pub(super) fn resolve_authentic_gcc(cli_override: Option<&Path>) -> Result<PathBuf, String> {
+    let target = NativeTarget::host().unwrap_or(NativeTarget::X86_64UnknownLinuxGnu);
+    resolve_authentic_gcc_for_target(cli_override, target)
+}
+
+// Resolve an authentic GNU gcc compiler and linker validated against target
+// (rejecting cc/cc.exe inference, Clang wrappers, and mismatched target triples).
+pub(super) fn resolve_authentic_gcc_for_target(
+    cli_override: Option<&Path>,
+    target: NativeTarget,
+) -> Result<PathBuf, String> {
+    let env_override = env::var_os("BOWFIN_GCC").filter(|v| !v.is_empty());
+    resolve_authentic_gcc_with_env_for_target(
+        cli_override,
+        env_override.as_deref().map(Path::new),
+        target,
+    )
+}
+
+#[cfg(test)]
 fn resolve_authentic_gcc_with_env(
     cli_override: Option<&Path>,
     env_override: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    let target = NativeTarget::host().unwrap_or(NativeTarget::X86_64UnknownLinuxGnu);
+    resolve_authentic_gcc_with_env_for_target(cli_override, env_override, target)
+}
+
+fn resolve_authentic_gcc_with_env_for_target(
+    cli_override: Option<&Path>,
+    env_override: Option<&Path>,
+    target: NativeTarget,
+) -> Result<PathBuf, String> {
     if let Some(explicit) = cli_override {
-        return verify_gcc_candidate(explicit).map(|()| explicit.to_path_buf());
+        return verify_gcc_candidate_for_target(explicit, target).map(|()| explicit.to_path_buf());
     }
     if let Some(from_env) = env_override {
-        return verify_gcc_candidate(from_env).map(|()| from_env.to_path_buf());
+        return verify_gcc_candidate_for_target(from_env, target).map(|()| from_env.to_path_buf());
     }
 
-    for raw in [
-        "gcc",
-        "/usr/bin/gcc",
-        "gcc-14",
-        "/usr/bin/gcc-14",
-        "gcc-13",
-        "/usr/bin/gcc-13",
-        "gcc-12",
-        "/usr/bin/gcc-12",
-    ] {
+    let candidates: &[&str] = match target {
+        NativeTarget::X86_64UnknownLinuxGnu => &[
+            "gcc",
+            "/usr/bin/gcc",
+            "gcc-14",
+            "/usr/bin/gcc-14",
+            "gcc-13",
+            "/usr/bin/gcc-13",
+            "gcc-12",
+            "/usr/bin/gcc-12",
+        ],
+        NativeTarget::X86_64PcWindowsGnu => &[
+            "gcc.exe",
+            "gcc",
+            r"C:\msys64\ucrt64\bin\gcc.exe",
+            r"C:\msys64\mingw64\bin\gcc.exe",
+            r"C:\mingw64\bin\gcc.exe",
+        ],
+    };
+
+    for &raw in candidates {
         let cand = Path::new(raw);
-        if verify_gcc_candidate(cand).is_ok() {
+        if verify_gcc_candidate_for_target(cand, target).is_ok() {
             return Ok(cand.to_path_buf());
         }
     }
 
-    Err(
-        "authentic GNU gcc (non-Clang) not found; install gcc or specify --gcc <path> / BOWFIN_GCC"
-            .to_owned(),
-    )
+    Err(format!(
+        "authentic GNU gcc (non-Clang) for target {} not found; install gcc / MinGW-w64 or specify --gcc <path> / BOWFIN_GCC",
+        target.triple()
+    ))
 }
 
-fn verify_gcc_candidate(cand: &Path) -> Result<(), String> {
-    if cand.file_name().and_then(|s| s.to_str()) == Some("cc") {
+// Check whether a candidate path uses the generic cc or cc.exe alias name
+// (matched case-insensitively across Unix and Windows filesystems).
+fn is_generic_cc_alias_filename(cand: &Path) -> bool {
+    let Some(name) = cand.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("cc") || name.eq_ignore_ascii_case("cc.exe")
+}
+
+// Check whether a #define <macro_name> line appears in gcc -dM -E output with
+// an exact identifier boundary (preventing prefix matches on longer macro names).
+fn has_defined_c_macro(macros: &str, macro_name: &str) -> bool {
+    for line in macros.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("#define") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix(macro_name) {
+            if after.is_empty()
+                || after.starts_with(' ')
+                || after.starts_with('\t')
+                || after.starts_with('(')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Validate gcc -v banner text and -x c -E -dM - predefined macros for authentic
+// non-Clang GNU GCC targeting the requested closed NativeTarget.
+fn verify_gcc_banners_and_macros(
+    cand: &Path,
+    v_text: &str,
+    macros: &str,
+    target: NativeTarget,
+) -> Result<(), String> {
+    let v_lower = v_text.to_ascii_lowercase();
+    if !v_lower.contains("gcc version")
+        || v_lower.contains("clang version")
+        || v_lower.contains("apple llvm")
+    {
         return Err(format!(
-            "gcc candidate '{}' uses generic cc alias; Stage N2A requires authentic GNU gcc",
+            "gcc candidate '{}' is not authentic GNU gcc (Clang/cc substitution is forbidden)",
+            cand.display()
+        ));
+    }
+
+    if !has_defined_c_macro(macros, "__GNUC__") || has_defined_c_macro(macros, "__clang__") {
+        return Err(format!(
+            "gcc candidate '{}' defines __clang__ or lacks __GNUC__",
+            cand.display()
+        ));
+    }
+
+    if !has_defined_c_macro(macros, "__x86_64__") {
+        return Err(format!(
+            "gcc candidate '{}' does not target 64-bit x86_64 (missing __x86_64__ macro)",
+            cand.display()
+        ));
+    }
+
+    match target {
+        NativeTarget::X86_64UnknownLinuxGnu => {
+            if !has_defined_c_macro(macros, "__linux__") {
+                return Err(format!(
+                    "gcc candidate '{}' does not target x86_64-unknown-linux-gnu (missing __linux__ macro)",
+                    cand.display()
+                ));
+            }
+        }
+        NativeTarget::X86_64PcWindowsGnu => {
+            if !has_defined_c_macro(macros, "__MINGW64__") {
+                return Err(format!(
+                    "gcc candidate '{}' does not target x86_64-pc-windows-gnu (missing __MINGW64__ macro)",
+                    cand.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_gcc_candidate_for_target(cand: &Path, target: NativeTarget) -> Result<(), String> {
+    if is_generic_cc_alias_filename(cand) {
+        return Err(format!(
+            "gcc candidate '{}' uses generic cc alias; Stage N2B-2 requires authentic GNU gcc",
             cand.display()
         ));
     }
@@ -830,17 +1051,7 @@ fn verify_gcc_candidate(cand: &Path) -> Result<(), String> {
         "{}\n{}",
         String::from_utf8_lossy(&v_out.stdout),
         String::from_utf8_lossy(&v_out.stderr)
-    )
-    .to_ascii_lowercase();
-    if !v_text.contains("gcc version")
-        || v_text.contains("clang version")
-        || v_text.contains("apple llvm")
-    {
-        return Err(format!(
-            "gcc candidate '{}' is not authentic GNU gcc (Clang/cc substitution is forbidden)",
-            cand.display()
-        ));
-    }
+    );
 
     let dm_out = Command::new(cand)
         .args(["-x", "c", "-E", "-dM", "-"])
@@ -859,13 +1070,7 @@ fn verify_gcc_candidate(cand: &Path) -> Result<(), String> {
         ));
     }
     let macros = String::from_utf8_lossy(&dm_out.stdout);
-    if !macros.contains("#define __GNUC__") || macros.contains("#define __clang__") {
-        return Err(format!(
-            "gcc candidate '{}' defines __clang__ or lacks __GNUC__",
-            cand.display()
-        ));
-    }
-    Ok(())
+    verify_gcc_banners_and_macros(cand, &v_text, &macros, target)
 }
 
 #[cfg(test)]
@@ -937,75 +1142,91 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn toolchain_probes_reject_clang_cc_non_18_llc_and_missing_overrides() {
         let scratch = ScratchWorkspace::new("probe-guards").expect("scratch");
 
-        let write_script = |name: &str, body: &str| {
-            let p = scratch.dir.join(name);
-            fs::write(&p, body).expect("write fake tool script");
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod +x");
-            p
-        };
+        // Generic cc and cc.exe filenames must be rejected case-insensitively on all platforms.
+        for alias in ["cc", "CC", "cc.exe", "CC.EXE", "Cc.Exe"] {
+            let alias_path = scratch.dir.join(alias);
+            let err = resolve_authentic_gcc_with_env(Some(&alias_path), None)
+                .expect_err("reject generic cc/cc.exe alias");
+            assert!(err.contains("generic cc alias"), "{err}");
+            assert!(!err.as_bytes().contains(&0x60));
+        }
 
-        // 1. Fake Clang pretending to be llc or gcc must be rejected.
-        let fake_clang = write_script(
-            "fake-clang",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-v\" ]; then\n  echo 'Debian clang version 18.1.8'\n  echo 'Registered Targets: x86-64'\n  exit 0\nfi\necho '#define __clang__ 1'\necho '#define __GNUC__ 4'\n",
-        );
-        let llc_clang_err =
-            resolve_pinned_llc_with_env(Some(&fake_clang), None).expect_err("reject clang as llc");
-        assert!(llc_clang_err.contains("Clang frontend"));
-        let gcc_clang_err = resolve_authentic_gcc_with_env(Some(&fake_clang), None)
-            .expect_err("reject clang as gcc");
-        assert!(gcc_clang_err.contains("not authentic GNU gcc"));
-
-        // 2. Fake wrapper hiding `clang` in `-v` but defining `__clang__` in `-dM -E` must be rejected.
-        let sneaky_clang = write_script(
-            "sneaky-gcc",
-            "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then\n  echo 'gcc version 12.2.0'\n  exit 0\nfi\necho '#define __GNUC__ 12'\necho '#define __clang__ 1'\n",
-        );
-        let sneaky_err = resolve_authentic_gcc_with_env(Some(&sneaky_clang), None)
-            .expect_err("reject sneaky __clang__ wrapper");
-        assert!(sneaky_err.contains("__clang__"));
-
-        // 3. Generic `cc` filename must be rejected even as an override.
-        let cc_alias = write_script(
-            "cc",
-            "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then echo 'gcc version 12.2.0'; exit 0; fi\necho '#define __GNUC__ 12'\n",
-        );
-        let cc_err =
-            resolve_authentic_gcc_with_env(Some(&cc_alias), None).expect_err("reject cc alias");
-        assert!(cc_err.contains("generic cc alias"));
-
-        // 4. Mock LLVM 16 `llc` is rejected under default LLVM 18 requirement,
-        //    but accepted when explicitly supplied via `--llc` or `BOWFIN_LLC`.
-        let fake_llc_16 = write_script(
-            "fake-llc-16",
-            "#!/bin/sh\necho 'Debian LLVM version 16.0.6'\necho '  Registered Targets:'\necho '    x86-64 - 64-bit X86'\n",
-        );
-        assert!(super::verify_llc_candidate(&fake_llc_16, true).is_err());
-        assert!(resolve_pinned_llc_with_env(Some(&fake_llc_16), None).is_ok());
-        assert!(resolve_pinned_llc_with_env(None, Some(&fake_llc_16)).is_ok());
-
-        // 5. Missing explicit override fails closed without falling back to system binaries.
+        // Missing explicit overrides fail closed on all platforms without falling back to PATH.
         let missing = scratch.dir.join("does-not-exist");
         assert!(resolve_pinned_llc_with_env(None, Some(&missing)).is_err());
         assert!(resolve_authentic_gcc_with_env(None, Some(&missing)).is_err());
 
-        // 6. Executable build with invalid override returns `NativeBuildError::Toolchain`.
-        let source = include_str!("../../../examples/ordinary_run.bow");
-        let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
-        let session = admit_native_build(&exec, "demo").expect("admit");
-        let err = session
-            .finish(&NativeBuildRequest {
-                mode: NativeOutputMode::Executable(NativeBackend::Llvm),
-                output_path: scratch.dir.join("never_created"),
-                llc_override: Some(fake_clang),
-                gcc_override: None,
-            })
-            .expect_err("must reject clang override in executable build");
-        assert!(matches!(err, NativeBuildError::Toolchain(_)));
+        #[cfg(unix)]
+        {
+            let write_script = |name: &str, body: &str| {
+                let p = scratch.dir.join(name);
+                fs::write(&p, body).expect("write fake tool script");
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+                p
+            };
+
+            // 1. Fake Clang pretending to be llc or gcc must be rejected.
+            let fake_clang = write_script(
+            "fake-clang",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-v\" ]; then\n  echo 'Debian clang version 18.1.8'\n  echo 'Registered Targets: x86-64'\n  exit 0\nfi\necho '#define __clang__ 1'\necho '#define __GNUC__ 4'\n",
+        );
+            let llc_clang_err = resolve_pinned_llc_with_env(Some(&fake_clang), None)
+                .expect_err("reject clang as llc");
+            assert!(llc_clang_err.contains("Clang frontend"));
+            let gcc_clang_err = resolve_authentic_gcc_with_env(Some(&fake_clang), None)
+                .expect_err("reject clang as gcc");
+            assert!(gcc_clang_err.contains("not authentic GNU gcc"));
+
+            // 2. Fake wrapper hiding clang in -v but defining __clang__ in -dM -E must be rejected.
+            let sneaky_clang = write_script(
+            "sneaky-gcc",
+            "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then\n  echo 'gcc version 12.2.0'\n  exit 0\nfi\necho '#define __GNUC__ 12'\necho '#define __clang__ 1'\n",
+        );
+            let sneaky_err = resolve_authentic_gcc_with_env(Some(&sneaky_clang), None)
+                .expect_err("reject sneaky __clang__ wrapper");
+            assert!(sneaky_err.contains("__clang__"));
+
+            // 3. Generic cc and cc.exe filenames must be rejected case-insensitively even as overrides.
+            let cc_alias = write_script(
+            "cc",
+            "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then echo 'gcc version 12.2.0'; exit 0; fi\necho '#define __GNUC__ 12'\n",
+        );
+            let cc_err =
+                resolve_authentic_gcc_with_env(Some(&cc_alias), None).expect_err("reject cc alias");
+            assert!(cc_err.contains("generic cc alias"));
+
+            // 4. Mock LLVM 16 llc is rejected under default LLVM 18 requirement,
+            //    but accepted when explicitly supplied via --llc or BOWFIN_LLC.
+            let fake_llc_16 = write_script(
+            "fake-llc-16",
+            "#!/bin/sh\necho 'Debian LLVM version 16.0.6'\necho '  Registered Targets:'\necho '    x86-64 - 64-bit X86'\n",
+        );
+            assert!(super::verify_llc_candidate(&fake_llc_16, true).is_err());
+            assert!(resolve_pinned_llc_with_env(Some(&fake_llc_16), None).is_ok());
+            assert!(resolve_pinned_llc_with_env(None, Some(&fake_llc_16)).is_ok());
+
+            // 5. Missing explicit override fails closed without falling back to system binaries.
+            let missing = scratch.dir.join("does-not-exist");
+            assert!(resolve_pinned_llc_with_env(None, Some(&missing)).is_err());
+            assert!(resolve_authentic_gcc_with_env(None, Some(&missing)).is_err());
+
+            // 6. Executable build with invalid override returns NativeBuildError::Toolchain.
+            let source = include_str!("../../../examples/ordinary_run.bow");
+            let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
+            let session = admit_native_build(&exec, "demo").expect("admit");
+            let err = session
+                .finish(&NativeBuildRequest {
+                    mode: NativeOutputMode::Executable(NativeBackend::Llvm),
+                    output_path: scratch.dir.join("never_created"),
+                    llc_override: Some(fake_clang),
+                    gcc_override: None,
+                })
+                .expect_err("must reject clang override in executable build");
+            assert!(matches!(err, NativeBuildError::Toolchain(_)));
+        }
     }
 
     #[test]
@@ -1263,30 +1484,30 @@ mod tests {
         let c_text = String::from_utf8(c_bytes).expect("utf8 .c");
         assert!(c_text.contains("Target Triple  : x86_64-pc-windows-gnu"));
 
-        // PeCoff Executable and SharedObject linking fail closed across both backends.
-        for mode in [
-            NativeOutputMode::Executable(NativeBackend::Llvm),
-            NativeOutputMode::Executable(NativeBackend::C),
-            NativeOutputMode::SharedObject(NativeBackend::Llvm),
-            NativeOutputMode::SharedObject(NativeBackend::C),
-        ] {
+        // PeCoff Executable fails closed on non-Windows hosts (cross-target rejection)
+        // and fails closed on Windows hosts when missing_gcc / missing_llc overrides are passed.
+        for backend in [NativeBackend::Llvm, NativeBackend::C] {
             let never_out = scratch.dir.join("never_linked.exe");
             let session =
                 admit_native_build_for_target(&exec, "demo", NativeTarget::X86_64PcWindowsGnu)
-                    .expect("admit win64 link check");
+                    .expect("admit win64 exe check");
             let err = session
                 .finish(&NativeBuildRequest {
-                    mode,
+                    mode: NativeOutputMode::Executable(backend),
                     output_path: never_out.clone(),
                     llc_override: Some(missing_llc.clone()),
                     gcc_override: Some(missing_gcc.clone()),
                 })
-                .expect_err("PeCoff linking must fail closed in Phase 1");
+                .expect_err("PeCoff Executable with cross-host or missing tools must fail closed");
             assert!(!never_out.exists());
             match &err {
                 NativeBuildError::Toolchain(msg) => {
-                    assert!(msg.contains("x86_64-pc-windows-gnu"));
-                    assert!(msg.contains("not yet enabled in Phase 1"));
+                    if NativeTarget::host() != Some(NativeTarget::X86_64PcWindowsGnu) {
+                        assert!(msg.contains("x86_64-pc-windows-gnu"), "{msg}");
+                        assert!(msg.contains("requires a matching host platform"), "{msg}");
+                    } else {
+                        assert!(msg.contains("missing-gcc"), "{msg}");
+                    }
                     assert!(!msg.as_bytes().contains(&0x60));
                 }
                 other => panic!("expected NativeBuildError::Toolchain, got {other:?}"),
@@ -1294,18 +1515,135 @@ mod tests {
             assert!(!err.to_string().as_bytes().contains(&0x60));
         }
 
-        // PeCoff in-process session loading fails closed with UnsupportedPlatform.
+        // PeCoff SharedObject linking remains fail-closed on all hosts until Phase 3.
+        for backend in [NativeBackend::Llvm, NativeBackend::C] {
+            let never_dll = scratch.dir.join("never_linked.dll");
+            let session =
+                admit_native_build_for_target(&exec, "demo", NativeTarget::X86_64PcWindowsGnu)
+                    .expect("admit win64 shared-object check");
+            let err = session
+                .finish(&NativeBuildRequest {
+                    mode: NativeOutputMode::SharedObject(backend),
+                    output_path: never_dll.clone(),
+                    llc_override: Some(missing_llc.clone()),
+                    gcc_override: Some(missing_gcc.clone()),
+                })
+                .expect_err("PeCoff SharedObject linking must fail closed until Phase 3");
+            assert!(!never_dll.exists());
+            match &err {
+                NativeBuildError::Toolchain(msg) => {
+                    assert!(msg.contains("x86_64-pc-windows-gnu"));
+                    assert!(msg.contains("not yet enabled until Phase 3"));
+                    assert!(!msg.as_bytes().contains(&0x60));
+                }
+                other => panic!("expected NativeBuildError::Toolchain, got {other:?}"),
+            }
+            assert!(!err.to_string().as_bytes().contains(&0x60));
+        }
+
+        // PeCoff in-process session loading remains fail-closed until Phase 3.
         let sess_err = validate_session_target(NativeTarget::X86_64PcWindowsGnu)
-            .expect_err("PeCoff session target must fail closed in Phase 1");
+            .expect_err("PeCoff session target must fail closed until Phase 3");
         match &sess_err {
             NativeSessionError::UnsupportedPlatform(msg) => {
                 assert!(msg.contains("PE-COFF"));
-                assert!(msg.contains("not yet enabled in Phase 1"));
+                assert!(msg.contains("not yet enabled until Phase 3"));
                 assert!(!msg.as_bytes().contains(&0x60));
             }
             other => panic!("expected UnsupportedPlatform, got {other:?}"),
         }
         assert!(!sess_err.to_string().as_bytes().contains(&0x60));
+    }
+
+    // Verify Phase 2 toolchain discovery helpers: rustc sysroot llvm-tools-preview
+    // llc path derivation, case-insensitive cc/cc.exe rejection, and target-authentic
+    // gcc predefined C macro validation for Linux (__linux__ + __x86_64__) and
+    // Windows MinGW-w64 (__MINGW64__ + __x86_64__).
+    #[test]
+    fn phase2_sysroot_llc_paths_and_gcc_target_macro_authenticity_guards() {
+        use super::super::abi::NativeTarget;
+        use std::path::Path;
+
+        let cands = super::build_rustc_sysroot_llc_candidates(
+            "/opt/rust/toolchains/1.80.0\n",
+            "rustc 1.80.0\nbinary: rustc\nhost: x86_64-pc-windows-msvc\nrelease: 1.80.0\n",
+        );
+        assert_eq!(cands.len(), 2);
+        assert!(cands.iter().any(|p| p
+            .ends_with("lib/rustlib/x86_64-pc-windows-msvc/bin/llc.exe")
+            || p.ends_with(r"lib\rustlib\x86_64-pc-windows-msvc\bin\llc.exe")));
+        assert!(
+            super::build_rustc_sysroot_llc_candidates("", "host: x86_64-unknown-linux-gnu")
+                .is_empty()
+        );
+        assert!(
+            super::build_rustc_sysroot_llc_candidates("/sysroot", "release: 1.80.0").is_empty()
+        );
+
+        let gcc_path = Path::new("x86_64-w64-mingw32-gcc.exe");
+        let valid_v =
+            "Using built-in specs.\ngcc version 16.2.0 (MinGW-W64 x86_64-ucrt-posix-seh)\n";
+        let linux_macros = "#define __GNUC__ 14\n#define __x86_64__ 1\n#define __linux__ 1\n";
+        let win64_macros = "#define __GNUC__ 16\n#define __x86_64__ 1\n#define __MINGW64__ 1\n";
+        let win32_macros = "#define __GNUC__ 16\n#define __i386__ 1\n#define __MINGW32__ 1\n#define __MINGW64_VERSION_MAJOR 14\n";
+
+        assert!(super::verify_gcc_banners_and_macros(
+            gcc_path,
+            valid_v,
+            linux_macros,
+            NativeTarget::X86_64UnknownLinuxGnu
+        )
+        .is_ok());
+        assert!(super::verify_gcc_banners_and_macros(
+            gcc_path,
+            valid_v,
+            win64_macros,
+            NativeTarget::X86_64PcWindowsGnu
+        )
+        .is_ok());
+
+        // Linux macros fail closed when targeting Windows, and Windows macros fail closed when targeting Linux.
+        let cross_err_1 = super::verify_gcc_banners_and_macros(
+            gcc_path,
+            valid_v,
+            linux_macros,
+            NativeTarget::X86_64PcWindowsGnu,
+        )
+        .unwrap_err();
+        assert!(cross_err_1.contains("__MINGW64__"), "{cross_err_1}");
+        assert!(!cross_err_1.as_bytes().contains(&0x60));
+
+        let cross_err_2 = super::verify_gcc_banners_and_macros(
+            gcc_path,
+            valid_v,
+            win64_macros,
+            NativeTarget::X86_64UnknownLinuxGnu,
+        )
+        .unwrap_err();
+        assert!(cross_err_2.contains("__linux__"), "{cross_err_2}");
+        assert!(!cross_err_2.as_bytes().contains(&0x60));
+
+        // 32-bit MinGW defining __MINGW64_VERSION_MAJOR without __x86_64__ or __MINGW64__ must fail closed.
+        let win32_err = super::verify_gcc_banners_and_macros(
+            gcc_path,
+            valid_v,
+            win32_macros,
+            NativeTarget::X86_64PcWindowsGnu,
+        )
+        .unwrap_err();
+        assert!(win32_err.contains("__x86_64__"), "{win32_err}");
+
+        // Prefix-only __MINGW64_VERSION_MAJOR with __x86_64__ still fails closed without exact __MINGW64__.
+        let prefix_only =
+            "#define __GNUC__ 16\n#define __x86_64__ 1\n#define __MINGW64_VERSION_MAJOR 14\n";
+        assert!(super::verify_gcc_banners_and_macros(
+            gcc_path,
+            valid_v,
+            prefix_only,
+            NativeTarget::X86_64PcWindowsGnu,
+        )
+        .unwrap_err()
+        .contains("__MINGW64__"));
     }
 
     // Resolve an authentic pinned LLVM 18 utility binary (such as opt or llvm-nm)
@@ -1316,12 +1654,20 @@ mod tests {
         use std::path::{Path, PathBuf};
         use std::process::Command;
 
+        let exe_ext = std::env::consts::EXE_SUFFIX;
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(llc_env) = std::env::var_os("BOWFIN_LLC").filter(|v| !v.is_empty()) {
             if let Some(parent) = Path::new(&llc_env).parent() {
+                if !exe_ext.is_empty() {
+                    candidates.push(parent.join(format!("{versioned_name}{exe_ext}")));
+                    candidates.push(parent.join(format!("{stem}{exe_ext}")));
+                }
                 candidates.push(parent.join(versioned_name));
                 candidates.push(parent.join(stem));
             }
+        }
+        if !exe_ext.is_empty() {
+            candidates.push(PathBuf::from(format!("{versioned_name}{exe_ext}")));
         }
         candidates.push(PathBuf::from(versioned_name));
         candidates.push(PathBuf::from(format!("/usr/bin/{versioned_name}")));
@@ -1337,16 +1683,20 @@ mod tests {
                     .to_owned();
                 let vv = String::from_utf8_lossy(&vv_out.stdout);
                 if let Some(host) = vv.lines().find_map(|l| l.strip_prefix("host: ")) {
-                    candidates.push(
-                        Path::new(&sysroot)
-                            .join("lib")
-                            .join("rustlib")
-                            .join(host.trim())
-                            .join("bin")
-                            .join(stem),
-                    );
+                    let bin_dir = Path::new(&sysroot)
+                        .join("lib")
+                        .join("rustlib")
+                        .join(host.trim())
+                        .join("bin");
+                    if !exe_ext.is_empty() {
+                        candidates.push(bin_dir.join(format!("{stem}{exe_ext}")));
+                    }
+                    candidates.push(bin_dir.join(stem));
                 }
             }
+        }
+        if !exe_ext.is_empty() {
+            candidates.push(PathBuf::from(format!("{stem}{exe_ext}")));
         }
         candidates.push(PathBuf::from(stem));
 
@@ -1490,13 +1840,18 @@ mod tests {
             String::from_utf8_lossy(&llc_out.stderr)
         );
 
-        // Verify COFF IMAGE_FILE_MACHINE_AMD64 (0x8664 little-endian) header magic.
+        // Verify COFF IMAGE_FILE_MACHINE_AMD64 (0x8664 little-endian) header magic
+        // and audit COFF symbol and string tables directly via pure-Rust pe_audit.
         let obj_bytes = fs::read(&sentinel_obj).expect("read sentinel_win64.obj");
         assert!(
             obj_bytes.len() >= 20 && obj_bytes[0] == 0x64 && obj_bytes[1] == 0x86,
             "expected IMAGE_FILE_MACHINE_AMD64 (0x8664) COFF header, got {:?}",
             &obj_bytes[..obj_bytes.len().min(4)]
         );
+        let audited_undef =
+            super::super::pe_audit::audit_coff_object_bytes(&obj_bytes, "sentinel_win64.obj")
+                .expect("pure-Rust COFF object symbol audit must pass on sentinel_win64.obj");
+        assert!(!audited_undef.is_empty());
 
         let nm_undef = Command::new(&nm_bin)
             .arg("-u")

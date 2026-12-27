@@ -24,14 +24,19 @@ use crate::{
 };
 pub use machine::conformance;
 pub use machine::trusted::{Event as TrustedEvent, ExecutionSession};
+pub use native_v2::abi::{NativeTarget, ObjectFormat};
 pub use native_v2::custody_view::{
     ActualCustodyView, CustodyCompletionPhase, CustodyCompletionState, CustodyCorrespondence,
     CustodyEngineKind, CustodyEngineProvenance, CustodyHolder, CustodyLiveSensor,
     CustodyPrimaryState, CustodyProtectedOutcome, CustodySlotSnapshot, CustodyViewError,
 };
 pub use native_v2::driver::{
-    admit_native_build, NativeBackend, NativeBuildError, NativeBuildRequest, NativeBuildSession,
-    NativeOutputMode, NativeRejectionDiagnostic, NativeRejectionSiteSummary,
+    admit_native_build, admit_native_build_for_target, NativeBackend, NativeBuildError,
+    NativeBuildRequest, NativeBuildSession, NativeOutputMode, NativeRejectionDiagnostic,
+    NativeRejectionSiteSummary,
+};
+pub use native_v2::pe_audit::{
+    audit_coff_object_bytes, audit_pe_coff_executable_bytes, is_allowed_windows_os_dll,
 };
 pub use native_v2::session::{
     NativeArtifactProvenanceV2, NativeExecutionSessionV2, NativeSessionConfigV2, NativeSessionError,
