@@ -12,14 +12,14 @@
 //! import that the existing final-import and rooted-call checks must inspect;
 //! no exception to those checks is granted here.
 
+use std::fs::{File, Metadata};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
-use std::{
-    fs::{File, Metadata},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        raw::{c_char, c_int},
-        unix::{ffi::OsStrExt, fs::MetadataExt},
-    },
+#[cfg(unix)]
+use std::os::{
+    fd::{AsRawFd, FromRawFd},
+    raw::{c_char, c_int},
+    unix::{ffi::OsStrExt, fs::MetadataExt},
 };
 
 use super::{
@@ -28,14 +28,63 @@ use super::{
     sha256,
 };
 
-// Linux UAPI `asm-generic/fcntl.h`, as used by the selected x86-64 target.
+// Linux UAPI asm-generic/fcntl.h constants used on the selected Unix host.
+#[cfg(unix)]
 const O_CLOEXEC: c_int = 0o2000000;
+#[cfg(unix)]
 const O_DIRECTORY: c_int = 0o200000;
+#[cfg(unix)]
 const O_NOFOLLOW: c_int = 0o400000;
+#[cfg(unix)]
 const O_PATH: c_int = 0o10000000;
 
+#[cfg(unix)]
 extern "C" {
     fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
+}
+
+// Win32 kernel32 handle metadata and path-resolution bindings used only when
+// compiling the Stage N1 product-observation test suite on Windows hosts so
+// NTFS 64-bit file-index identity, hard-link count, and reparse-point checks
+// execute natively alongside the full workspace test inventory.
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinByHandleFileInformation {
+    file_attributes: u32,
+    creation_time_low: u32,
+    creation_time_high: u32,
+    last_access_time_low: u32,
+    last_access_time_high: u32,
+    last_write_time_low: u32,
+    last_write_time_high: u32,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandle(
+        file: *mut std::ffi::c_void,
+        info: *mut WinByHandleFileInformation,
+    ) -> i32;
+    fn GetFinalPathNameByHandleW(
+        file: *mut std::ffi::c_void,
+        path: *mut u16,
+        cch_file_path: u32,
+        flags: u32,
+    ) -> u32;
 }
 
 const PLAN_MAX: u64 = 65_536;
@@ -1280,6 +1329,7 @@ struct Stamp {
     changed: (i64, i64),
 }
 
+#[cfg(unix)]
 fn stamp(meta: &Metadata) -> Stamp {
     Stamp {
         device: meta.dev(),
@@ -1294,11 +1344,94 @@ fn stamp(meta: &Metadata) -> Stamp {
     }
 }
 
+// Compute a platform file-identity stamp from an open descriptor and metadata.
+// Unix uses stat inode, device, mode, and timestamps directly; Windows queries
+// GetFileInformationByHandle for volume serial number, 64-bit NTFS file index,
+// link count, attributes, and FILETIME stamps.
+#[cfg(unix)]
+fn stamp_for_file(_file: &File, meta: &Metadata) -> Result<Stamp, ProductObservationError> {
+    Ok(stamp(meta))
+}
+
+#[cfg(windows)]
+fn query_windows_handle_info(
+    file: &File,
+) -> Result<WinByHandleFileInformation, ProductObservationError> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = WinByHandleFileInformation {
+        file_attributes: 0,
+        creation_time_low: 0,
+        creation_time_high: 0,
+        last_access_time_low: 0,
+        last_access_time_high: 0,
+        last_write_time_low: 0,
+        last_write_time_high: 0,
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    // SAFETY: file owns a live Win32 HANDLE across this call and info points to
+    // a writable stack-allocated BY_HANDLE_FILE_INFORMATION structure.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(ProductObservationError::File);
+    }
+    Ok(info)
+}
+
+#[cfg(windows)]
+fn stamp_for_file(file: &File, meta: &Metadata) -> Result<Stamp, ProductObservationError> {
+    use std::os::windows::fs::MetadataExt;
+    let info = query_windows_handle_info(file)?;
+    let inode = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    let size = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
+    Ok(Stamp {
+        device: u64::from(info.volume_serial_number),
+        inode,
+        mode: info.file_attributes,
+        links: u64::from(info.number_of_links),
+        uid: 0,
+        gid: 0,
+        size: size.max(meta.file_size()),
+        modified: (
+            i64::from(info.last_write_time_high),
+            i64::from(info.last_write_time_low),
+        ),
+        changed: (
+            i64::from(info.creation_time_high),
+            i64::from(info.creation_time_low),
+        ),
+    })
+}
+
+#[cfg(unix)]
+fn has_single_hard_link(_file: &File, meta: &Metadata) -> bool {
+    meta.nlink() == 1
+}
+
+#[cfg(windows)]
+fn has_single_hard_link(file: &File, _meta: &Metadata) -> bool {
+    query_windows_handle_info(file)
+        .map(|info| info.number_of_links == 1)
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
 fn directory(meta: &Metadata) -> bool {
     meta.is_dir() && meta.uid() == 0 && meta.gid() == 0 && meta.mode() & 0o7022 == 0
 }
 
-fn regular(meta: &Metadata, expected: ExpectedBytes) -> bool {
+#[cfg(windows)]
+fn directory(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+}
+
+#[cfg(unix)]
+fn regular_file(_file: &File, meta: &Metadata, expected: ExpectedBytes) -> bool {
     meta.is_file()
         && meta.uid() == 0
         && meta.gid() == 0
@@ -1307,11 +1440,36 @@ fn regular(meta: &Metadata, expected: ExpectedBytes) -> bool {
         && meta.size() == expected.size
 }
 
-/// Descriptor-relative opening prevents a symlink in any path component from
-/// being followed. The stack buffer is NUL-terminated and remains alive across
-/// `openat`; successful returned descriptors are transferred exactly once to
-/// File. `O_PATH` inspects even an unexpected device without opening it for
-/// reading or triggering its device-specific open operation.
+#[cfg(windows)]
+fn regular_file(file: &File, meta: &Metadata, expected: ExpectedBytes) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.is_file()
+        && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        && has_single_hard_link(file, meta)
+        && meta.file_size() == expected.size
+}
+
+// Open a directory handle suitable for descriptor-relative child lookup.
+#[cfg(unix)]
+fn open_directory_for_observation(path: &std::path::Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+#[cfg(windows)]
+fn open_directory_for_observation(path: &std::path::Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+// Descriptor-relative opening prevents a symlink in any path component from
+// being followed. On Unix, the stack buffer is NUL-terminated across openat
+// with O_PATH and O_NOFOLLOW. On Windows, GetFinalPathNameByHandleW resolves
+// the held directory handle and opens the direct child with
+// FILE_FLAG_OPEN_REPARSE_POINT while rejecting any reparse-point target.
+#[cfg(unix)]
 fn child(parent: &File, name: &str, is_directory: bool) -> Result<File, ProductObservationError> {
     if name.is_empty()
         || name == "."
@@ -1328,7 +1486,7 @@ fn child(parent: &File, name: &str, is_directory: bool) -> Result<File, ProductO
     let flags = O_PATH | O_CLOEXEC | O_NOFOLLOW | if is_directory { O_DIRECTORY } else { 0 };
     // SAFETY: parent is a live owned descriptor; component is a valid
     // NUL-terminated byte string. No mode argument is required without
-    // O_CREAT. `openat` returns a new descriptor or a negative error.
+    // O_CREAT. openat returns a new descriptor or a negative error.
     let raw = unsafe {
         openat(
             parent.as_raw_fd(),
@@ -1342,6 +1500,63 @@ fn child(parent: &File, name: &str, is_directory: bool) -> Result<File, ProductO
     // SAFETY: raw is a newly returned, nonnegative descriptor and no other
     // File owns it. File closes it on every subsequent failure path.
     Ok(unsafe { File::from_raw_fd(raw) })
+}
+
+#[cfg(windows)]
+fn child(parent: &File, name: &str, is_directory: bool) -> Result<File, ProductObservationError> {
+    use std::ffi::OsString;
+    use std::os::windows::{
+        ffi::OsStringExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 255
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ProductObservationError::Scope);
+    }
+    let mut wide_buf = vec![0u16; 4096];
+    // SAFETY: parent owns a live Win32 directory HANDLE and wide_buf provides
+    // writable storage for 4096 UTF-16 code units.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            parent.as_raw_handle(),
+            wide_buf.as_mut_ptr(),
+            wide_buf.len() as u32,
+            0,
+        )
+    } as usize;
+    if len == 0 || len >= wide_buf.len() {
+        return Err(ProductObservationError::File);
+    }
+    let parent_path = std::path::PathBuf::from(OsString::from_wide(&wide_buf[..len]));
+    let target = parent_path.join(name);
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if is_directory {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(&target)
+        .map_err(|_| ProductObservationError::File)?;
+    let meta = opened
+        .metadata()
+        .map_err(|_| ProductObservationError::File)?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(ProductObservationError::File);
+    }
+    if is_directory != meta.is_dir() {
+        return Err(ProductObservationError::File);
+    }
+    Ok(opened)
 }
 
 struct ObservedDirectory {
