@@ -571,7 +571,7 @@ fn resolve_rva_section_characteristics(
 /// (HIGH_ENTROPY_VA, DYNAMIC_BASE, NX_COMPAT), absence of delay-loaded DLL
 /// imports, W^X section permissions, section-bounded OS-only DLL imports,
 /// absence of standalone host entrypoints (main, bowfin_rt_v2_host_main,
-/// bowfin_host_custody_session), and PE Export Directory (DataDirectory[0])
+/// bowfin_host_custody_session), and PE Export Directory (DataDirectory entry 0)
 /// presence and section permissions for bowfin_v2_module_meta and all 8
 /// BowfinAbiV2 session runtime symbols. Returns the verified sorted list of
 /// exported symbol names on success.
@@ -656,7 +656,7 @@ pub(super) fn audit_pe_coff_dll_bytes_classified(
         .ok_or_else(|| fail(format!("{label}: section header table byte size overflow")))?;
     let sec_end = sec_table
         .checked_add(sec_bytes)
-        .ok_or_else(|| fail(format!("{label}: section header table end overflow")))?;
+        .ok_or_else(|| fail(format!("{label}: section header table end overflow"))?;
     if sec_end > bytes.len() {
         return Err(fail(format!(
             "{label}: section header table end {sec_end} exceeds image size {}",
@@ -738,7 +738,7 @@ pub(super) fn audit_pe_coff_dll_bytes_classified(
         if delay_import_rva != 0 || delay_import_size != 0 {
             return Err(fail(format!(
                 "{label}: PE DLL has non-zero DataDirectory[DELAY_IMPORT] (rva=0x{delay_import_rva:x}, size={delay_import_size}); delay-loaded DLL imports are forbidden"
-            )));
+            ));
         }
     }
 
