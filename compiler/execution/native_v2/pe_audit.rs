@@ -4,17 +4,23 @@
 // Enforces:
 // 1. PE32+ standalone executable validation: DOS MZ header, PE signature,
 //    IMAGE_FILE_MACHINE_AMD64 (0x8664), executable non-DLL file characteristics,
-//    PE32+ optional-header magic (0x020B), mandatory Windows exploit-mitigation
-//    flags (HIGH_ENTROPY_VA 0x0020, DYNAMIC_BASE 0x0040, NX_COMPAT 0x0100),
-//    non-writable executable sections (W^X), and an OS-only DLL import allowlist
-//    rejecting dynamic MinGW or MSVC toolchain runtime redistributables
+//    PE32+ optional-header magic (0x020B), non-zero AddressOfEntryPoint,
+//    Windows CUI console subsystem (IMAGE_SUBSYSTEM_WINDOWS_CUI = 3), mandatory
+//    Windows exploit-mitigation flags (HIGH_ENTROPY_VA 0x0020, DYNAMIC_BASE
+//    0x0040, NX_COMPAT 0x0100), non-writable executable sections (W^X), absence
+//    of delay-loaded DLL imports (DataDirectory[DELAY_IMPORT] index 13 must have
+//    zero RVA and zero size), section-bounded multi-byte RVA reads that cannot
+//    spill into raw disk slack, and an OS-only DLL import allowlist rejecting
+//    dynamic MinGW or MSVC toolchain runtime redistributables
 //    (libgcc_s_seh-1.dll, libwinpthread-1.dll, libstdc++-6.dll, vcruntime*,
 //    msvcp*, ucrtbased.dll).
 // 2. AMD64 COFF relocatable object (.o / .obj) validation: 20-byte COFF header
-//    with IMAGE_FILE_MACHINE_AMD64 (0x8664) and zero optional header, plus full
-//    COFF symbol-table and string-table inspection proving every undefined
-//    external symbol starts with bowfin_rt_v2_ or equals the Win64 stack-probe
-//    helper ___chkstk_ms.
+//    with IMAGE_FILE_MACHINE_AMD64 (0x8664) and zero optional header, COFF
+//    section-header table bounds and W^X enforcement across all declared
+//    sections, symbol-table non-overlap against the COFF header and section
+//    headers, and full COFF symbol-table and string-table inspection proving
+//    every undefined external symbol starts with bowfin_rt_v2_ or equals the
+//    Win64 stack-probe helper ___chkstk_ms.
 //
 // Every struct in this module uses concrete scalar fields with zero generic
 // parameters to satisfy TC-001 (scripts/verify-rustc-164250.py).
@@ -30,6 +36,9 @@ const IMAGE_FILE_DLL: u16 = 0x2000;
 
 // Optional-header magic for 64-bit PE32+ images.
 const PE32_PLUS_OPTIONAL_HDR_MAGIC: u16 = 0x020B;
+
+// Windows character-mode console subsystem identifier (CUI).
+const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
 
 // PE DllCharacteristics bit enabling 64-bit High-Entropy ASLR.
 const IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA: u16 = 0x0020;
@@ -61,7 +70,14 @@ const COFF_SYMBOL_RECORD_BYTES: usize = 18;
 // Byte width of a single PE IMAGE_IMPORT_DESCRIPTOR entry.
 const PE_IMPORT_DESCRIPTOR_BYTES: usize = 20;
 
-// Defensive ceiling on PE sections accepted in a linked Bowfin executable.
+// DataDirectory index for delay-loaded DLL import descriptors.
+const PE_DATA_DIRECTORY_DELAY_IMPORT_INDEX: u32 = 13;
+
+// Minimum PE32+ OptionalHeader64 byte size required to hold DataDirectory[13]
+// (112-byte fixed PE32+ optional header prefix + 14 * 8-byte directory entries).
+const PE32_PLUS_OPT_HDR_MIN_FOR_DELAY_IMPORT: usize = 224;
+
+// Defensive ceiling on PE and COFF sections accepted in a Bowfin artifact.
 const MAX_PE_SECTIONS: usize = 96;
 
 // Defensive ceiling on imported DLL descriptors scanned in a PE import table.
@@ -77,6 +93,15 @@ struct PeSectionMapping {
     mapped_span: u32,
     raw_data_size: u32,
     raw_data_ptr: u32,
+}
+
+// Validated raw-file slice window resolved from a PE Relative Virtual Address,
+// bounded strictly by both the matched section's initialized raw_data_size and
+// its logical mapped_span so multi-byte reads never cross into raw disk slack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeSectionWindow {
+    file_offset: usize,
+    available_bytes: usize,
 }
 
 // Read a little-endian u16 from bytes at offset, failing closed on out-of-bounds.
@@ -108,14 +133,15 @@ fn read_u32_le(bytes: &[u8], offset: usize, label: &str, field: &str) -> Result<
 }
 
 // Translate a non-zero PE Relative Virtual Address (RVA) into a validated raw
-// file byte offset backed by initialized section bytes on disk.
-fn rva_to_file_offset(
+// file byte offset together with the exact remaining initialized byte budget
+// inside that section (min(raw_data_size - delta, mapped_span - delta)).
+fn resolve_rva_window(
     rva: u32,
     sections: &[PeSectionMapping],
     total_len: usize,
     label: &str,
     purpose: &str,
-) -> Result<usize, String> {
+) -> Result<PeSectionWindow, String> {
     for sec in sections {
         if rva < sec.virtual_address {
             continue;
@@ -127,15 +153,22 @@ fn rva_to_file_offset(
                     "{label}: {purpose} RVA 0x{rva:x} points into uninitialized virtual padding"
                 ));
             }
-            let file_off = (sec.raw_data_ptr as usize)
+            let file_offset = (sec.raw_data_ptr as usize)
                 .checked_add(delta as usize)
                 .ok_or_else(|| format!("{label}: {purpose} file offset overflow"))?;
-            if file_off >= total_len {
+            if file_offset >= total_len {
                 return Err(format!(
-                    "{label}: {purpose} file offset {file_off} exceeds image size {total_len}"
+                    "{label}: {purpose} file offset {file_offset} exceeds image size {total_len}"
                 ));
             }
-            return Ok(file_off);
+            let rem_raw = (sec.raw_data_size - delta) as usize;
+            let rem_mapped = (sec.mapped_span - delta) as usize;
+            let rem_file = total_len - file_offset;
+            let available_bytes = rem_raw.min(rem_mapped).min(rem_file);
+            return Ok(PeSectionWindow {
+                file_offset,
+                available_bytes,
+            });
         }
     }
     Err(format!(
@@ -166,10 +199,11 @@ pub fn is_allowed_windows_os_dll(dll_name: &str) -> bool {
 /// Audit a linked 64-bit Windows PE32+ standalone executable image in memory.
 ///
 /// Verifies DOS and PE signatures, AMD64 machine type, executable non-DLL
-/// characteristics, PE32+ optional header magic, mandatory exploit-mitigation
-/// flags (HIGH_ENTROPY_VA, DYNAMIC_BASE, NX_COMPAT), W^X section permissions,
-/// and OS-only DLL imports. Returns the list of imported DLL names in import
-/// directory order on success.
+/// characteristics, PE32+ optional header magic, non-zero entry point RVA,
+/// Windows CUI console subsystem, mandatory exploit-mitigation flags
+/// (HIGH_ENTROPY_VA, DYNAMIC_BASE, NX_COMPAT), absence of delay-loaded DLL
+/// imports, W^X section permissions, and section-bounded OS-only DLL imports.
+/// Returns the list of imported DLL names in import directory order on success.
 pub fn audit_pe_coff_executable_bytes(bytes: &[u8], label: &str) -> Result<Vec<String>, String> {
     if bytes.len() < 64 {
         return Err(format!(
@@ -253,6 +287,23 @@ pub fn audit_pe_coff_executable_bytes(bytes: &[u8], label: &str) -> Result<Vec<S
         ));
     }
 
+    // Standalone PE32+ executables must specify a non-zero entry point RVA and
+    // target the Windows character-mode console subsystem (CUI = 3).
+    let entry_point_rva =
+        read_u32_le(bytes, opt + 16, label, "OptionalHeader.AddressOfEntryPoint")?;
+    if entry_point_rva == 0 {
+        return Err(format!(
+            "{label}: PE executable has zero AddressOfEntryPoint"
+        ));
+    }
+
+    let subsystem = read_u16_le(bytes, opt + 68, label, "OptionalHeader.Subsystem")?;
+    if subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI {
+        return Err(format!(
+            "{label}: expected Windows CUI console subsystem {IMAGE_SUBSYSTEM_WINDOWS_CUI}, got {subsystem}"
+        ));
+    }
+
     let dll_chars = read_u16_le(bytes, opt + 70, label, "OptionalHeader.DllCharacteristics")?;
     for (flag, flag_name) in [
         (IMAGE_DLLCHARACTERISTICS_NX_COMPAT, "NX_COMPAT"),
@@ -278,6 +329,29 @@ pub fn audit_pe_coff_executable_bytes(bytes: &[u8], label: &str) -> Result<Vec<S
         label,
         "DataDirectory[IMPORT].VirtualAddress",
     )?;
+
+    // Reject delay-loaded DLL imports (DataDirectory[13] at opt + 216) so
+    // non-system runtime DLLs cannot bypass DataDirectory[IMPORT] auditing.
+    if num_dirs > PE_DATA_DIRECTORY_DELAY_IMPORT_INDEX {
+        if opt_header_size < PE32_PLUS_OPT_HDR_MIN_FOR_DELAY_IMPORT {
+            return Err(format!(
+                "{label}: PE32+ SizeOfOptionalHeader {opt_header_size} is smaller than {PE32_PLUS_OPT_HDR_MIN_FOR_DELAY_IMPORT} bytes required for NumberOfRvaAndSizes {num_dirs}"
+            ));
+        }
+        let delay_import_rva = read_u32_le(
+            bytes,
+            opt + 216,
+            label,
+            "DataDirectory[DELAY_IMPORT].VirtualAddress",
+        )?;
+        let delay_import_size =
+            read_u32_le(bytes, opt + 220, label, "DataDirectory[DELAY_IMPORT].Size")?;
+        if delay_import_rva != 0 || delay_import_size != 0 {
+            return Err(format!(
+                "{label}: PE executable has non-zero DataDirectory[DELAY_IMPORT] (rva=0x{delay_import_rva:x}, size={delay_import_size}); delay-loaded DLL imports are forbidden"
+            ));
+        }
+    }
 
     let mut sections = Vec::with_capacity(num_sections);
     for idx in 0..num_sections {
@@ -305,9 +379,17 @@ pub fn audit_pe_coff_executable_bytes(bytes: &[u8], label: &str) -> Result<Vec<S
             }
         }
 
+        // Preserve exact logical section span when VirtualSize is populated so
+        // RVA window checks cannot read past VirtualSize into disk-alignment slack.
+        let mapped_span = if virtual_size > 0 {
+            virtual_size
+        } else {
+            raw_data_size
+        };
+
         sections.push(PeSectionMapping {
             virtual_address,
-            mapped_span: virtual_size.max(raw_data_size),
+            mapped_span,
             raw_data_size,
             raw_data_ptr,
         });
@@ -325,16 +407,15 @@ pub fn audit_pe_coff_executable_bytes(bytes: &[u8], label: &str) -> Result<Vec<S
         let desc_rva = import_rva
             .checked_add((desc_idx * PE_IMPORT_DESCRIPTOR_BYTES) as u32)
             .ok_or_else(|| format!("{label}: import descriptor RVA overflow"))?;
-        let desc_off =
-            rva_to_file_offset(desc_rva, &sections, bytes.len(), label, "import descriptor")?;
-        let desc_end = desc_off
-            .checked_add(PE_IMPORT_DESCRIPTOR_BYTES)
-            .ok_or_else(|| format!("{label}: import descriptor offset overflow"))?;
-        if desc_end > bytes.len() {
+        let desc_win =
+            resolve_rva_window(desc_rva, &sections, bytes.len(), label, "import descriptor")?;
+        if desc_win.available_bytes < PE_IMPORT_DESCRIPTOR_BYTES {
             return Err(format!(
-                "{label}: truncated import descriptor at file offset {desc_off}"
+                "{label}: import descriptor {desc_idx} at RVA 0x{desc_rva:x} crosses section initialized boundary (only {} initialized bytes remain, need {PE_IMPORT_DESCRIPTOR_BYTES})",
+                desc_win.available_bytes
             ));
         }
+        let desc_off = desc_win.file_offset;
 
         let orig_thunk = read_u32_le(bytes, desc_off, label, "OriginalFirstThunk")?;
         let timestamp = read_u32_le(bytes, desc_off + 4, label, "TimeDateStamp")?;
@@ -358,15 +439,14 @@ pub fn audit_pe_coff_executable_bytes(bytes: &[u8], label: &str) -> Result<Vec<S
             ));
         }
 
-        let name_off =
-            rva_to_file_offset(name_rva, &sections, bytes.len(), label, "import DLL name")?;
-        let max_scan = bytes
-            .len()
-            .min(name_off.saturating_add(MAX_PE_DLL_NAME_BYTES + 1));
-        let name_window = &bytes[name_off..max_scan];
+        let name_win =
+            resolve_rva_window(name_rva, &sections, bytes.len(), label, "import DLL name")?;
+        let scan_len = name_win.available_bytes.min(MAX_PE_DLL_NAME_BYTES + 1);
+        let name_off = name_win.file_offset;
+        let name_window = &bytes[name_off..name_off + scan_len];
         let Some(nul_rel) = name_window.iter().position(|&b| b == 0) else {
             return Err(format!(
-                "{label}: unterminated or oversized imported DLL name at offset {name_off}"
+                "{label}: unterminated, oversized, or section-crossing imported DLL name at RVA 0x{name_rva:x}"
             ));
         };
         if nul_rel == 0 {
@@ -403,11 +483,12 @@ pub fn audit_pe_coff_executable_bytes(bytes: &[u8], label: &str) -> Result<Vec<S
 
 /// Audit a compiled 64-bit Windows AMD64 COFF relocatable object (.o / .obj).
 ///
-/// Verifies the 20-byte COFF header (IMAGE_FILE_MACHINE_AMD64, zero optional
-/// header) and walks the COFF symbol and string tables to confirm that every
-/// undefined external symbol belongs strictly to bowfin_rt_v2_* or the Win64
-/// stack-probe helper ___chkstk_ms (proving zero raw libc calls or implicit
-/// memcpy / memset compiler synthesis at the COFF object level).
+/// Verifies the 20-byte COFF header (IMAGE_FILE_MACHINE_AMD64, bounded section
+/// count, zero optional header), enforces W^X across all COFF section headers,
+/// confirms the symbol table does not overlap the COFF header or section table,
+/// and walks the COFF symbol and string tables to confirm that every undefined
+/// external symbol belongs strictly to bowfin_rt_v2_* or the Win64 stack-probe
+/// helper ___chkstk_ms.
 pub fn audit_coff_object_bytes(bytes: &[u8], label: &str) -> Result<Vec<String>, String> {
     if bytes.len() < 20 {
         return Err(format!(
@@ -428,6 +509,12 @@ pub fn audit_coff_object_bytes(bytes: &[u8], label: &str) -> Result<Vec<String>,
         ));
     }
 
+    let num_sections = read_u16_le(bytes, 2, label, "COFF.NumberOfSections")? as usize;
+    if num_sections > MAX_PE_SECTIONS {
+        return Err(format!(
+            "{label}: COFF section count {num_sections} exceeds supported maximum {MAX_PE_SECTIONS}"
+        ));
+    }
     let symtab_ptr = read_u32_le(bytes, 8, label, "COFF.PointerToSymbolTable")? as usize;
     let num_symbols = read_u32_le(bytes, 12, label, "COFF.NumberOfSymbols")? as usize;
     let opt_hdr_size = read_u16_le(bytes, 16, label, "COFF.SizeOfOptionalHeader")?;
@@ -437,8 +524,49 @@ pub fn audit_coff_object_bytes(bytes: &[u8], label: &str) -> Result<Vec<String>,
         ));
     }
 
+    let sec_table_bytes = num_sections
+        .checked_mul(COFF_SECTION_HEADER_BYTES)
+        .ok_or_else(|| format!("{label}: COFF section header table byte size overflow"))?;
+    let sec_table_end = 20usize
+        .checked_add(sec_table_bytes)
+        .ok_or_else(|| format!("{label}: COFF section header table end overflow"))?;
+    if sec_table_end > bytes.len() {
+        return Err(format!(
+            "{label}: COFF section header table end {sec_table_end} exceeds file size {}",
+            bytes.len()
+        ));
+    }
+
+    for sec_idx in 0..num_sections {
+        let sh = 20 + sec_idx * COFF_SECTION_HEADER_BYTES;
+        let raw_data_size = read_u32_le(bytes, sh + 16, label, "COFF.Section.SizeOfRawData")?;
+        let raw_data_ptr = read_u32_le(bytes, sh + 20, label, "COFF.Section.PointerToRawData")?;
+        let sec_chars = read_u32_le(bytes, sh + 36, label, "COFF.Section.Characteristics")?;
+        if (sec_chars & IMAGE_SCN_MEM_EXECUTE) != 0 && (sec_chars & IMAGE_SCN_MEM_WRITE) != 0 {
+            return Err(format!(
+                "{label}: COFF section {sec_idx} violates W^X with both EXECUTE and WRITE flags (0x{sec_chars:08x})"
+            ));
+        }
+        if raw_data_ptr > 0 && raw_data_size > 0 {
+            let raw_end = (raw_data_ptr as usize)
+                .checked_add(raw_data_size as usize)
+                .ok_or_else(|| format!("{label}: COFF section {sec_idx} raw range overflow"))?;
+            if raw_end > bytes.len() {
+                return Err(format!(
+                    "{label}: COFF section {sec_idx} raw data end {raw_end} exceeds file size {}",
+                    bytes.len()
+                ));
+            }
+        }
+    }
+
     if num_symbols == 0 {
         return Ok(Vec::new());
+    }
+    if symtab_ptr < sec_table_end {
+        return Err(format!(
+            "{label}: COFF PointerToSymbolTable {symtab_ptr} overlaps COFF header or section headers (minimum valid offset {sec_table_end})"
+        ));
     }
     let symtab_bytes = num_symbols
         .checked_mul(COFF_SYMBOL_RECORD_BYTES)
