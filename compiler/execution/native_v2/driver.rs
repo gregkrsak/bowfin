@@ -267,6 +267,7 @@ impl ScratchWorkspace {
         seq_counter: &AtomicU64,
     ) -> Result<Self, NativeBuildError> {
         let pid = std::process::id();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -646,7 +647,7 @@ fn write_file_atomically(
 fn write_file_atomically_with_seq(
     output_path: &Path,
     bytes: &[u8],
-    executable: bool,
+    #[cfg_attr(not(unix), allow(unused_variables))] executable: bool,
     seq_counter: &AtomicU64,
 ) -> Result<(), NativeBuildError> {
     if output_path.as_os_str().is_empty() {
