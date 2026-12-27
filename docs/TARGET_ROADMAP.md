@@ -1,6 +1,6 @@
 # Bowfin Native Target Roadmap
 
-**Status:** Authoritative directional target roadmap (locked by owner Greg Krsak on 2026-12-15; updated 2026-12-19 under Issue #172; supersedes retired Issue #77).  
+**Status:** Authoritative directional target roadmap (locked by owner Greg Krsak on 2026-12-15; updated 2026-12-19 under Issue #172 and 2026-12-27 under Issue #255; supersedes retired Issue #77).  
 **Prepared by:** Miles (Chief Architect) at Greg Krsak's direction.
 
 This document records Bowfin's canonical native-code target progression. It is a directional roadmap—not a platform-support commitment, certification claim, or implementation authorization. Each target requires its own design freeze, implementation evidence, independent review, and human acceptance before claiming support.
@@ -25,7 +25,7 @@ Use **ARM64** in human-facing Bowfin prose; preserve literal `aarch64` where too
 | # | Target / Triple | Role & Architectural Axis | Primary Open CI / Validation Route |
 |---|---|---|---|
 | **1** | `x86_64-unknown-linux-gnu` | **Hosted baseline.** 64-bit ELF, System V AMD64 ABI. Active proving ground for BED-038 dual backends (Direct LLVM + C/GCC). | Native Linux host (pinned toolchain) |
-| **2** | `x86_64-pc-windows-gnu` | **Hosted Windows native platform.** Holds the ISA constant while flipping ABI, object format, and unwind model (System V/ELF to Win64/PE-COFF), isolating the multi-target seam while keeping Direct LLVM and C/GCC aligned. | Windows host / MinGW-w64 cross-toolchain |
+| **2** | `x86_64-pc-windows-gnu` | **Hosted Windows native platform (Stage N2B-2 parity complete, Issue #255).** Holds the ISA constant while flipping ABI, object format, and unwind model (System V/ELF to Win64/PE-COFF), aligning Direct LLVM and Restricted C17 across standalone PE32+ executables and Win32 in-process `.dll` sessions. | Native 64-bit Windows host (`windows-2022` CI, 25/25 Stage N2 controls + Windows 11 hardware parity; MinGW-w64 UCRT GCC + LLVM 18 `llc`) |
 | **3** | `thumbv7em-none-eabihf` | **Cortex-M family (Cortex-M4F/M7F).** First bare-metal / freestanding profile: 32-bit pointers, hard-float ABI, no OS/allocator, static stack/flash/RAM budgets, startup, linker maps, and MMIO/interrupt boundaries. | `arm-none-eabi-gcc` + LLVM, QEMU / Renode, commodity Cortex-M hardware |
 | **4** | `aarch64-unknown-linux-gnu` | **ARM64 Linux.** First 64-bit non-x86 hosted target; proves ARM64 ISA lowering and Direct LLVM vs. authentic GNU `gcc` backend independence across servers, SBCs, flight computers, and future seL4 foundations, and validates weak memory ordering once concurrency is introduced. | Native ARM64 Linux or `qemu-aarch64` / `qemu-system-aarch64` |
 | **5** | `aarch64-apple-darwin` | **Apple Silicon macOS.** Holds the ARM64 ISA constant from `#4` while isolating ELF-to-Mach-O object format, Darwin ABI, and mandatory ad-hoc `codesign` (strictly Apple Silicon; `x86_64-apple-darwin` is out of scope). User builds use Apple Command Line Tools (`cc`, `ld`, `codesign`); C17 builds with Apple Clang prove MIR-to-C17 lowering, Mach-O, and Darwin ABI parity rather than LLVM-vs-non-LLVM backend independence (which is proven for ARM64 on `#4`). | Apple Silicon macOS runner (Apple Command Line Tools) |
@@ -59,3 +59,4 @@ Before claiming any freestanding (`#3`, `#6`) or aerospace (`#7`, `#8`) target, 
 
 - **2026-12-15:** Initial canonical publication of the 7-target progression (`#1`–`#7` plus deferred `MSP430`), retiring Issue #77 as the active roadmap record.
 - **2026-12-19:** Added `#5 aarch64-apple-darwin` (Apple Silicon macOS) per Issue #172, expanding the canonical progression to 8 targets (`#1`–`#8` plus deferred `MSP430`) and documenting the Darwin C17 parity boundary.
+- **2026-12-27:** Recorded Stage N2B-2 native parity completion for `#2 x86_64-pc-windows-gnu` (Issue #255): Direct LLVM and Restricted C17 PE-COFF standalone executables (`.exe`) and Win32 in-process shared-library sessions (`.dll`), 25/25 Stage N2 controls green on `windows-2022` CI, and real-hardware Windows 11 `examples/sentinel.bow` interpreter-vs-native parity verified on 2026-12-27.
