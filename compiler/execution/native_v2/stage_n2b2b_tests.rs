@@ -19,22 +19,24 @@ use crate::execution::conformance::{
     Limits as ConformanceLimits,
 };
 use crate::execution::{
-    admit_native_build, contract, execution_observations, machine_steps, prepare_execution,
-    prepare_execution_with_profile, reset_execution_observations, ActualCustodyView,
-    AdmissionLimits, CheckedExecutable, CustodyCompletionPhase, CustodyCompletionState,
-    CustodyCorrespondence, CustodyEngineKind, CustodyEngineProvenance, CustodyHolder,
-    CustodyLiveSensor, CustodyPrimaryState, CustodyProtectedOutcome, CustodySlotSnapshot,
-    CustodyViewError, ErrorKind, ExecutionLimits, ExecutionResult, ExecutionSession, NativeBackend,
-    NativeBuildRequest, NativeExecutionSessionV2, NativeOutputMode, NativeSessionConfigV2,
-    NativeSessionError, ResultPayload, RuntimeValue, TrustedEvent,
+    admit_native_build_for_target, audit_pe_coff_dll_bytes, contract, execution_observations,
+    machine_steps, prepare_execution, prepare_execution_with_profile, reset_execution_observations,
+    ActualCustodyView, AdmissionLimits, CheckedExecutable, CustodyCompletionPhase,
+    CustodyCompletionState, CustodyCorrespondence, CustodyEngineKind, CustodyEngineProvenance,
+    CustodyHolder, CustodyLiveSensor, CustodyPrimaryState, CustodyProtectedOutcome,
+    CustodySlotSnapshot, CustodyViewError, ErrorKind, ExecutionLimits, ExecutionResult,
+    ExecutionSession, NativeBackend, NativeBuildRequest, NativeExecutionSessionV2,
+    NativeOutputMode, NativeSessionConfigV2, NativeSessionError, NativeTarget, ObjectFormat,
+    ResultPayload, RuntimeValue, TrustedEvent, REQUIRED_PE_DLL_EXPORTS,
 };
 use crate::hir::{FunctionId, RangeTypeId, ResultTag};
 use crate::trusted::{Grants, Scenario, Selection};
 
 use super::abi::{
-    BowfinResourceHandleV2, BOWFIN_ABI_V2_VERSION, FINISH_PHASE_CONSUMED, STOP_SUBKIND_NONE,
+    BowfinCustodySessionV2, BowfinResourceHandleV2, BOWFIN_ABI_V2_VERSION, FINISH_PHASE_CONSUMED,
+    STOP_SUBKIND_NONE,
 };
-use super::driver::{resolve_authentic_gcc, resolve_pinned_llc};
+use super::driver::{resolve_authentic_gcc_for_target, resolve_pinned_llc};
 use super::session::{
     sha256_digest, NativeControlledResponseV2, NativeHostControlV2, NativeHostPhaseV2,
 };
@@ -119,18 +121,20 @@ fn prepare_sensor_program(
         .expect("prepare trusted sensor-demo CheckedExecutable")
 }
 
-// Resolve both authentic GNU gcc and pinned llc (or BOWFIN_LLC override) for
-// live 3-way native shared-object execution tests.
+// Resolve both authentic GNU gcc (matched to the running host target) and
+// pinned llc (or BOWFIN_LLC override) for live 3-way shared-object tests.
 fn resolve_native_toolchains() -> (PathBuf, PathBuf) {
+    let host_target =
+        NativeTarget::host().expect("Stage N2B-2b 3-way tests require a supported host target");
     let llc = resolve_pinned_llc(None).expect("resolve llc for Stage N2B-2b 3-way test");
-    let gcc =
-        resolve_authentic_gcc(None).expect("resolve authentic gcc for Stage N2B-2b 3-way test");
+    let gcc = resolve_authentic_gcc_for_target(None, host_target)
+        .expect("resolve authentic gcc for Stage N2B-2b 3-way test");
     (llc, gcc)
 }
 
-// Materialize both Direct LLVM IR (-O0) and Restricted C17 (-O0) PIC shared
-// objects on disk via NativeBuildSession so multi-cut tests can open dozens of
-// isolated dlopen sessions against the exact verified ELF images.
+// Materialize both Direct LLVM IR (-O0) and Restricted C17 (-O0) shared
+// libraries (.so on Linux, .dll on Windows) on disk via NativeBuildSession so
+// multi-cut tests can open isolated in-process sessions against the verified images.
 fn compile_dual_shared_objects(
     executable: &CheckedExecutable,
     entry_name: &str,
@@ -139,10 +143,15 @@ fn compile_dual_shared_objects(
     llc: &Path,
     gcc: &Path,
 ) -> (PathBuf, PathBuf) {
-    let llvm_so = scratch.dir.join(format!("lib{stem}_llvm.so"));
-    let c17_so = scratch.dir.join(format!("lib{stem}_c17.so"));
+    let host_target =
+        NativeTarget::host().expect("Stage N2B-2b shared-object tests require a supported host");
+    let prefix = host_target.shared_library_prefix();
+    let suffix = host_target.shared_library_suffix();
+    let llvm_so = scratch.dir.join(format!("{prefix}{stem}_llvm{suffix}"));
+    let c17_so = scratch.dir.join(format!("{prefix}{stem}_c17{suffix}"));
 
-    let llvm_build = admit_native_build(executable, entry_name).expect("admit LLVM shared object");
+    let llvm_build = admit_native_build_for_target(executable, entry_name, host_target)
+        .expect("admit LLVM shared object");
     llvm_build
         .finish(&NativeBuildRequest {
             mode: NativeOutputMode::SharedObject(NativeBackend::Llvm),
@@ -150,9 +159,10 @@ fn compile_dual_shared_objects(
             llc_override: Some(llc.to_path_buf()),
             gcc_override: Some(gcc.to_path_buf()),
         })
-        .expect("compile Direct LLVM PIC shared object");
+        .expect("compile Direct LLVM shared object");
 
-    let c17_build = admit_native_build(executable, entry_name).expect("admit C17 shared object");
+    let c17_build = admit_native_build_for_target(executable, entry_name, host_target)
+        .expect("admit C17 shared object");
     c17_build
         .finish(&NativeBuildRequest {
             mode: NativeOutputMode::SharedObject(NativeBackend::C),
@@ -160,9 +170,31 @@ fn compile_dual_shared_objects(
             llc_override: Some(llc.to_path_buf()),
             gcc_override: Some(gcc.to_path_buf()),
         })
-        .expect("compile Restricted C17 PIC shared object");
+        .expect("compile Restricted C17 shared object");
 
     (llvm_so, c17_so)
+}
+
+// Compute the maximum VirtualSize across all uninitialized-data (.bss) sections
+// in a linked PE32+ image so tests on Windows can confirm the 82 KB standalone
+// bowfin_host_custody_session static buffer was omitted without relying on nm.
+fn max_pe_bss_section_virtual_size(pe_bytes: &[u8]) -> u32 {
+    let pe_off = u32::from_le_bytes(pe_bytes[0x3C..0x40].try_into().unwrap()) as usize;
+    let num_sec = u16::from_le_bytes(pe_bytes[pe_off + 6..pe_off + 8].try_into().unwrap()) as usize;
+    let opt_sz =
+        u16::from_le_bytes(pe_bytes[pe_off + 20..pe_off + 22].try_into().unwrap()) as usize;
+    let sec_base = pe_off + 24 + opt_sz;
+    let mut max_bss = 0u32;
+    for i in 0..num_sec {
+        let sh = sec_base + i * 40;
+        let name = &pe_bytes[sh..sh + 8];
+        let vsize = u32::from_le_bytes(pe_bytes[sh + 8..sh + 12].try_into().unwrap());
+        let chars = u32::from_le_bytes(pe_bytes[sh + 36..sh + 40].try_into().unwrap());
+        if name.starts_with(b".bss") || (chars & 0x0000_0080) != 0 {
+            max_bss = max_bss.max(vsize);
+        }
+    }
+    max_bss
 }
 
 // Assert exact 3-way correspondence across Reference Interpreter, Direct LLVM
@@ -800,10 +832,10 @@ fn native_session_loader_fails_closed_on_missing_corrupt_invalid_limits_or_tampe
     let scratch = TestScratch::new("offline-fail-closed");
     let mut exec = prepare_sensor_program(SENSOR_FINISH_BOW, "sample", Scenario::Sample, 1);
 
-    // On non-Linux hosts (including Windows PE-COFF until Phase 3), in-process
+    // On unsupported hosts (outside Linux x86_64 and Windows x86_64), in-process
     // shared-object sessions fail closed immediately with UnsupportedPlatform.
-    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-        let missing_so = scratch.dir.join("nonexistent.dll");
+    let Some(host_target) = NativeTarget::host() else {
+        let missing_so = scratch.dir.join("nonexistent.so");
         let err = NativeExecutionSessionV2::from_shared_object(
             &exec,
             "sample",
@@ -812,14 +844,16 @@ fn native_session_loader_fails_closed_on_missing_corrupt_invalid_limits_or_tampe
             ExecutionLimits::default(),
         )
         .err()
-        .expect("non-Linux host session must fail closed until Phase 3");
+        .expect("unsupported host session must fail closed");
         assert!(matches!(err, NativeSessionError::UnsupportedPlatform(_)));
         assert!(!err.to_string().as_bytes().contains(&0x60));
         return;
-    }
+    };
+
+    let suffix = host_target.shared_library_suffix();
 
     // 1. Missing shared-object file fails closed with ArtifactIo.
-    let missing_so = scratch.dir.join("nonexistent.so");
+    let missing_so = scratch.dir.join(format!("nonexistent{suffix}"));
     assert!(matches!(
         NativeExecutionSessionV2::from_shared_object(
             &exec,
@@ -831,29 +865,33 @@ fn native_session_loader_fails_closed_on_missing_corrupt_invalid_limits_or_tampe
         Err(NativeSessionError::ArtifactIo(_))
     ));
 
-    // 2. Non-ELF / truncated shared-object file fails closed before dlopen.
-    let non_elf = scratch.dir.join("not_an_elf.so");
-    fs::write(&non_elf, b"not an ELF shared object").unwrap();
+    // 2. Non-ELF / non-PE shared-object file fails closed before dlopen / LoadLibraryW.
+    let non_dso = scratch.dir.join(format!("not_a_shared_object{suffix}"));
+    fs::write(&non_dso, b"not a native shared library").unwrap();
     assert!(matches!(
         NativeExecutionSessionV2::from_shared_object(
             &exec,
             "sample",
             NativeBackend::C,
-            &non_elf,
+            &non_dso,
             ExecutionLimits::default(),
         ),
         Err(NativeSessionError::DlopenFailed(_))
     ));
 
-    // 3. Corrupt ELF with 0x7fELF header fails closed inside dlopen.
-    let corrupt_elf = scratch.dir.join("corrupt_elf.so");
-    fs::write(&corrupt_elf, b"\x7fELF\x02\x01\x01corrupt-truncated-header").unwrap();
+    // 3. Corrupt container with magic prefix fails closed with DlopenFailed.
+    let corrupt_dso = scratch.dir.join(format!("corrupt_dso{suffix}"));
+    let corrupt_bytes: &[u8] = match host_target.object_format() {
+        ObjectFormat::Elf => b"\x7fELF\x02\x01\x01corrupt-truncated-header",
+        ObjectFormat::PeCoff => b"MZ\x90\x00corrupt-truncated-pe-header",
+    };
+    fs::write(&corrupt_dso, corrupt_bytes).unwrap();
     assert!(matches!(
         NativeExecutionSessionV2::from_shared_object(
             &exec,
             "sample",
             NativeBackend::C,
-            &corrupt_elf,
+            &corrupt_dso,
             ExecutionLimits::default(),
         ),
         Err(NativeSessionError::DlopenFailed(_))
@@ -869,13 +907,13 @@ fn native_session_loader_fails_closed_on_missing_corrupt_invalid_limits_or_tampe
             &exec,
             "sample",
             NativeBackend::C,
-            &corrupt_elf,
+            &corrupt_dso,
             zero_steps,
         ),
         Err(NativeSessionError::InvalidLimits(_))
     ));
 
-    // 5. Tampered CheckedExecutable profile selection fails closed before dlopen.
+    // 5. Tampered CheckedExecutable profile selection fails closed before loading.
     exec.trusted.as_mut().unwrap().catalog.selection =
         Selection::sensor_demo(Scenario::Critical, Grants::ALL, &["sample"])
             .unwrap()
@@ -886,7 +924,7 @@ fn native_session_loader_fails_closed_on_missing_corrupt_invalid_limits_or_tampe
             &exec,
             "sample",
             NativeBackend::C,
-            &corrupt_elf,
+            &corrupt_dso,
             ExecutionLimits::default(),
         ),
         Err(NativeSessionError::InvalidLimits(_))
@@ -894,13 +932,15 @@ fn native_session_loader_fails_closed_on_missing_corrupt_invalid_limits_or_tampe
 }
 
 // ============================================================================
-// Live 3-Way Native Toolchain & dlopen Matrix (executed in stage-n2a-native CI
-// in both Debug and Release, and locally via BOWFIN_LLC)
+// Live 3-Way Native Toolchain & Shared-Object Matrix (executed in Linux and
+// Windows authentic-parity CI jobs and locally via BOWFIN_LLC)
 // ============================================================================
 
 #[test]
 #[ignore = "requires pinned llc-18 (or BOWFIN_LLC) and authentic gcc; run with --ignored"]
 fn stage_n2b2b_dlopen_handshake_association_and_dual_dso_isolation_controls() {
+    let host_target =
+        NativeTarget::host().expect("Stage N2B-2b controls require a supported host target");
     let (llc, gcc) = resolve_native_toolchains();
     let scratch = TestScratch::new("dso-controls");
 
@@ -909,18 +949,40 @@ fn stage_n2b2b_dlopen_handshake_association_and_dual_dso_isolation_controls() {
 
     let build_rogue_so = |name: &str, c_body: &str| -> PathBuf {
         let src = scratch.dir.join(format!("{name}.c"));
-        let so = scratch.dir.join(format!("lib{name}.so"));
+        let so = scratch.dir.join(format!(
+            "{}{name}{}",
+            host_target.shared_library_prefix(),
+            host_target.shared_library_suffix()
+        ));
         fs::write(&src, c_body).unwrap();
-        let out = Command::new(&gcc)
-            .args([
-                "-std=c17",
-                "-O0",
-                "-m64",
-                "-shared",
-                "-fPIC",
-                "-Wl,-Bsymbolic,-z,relro,-z,now,-z,noexecstack",
-                "-I",
-            ])
+        let mut cmd = Command::new(&gcc);
+        match host_target.object_format() {
+            ObjectFormat::Elf => {
+                cmd.args([
+                    "-std=c17",
+                    "-O0",
+                    "-m64",
+                    "-shared",
+                    "-fPIC",
+                    "-DBOWFIN_RT_V2_SHARED_OBJECT",
+                    "-Wl,-Bsymbolic,-z,relro,-z,now,-z,noexecstack",
+                    "-I",
+                ]);
+            }
+            ObjectFormat::PeCoff => {
+                cmd.args([
+                    "-std=c17",
+                    "-O0",
+                    "-m64",
+                    "-shared",
+                    "-static",
+                    "-DBOWFIN_RT_V2_SHARED_OBJECT",
+                    "-Wl,--nxcompat,--dynamicbase,--high-entropy-va",
+                    "-I",
+                ]);
+            }
+        }
+        let out = cmd
             .arg(&scratch.dir)
             .arg(&src)
             .arg("-o")
@@ -954,16 +1016,27 @@ fn stage_n2b2b_dlopen_handshake_association_and_dual_dso_isolation_controls() {
         })
     ));
 
-    // 2. DSO advertising wrong ABI version (v3 instead of v4) fails closed.
+    // 2. DSO exporting all 9 symbols with wrong ABI version (v3 instead of v4)
+    //    passes container auditing, loads cleanly, fails verify_runtime_handshake
+    //    with HandshakeMismatch, and unmaps/removes its staged scratch directory.
     let wrong_abi_so = build_rogue_so(
         "wrong_abi",
-        "#include \"bowfin_rt_v2.h\"\n\
-         const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {\n\
+        "#define BOWFIN_V2_DEFINING_MODULE_META 1\n\
+         #include \"bowfin_rt_v2.h\"\n\
+         BOWFIN_RT_V2_SESSION_EXPORT const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {\n\
              3u, (uint32_t)sizeof(BowfinExecCtx), (uint32_t)_Alignof(BowfinExecCtx),\n\
              (uint32_t)sizeof(BowfinModuleMetaV2), (uint32_t)sizeof(BowfinCustodySessionV2),\n\
              (uint32_t)_Alignof(BowfinCustodySessionV2), BOWFIN_V2_MAX_CUSTODY_SLOTS,\n\
              BOWFIN_V2_MAX_AUDIT_EVENTS\n\
-         };\n",
+         };\n\
+         BOWFIN_RT_V2_SESSION_EXPORT const BowfinModuleMetaV2 bowfin_v2_module_meta = { 3u };\n\
+         BOWFIN_RT_V2_SESSION_EXPORT void bowfin_rt_v2_ctx_init(BowfinExecCtx *c, uint64_t s, uint32_t d, uint32_t e, uint32_t t) { (void)c; (void)s; (void)d; (void)e; (void)t; }\n\
+         BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_custody_session_init(BowfinCustodySessionV2 *s, uint32_t sc, uint32_t g, uint32_t l) { (void)s; (void)sc; (void)g; (void)l; return 0; }\n\
+         BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_ctx_bind_sensor_demo(BowfinExecCtx *c, BowfinCustodySessionV2 *s) { (void)c; (void)s; return 0; }\n\
+         BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_ctx_bind_host_ops(BowfinExecCtx *c, BowfinCustodySessionV2 *s, const BowfinHostOpsV2 *o) { (void)c; (void)s; (void)o; return 0; }\n\
+         BOWFIN_RT_V2_SESSION_EXPORT const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void) { return NULL; }\n\
+         BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *c) { (void)c; return 0; }\n\
+         BOWFIN_RT_V2_SESSION_EXPORT BowfinStatus bowfin_rt_v2_invoke_root(BowfinExecCtx *c, const BowfinModuleMetaV2 *m, void *r) { (void)c; (void)m; (void)r; return BOWFIN_STATUS_INTERNAL_INTEGRITY; }\n",
     );
     assert!(matches!(
         NativeExecutionSessionV2::from_shared_object(
@@ -980,7 +1053,7 @@ fn stage_n2b2b_dlopen_handshake_association_and_dual_dso_isolation_controls() {
     let no_meta_so = build_rogue_so(
         "no_meta",
         "#include \"bowfin_rt_v2.h\"\n\
-         const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {\n\
+         BOWFIN_RT_V2_SESSION_EXPORT const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {\n\
              BOWFIN_ABI_V2_VERSION, (uint32_t)sizeof(BowfinExecCtx),\n\
              (uint32_t)_Alignof(BowfinExecCtx), (uint32_t)sizeof(BowfinModuleMetaV2),\n\
              (uint32_t)sizeof(BowfinCustodySessionV2), (uint32_t)_Alignof(BowfinCustodySessionV2),\n\
@@ -1009,29 +1082,58 @@ fn stage_n2b2b_dlopen_handshake_association_and_dual_dso_isolation_controls() {
     // Verify neither compiled shared object exports an OS main symbol or carries
     // the 82 KB standalone bowfin_host_custody_session .bss global.
     for (label, so_path) in [("llvm", &sample_llvm_so), ("c17", &sample_c17_so)] {
-        let nm_out = Command::new("nm")
-            .arg("--defined-only")
-            .arg(so_path)
-            .output()
-            .expect("run nm on shared object");
-        assert!(nm_out.status.success());
-        let nm_text = String::from_utf8_lossy(&nm_out.stdout);
-        assert!(
-            !nm_text.contains("bowfin_host_custody_session"),
-            "{label}: shared object must not contain static .bss bowfin_host_custody_session"
-        );
-        assert!(
-            !nm_text
-                .lines()
-                .any(|line| line.split_whitespace().last() == Some("main")),
-            "{label}: shared object must not define OS main()"
-        );
-        assert!(
-            nm_text.contains("bowfin_v2_runtime_handshake")
-                && nm_text.contains("bowfin_v2_module_meta")
-                && nm_text.contains("bowfin_rt_v2_invoke_root"),
-            "{label}: shared object missing required BowfinAbiV2 exports"
-        );
+        match host_target.object_format() {
+            ObjectFormat::Elf => {
+                let nm_out = Command::new("nm")
+                    .arg("--defined-only")
+                    .arg(so_path)
+                    .output()
+                    .expect("run nm on shared object");
+                assert!(nm_out.status.success());
+                let nm_text = String::from_utf8_lossy(&nm_out.stdout);
+                assert!(
+                    !nm_text.contains("bowfin_host_custody_session"),
+                    "{label}: shared object must not contain static .bss bowfin_host_custody_session"
+                );
+                assert!(
+                    !nm_text
+                        .lines()
+                        .any(|line| line.split_whitespace().last() == Some("main")),
+                    "{label}: shared object must not define OS main()"
+                );
+                assert!(
+                    nm_text.contains("bowfin_v2_runtime_handshake")
+                        && nm_text.contains("bowfin_v2_module_meta")
+                        && nm_text.contains("bowfin_rt_v2_invoke_root"),
+                    "{label}: shared object missing required BowfinAbiV2 exports"
+                );
+            }
+            ObjectFormat::PeCoff => {
+                let dll_bytes = fs::read(so_path).expect("read compiled Windows DLL");
+                let exports = audit_pe_coff_dll_bytes(&dll_bytes, label)
+                    .expect("compiled Windows DLL must pass PE32+ hardening and export audit");
+                for req in REQUIRED_PE_DLL_EXPORTS {
+                    assert!(
+                        exports.iter().any(|s| s == req),
+                        "{label}: Windows DLL missing required export {req}"
+                    );
+                }
+                assert!(
+                    !exports.iter().any(|s| {
+                        s == "main"
+                            || s == "bowfin_rt_v2_host_main"
+                            || s == "bowfin_host_custody_session"
+                    }),
+                    "{label}: Windows DLL must not export standalone host symbols"
+                );
+                let max_bss = max_pe_bss_section_virtual_size(&dll_bytes);
+                let custody_bytes = std::mem::size_of::<BowfinCustodySessionV2>() as u32;
+                assert!(
+                    max_bss < custody_bytes,
+                    "{label}: Windows DLL .bss VirtualSize ({max_bss}) indicates standalone bowfin_host_custody_session ({custody_bytes} bytes) was not omitted"
+                );
+            }
+        }
     }
 
     // Cross-program substitution: sensor_finish.bow DSO rejected for sentinel.bow.
@@ -3021,13 +3123,17 @@ fn run() -> R { return 99; }";
     let exec_a = prepare_execution(prog_a_src, AdmissionLimits::default()).expect("prepare prog_a");
     let exec_b = prepare_execution(prog_b_src, AdmissionLimits::default()).expect("prepare prog_b");
 
-    for (backend, filename) in [
-        (NativeBackend::C, "libapp_c17.so"),
-        (NativeBackend::Llvm, "libapp_llvm.so"),
-    ] {
+    let host_target =
+        NativeTarget::host().expect("same-path-rebuild requires a supported host target");
+    for (backend, tag) in [(NativeBackend::C, "c17"), (NativeBackend::Llvm, "llvm")] {
+        let filename = format!(
+            "{}app_{tag}{}",
+            host_target.shared_library_prefix(),
+            host_target.shared_library_suffix()
+        );
         let shared_path = scratch.dir.join(filename);
 
-        admit_native_build(&exec_a, "run")
+        admit_native_build_for_target(&exec_a, "run", host_target)
             .expect("admit prog_a")
             .finish(&NativeBuildRequest {
                 mode: NativeOutputMode::SharedObject(backend),
@@ -3049,10 +3155,15 @@ fn run() -> R { return 99; }";
         .expect("open session_a from shared_path");
         assert_eq!(session_a.provenance().artifact_sha256, sha_a);
         assert_eq!(session_a.provenance().byte_len, bytes_a.len());
+        let staged_dir_a = session_a.staged_scratch_dir().to_path_buf();
+        assert!(
+            staged_dir_a.exists(),
+            "private staged scratch directory must stay alive until session drops"
+        );
 
         // While session_a is still live (and before session_a has even run),
         // rebuild prog_b to the exact same shared_path and open session_b.
-        admit_native_build(&exec_b, "run")
+        admit_native_build_for_target(&exec_b, "run", host_target)
             .expect("admit prog_b")
             .finish(&NativeBuildRequest {
                 mode: NativeOutputMode::SharedObject(backend),
