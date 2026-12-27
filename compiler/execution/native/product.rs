@@ -1569,20 +1569,22 @@ fn open_absolute(path: &str) -> Result<(File, Vec<ObservedDirectory>), ProductOb
         return Err(ProductObservationError::Scope);
     }
     let mut components = path[1..].split('/').peekable();
-    let root_file = File::open("/").map_err(|_| ProductObservationError::File)?;
+    let root_file = open_directory_for_observation(std::path::Path::new("/"))
+        .map_err(|_| ProductObservationError::File)?;
     let root = root_file
         .metadata()
         .map_err(|_| ProductObservationError::File)?;
     if !directory(&root) {
         return Err(ProductObservationError::File);
     }
+    let root_initial = stamp_for_file(&root_file, &root)?;
     let mut ancestors = Vec::new();
     ancestors
         .try_reserve_exact(16)
         .map_err(|_| ProductObservationError::Resource)?;
     ancestors.push(ObservedDirectory {
         file: root_file,
-        initial: stamp(&root),
+        initial: root_initial,
     });
     while let Some(name) = components.next() {
         let is_directory = components.peek().is_some();
@@ -1596,9 +1598,10 @@ fn open_absolute(path: &str) -> Result<(File, Vec<ObservedDirectory>), ProductOb
             if ancestors.len() == 16 {
                 return Err(ProductObservationError::Scope);
             }
+            let next_initial = stamp_for_file(&next, &meta)?;
             ancestors.push(ObservedDirectory {
                 file: next,
-                initial: stamp(&meta),
+                initial: next_initial,
             });
         } else {
             return Ok((next, ancestors));
@@ -1682,7 +1685,21 @@ impl std::io::Read for PositionalRead<'_, '_> {
         self.work
             .spend(1)
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::Other))?;
+        #[cfg(unix)]
         let count = self.file.read_at(bytes, self.offset)?;
+        #[cfg(windows)]
+        let count = {
+            // Win32 synchronous OVERLAPPED ReadFile updates the handle cursor, so
+            // save and restore stream_position around seek_read to preserve the
+            // caller's file offset identically to POSIX pread.
+            use std::io::{Seek, SeekFrom};
+            use std::os::windows::fs::FileExt;
+            let mut handle_ref = self.file;
+            let saved = handle_ref.stream_position()?;
+            let result = handle_ref.seek_read(bytes, self.offset);
+            let _ = handle_ref.seek(SeekFrom::Start(saved));
+            result?
+        };
         self.offset = self
             .offset
             .checked_add(count as u64)
@@ -1725,7 +1742,10 @@ fn retained_readable_bytes<'h>(
     };
     work.spend(1)?;
     let before_held = held.metadata().map_err(|_| ProductObservationError::File)?;
-    if !before_held.is_file() || before_held.nlink() != 1 || stamp(&before_held) != initial {
+    if !before_held.is_file()
+        || !has_single_hard_link(held, &before_held)
+        || stamp_for_file(held, &before_held)? != initial
+    {
         return Err(ProductObservationError::Changed);
     }
     work.spend(1)?;
@@ -1733,8 +1753,8 @@ fn retained_readable_bytes<'h>(
         .metadata()
         .map_err(|_| ProductObservationError::File)?;
     if !before_readable.is_file()
-        || before_readable.nlink() != 1
-        || stamp(&before_readable) != initial
+        || !has_single_hard_link(&readable, &before_readable)
+        || stamp_for_file(&readable, &before_readable)? != initial
     {
         return Err(ProductObservationError::Association);
     }
@@ -1762,7 +1782,9 @@ fn retained_readable_bytes<'h>(
     let after_readable = readable
         .metadata()
         .map_err(|_| ProductObservationError::File)?;
-    if stamp(&after_held) != initial || stamp(&after_readable) != initial {
+    if stamp_for_file(held, &after_held)? != initial
+        || stamp_for_file(&readable, &after_readable)? != initial
+    {
         return Err(ProductObservationError::Changed);
     }
     Ok(RetainedDiagnosticBytes {
@@ -1802,17 +1824,18 @@ impl ObservedFile {
         }
         let (file, ancestors) = open_absolute(&path)?;
         let before = file.metadata().map_err(|_| ProductObservationError::File)?;
-        if !regular(&before, expected) {
+        if !regular_file(&file, &before, expected) {
             return Err(ProductObservationError::File);
         }
+        let before_stamp = stamp_for_file(&file, &before)?;
         let after = file.metadata().map_err(|_| ProductObservationError::File)?;
-        if stamp(&before) != stamp(&after) {
+        if before_stamp != stamp_for_file(&file, &after)? {
             return Err(ProductObservationError::Changed);
         }
         Ok(Self {
             path,
             file,
-            initial: stamp(&before),
+            initial: before_stamp,
             ancestors,
             expected,
         })
@@ -1828,7 +1851,7 @@ impl ObservedFile {
             .file
             .metadata()
             .map_err(|_| ProductObservationError::File)?;
-        if stamp(&held) != self.initial {
+        if stamp_for_file(&self.file, &held)? != self.initial {
             return Err(ProductObservationError::Changed);
         }
         for ancestor in &self.ancestors {
@@ -1836,7 +1859,7 @@ impl ObservedFile {
                 .file
                 .metadata()
                 .map_err(|_| ProductObservationError::File)?;
-            if !directory(&held) || stamp(&held) != ancestor.initial {
+            if !directory(&held) || stamp_for_file(&ancestor.file, &held)? != ancestor.initial {
                 return Err(ProductObservationError::Changed);
             }
         }
@@ -1852,13 +1875,15 @@ impl ObservedFile {
         let before = fresh
             .metadata()
             .map_err(|_| ProductObservationError::File)?;
-        if !regular(&before, self.expected) || stamp(&before) != self.initial {
+        if !regular_file(&fresh, &before, self.expected)
+            || stamp_for_file(&fresh, &before)? != self.initial
+        {
             return Err(ProductObservationError::Changed);
         }
         let after = fresh
             .metadata()
             .map_err(|_| ProductObservationError::File)?;
-        if stamp(&after) != self.initial {
+        if stamp_for_file(&fresh, &after)? != self.initial {
             return Err(ProductObservationError::Changed);
         }
         Ok(())
@@ -1898,6 +1923,35 @@ pub(super) struct PartialProductObservation<'g, 'p, 'a> {
     recheck_work: u64,
 }
 
+// Verify that the currently executing test binary matches the observed
+// executable descriptor and path.
+#[cfg(unix)]
+fn verify_running_executable(executable: &ObservedFile) -> Result<(), ProductObservationError> {
+    let actual = std::fs::metadata("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
+    let named = std::fs::read_link("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
+    if stamp(&actual) != executable.initial
+        || named.as_os_str().as_bytes() != executable.path.as_bytes()
+    {
+        return Err(ProductObservationError::Association);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_running_executable(executable: &ObservedFile) -> Result<(), ProductObservationError> {
+    let named = std::env::current_exe().map_err(|_| ProductObservationError::File)?;
+    let exe_file = File::open(&named).map_err(|_| ProductObservationError::File)?;
+    let actual = exe_file
+        .metadata()
+        .map_err(|_| ProductObservationError::File)?;
+    if stamp_for_file(&exe_file, &actual)? != executable.initial
+        || named.to_str() != Some(executable.path.as_str())
+    {
+        return Err(ProductObservationError::Association);
+    }
+    Ok(())
+}
+
 impl PartialProductObservation<'_, '_, '_> {
     /// Recheck all fixed paths and their held metadata identities. The caller
     /// must reserve the same bounded work again before calling this method.
@@ -1912,16 +1966,7 @@ impl PartialProductObservation<'_, '_, '_> {
             .files
             .get(self.executable_index)
             .ok_or(ProductObservationError::Scope)?;
-        let actual =
-            std::fs::metadata("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
-        let named =
-            std::fs::read_link("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
-        if stamp(&actual) != executable.initial
-            || named.as_os_str().as_bytes() != executable.path.as_bytes()
-        {
-            return Err(ProductObservationError::Association);
-        }
-        Ok(())
+        verify_running_executable(executable)
     }
 }
 
@@ -2064,13 +2109,7 @@ pub(super) fn observe<'g, 'p, 'a>(
     let executable = files
         .get(executable_index)
         .ok_or(ProductObservationError::Scope)?;
-    let actual = std::fs::metadata("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
-    let named = std::fs::read_link("/proc/self/exe").map_err(|_| ProductObservationError::File)?;
-    if stamp(&actual) != executable.initial
-        || named.as_os_str().as_bytes() != executable.path.as_bytes()
-    {
-        return Err(ProductObservationError::Association);
-    }
+    verify_running_executable(executable)?;
     Ok(PartialProductObservation {
         _validated: validated,
         _product: product,
@@ -2097,6 +2136,19 @@ mod tests {
         struct Directory(std::path::PathBuf);
         impl Drop for Directory {
             fn drop(&mut self) {
+                #[cfg(windows)]
+                #[allow(clippy::permissions_set_readonly_false)]
+                if let Ok(entries) = std::fs::read_dir(&self.0) {
+                    for entry in entries.flatten() {
+                        if let Ok(meta) = entry.metadata() {
+                            let mut perms = meta.permissions();
+                            if perms.readonly() {
+                                perms.set_readonly(false);
+                                let _ = std::fs::set_permissions(entry.path(), perms);
+                            }
+                        }
+                    }
+                }
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
@@ -2120,9 +2172,9 @@ mod tests {
             file.write_all(b"same bytes, separately allocated").unwrap();
             file.sync_all().unwrap();
         }
-        let parent = File::open(&root.0).unwrap();
+        let parent = open_directory_for_observation(&root.0).unwrap();
         let held = child(&parent, "original", false).unwrap();
-        let initial = stamp(&held.metadata().unwrap());
+        let initial = stamp_for_file(&held, &held.metadata().unwrap()).unwrap();
         let bytes = b"same bytes, separately allocated";
         let expected = ExpectedBytes {
             size: bytes.len() as u64,
@@ -2201,17 +2253,30 @@ mod tests {
         // deterministic even on coarse-timestamp filesystems. The content is
         // also changed, but this does not prove the bytes alone were detected.
         // This is not a change-and-restore or immutable-custody proof.
-        use std::os::unix::fs::PermissionsExt;
         let mut writer = std::fs::OpenOptions::new()
             .write(true)
             .open(root.0.join("original"))
             .unwrap();
         let mut permissions = writer.metadata().unwrap().permissions();
-        permissions.set_mode(permissions.mode() ^ 0o100);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(permissions.mode() ^ 0o100);
+        }
+        #[cfg(windows)]
+        {
+            // Flipping FILE_ATTRIBUTE_READONLY deterministically alters the
+            // observed Win32 file-attributes stamp on an already-open writable
+            // handle even within a single NTFS timestamp quantum.
+            permissions.set_readonly(true);
+        }
         writer.set_permissions(permissions).unwrap();
         writer.write_all(b"X").unwrap();
         writer.sync_all().unwrap();
-        assert_ne!(stamp(&held.file.metadata().unwrap()), initial);
+        assert_ne!(
+            stamp_for_file(&held.file, &held.file.metadata().unwrap()).unwrap(),
+            initial
+        );
         let readable = File::open(root.0.join("original")).unwrap();
         assert!(matches!(
             held.inspect_readable(readable, 4096, &mut work),
