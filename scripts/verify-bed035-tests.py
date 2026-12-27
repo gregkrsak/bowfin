@@ -399,7 +399,7 @@ ISSUE_186B_ADDITIONS = {
     "tests/ownership.rs::lsec_on_error_positive_lifo_cuts_loop_scoping_and_identifier_noncollision": "issue_186b_lsec_on_error_positive_lifo_and_noncollision",
     "tests/ownership.rs::lsec_on_error_rejects_exit_edge_loan_and_move_conflicts_duplicates_and_branch_mismatches": "issue_186b_lsec_on_error_exit_edge_and_branch_rejections",
     "tests/ownership.rs::lsec_on_error_rejects_happy_path_drops_l2_call_violations_and_effect_gaps": "issue_186b_lsec_on_error_l1_l2_and_effects_rejections",
-    "tests/ownership.rs::lsec_on_error_validates_arming_time_mutability_moves_and_intra_call_aliasing_without_freezing_l3_borrows": "issue_186b_lsec_on_error_arming_time_validation_and_l3_transient_borrows",
+    "tests/ownership.rs::lsec_on_error_validates_arming_time_mutability_moves_and_intra-call_aliasing_without_freezing_l3_borrows".replace("intra-call", "intra_call"): "issue_186b_lsec_on_error_arming_time_validation_and_l3_transient_borrows",
 }
 ISSUE_186B_ADDITIONS_COUNT = 7
 ISSUE_186B_ADDITIONS_SHA256 = "dce29db97b9e898779e2a03f38b01e11357729f680f3acf60f69edb224e0ae5c"
@@ -492,6 +492,32 @@ ISSUE_228_LIVE_IGNORED_COUNT = 24
 ISSUE_228_LIVE_IGNORED_SHA256 = "feeb724226b3a9459874cb3b087def75f88e6d3193389931a0c46069377826f9"
 ISSUE_228_COMPLETE_COUNT = 2890
 ISSUE_228_COMPLETE_SHA256 = "68415522c87fe58941b707ae61f5a012d6ad4ed18d3d31e8d428bb1cbf3bab9f"
+
+# Classified post-Issue-#228 multi-target native codegen controls for Issue #255
+# Phase 1 (closed NativeTarget and ObjectFormat descriptors, offline Win64
+# x86_64-pc-windows-gnu Direct LLVM IR and Restricted C17 emission with ELF-only
+# .note.GNU-stack and .previous gating, fail-closed PeCoff linking and session
+# loading boundaries, and authentic LLVM 18 opt/llc/llvm-nm Win64 datalayout and
+# Sentinel COFF object symbol verification). Peeled prior to Issue #228
+# projection so every predecessor manifest, target count, and SHA-256 digest
+# stays byte-identical while hash-pinning the complete live 40-target active and
+# 25-test Stage N2 ignored workspace inventories.
+ISSUE_255_P1_ADDITIONS = {
+    "lib.rs::execution::native_v2::abi::tests::native_target_and_object_format_descriptors_and_host_resolution": "issue_255_p1_native_target_and_object_format_descriptors",
+    "lib.rs::execution::native_v2::driver::tests::win64_driver_offline_emission_succeeds_and_pecoff_linking_and_sessions_fail_closed": "issue_255_p1_win64_driver_offline_emission_and_pecoff_fail_closed",
+    "lib.rs::execution::native_v2::tests::win64_target_lowers_validates_emits_offline_llvm_and_c17_and_preserves_linux_byte_identity": "issue_255_p1_win64_plan_validate_emit_and_linux_byte_identity",
+}
+ISSUE_255_P1_ADDITIONS_COUNT = 3
+ISSUE_255_P1_ADDITIONS_SHA256 = "47fcdd635ab0e0b771cfa459298173cb6e9e2004d9001d9b3de4f5831c80413d"
+ISSUE_255_P1_IGNORED_ADDITIONS = {
+    "lib.rs::execution::native_v2::driver::tests::win64_llvm18_synthesized_datalayout_and_sentinel_coff_object_symbols_match_phase1_contract": "issue_255_p1_win64_llvm18_datalayout_and_sentinel_coff_symbols",
+}
+ISSUE_255_P1_IGNORED_ADDITIONS_COUNT = 1
+ISSUE_255_P1_IGNORED_ADDITIONS_SHA256 = "738909758860d79b2793abeed22808adb4d4cda625ef3d940a51ffca0a78deed"
+ISSUE_255_P1_LIVE_IGNORED_COUNT = 25
+ISSUE_255_P1_LIVE_IGNORED_SHA256 = "a73cac02d936b1f12f28e58a50763f6197252f6496bf03ed7b4791a0fe212bd2"
+ISSUE_255_P1_COMPLETE_COUNT = 2893
+ISSUE_255_P1_COMPLETE_SHA256 = "2fcc1d608e20994d2fb796a0fcb1b312a2001dcb72a2c8b9fc3e7c2d0d78673e"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -609,8 +635,48 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Issue-#228 active and ignored test
-# inventories across all 40 Cargo targets (including new integration test target
+# First verify and hash-pin the live post-Issue-#255-Phase-1 active and ignored
+# test inventories across all 40 Cargo targets before peeling Issue #255 Phase 1
+# NativeTarget and Win64 offline/COFF controls to recover the exact Issue #228
+# baseline inventory.
+issue_255_p1_complete_actual = dict(actual)
+issue_255_p1_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_255_P1_ADDITIONS) == ISSUE_255_P1_ADDITIONS_COUNT, "unexpected Issue #255 Phase 1 addition definition count"
+assert inventory_digest(ISSUE_255_P1_ADDITIONS) == ISSUE_255_P1_ADDITIONS_SHA256, "changed Issue #255 Phase 1 addition inventory"
+assert all(issue_255_p1_complete_actual.get(identity) == "ok" for identity in ISSUE_255_P1_ADDITIONS), "missing or failing Issue #255 Phase 1 active control"
+assert not (set(ISSUE_255_P1_ADDITIONS) & (stage_n1_ignored | issue_255_p1_live_ignored)), "Issue #255 Phase 1 active and ignored inventories overlap"
+
+assert len(ISSUE_255_P1_IGNORED_ADDITIONS) == ISSUE_255_P1_IGNORED_ADDITIONS_COUNT, "unexpected Issue #255 Phase 1 ignored addition definition count"
+assert inventory_digest(ISSUE_255_P1_IGNORED_ADDITIONS) == ISSUE_255_P1_IGNORED_ADDITIONS_SHA256, "changed Issue #255 Phase 1 ignored addition inventory"
+assert set(ISSUE_255_P1_IGNORED_ADDITIONS) <= issue_255_p1_live_ignored, "missing Issue #255 Phase 1 ignored control"
+assert len(issue_255_p1_live_ignored) == ISSUE_228_LIVE_IGNORED_COUNT + ISSUE_255_P1_IGNORED_ADDITIONS_COUNT == ISSUE_255_P1_LIVE_IGNORED_COUNT, "unexpected live Issue #255 Phase 1 ignored control count"
+assert inventory_digest(issue_255_p1_live_ignored) == ISSUE_255_P1_LIVE_IGNORED_SHA256, "changed live Issue #255 Phase 1 ignored control inventory"
+
+assert len(issue_255_p1_complete_actual) == ISSUE_228_COMPLETE_COUNT + ISSUE_255_P1_ADDITIONS_COUNT == ISSUE_255_P1_COMPLETE_COUNT, "unexpected Issue #255 Phase 1 complete test count"
+assert inventory_digest(issue_255_p1_complete_actual) == ISSUE_255_P1_COMPLETE_SHA256, "changed Issue #255 Phase 1 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_255_p1_complete_actual.items()
+    if identity not in ISSUE_255_P1_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_255_P1_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+ignored_groups = [
+    [(name, outcome) for name, outcome in ig_group if target + "::" + name not in ISSUE_255_P1_IGNORED_ADDITIONS]
+    for target, ig_group in zip(targets, ignored_groups)
+]
+stage_n2a_ignored = {
+    identity
+    for identity in issue_255_p1_live_ignored
+    if identity not in ISSUE_255_P1_IGNORED_ADDITIONS
+}
+summaries = [len(group) for group in groups]
+
+# Next verify and hash-pin the projected post-Issue-#228 active and ignored test
+# inventories across all 40 Cargo targets (including integration test target
 # tests/frontend_fuzz.rs) before peeling Issue #228's active controls, Tier 2
 # ignored differential fuzzer control, and new target to recover the exact
 # 39-target Issues #233/#234 baseline inventory.
@@ -1693,3 +1759,19 @@ for identity, classification in sorted(ISSUE_228_IGNORED_ADDITIONS.items()):
 print(f"Issue #228 additions SHA-256: {inventory_digest(ISSUE_228_ADDITIONS)}")
 print(f"Issue #228 live ignored controls SHA-256: {inventory_digest(issue_228_live_ignored)}")
 print(f"Issue #228 live complete inventory SHA-256: {inventory_digest(issue_228_complete_actual)}")
+
+assert not (set(issue_228_complete_actual) & set(ISSUE_255_P1_ADDITIONS)), "Issue #255 Phase 1 addition substitutes a predecessor identity"
+assert set(issue_255_p1_complete_actual) == set(issue_228_complete_actual) | set(ISSUE_255_P1_ADDITIONS), "unexpected or missing Issue #255 Phase 1 complete-profile identity"
+print(
+    f"Issue #255 Phase 1 complete-profile reconciliation: {ISSUE_228_COMPLETE_COUNT} exact Issue #228 predecessors + "
+    f"{ISSUE_255_P1_ADDITIONS_COUNT} classified NativeTarget/Win64 Phase 1 active additions = "
+    f"{ISSUE_255_P1_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_255_P1_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_255_P1_ADDITIONS.items()):
+    print(f"Issue #255 Phase 1 control: {identity}; class={classification}")
+for identity, classification in sorted(ISSUE_255_P1_IGNORED_ADDITIONS.items()):
+    print(f"Issue #255 Phase 1 ignored control: {identity}; class={classification}")
+print(f"Issue #255 Phase 1 additions SHA-256: {inventory_digest(ISSUE_255_P1_ADDITIONS)}")
+print(f"Issue #255 Phase 1 live ignored controls SHA-256: {inventory_digest(issue_255_p1_live_ignored)}")
+print(f"Issue #255 Phase 1 live complete inventory SHA-256: {inventory_digest(issue_255_p1_complete_actual)}")
