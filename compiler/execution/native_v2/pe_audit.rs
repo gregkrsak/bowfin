@@ -665,13 +665,13 @@ pub fn audit_coff_object_bytes(bytes: &[u8], label: &str) -> Result<Vec<String>,
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     // Construct a minimal synthetic 64-bit PE32+ executable image in memory with
     // configurable machine type, optional-header magic, file characteristics,
     // DllCharacteristics hardening mask, section permissions, and imported DLLs.
-    fn build_synthetic_pe32_plus(
+    pub(in crate::execution::native_v2) fn build_synthetic_pe32_plus(
         machine: u16,
         file_chars: u16,
         opt_magic: u16,
@@ -699,6 +699,8 @@ mod tests {
 
         let opt = pe + 24;
         buf[opt..opt + 2].copy_from_slice(&opt_magic.to_le_bytes());
+        buf[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[opt + 68..opt + 70].copy_from_slice(&IMAGE_SUBSYSTEM_WINDOWS_CUI.to_le_bytes());
         buf[opt + 70..opt + 72].copy_from_slice(&dll_chars.to_le_bytes());
         buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
 
@@ -739,9 +741,12 @@ mod tests {
         buf
     }
 
-    // Construct a minimal synthetic AMD64 COFF object file containing the
-    // given (name, section_number, storage_class) symbol entries.
-    fn build_synthetic_coff_object(symbols: &[(&str, i16, u8)]) -> Vec<u8> {
+    // Construct a minimal structurally valid synthetic AMD64 COFF object file
+    // with one 40-byte .text section header (offset 20..60) followed by the
+    // COFF symbol table (offset 60..) and string table.
+    pub(in crate::execution::native_v2) fn build_synthetic_coff_object(
+        symbols: &[(&str, i16, u8)],
+    ) -> Vec<u8> {
         let mut symtab = Vec::with_capacity(symbols.len() * 18);
         let mut strtab = vec![0u8; 4];
 
@@ -763,11 +768,14 @@ mod tests {
         let strtab_len = strtab.len() as u32;
         strtab[0..4].copy_from_slice(&strtab_len.to_le_bytes());
 
-        let mut out = vec![0u8; 20];
+        // 20-byte COFF FileHeader + 40-byte .text SectionHeader = 60 bytes.
+        let mut out = vec![0u8; 60];
         out[0..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
         out[2..4].copy_from_slice(&1u16.to_le_bytes());
-        out[8..12].copy_from_slice(&20u32.to_le_bytes());
+        out[8..12].copy_from_slice(&60u32.to_le_bytes());
         out[12..16].copy_from_slice(&(symbols.len() as u32).to_le_bytes());
+        out[20..25].copy_from_slice(b".text");
+        out[20 + 36..20 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
         out.extend_from_slice(&symtab);
         out.extend_from_slice(&strtab);
         out
@@ -928,6 +936,141 @@ mod tests {
             ]);
             let err = audit_coff_object_bytes(&bad_coff, "bad.obj").unwrap_err();
             assert!(err.contains(forbidden_sym), "{err}");
+            assert!(!err.as_bytes().contains(&0x60));
+        }
+    }
+
+    // Verify F-257-02 negative boundaries: section-crossing import descriptors
+    // and DLL names (both SizeOfRawData and VirtualSize truncation), non-zero
+    // DataDirectory[DELAY_IMPORT] RVA or size, truncated optional header with
+    // NumberOfRvaAndSizes > 13, zero AddressOfEntryPoint, non-CUI Subsystem,
+    // COFF section W^X violations, truncated COFF section tables, and
+    // PointerToSymbolTable overlapping the COFF header or section headers.
+    #[test]
+    fn pe_coff_auditors_reject_section_boundary_spill_delay_imports_bad_headers_and_coff_overlap() {
+        let full_hardening = IMAGE_DLLCHARACTERISTICS_NX_COMPAT
+            | IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
+            | IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA;
+        let base_pe = build_synthetic_pe32_plus(
+            IMAGE_FILE_MACHINE_AMD64,
+            IMAGE_FILE_EXECUTABLE_IMAGE,
+            PE32_PLUS_OPTIONAL_HDR_MAGIC,
+            full_hardening,
+            0x4000_0040,
+            &["KERNEL32.dll"],
+        );
+        let opt = 0x80usize + 24;
+        let sh1 = opt + 240 + 40;
+
+        // 1a. Import descriptor straddling SizeOfRawData = 21 (descriptor 0 at
+        //     delta 0..20, descriptor 1 at delta 20 with only 1 raw byte left
+        //     before zeroed disk slack) must fail closed rather than treating
+        //     disk slack zeros as a null terminator.
+        let mut raw_spill_desc = base_pe.clone();
+        // Move KERNEL32.dll name into .text (RVA 0x1100, raw 0x300) so descriptor 0's
+        // name stays valid while .rdata's SizeOfRawData is shrunk to 21 bytes.
+        raw_spill_desc[0x300..0x30D].copy_from_slice(b"KERNEL32.dll\0");
+        raw_spill_desc[0x400 + 12..0x400 + 16].copy_from_slice(&0x1100u32.to_le_bytes());
+        raw_spill_desc[sh1 + 16..sh1 + 20].copy_from_slice(&21u32.to_le_bytes());
+        let err = audit_pe_coff_executable_bytes(&raw_spill_desc, "raw_spill_desc").unwrap_err();
+        assert!(
+            err.contains("crosses section initialized boundary"),
+            "{err}"
+        );
+        assert!(!err.as_bytes().contains(&0x60));
+
+        // 1b. Import descriptor straddling VirtualSize = 21 (even with SizeOfRawData = 0x400).
+        let mut virt_spill_desc = base_pe.clone();
+        virt_spill_desc[0x300..0x30D].copy_from_slice(b"KERNEL32.dll\0");
+        virt_spill_desc[0x400 + 12..0x400 + 16].copy_from_slice(&0x1100u32.to_le_bytes());
+        virt_spill_desc[sh1 + 8..sh1 + 12].copy_from_slice(&21u32.to_le_bytes());
+        let err = audit_pe_coff_executable_bytes(&virt_spill_desc, "virt_spill_desc").unwrap_err();
+        assert!(
+            err.contains("crosses section initialized boundary"),
+            "{err}"
+        );
+        assert!(!err.as_bytes().contains(&0x60));
+
+        // 1c. Imported DLL name ("KERNEL32.dll" at delta 40..53) whose NUL terminator
+        //     lies past SizeOfRawData = 48 (or VirtualSize = 48) must fail closed.
+        let mut raw_spill_name = base_pe.clone();
+        raw_spill_name[sh1 + 16..sh1 + 20].copy_from_slice(&48u32.to_le_bytes());
+        let err = audit_pe_coff_executable_bytes(&raw_spill_name, "raw_spill_name").unwrap_err();
+        assert!(err.contains("section-crossing imported DLL name"), "{err}");
+        assert!(!err.as_bytes().contains(&0x60));
+
+        let mut virt_spill_name = base_pe.clone();
+        virt_spill_name[sh1 + 8..sh1 + 12].copy_from_slice(&48u32.to_le_bytes());
+        let err = audit_pe_coff_executable_bytes(&virt_spill_name, "virt_spill_name").unwrap_err();
+        assert!(err.contains("section-crossing imported DLL name"), "{err}");
+        assert!(!err.as_bytes().contains(&0x60));
+
+        // 2. Non-zero DataDirectory[DELAY_IMPORT] (index 13 at opt + 216..224) fails closed
+        //    whether RVA is non-zero, Size is non-zero, or SizeOfOptionalHeader < 224.
+        let mut delay_rva_pe = base_pe.clone();
+        delay_rva_pe[opt + 216..opt + 220].copy_from_slice(&0x2200u32.to_le_bytes());
+        let err = audit_pe_coff_executable_bytes(&delay_rva_pe, "delay_rva").unwrap_err();
+        assert!(err.contains("DELAY_IMPORT"), "{err}");
+        assert!(!err.as_bytes().contains(&0x60));
+
+        let mut delay_size_pe = base_pe.clone();
+        delay_size_pe[opt + 220..opt + 224].copy_from_slice(&32u32.to_le_bytes());
+        let err = audit_pe_coff_executable_bytes(&delay_size_pe, "delay_size").unwrap_err();
+        assert!(err.contains("DELAY_IMPORT"), "{err}");
+        assert!(!err.as_bytes().contains(&0x60));
+
+        // NumberOfRvaAndSizes = 16 with SizeOfOptionalHeader shrunk to 200 (< 224) fails closed.
+        let mut short_opt_delay = base_pe.clone();
+        short_opt_delay[0x80 + 20..0x80 + 22].copy_from_slice(&200u16.to_le_bytes());
+        let err = audit_pe_coff_executable_bytes(&short_opt_delay, "short_opt_delay").unwrap_err();
+        assert!(err.contains("224"), "{err}");
+        assert!(!err.as_bytes().contains(&0x60));
+
+        // 3. Zero AddressOfEntryPoint (opt + 16) or non-CUI Subsystem (opt + 68) fails closed.
+        let mut zero_entry = base_pe.clone();
+        zero_entry[opt + 16..opt + 20].copy_from_slice(&0u32.to_le_bytes());
+        let err = audit_pe_coff_executable_bytes(&zero_entry, "zero_entry").unwrap_err();
+        assert!(err.contains("AddressOfEntryPoint"), "{err}");
+        assert!(!err.as_bytes().contains(&0x60));
+
+        for bad_subsys in [0u16, 2u16, 9u16] {
+            let mut gui_pe = base_pe.clone();
+            gui_pe[opt + 68..opt + 70].copy_from_slice(&bad_subsys.to_le_bytes());
+            let err = audit_pe_coff_executable_bytes(&gui_pe, "bad_subsys").unwrap_err();
+            assert!(err.contains("console subsystem"), "{err}");
+            assert!(!err.as_bytes().contains(&0x60));
+        }
+
+        // 4. COFF section W^X violation, truncated section table, and overlapping
+        //    PointerToSymbolTable (< 20 + num_sections * 40) fail closed.
+        let valid_coff = build_synthetic_coff_object(&[(
+            "bowfin_rt_v2_charge_fuel",
+            0,
+            IMAGE_SYM_CLASS_EXTERNAL,
+        )]);
+
+        let mut wx_coff = valid_coff.clone();
+        wx_coff[20 + 36..20 + 40]
+            .copy_from_slice(&(IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE).to_le_bytes());
+        let err = audit_coff_object_bytes(&wx_coff, "wx.obj").unwrap_err();
+        assert!(err.contains("W^X"), "{err}");
+        assert!(!err.as_bytes().contains(&0x60));
+
+        let mut truncated_sec_coff = vec![0u8; 40];
+        truncated_sec_coff[0..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        truncated_sec_coff[2..4].copy_from_slice(&1u16.to_le_bytes());
+        let err = audit_coff_object_bytes(&truncated_sec_coff, "trunc_sec.obj").unwrap_err();
+        assert!(err.contains("section header table end"), "{err}");
+        assert!(!err.as_bytes().contains(&0x60));
+
+        for bad_symtab_ptr in [4u32, 20u32, 59u32] {
+            let mut overlap_coff = valid_coff.clone();
+            overlap_coff[8..12].copy_from_slice(&bad_symtab_ptr.to_le_bytes());
+            let err = audit_coff_object_bytes(&overlap_coff, "overlap.obj").unwrap_err();
+            assert!(
+                err.contains("overlaps COFF header or section headers"),
+                "{err}"
+            );
             assert!(!err.as_bytes().contains(&0x60));
         }
     }
