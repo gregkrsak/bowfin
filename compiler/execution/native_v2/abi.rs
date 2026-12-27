@@ -48,7 +48,7 @@ pub(in crate::execution) const LLVM_DATALAYOUT_X86_64_WINDOWS_GNU: &str =
 // Binary container and object-file format targeted by Stage N2B-2 codegen.
 // Kept concrete and zero-generic to satisfy TC-001 (scripts/verify-rustc-164250.py).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::execution) enum ObjectFormat {
+pub enum ObjectFormat {
     // Executable and Linkable Format used on x86_64-unknown-linux-gnu.
     Elf,
     // Portable Executable / Common Object File Format used on x86_64-pc-windows-gnu.
@@ -60,7 +60,7 @@ pub(in crate::execution) enum ObjectFormat {
 // standalone executable suffix, and dynamic shared-library naming conventions.
 // Kept concrete and zero-generic to satisfy TC-001 (scripts/verify-rustc-164250.py).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::execution) enum NativeTarget {
+pub enum NativeTarget {
     // Target #1: 64-bit Linux GNU System V AMD64 ELF.
     X86_64UnknownLinuxGnu,
     // Target #2: 64-bit Windows MinGW-w64 Win64 PE-COFF.
@@ -69,12 +69,10 @@ pub(in crate::execution) enum NativeTarget {
 
 impl NativeTarget {
     // Complete closed list of supported Stage N2B-2 native compilation targets.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::execution) const ALL: [Self; 2] =
-        [Self::X86_64UnknownLinuxGnu, Self::X86_64PcWindowsGnu];
+    pub const ALL: [Self; 2] = [Self::X86_64UnknownLinuxGnu, Self::X86_64PcWindowsGnu];
 
     // Canonical LLVM and toolchain target triple string for this target.
-    pub(in crate::execution) const fn triple(self) -> &'static str {
+    pub const fn triple(self) -> &'static str {
         match self {
             Self::X86_64UnknownLinuxGnu => TARGET_TRIPLE_X86_64_LINUX_GNU,
             Self::X86_64PcWindowsGnu => TARGET_TRIPLE_X86_64_WINDOWS_GNU,
@@ -82,7 +80,7 @@ impl NativeTarget {
     }
 
     // Verified LLVM 18.1.7 target datalayout string for this target.
-    pub(in crate::execution) const fn llvm_datalayout(self) -> &'static str {
+    pub const fn llvm_datalayout(self) -> &'static str {
         match self {
             Self::X86_64UnknownLinuxGnu => LLVM_DATALAYOUT_X86_64_LINUX_GNU,
             Self::X86_64PcWindowsGnu => LLVM_DATALAYOUT_X86_64_WINDOWS_GNU,
@@ -90,7 +88,7 @@ impl NativeTarget {
     }
 
     // Binary object-file and executable container format for this target.
-    pub(in crate::execution) const fn object_format(self) -> ObjectFormat {
+    pub const fn object_format(self) -> ObjectFormat {
         match self {
             Self::X86_64UnknownLinuxGnu => ObjectFormat::Elf,
             Self::X86_64PcWindowsGnu => ObjectFormat::PeCoff,
@@ -98,8 +96,7 @@ impl NativeTarget {
     }
 
     // Default filename suffix appended to linked standalone executables.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::execution) const fn executable_suffix(self) -> &'static str {
+    pub const fn executable_suffix(self) -> &'static str {
         match self {
             Self::X86_64UnknownLinuxGnu => "",
             Self::X86_64PcWindowsGnu => ".exe",
@@ -107,8 +104,7 @@ impl NativeTarget {
     }
 
     // Default filename prefix prepended to linked dynamic shared libraries.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::execution) const fn shared_library_prefix(self) -> &'static str {
+    pub const fn shared_library_prefix(self) -> &'static str {
         match self {
             Self::X86_64UnknownLinuxGnu => "lib",
             Self::X86_64PcWindowsGnu => "",
@@ -116,8 +112,7 @@ impl NativeTarget {
     }
 
     // Default filename suffix appended to linked dynamic shared libraries.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::execution) const fn shared_library_suffix(self) -> &'static str {
+    pub const fn shared_library_suffix(self) -> &'static str {
         match self {
             Self::X86_64UnknownLinuxGnu => ".so",
             Self::X86_64PcWindowsGnu => ".dll",
@@ -126,7 +121,7 @@ impl NativeTarget {
 
     // Parse an exact canonical target triple into a closed NativeTarget,
     // returning None fail-closed for any unknown or unimplemented target.
-    pub(in crate::execution) fn from_triple(triple: &str) -> Option<Self> {
+    pub fn from_triple(triple: &str) -> Option<Self> {
         match triple {
             TARGET_TRIPLE_X86_64_LINUX_GNU => Some(Self::X86_64UnknownLinuxGnu),
             TARGET_TRIPLE_X86_64_WINDOWS_GNU => Some(Self::X86_64PcWindowsGnu),
@@ -139,8 +134,7 @@ impl NativeTarget {
     // GNU-built developer binaries map directly to X86_64PcWindowsGnu because
     // both toolchains share the Microsoft x64 calling convention and BowfinAbiV2
     // passes only fixed-width integer scalars and pointers across boundaries.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::execution) fn resolve_host_target(arch: &str, os: &str) -> Option<Self> {
+    pub fn resolve_host_target(arch: &str, os: &str) -> Option<Self> {
         match (arch, os) {
             ("x86_64", "linux") => Some(Self::X86_64UnknownLinuxGnu),
             ("x86_64", "windows") => Some(Self::X86_64PcWindowsGnu),
@@ -150,7 +144,7 @@ impl NativeTarget {
 
     // Detect the NativeTarget corresponding to the running compiler host binary,
     // returning None on hosts without a supported native linking target.
-    pub(in crate::execution) const fn host() -> Option<Self> {
+    pub const fn host() -> Option<Self> {
         if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
             Some(Self::X86_64UnknownLinuxGnu)
         } else if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
