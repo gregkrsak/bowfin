@@ -21,9 +21,11 @@ assert SPEC is not None and SPEC.loader is not None
 PROBE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PROBE)
 
-RUSTC = "/selected/bin/rustc"
+# Normalize the synthetic rustc path and default host triple identically to
+# probe-rustc-164250.py so mocked argv[0] assertions hold on Windows and Linux.
+RUSTC = str(Path("/selected/bin/rustc").absolute())
 PIN_HASH = "051478957371ee0084a7c0913941d2a8c4757bb9"
-HOST = "x86_64-unknown-linux-gnu"
+HOST = PROBE.DEFAULT_HOST
 FUTURE_HASH = "0123456789abcdef0123456789abcdef01234567"
 FIXED_ARGS = [
     "--expect", "fixed", "--expected-version", "90.1.0",
