@@ -681,8 +681,8 @@ pub(in crate::execution) fn emit_llvm_ir(
         "declare i32 @bowfin_rt_v2_trusted_finish(ptr, ptr, i32, i32, i64, ptr, ptr, ptr) nounwind\n"
     );
 
-    // Static rodata metadata tables.
-    emit_rodata_metadata(&mut out, plan, root_fn)?;
+    // Static rodata metadata tables (marking @bowfin_v2_module_meta dllexport on PeCoff).
+    emit_rodata_metadata(&mut out, plan, root_fn, target.object_format())?;
 
     // Emit every function in the transitive closure.
     for func in &plan.functions {
@@ -718,6 +718,7 @@ fn emit_rodata_metadata(
     out: &mut String,
     plan: &NativePlanV2,
     root_fn: &PlanFunctionV2,
+    object_format: ObjectFormat,
 ) -> Result<(), LlvmEmitErrorV2> {
     let mut pool = StringPoolLlvm::new();
 
@@ -957,9 +958,16 @@ fn emit_rodata_metadata(
     let result_count = u32::try_from(plan.results.len())
         .map_err(|_| LlvmEmitErrorV2::new(None, "result_count overflow"))?;
 
+    // On Windows PE-COFF, annotate @bowfin_v2_module_meta with dllexport in
+    // lockstep with bowfin_rt_v2.h's BOWFIN_RT_V2_SESSION_EXPORT entrypoints
+    // so MinGW-w64 ld exports bowfin_v2_module_meta in linked .dll images.
+    let meta_export_qual = match object_format {
+        ObjectFormat::Elf => "constant",
+        ObjectFormat::PeCoff => "dllexport constant",
+    };
     let _ = writeln!(
         out,
-        "@bowfin_v2_module_meta = constant %BowfinModuleMetaV2 {{ \
+        "@bowfin_v2_module_meta = {meta_export_qual} %BowfinModuleMetaV2 {{ \
          i32 {}, i32 {root_id}, i32 {}, i32 {}, i32 {}, \
          i32 {ret_kind}, i32 {ret_type_id}, i32 {ret_bytes}, \
          i32 {range_count}, i32 {record_count}, i32 {stop_site_count}, i32 {call_site_count}, \
