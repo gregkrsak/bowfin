@@ -60,7 +60,7 @@ __extension__ typedef unsigned __int128 bowfin_rt_u128;
 #define BOWFIN_V2_MAX_RENDERED_OUTPUT ((size_t)1048576u)
 #endif
 
-const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {
+BOWFIN_RT_V2_SESSION_EXPORT const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {
     BOWFIN_ABI_V2_VERSION,
     (uint32_t)sizeof(BowfinExecCtx),
     (uint32_t)_Alignof(BowfinExecCtx),
@@ -71,7 +71,7 @@ const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {
     BOWFIN_V2_MAX_AUDIT_EVENTS
 };
 
-int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx) {
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx) {
     if (ctx == NULL) {
         return 0;
     }
@@ -92,7 +92,7 @@ static int bowfin_rt_v2_ctx_custody_shape_valid(const BowfinExecCtx *ctx) {
     return ctx->custody_table != NULL && ctx->host_ops != NULL;
 }
 
-void bowfin_rt_v2_ctx_init(
+BOWFIN_RT_V2_SESSION_EXPORT void bowfin_rt_v2_ctx_init(
     BowfinExecCtx *ctx,
     uint64_t steps,
     uint32_t call_depth_limit,
@@ -282,11 +282,11 @@ static const BowfinHostOpsV2 BOWFIN_SENSOR_DEMO_HOST_OPS = {
     NULL
 };
 
-const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void) {
+BOWFIN_RT_V2_SESSION_EXPORT const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void) {
     return &BOWFIN_SENSOR_DEMO_HOST_OPS;
 }
 
-int bowfin_rt_v2_custody_session_init(
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_custody_session_init(
     BowfinCustodySessionV2 *session,
     uint32_t scenario,
     uint32_t grants_mask,
@@ -327,7 +327,7 @@ int bowfin_rt_v2_custody_session_init(
     return 1;
 }
 
-int bowfin_rt_v2_ctx_bind_host_ops(
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_ctx_bind_host_ops(
     BowfinExecCtx *ctx,
     BowfinCustodySessionV2 *session,
     const BowfinHostOpsV2 *host_ops
@@ -343,7 +343,7 @@ int bowfin_rt_v2_ctx_bind_host_ops(
     return 1;
 }
 
-int bowfin_rt_v2_ctx_bind_sensor_demo(
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_ctx_bind_sensor_demo(
     BowfinExecCtx *ctx,
     BowfinCustodySessionV2 *session
 ) {
@@ -1265,7 +1265,7 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
     return BOWFIN_STATUS_OK;
 }
 
-BowfinStatus bowfin_rt_v2_invoke_root(
+BOWFIN_RT_V2_SESSION_EXPORT BowfinStatus bowfin_rt_v2_invoke_root(
     BowfinExecCtx *ctx,
     const BowfinModuleMetaV2 *meta,
     void *out_ret
