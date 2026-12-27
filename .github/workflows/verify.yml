@@ -237,15 +237,11 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Phase 2 Windows PE-COFF 3-way native differential parity suite (13 ignored controls)
+      - name: Run full Stage N2 Windows PE-COFF 3-way native differential and DLL session parity suite (25 ignored controls)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo test --locked --package bowfin-compiler --lib --release -j 2 execution::native_v2::driver::tests:: -- --ignored --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --package bowfin-compiler --lib --release -j 2 execution::native_v2::differential_tests:: -- --ignored --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --package bowfin-compiler --lib --release -j 2 execution::native_v2::differential_fuzz_tests:: -- --ignored --test-threads=1
+          cargo test --locked --package bowfin-compiler --lib --release -j 2 execution::native_v2:: -- --ignored --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --package bowfin-compiler --test execution_cli --release -j 2 stage_n2a_ -- --ignored --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
