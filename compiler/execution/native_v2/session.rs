@@ -35,15 +35,15 @@ use crate::trusted::Binding;
 use super::abi::{
     reconstruct_trap_value, BowfinCustodySessionV2, BowfinExecCtx, BowfinHostOpsV2,
     BowfinModuleMetaV2, BowfinResourceHandleV2, BowfinRuntimeHandshakeV2, BowfinStatus,
-    AUDIT_KIND_ATTEMPT, AUDIT_KIND_FINISH_PREFIX, AUDIT_KIND_FINISH_PROTECTED,
-    AUDIT_KIND_PUBLISHED, AUDIT_KIND_RECEIVED, AUDIT_KIND_RELEASE_ATTEMPT,
-    AUDIT_KIND_RELEASE_COMPLETE, AUDIT_KIND_RELEASE_FAILURE, BOWFIN_ABI_V2_VERSION,
-    FINISH_PHASE_ATTEMPTED, FINISH_PHASE_CONSUMED, FINISH_PHASE_DELIVERED, FINISH_PHASE_NONE,
-    FINISH_PHASE_OUTCOME_PROTECTED, FINISH_PHASE_RELEASED, FINISH_PHASE_RELEASE_PENDING,
-    FINISH_PHASE_RELEASING, FINISH_PHASE_RESERVED, HOST_PHASE_AFTER_PROTECTION,
-    HOST_PHASE_BEFORE_ATTEMPT, HOST_PHASE_BEFORE_DELIVERY, HOST_PHASE_BEFORE_HANDOFF,
-    HOST_PHASE_HANDOFF_ACCEPTED, MAX_AUDIT_EVENTS, MAX_CUSTODY_SLOTS, MAX_ROOT_RET_BYTES,
-    NO_SITE_ID, RET_KIND_VOID, STOP_SUBKIND_HOST_BOUNDARY_FAILURE,
+    NativeTarget, ObjectFormat, AUDIT_KIND_ATTEMPT, AUDIT_KIND_FINISH_PREFIX,
+    AUDIT_KIND_FINISH_PROTECTED, AUDIT_KIND_PUBLISHED, AUDIT_KIND_RECEIVED,
+    AUDIT_KIND_RELEASE_ATTEMPT, AUDIT_KIND_RELEASE_COMPLETE, AUDIT_KIND_RELEASE_FAILURE,
+    BOWFIN_ABI_V2_VERSION, FINISH_PHASE_ATTEMPTED, FINISH_PHASE_CONSUMED, FINISH_PHASE_DELIVERED,
+    FINISH_PHASE_NONE, FINISH_PHASE_OUTCOME_PROTECTED, FINISH_PHASE_RELEASED,
+    FINISH_PHASE_RELEASE_PENDING, FINISH_PHASE_RELEASING, FINISH_PHASE_RESERVED,
+    HOST_PHASE_AFTER_PROTECTION, HOST_PHASE_BEFORE_ATTEMPT, HOST_PHASE_BEFORE_DELIVERY,
+    HOST_PHASE_BEFORE_HANDOFF, HOST_PHASE_HANDOFF_ACCEPTED, MAX_AUDIT_EVENTS, MAX_CUSTODY_SLOTS,
+    MAX_ROOT_RET_BYTES, NO_SITE_ID, RET_KIND_VOID, STOP_SUBKIND_HOST_BOUNDARY_FAILURE,
     STOP_SUBKIND_HOST_RELEASE_FAILURE, STOP_SUBKIND_LIVE_SENSOR_COUNT,
 };
 use super::admit::NativeAdmitError;
@@ -537,6 +537,38 @@ static HOSTED_CONTROLLED_OPS_V2: BowfinHostOpsV2 = BowfinHostOpsV2 {
     phase_gate: Some(controlled_phase_gate),
 };
 
+// Enforce that the running host supports in-process shared-library sessions,
+// keeping Windows PE-COFF hosts explicitly fail-closed until Phase 3 lands.
+fn validate_host_session_platform() -> Result<NativeTarget, NativeSessionError> {
+    let Some(host_target) = NativeTarget::host() else {
+        return Err(NativeSessionError::UnsupportedPlatform(
+            "in-process dlopen native sessions require x86_64-unknown-linux-gnu",
+        ));
+    };
+    validate_session_target(host_target)?;
+    Ok(host_target)
+}
+
+// Validate that target supports in-process dynamic shared-library loading and
+// matches the running host, failing closed on ObjectFormat::PeCoff until Phase 3.
+pub(in crate::execution) fn validate_session_target(
+    target: NativeTarget,
+) -> Result<(), NativeSessionError> {
+    match target.object_format() {
+        ObjectFormat::PeCoff => Err(NativeSessionError::UnsupportedPlatform(
+            "Windows PE-COFF in-process native sessions are not yet enabled in Phase 1",
+        )),
+        ObjectFormat::Elf => {
+            if NativeTarget::host() != Some(target) {
+                return Err(NativeSessionError::UnsupportedPlatform(
+                    "in-process dlopen native sessions require x86_64-unknown-linux-gnu",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Safe RAII wrapper around a POSIX dlopen handle opened with RTLD_NOW | RTLD_LOCAL.
 struct LoadedSharedObject {
     #[cfg_attr(
@@ -845,11 +877,7 @@ impl<'a> NativeExecutionSessionV2<'a> {
         config: &NativeSessionConfigV2,
         control: Option<NativeHostControlV2>,
     ) -> Result<Self, NativeSessionError> {
-        if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-            return Err(NativeSessionError::UnsupportedPlatform(
-                "in-process dlopen native sessions require x86_64-unknown-linux-gnu",
-            ));
-        }
+        validate_host_session_platform()?;
         executable
             .validate()
             .map_err(NativeSessionError::InvalidLimits)?;
@@ -893,11 +921,7 @@ impl<'a> NativeExecutionSessionV2<'a> {
         limits: ExecutionLimits,
         control: Option<NativeHostControlV2>,
     ) -> Result<Self, NativeSessionError> {
-        if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-            return Err(NativeSessionError::UnsupportedPlatform(
-                "in-process dlopen native sessions require x86_64-unknown-linux-gnu",
-            ));
-        }
+        validate_host_session_platform()?;
         executable
             .validate()
             .map_err(NativeSessionError::InvalidLimits)?;
@@ -924,6 +948,7 @@ impl<'a> NativeExecutionSessionV2<'a> {
         limits: ExecutionLimits,
         control: Option<NativeHostControlV2>,
     ) -> Result<Self, NativeSessionError> {
+        validate_session_target(prepared.target())?;
         let so_bytes = fs::read(shared_object_path).map_err(|e| {
             NativeSessionError::ArtifactIo(format!(
                 "unable to read shared object {}: {e}",
