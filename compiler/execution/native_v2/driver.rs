@@ -27,6 +27,7 @@ use crate::execution::{CheckedExecutable, ExecutionError};
 
 use super::abi::{NativeTarget, ObjectFormat};
 use super::admit::{NativeAdmitError, NativeRejectionReport, RejectionReason};
+use super::pe_audit::{audit_coff_object_bytes, audit_pe_coff_executable_bytes};
 use super::{
     prepare_named_native_module_v2_for_target, NativePrepareErrorV2, PreparedNativeModuleV2,
     BOWFIN_RT_V2_C, BOWFIN_RT_V2_H,
@@ -300,15 +301,71 @@ impl Drop for ScratchWorkspace {
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
+// Audit a compiled module object in memory before invoking the linker when
+// targeting Windows PE-COFF, ensuring COFF W^X section permissions and the
+// strict bowfin_rt_v2_* / ___chkstk_ms undefined external symbol allowlist
+// hold on production builds before any executable link step runs.
+fn audit_compiled_module_object(
+    object_format: ObjectFormat,
+    module_obj: &Path,
+) -> Result<(), NativeBuildError> {
+    if object_format == ObjectFormat::PeCoff {
+        let obj_bytes = fs::read(module_obj).map_err(|e| {
+            NativeBuildError::Toolchain(format!(
+                "failed to read compiled PE-COFF module object: {e}"
+            ))
+        })?;
+        audit_coff_object_bytes(&obj_bytes, "bowfin_module_v2.o").map_err(|reason| {
+            NativeBuildError::Toolchain(format!("PE-COFF object verification failed ({reason})"))
+        })?;
+    }
+    Ok(())
+}
 
+// Audit linked executable bytes against PE32+ exploit-mitigation, W^X,
+// console-subsystem, delay-import, and OS-only DLL import invariants when
+// targeting Windows PE-COFF, writing output_path atomically only on success so
+// non-compliant binaries never materialize at the requested destination.
+fn audit_and_write_linked_executable(
+    object_format: ObjectFormat,
+    exe_bytes: &[u8],
+    output_path: &Path,
+) -> Result<(), NativeBuildError> {
+    if object_format == ObjectFormat::PeCoff {
+        audit_pe_coff_executable_bytes(exe_bytes, "linked Windows executable").map_err(
+            |reason| {
+                NativeBuildError::Toolchain(format!(
+                    "PE-COFF executable hardening verification failed ({reason})"
+                ))
+            },
+        )?;
+    }
+    write_file_atomically(output_path, exe_bytes, true)
+}
+
+// Compile, link, audit, and atomically materialize a standalone native
+// executable for the current host platform, delegating to
+// compile_native_executable_with_host with NativeTarget::host().
 fn compile_native_executable(
     prepared: &PreparedNativeModuleV2<'_>,
     backend: NativeBackend,
     request: &NativeBuildRequest,
 ) -> Result<(), NativeBuildError> {
+    compile_native_executable_with_host(prepared, backend, request, NativeTarget::host())
+}
+
+// Compile and link a standalone native executable against an explicit
+// host_target descriptor so cross-platform regression tests can exercise the
+// production PE-COFF object and PE32+ executable hardening gates directly.
+fn compile_native_executable_with_host(
+    prepared: &PreparedNativeModuleV2<'_>,
+    backend: NativeBackend,
+    request: &NativeBuildRequest,
+    host_target: Option<NativeTarget>,
+) -> Result<(), NativeBuildError> {
     let target = prepared.target();
-    if NativeTarget::host() != Some(target) {
-        let host_desc = match NativeTarget::host() {
+    if host_target != Some(target) {
+        let host_desc = match host_target {
             Some(host) => host.triple(),
             None => "an unsupported host platform",
         };
@@ -386,6 +443,8 @@ fn compile_native_executable(
         }
     }
 
+    audit_compiled_module_object(target.object_format(), &module_obj)?;
+
     compile_c17_object_for_format(
         &gcc,
         target.object_format(),
@@ -420,7 +479,7 @@ fn compile_native_executable(
     let exe_bytes = fs::read(&staged_exe).map_err(|e| {
         NativeBuildError::Toolchain(format!("failed to read linked native executable: {e}"))
     })?;
-    write_file_atomically(&request.output_path, &exe_bytes, true)
+    audit_and_write_linked_executable(target.object_format(), &exe_bytes, &request.output_path)
 }
 
 // Compile and link a hardened position-independent ELF shared object (.so)
@@ -1554,6 +1613,222 @@ mod tests {
             other => panic!("expected UnsupportedPlatform, got {other:?}"),
         }
         assert!(!sess_err.to_string().as_bytes().contains(&0x60));
+    }
+
+    // Verify F-257-01: production PE-COFF executable compilation audits both the
+    // compiled COFF module object and the linked PE32+ executable before
+    // materializing output_path, failing closed with NativeBuildError::Toolchain
+    // (zero Markdown backticks) and leaving output_path absent on any violation.
+    #[test]
+    fn pecoff_production_executable_driver_audits_coff_and_pe_before_output_write() {
+        use super::super::abi::ObjectFormat;
+        use super::super::pe_audit::tests::{
+            build_synthetic_coff_object, build_synthetic_pe32_plus,
+        };
+        use super::{audit_and_write_linked_executable, audit_compiled_module_object};
+
+        let scratch = ScratchWorkspace::new("f257-01-pecoff-gate").expect("scratch");
+
+        // 1. Non-compliant COFF module object (unauthorized undefined memcpy symbol)
+        //    fails audit_compiled_module_object with zero-backtick Toolchain error.
+        let bad_coff_bytes =
+            build_synthetic_coff_object(&[("bowfin_rt_v2_charge_fuel", 0, 2), ("memcpy", 0, 2)]);
+        let bad_coff_path = scratch.dir.join("bad_module.o");
+        fs::write(&bad_coff_path, &bad_coff_bytes).expect("write bad COFF");
+        let coff_err = audit_compiled_module_object(ObjectFormat::PeCoff, &bad_coff_path)
+            .expect_err("COFF object with unauthorized memcpy symbol must fail closed");
+        match &coff_err {
+            NativeBuildError::Toolchain(msg) => {
+                assert!(msg.contains("PE-COFF object verification failed"), "{msg}");
+                assert!(msg.contains("memcpy"), "{msg}");
+                assert!(!msg.as_bytes().contains(&0x60));
+            }
+            other => panic!("expected NativeBuildError::Toolchain, got {other:?}"),
+        }
+        assert!(!coff_err.to_string().as_bytes().contains(&0x60));
+
+        let valid_coff_bytes = build_synthetic_coff_object(&[
+            ("bowfin_fn_0", 1, 2),
+            ("bowfin_rt_v2_charge_fuel", 0, 2),
+            ("___chkstk_ms", 0, 2),
+        ]);
+        let valid_coff_path = scratch.dir.join("valid_module.o");
+        fs::write(&valid_coff_path, &valid_coff_bytes).expect("write valid COFF");
+        audit_compiled_module_object(ObjectFormat::PeCoff, &valid_coff_path)
+            .expect("compliant COFF module object must pass");
+
+        // 2. Non-compliant PE32+ executable bytes (missing NX_COMPAT, importing
+        //    dynamic libwinpthread-1.dll, or zero AddressOfEntryPoint) fail closed
+        //    before write_file_atomically and never create output_path.
+        let unhardened_pe = build_synthetic_pe32_plus(
+            0x8664,
+            0x0002,
+            0x020B,
+            0x0040 | 0x0020,
+            0x4000_0040,
+            &["KERNEL32.dll"],
+        );
+        let dyn_runtime_pe = build_synthetic_pe32_plus(
+            0x8664,
+            0x0002,
+            0x020B,
+            0x0100 | 0x0040 | 0x0020,
+            0x4000_0040,
+            &["KERNEL32.dll", "libwinpthread-1.dll"],
+        );
+        for (idx, bad_pe) in [
+            (&unhardened_pe, "NX_COMPAT"),
+            (&dyn_runtime_pe, "libwinpthread-1.dll"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let never_exe = scratch.dir.join(format!("never_written_{idx}.exe"));
+            let pe_err =
+                audit_and_write_linked_executable(ObjectFormat::PeCoff, bad_pe.0, &never_exe)
+                    .expect_err("non-compliant PE32+ executable must fail closed");
+            assert!(
+                !never_exe.exists(),
+                "non-compliant PE32+ executable must never materialize output_path"
+            );
+            match &pe_err {
+                NativeBuildError::Toolchain(msg) => {
+                    assert!(
+                        msg.contains("PE-COFF executable hardening verification failed"),
+                        "{msg}"
+                    );
+                    assert!(msg.contains(bad_pe.1), "{msg}");
+                    assert!(!msg.as_bytes().contains(&0x60));
+                }
+                other => panic!("expected NativeBuildError::Toolchain, got {other:?}"),
+            }
+            assert!(!pe_err.to_string().as_bytes().contains(&0x60));
+        }
+
+        let valid_pe = build_synthetic_pe32_plus(
+            0x8664,
+            0x0002,
+            0x020B,
+            0x0100 | 0x0040 | 0x0020,
+            0x4000_0040,
+            &["KERNEL32.dll", "msvcrt.dll"],
+        );
+        let accepted_exe = scratch.dir.join("accepted_hardened.exe");
+        audit_and_write_linked_executable(ObjectFormat::PeCoff, &valid_pe, &accepted_exe)
+            .expect("compliant hardened PE32+ executable must write atomically");
+        assert_eq!(
+            fs::read(&accepted_exe).expect("read accepted.exe"),
+            valid_pe
+        );
+
+        // 3. Drive the full end-to-end compile_native_executable_with_host pipeline
+        //    on Unix with a synthetic MinGW gcc wrapper producing non-compliant COFF
+        //    and non-compliant PE32+ outputs, proving output_path is never created.
+        #[cfg(unix)]
+        {
+            use super::super::abi::NativeTarget;
+            use super::super::prepare_named_native_module_v2_for_target;
+            use super::compile_native_executable_with_host;
+
+            let source = include_str!("../../../examples/ordinary_run.bow");
+            let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
+            let prepared = prepare_named_native_module_v2_for_target(
+                &exec,
+                "demo",
+                NativeTarget::X86_64PcWindowsGnu,
+            )
+            .expect("prepare win64 module");
+
+            let bad_coff_fixture = scratch.dir.join("fixture_bad.obj");
+            let good_coff_fixture = scratch.dir.join("fixture_good.obj");
+            let bad_pe_fixture = scratch.dir.join("fixture_bad.exe");
+            fs::write(&bad_coff_fixture, &bad_coff_bytes).unwrap();
+            fs::write(&good_coff_fixture, &valid_coff_bytes).unwrap();
+            fs::write(&bad_pe_fixture, &dyn_runtime_pe).unwrap();
+
+            let make_mock_mingw_gcc =
+                |name: &str, obj_fixture: &std::path::Path, exe_fixture: &std::path::Path| {
+                    let script = scratch.dir.join(name);
+                    let body = format!(
+                        r#"#!/bin/sh
+if [ "$1" = "-v" ]; then
+  echo 'gcc version 16.2.0 (MinGW-W64)'
+  exit 0
+fi
+if [ "$1" = "-x" ]; then
+  echo '#define __GNUC__ 16'
+  echo '#define __x86_64__ 1'
+  echo '#define __MINGW64__ 1'
+  exit 0
+fi
+is_c=0
+out=''
+prev=''
+for arg in "$@"; do
+  if [ "$arg" = "-c" ]; then is_c=1; fi
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  prev="$arg"
+done
+if [ "$is_c" = "1" ]; then
+  cp '{}' "$out"
+else
+  cp '{}' "$out"
+fi
+"#,
+                        obj_fixture.display(),
+                        exe_fixture.display()
+                    );
+                    fs::write(&script, body).unwrap();
+                    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+                    script
+                };
+
+            // 3a. Forged COFF object fails closed inside compile_native_executable_with_host.
+            let mock_gcc_bad_coff = make_mock_mingw_gcc(
+                "mock-mingw-bad-coff-gcc",
+                &bad_coff_fixture,
+                &bad_pe_fixture,
+            );
+            let never_e2e_1 = scratch.dir.join("never_e2e_1.exe");
+            let e2e_err_1 = compile_native_executable_with_host(
+                &prepared,
+                NativeBackend::C,
+                &NativeBuildRequest {
+                    mode: NativeOutputMode::Executable(NativeBackend::C),
+                    output_path: never_e2e_1.clone(),
+                    llc_override: None,
+                    gcc_override: Some(mock_gcc_bad_coff),
+                },
+                Some(NativeTarget::X86_64PcWindowsGnu),
+            )
+            .expect_err("forged COFF object must abort compile_native_executable");
+            assert!(!never_e2e_1.exists());
+            assert!(e2e_err_1.to_string().contains("memcpy"), "{e2e_err_1}");
+            assert!(!e2e_err_1.to_string().as_bytes().contains(&0x60));
+
+            // 3b. Valid COFF object + non-compliant linked PE32+ fails closed before output write.
+            let mock_gcc_bad_pe =
+                make_mock_mingw_gcc("mock-mingw-bad-pe-gcc", &good_coff_fixture, &bad_pe_fixture);
+            let never_e2e_2 = scratch.dir.join("never_e2e_2.exe");
+            let e2e_err_2 = compile_native_executable_with_host(
+                &prepared,
+                NativeBackend::C,
+                &NativeBuildRequest {
+                    mode: NativeOutputMode::Executable(NativeBackend::C),
+                    output_path: never_e2e_2.clone(),
+                    llc_override: None,
+                    gcc_override: Some(mock_gcc_bad_pe),
+                },
+                Some(NativeTarget::X86_64PcWindowsGnu),
+            )
+            .expect_err("non-compliant linked PE32+ must abort compile_native_executable");
+            assert!(!never_e2e_2.exists());
+            assert!(
+                e2e_err_2.to_string().contains("libwinpthread-1.dll"),
+                "{e2e_err_2}"
+            );
+            assert!(!e2e_err_2.to_string().as_bytes().contains(&0x60));
+        }
     }
 
     // Verify Phase 2 toolchain discovery helpers: rustc sysroot llvm-tools-preview
