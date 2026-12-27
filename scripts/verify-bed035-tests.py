@@ -530,16 +530,18 @@ ISSUE_255_P1_COMPLETE_SHA256 = "2fcc1d608e20994d2fb796a0fcb1b312a2001dcb72a2c8b9
 # hash-pinning the complete live 40-target active and 25-test Stage N2 ignored
 # workspace inventories across both Linux and Windows runners.
 ISSUE_255_P2_ADDITIONS = {
+    "lib.rs::execution::native_v2::driver::tests::pecoff_production_executable_driver_audits_coff_and_pe_before_output_write": "issue_255_p2_production_driver_pecoff_object_and_exe_audit_gate",
     "lib.rs::execution::native_v2::driver::tests::phase2_sysroot_llc_paths_and_gcc_target_macro_authenticity_guards": "issue_255_p2_sysroot_llc_and_gcc_target_macro_authenticity",
+    "lib.rs::execution::native_v2::pe_audit::tests::pe_coff_auditors_reject_section_boundary_spill_delay_imports_bad_headers_and_coff_overlap": "issue_255_p2_pe_coff_section_window_delay_import_header_and_coff_bounds",
     "lib.rs::execution::native_v2::pe_audit::tests::pe_coff_executable_and_coff_object_auditors_enforce_hardening_and_import_allowlists": "issue_255_p2_pe_coff_executable_and_coff_object_auditors",
     "tests/execution_cli.rs::issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap": "issue_255_p2_cli_target_flag_cross_emit_and_option_cap",
 }
-ISSUE_255_P2_ADDITIONS_COUNT = 3
-ISSUE_255_P2_ADDITIONS_SHA256 = "ee15f9e9d5e43757b33e642c317b67ae98a2fab7b10323cd253a18c4755feb26"
+ISSUE_255_P2_ADDITIONS_COUNT = 5
+ISSUE_255_P2_ADDITIONS_SHA256 = "5dd7ab46e8f9786820eea4d9a8fd7e2dedc5b99dfd6c7c0c27d49209759c8c76"
 ISSUE_255_P2_LIVE_IGNORED_COUNT = 25
 ISSUE_255_P2_LIVE_IGNORED_SHA256 = "a73cac02d936b1f12f28e58a50763f6197252f6496bf03ed7b4791a0fe212bd2"
-ISSUE_255_P2_COMPLETE_COUNT = 2896
-ISSUE_255_P2_COMPLETE_SHA256 = "d1082384cd4680221bb14a17b8aa57552bfe520d724bceb441b62972e25d7945"
+ISSUE_255_P2_COMPLETE_COUNT = 2898
+ISSUE_255_P2_COMPLETE_SHA256 = "edd55b58bf79c8e865ac9181ae0ab0c1f897b24f343538f50b5d886dc2629d94"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
