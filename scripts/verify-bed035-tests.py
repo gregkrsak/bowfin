@@ -603,7 +603,7 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
             # Normalize Windows backslash path separators in rustdoc doctest
             # names so SHA-256 test inventory digests and M2 doctest maps match.
             test_name = test_name.replace("\\", "/")
-            current.append((test_name, match[2]))
+        current.append((test_name, match[2]))
     if line.startswith("test result:"):
         assert current is not None, "summary outside group"
         summary_match = re.search(
