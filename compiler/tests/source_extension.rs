@@ -543,7 +543,16 @@ fn assert_result(output: &Output, expected: &str) {
 }
 
 fn assert_commentless_warning(output: &Output, path: &Path) {
-    assert_eq!(output.stderr, format!("warning[commentless-source]: this source file contains no comments\n  --> {}:1:1\nhelp: explain the file's purpose, domain meaning, or important assumptions\n", path.to_str().unwrap()).as_bytes());
+    // Match compiler/lint_reporting.rs byte-level backslash escaping so Windows
+    // directory separators in temporary test paths compare identically.
+    let escaped = path.to_str().unwrap().replace('\\', "\\\\");
+    assert_eq!(
+        output.stderr,
+        format!(
+            "warning[commentless-source]: this source file contains no comments\n  --> {escaped}:1:1\nhelp: explain the file's purpose, domain meaning, or important assumptions\n"
+        )
+        .as_bytes()
+    );
 }
 
 fn assert_result_with_warning(output: &Output, expected: &str, path: &Path) {
