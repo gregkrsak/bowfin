@@ -280,7 +280,7 @@ fn find_comment_structure_violation(file_name: &str, text: &str) -> Option<Strin
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() || !is_standalone_prose_comment_line(lines[0]) {
         return Some(format!(
-            "examples/{file_name}:1: line 1 must start a genuine `//` prose header comment"
+            "examples/{file_name}:1: line 1 must start a genuine // prose header comment"
         ));
     }
 
@@ -291,7 +291,7 @@ fn find_comment_structure_violation(file_name: &str, text: &str) -> Option<Strin
     if header_end >= lines.len() || !lines[header_end].trim().is_empty() {
         let err_line = (header_end + 1).min(lines.len());
         return Some(format!(
-            "examples/{file_name}:{err_line}: top-of-file `//` header comment must be followed by a blank line"
+            "examples/{file_name}:{err_line}: top-of-file // header comment must be followed by a blank line"
         ));
     }
     if !lines[header_end + 1..]
@@ -299,7 +299,7 @@ fn find_comment_structure_violation(file_name: &str, text: &str) -> Option<Strin
         .any(|line| !strip_line_comment(line).trim().is_empty())
     {
         return Some(format!(
-            "examples/{file_name}:{}: missing declaration or code after top-of-file `//` header",
+            "examples/{file_name}:{}: missing declaration or code after top-of-file // header",
             header_end + 1
         ));
     }
@@ -368,7 +368,7 @@ fn find_comment_structure_violation(file_name: &str, text: &str) -> Option<Strin
                             || !is_standalone_prose_comment_line(lines[j])
                         {
                             return Some(format!(
-                                "examples/{file_name}:{line_no}: top-level `{ident}` declaration missing immediately preceding `//` prose comment"
+                                "examples/{file_name}:{line_no}: top-level {ident} declaration missing immediately preceding // prose comment"
                             ));
                         }
                     }
@@ -383,7 +383,7 @@ fn find_comment_structure_violation(file_name: &str, text: &str) -> Option<Strin
 }
 
 fn find_compact_keyword_violation(file_name: &str, text: &str) -> Option<String> {
-    // Bowfin's lexer has no string literals; strip `//` line comments only so
+    // Bowfin's lexer has no string literals; strip // line comments only so
     // unclosed quotes in negative lex-fail fixtures cannot mask compact aliases.
     for (line_idx, raw_line) in text.lines().enumerate() {
         let code = match raw_line.find("//") {
@@ -405,7 +405,7 @@ fn find_compact_keyword_violation(file_name: &str, text: &str) -> Option<String>
                     "fn" | "mut" | "pub" | "mod" | "impl" | "const" | "Err"
                 ) {
                     return Some(format!(
-                        "examples/{file_name}:{}:{} contains compact keyword alias `{ident}` (amended BD-014 requires canonical explicit spelling across all public examples)",
+                        "examples/{file_name}:{}:{} contains compact keyword alias {ident} (amended BD-014 requires canonical explicit spelling across all public examples)",
                         line_idx + 1,
                         start + 1
                     ));
@@ -668,47 +668,47 @@ fn m3_corpus_frontend_expectations_are_explicit() {
         (
             "missing-top-header",
             "\n// Blank line 1.\n\n// Item comment.\nfunction ok() -> bool { return true; }\n",
-            "line 1 must start a genuine `//` prose header comment",
+            "line 1 must start a genuine // prose header comment",
         ),
         (
             "missing-blank-after-header",
             "// Header prose without blank line.\nfunction ok() -> bool { return true; }\n",
-            "top-of-file `//` header comment must be followed by a blank line",
+            "top-of-file // header comment must be followed by a blank line",
         ),
         (
             "header-only-no-decl-comment",
             "// Header prose.\n\nfunction ok() -> bool { return true; }\n",
-            "top-level `function` declaration missing immediately preceding `//` prose comment",
+            "top-level function declaration missing immediately preceding // prose comment",
         ),
         (
             "uncommented-second-type",
             "// Header prose.\n\n// First type.\ntype A = range 0..1;\ntype B = range 0..1;\n",
-            "top-level `type` declaration missing immediately preceding `//` prose comment",
+            "top-level type declaration missing immediately preceding // prose comment",
         ),
         (
             "uncommented-record",
             "// Header prose.\n\n// First type.\ntype A = range 0..1;\n\nrecord R { x: A }\n",
-            "top-level `record` declaration missing immediately preceding `//` prose comment",
+            "top-level record declaration missing immediately preceding // prose comment",
         ),
         (
             "uncommented-verified-fn",
             "// Header prose.\n\n// First type.\ntype A = range 0..1;\n\nverified function f(x: A) requires x <= 1 {}\n",
-            "top-level `verified` declaration missing immediately preceding `//` prose comment",
+            "top-level verified declaration missing immediately preceding // prose comment",
         ),
         (
             "uncommented-attributed-fn",
             "// Header prose.\n\n#[deny_effects(heap)]\nfunction f() {}\n",
-            "top-level `function` declaration missing immediately preceding `//` prose comment",
+            "top-level function declaration missing immediately preceding // prose comment",
         ),
         (
             "vacuous-decl-comment",
             "// Header prose.\n\n//   \t  \nfunction ok() -> bool { return true; }\n",
-            "top-level `function` declaration missing immediately preceding `//` prose comment",
+            "top-level function declaration missing immediately preceding // prose comment",
         ),
         (
             "two-decls-same-line",
             "// Header prose.\n\n// First type.\ntype A = range 0..1; type B = range 0..1;\n",
-            "top-level `type` declaration missing immediately preceding `//` prose comment",
+            "top-level type declaration missing immediately preceding // prose comment",
         ),
     ] {
         let scratch = Scratch::new(&format!("examples-guard-struct-{label}"));
@@ -926,6 +926,13 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
             let output = invoke(binary, "run", &examples().join(format!("{name}.bow")), &selected_options(root, scenario));
             assert_result(&output, expected);
         }
+        // Derive the expected authority-account compiler prefix dynamically
+        // from CARGO_PKG_VERSION so corpus audit checks track manifest bumps
+        // automatically while migration_tests.rs retains pinned M1 fixtures.
+        let expected_audit_prefix = format!(
+            "authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/{}\n",
+            env!("CARGO_PKG_VERSION")
+        );
         for (name, root, finish) in [
             ("trusted_sensor", "sample", false),
             ("sensor_finish", "sample", true),
@@ -940,7 +947,7 @@ fn m3_corpus_runs_and_audits_have_independent_outcomes() {
             assert_eq!(output.status.code(), Some(0));
             assert!(output.stderr.is_empty());
             let text = String::from_utf8(output.stdout).unwrap();
-            assert!(text.starts_with("authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/0.0.2\n"));
+            assert!(text.starts_with(&expected_audit_prefix));
             assert!(text.contains(&format!("name={root}")));
             assert!(text.contains("cleanup-only-release="));
             assert_eq!(text.contains("possible finish protocol:"), finish);

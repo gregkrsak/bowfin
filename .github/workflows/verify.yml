@@ -36,8 +36,13 @@ jobs:
         run: cargo test --locked --package bowfin-compiler --test cli
 
       - name: Verify default Cargo command
+        shell: bash
         run: |
-          test "$(cargo run --locked --quiet -- --version)" = "Bowfin v0.0.2 (Tetra)"
+          set -euo pipefail
+          VER="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' compiler/Cargo.toml | head -n 1)"
+          CODENAME="$(sed -n 's/^pub const RELEASE_CODENAME: &str = "\([^"]*\)";$/\1/p' compiler/lib.rs | head -n 1)"
+          test -n "$VER" && test -n "$CODENAME"
+          test "$(cargo run --locked --quiet -- --version)" = "Bowfin v${VER} (${CODENAME})"
 
       - name: Verify clean network clone and installed commands
         shell: bash
@@ -74,7 +79,10 @@ jobs:
             printf 'Installed check %s passed: ' "$label"
             cat "$M7_TEMP/$label.out"
           }
-          printf '%s\n' 'Bowfin v0.0.2 (Tetra)' > "$M7_TEMP/bowfin-version.expected"
+          M7_VER="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$M7_SOURCE/compiler/Cargo.toml" | head -n 1)"
+          M7_CODENAME="$(sed -n 's/^pub const RELEASE_CODENAME: &str = "\([^"]*\)";$/\1/p' "$M7_SOURCE/compiler/lib.rs" | head -n 1)"
+          test -n "$M7_VER" && test -n "$M7_CODENAME"
+          printf '%s\n' "Bowfin v${M7_VER} (${M7_CODENAME})" > "$M7_TEMP/bowfin-version.expected"
           check_installed bowfin-version "$M7_TEMP/bowfin-version.expected" "$M7_INSTALL/bin/bowfin" --version
 
           cp "$M7_SOURCE/examples/ordinary_run.bow" "$M7_TEMP/ordinary.bow"

@@ -58,7 +58,13 @@ jobs:
               exit 1
             fi
           fi
+          CODENAME="$(sed -n 's/^pub const RELEASE_CODENAME: &str = "\([^"]*\)";$/\1/p' compiler/lib.rs | head -n 1)"
+          if [ -z "$CODENAME" ]; then
+            echo "Could not read RELEASE_CODENAME from compiler/lib.rs" >&2
+            exit 1
+          fi
           echo "version=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+          echo "codename=${CODENAME}" >> "$GITHUB_OUTPUT"
 
       - name: Install musl target on Linux
         if: matrix.target == 'x86_64-unknown-linux-musl'
@@ -204,6 +210,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -225,9 +235,13 @@ jobs:
             echo "Expected 3 release archives, found ${#ARCHIVES[@]}" >&2
             exit 1
           fi
-          cat << 'NOTES' > release-notes.md
-          Early technical preview of the Bowfin compiler (`Tetra`).
-
+          CODENAME="$(sed -n 's/^pub const RELEASE_CODENAME: &str = "\([^"]*\)";$/\1/p' compiler/lib.rs | head -n 1)"
+          if [ -z "$CODENAME" ]; then
+            echo "Could not read RELEASE_CODENAME from compiler/lib.rs" >&2
+            exit 1
+          fi
+          printf 'Early technical preview of the Bowfin compiler (`%s`).\n\n' "$CODENAME" > release-notes.md
+          cat << 'NOTES' >> release-notes.md
           ## What is included
           - **Linux (x86_64, static musl):** self-contained binary with no glibc version dependency.
           - **macOS (Apple Silicon arm64):** native binary. Because binaries are currently unsigned, macOS Gatekeeper may require right-clicking and choosing Open on first run.
@@ -241,5 +255,5 @@ jobs:
           gh release create "$TAG" "${ARCHIVES[@]}" artifacts/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --prerelease \
-            --title "Bowfin ${TAG} (Tetra)" \
+            --title "Bowfin ${TAG} (${CODENAME})" \
             --notes-file release-notes.md

@@ -1,5 +1,6 @@
 //! Canonical Bowfin CLI identity, stream, output-boundary, and manifest verification.
 //! Confirms bowfin is the sole shipped CLI executable and the legacy klyxr alias is retired.
+use bowfin_compiler::RELEASE_CODENAME;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -21,7 +22,12 @@ fn example(name: &str) -> String {
 
 #[test]
 fn m2_version_and_usage_identify_canonical_bowfin_command() {
-    let version = format!("Bowfin v{} (Tetra)\n", env!("CARGO_PKG_VERSION"));
+    // Derive the expected --version and -V banner dynamically from Cargo
+    // package metadata and the library crate's canonical RELEASE_CODENAME.
+    let version = format!(
+        "Bowfin v{} ({RELEASE_CODENAME})\n",
+        env!("CARGO_PKG_VERSION")
+    );
     for flag in ["--version", "-V"] {
         let output = invoke(&[flag]);
         assert_eq!(output.status.code(), Some(0));
@@ -122,7 +128,14 @@ fn m2_selected_results_and_audit_preserve_m1_authority() {
     );
     assert!(output.stderr.is_empty());
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/0.0.2\ncatalog=bowfin.sensor-demo.catalog.v1\nprofile=bowfin.sensor-demo.profile.v1\nassumptions=bowfin.sensor-demo.assumptions.v1\n"));
+    // Derive the expected authority-account compiler identity line dynamically
+    // from CARGO_PKG_VERSION; historical M1 migration and candidate-binding
+    // digest fixtures remain intentionally pinned in their dedicated unit tests.
+    let expected_authority_header = format!(
+        "authority account v1\ntarget=bowfin.ordinary-mir.v1\ncompiler=bowfin-compiler/{}\ncatalog=bowfin.sensor-demo.catalog.v1\nprofile=bowfin.sensor-demo.profile.v1\nassumptions=bowfin.sensor-demo.assumptions.v1\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(text.starts_with(&expected_authority_header));
     assert!(text.contains("root: function=0 name=sample"));
     assert!(text.contains("cleanup-only-release="));
     assert!(!text.contains("klyxr."));
@@ -277,7 +290,29 @@ fn m2_actual_output_byte_neighbors_are_exact() {
 fn m2_cargo_metadata_selects_sole_canonical_bowfin_binary() {
     assert_eq!(env!("CARGO_PKG_NAME"), "bowfin-compiler");
     assert_eq!(env!("CARGO_CRATE_NAME"), "toolchain_identity");
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.0.2");
+    // Validate that CARGO_PKG_VERSION has strict three-component numeric
+    // semver shape (three dot-separated non-empty ASCII digit segments with no
+    // multi-digit leading zeros) and that RELEASE_CODENAME is non-empty ASCII
+    // alphabetic, avoiding brittle hardcoded release literals in identity tests.
+    let pkg_version = env!("CARGO_PKG_VERSION");
+    let semver_parts: Vec<&str> = pkg_version.split('.').collect();
+    assert_eq!(
+        semver_parts.len(),
+        3,
+        "CARGO_PKG_VERSION must have three dot-separated numeric components, got '{pkg_version}'"
+    );
+    for part in &semver_parts {
+        assert!(
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && !(part.len() > 1 && part.starts_with('0')),
+            "CARGO_PKG_VERSION component '{part}' in '{pkg_version}' must be a canonical non-empty ASCII integer"
+        );
+    }
+    assert!(
+        !RELEASE_CODENAME.is_empty() && RELEASE_CODENAME.bytes().all(|b| b.is_ascii_alphabetic()),
+        "RELEASE_CODENAME must be non-empty ASCII alphabetic, got '{RELEASE_CODENAME}'"
+    );
     assert_eq!(option_env!("CARGO_BIN_EXE_klyxr"), None);
     assert!(
         !Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -286,6 +321,7 @@ fn m2_cargo_metadata_selects_sole_canonical_bowfin_binary() {
         "retired compatibility entrypoint must not exist in compiler/"
     );
     let manifest = include_str!("../Cargo.toml");
+    assert!(manifest.contains(&format!("version = \"{pkg_version}\"")));
     assert!(manifest.contains("publish = false\ndefault-run = \"bowfin\""));
     assert!(manifest.contains("name = \"bowfin_compiler\"\npath = \"lib.rs\""));
     assert!(manifest.contains("name = \"bowfin\"\npath = \"main.rs\""));
@@ -301,15 +337,16 @@ fn m2_cargo_metadata_selects_sole_canonical_bowfin_binary() {
     assert!(!manifest.contains("name = \"klyxr_compiler\""));
 }
 
-// Verify that invoking `bowfin` with zero arguments exits 0 with empty stderr
-// and prints the exact Tetra welcome banner derived dynamically from
-// CARGO_PKG_VERSION, matching the `--version` / `-V` identity header.
+// Verify that invoking bowfin with zero arguments exits 0 with empty stderr
+// and prints the exact welcome banner derived dynamically from
+// CARGO_PKG_VERSION and bowfin_compiler::RELEASE_CODENAME, matching the
+// --version and -V identity header.
 #[test]
 fn issue_207_no_args_welcome_banner_and_version_codename_are_exact() {
     let pkg_version = env!("CARGO_PKG_VERSION");
     let expected_welcome = format!(
         "\
-Bowfin v{pkg_version} (Tetra)
+Bowfin v{pkg_version} ({RELEASE_CODENAME})
 Copyright (c) 2026 Greg M. Krsak
 Licensed under Apache-2.0 WITH LLVM-exception
 https://bowfin-lang.com/
@@ -335,7 +372,10 @@ Run 'bowfin --help' for all commands, options, and exit codes.\n"
     let version_out = invoke_expecting(&["--version"], 0);
     assert!(version_out.stderr.is_empty());
     let version_str = String::from_utf8(version_out.stdout).unwrap();
-    assert_eq!(version_str, format!("Bowfin v{pkg_version} (Tetra)\n"));
+    assert_eq!(
+        version_str,
+        format!("Bowfin v{pkg_version} ({RELEASE_CODENAME})\n")
+    );
     assert!(expected_welcome.starts_with(version_str.trim_end()));
     assert!(!expected_welcome.contains("Sturgeon"));
     assert!(!expected_welcome.contains("vertical-slice prototype"));
@@ -357,8 +397,12 @@ fn issue_207_help_reference_covers_every_main_flag_command_and_exit_code() {
     assert!(profiles_out.stderr.is_empty());
     let profiles_help_text = String::from_utf8(profiles_out.stdout).unwrap();
 
-    // Both help surfaces must open with the live Cargo package version header.
-    let expected_header = format!("Bowfin v{} (Tetra)\n", env!("CARGO_PKG_VERSION"));
+    // Both help surfaces must open with the live Cargo package version and
+    // canonical library release codename header.
+    let expected_header = format!(
+        "Bowfin v{} ({RELEASE_CODENAME})\n",
+        env!("CARGO_PKG_VERSION")
+    );
     assert!(help_text.starts_with(&expected_header), "{help_text}");
     assert!(
         profiles_help_text.starts_with(&expected_header),
