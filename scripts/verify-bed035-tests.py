@@ -11,7 +11,7 @@ import re
 import sys
 
 root = Path(__file__).resolve().parents[1]
-baseline = json.loads((root / "docs/engineering/bed-034-predecessors.json").read_text())
+baseline = json.loads((root / "docs/engineering/bed-034-predecessors.json").read_text(encoding="utf-8"))
 def inventory_digest(identities):
     return hashlib.sha256(("\n".join(sorted(identities)) + "\n").encode("utf-8")).hexdigest()
 
@@ -598,7 +598,12 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
     match = re.fullmatch(r"test (.+) \.\.\. (ok|FAILED|ignored)(?:.*)", line)
     if match:
         assert current is not None, "test outside group"
-        current.append((re.sub(r" \(line \d+\)", "", match[1]), match[2]))
+        test_name = re.sub(r" \(line \d+\)", "", match[1])
+        if targets and targets[-1].startswith("doctest:"):
+            # Normalize Windows backslash path separators in rustdoc doctest
+            # names so SHA-256 test inventory digests and M2 doctest maps match.
+            test_name = test_name.replace("\\", "/")
+            current.append((test_name, match[2]))
     if line.startswith("test result:"):
         assert current is not None, "summary outside group"
         summary_match = re.search(
@@ -1311,7 +1316,7 @@ summaries = [len(group) for group in groups]
 # BED-037 adds only its explicitly enumerated identities. Preserve the complete
 # observations before projecting the old manifests' exact predecessor subset.
 # Unknown identities and targets remain visible to the full-profile checks below.
-bed037 = json.loads((root / "docs/engineering/bed-037-evidence.json").read_text())
+bed037 = json.loads((root / "docs/engineering/bed-037-evidence.json").read_text(encoding="utf-8"))
 assert bed037["decision"] == "BED-037"
 assert bed037["baseline_commit"] == "ac0382ea2299388a3557839316a8feeeed6d6990"
 assert bed037["baseline_tree"] == "6dd15d9a15e510095ac1c112eba756de1cb128d0"
@@ -1374,7 +1379,7 @@ for legacy, successor in identity_migrations.items():
     assert legacy not in observed and successor in observed, "missing or conflicting M2 doctest migration"
 actual = {inverse.get(identity, identity): outcome for identity, outcome in observed.items()}
 assert len(actual) == len(observed), "M2 mapping conflates observed identities"
-manifest = json.loads((root / "docs/engineering/bed-034-evidence.json").read_text())
+manifest = json.loads((root / "docs/engineering/bed-034-evidence.json").read_text(encoding="utf-8"))
 expected = {row["id"]: row["outcome"] for row in baseline["identities"]}
 assert baseline["commit"] == manifest["baseline_commit"] == "372230df1d359b13d28f5c136130ac031507716a"
 assert baseline["tree"] == manifest["baseline_tree"] == "a646e9576a9b7650ff9a95275f1080b591d06986"
@@ -1382,9 +1387,9 @@ assert len(expected) == manifest["predecessor_count"] == 1981
 assert manifest["migrations"] == {} and manifest["contract_corrections"] == []
 assert all(actual.get(k) == v for k, v in expected.items()), "missing or changed predecessor"
 additions = manifest["additions"]
-k35 = json.loads((root / "docs/engineering/bed-035-evidence.json").read_text())
+k35 = json.loads((root / "docs/engineering/bed-035-evidence.json").read_text(encoding="utf-8"))
 new = k35["additions"]
-sentinel = json.loads((root / "docs/engineering/sentinel-0-evidence.json").read_text())
+sentinel = json.loads((root / "docs/engineering/sentinel-0-evidence.json").read_text(encoding="utf-8"))
 application = sentinel["additions"]
 # M1 adds only these five machine-identity controls. Historical KED/Sentinel
 # manifests retain their original counts and meaning; they are not M1 records.
@@ -1456,12 +1461,12 @@ assert manifest["expected_per_profile"] == 1981 + len(additions)
 assert len(actual) == sum(summaries) == manifest["expected_per_profile"] + len(new) + len(application) + len(m1) + len(m2) + len(m3)
 assert set(manifest["classifications"]) == set(additions)
 assert set(manifest["classifications"].values()) <= {"ordinary_source", "private_canonical_catalog", "private_catalog_envelope", "trusted_boundary", "private_malformed_authority"}
-k33 = json.loads((root / "docs/engineering/bed-033-evidence.json").read_text())
-old = json.loads((root / "docs/engineering/bed-033-predecessors.json").read_text())
+k33 = json.loads((root / "docs/engineering/bed-033-evidence.json").read_text(encoding="utf-8"))
+old = json.loads((root / "docs/engineering/bed-033-predecessors.json").read_text(encoding="utf-8"))
 assert {row["id"] for row in old["identities"]} | set(k33["additions"]) == set(expected)
 assert len(old["identities"]) == 1875 and len(k33["additions"]) == 106
-pre32 = json.loads((root / "docs/engineering/bed-032-predecessors.json").read_text())
-k32 = json.loads((root / "docs/engineering/bed-032-evidence.json").read_text())
+pre32 = json.loads((root / "docs/engineering/bed-032-predecessors.json").read_text(encoding="utf-8"))
+k32 = json.loads((root / "docs/engineering/bed-032-evidence.json").read_text(encoding="utf-8"))
 assert {row["id"] for row in pre32["identities"]} | set(k32["additions"]) == {row["id"] for row in old["identities"]}
 assert len(pre32["identities"]) == 1846 and len(k32["additions"]) == 29
 assert k33["migrations"] == {} and k33["contract_corrections"] == []
@@ -1481,7 +1486,7 @@ if manifest["stage"] == "M9":
     # The frozen evidence names its original producer. Resolve only this
     # enumerated moved script; do not rewrite the historical JSON claim.
     current_script = "scripts/verify-bed034-tests.py"
-    assert script["meaning"] and script["assertion"] in (root / current_script).read_text()
+    assert script["meaning"] and script["assertion"] in (root / current_script).read_text(encoding="utf-8")
     for key, count, prefix in [("semantic_obligations", 26, "13."), ("malformed_controls", 12, "14."), ("constraints", 9, "K34-P")]:
         keys = {prefix + f"{n:02}" for n in range(1, count + 1)}
         assert set(manifest[key]) == keys
@@ -1494,7 +1499,7 @@ if manifest["stage"] == "M9":
             assert production
             for seam in production:
                 file = root / (current_script if seam["path"] == script["path"] else seam["path"])
-                assert file.is_file() and seam["symbol"] in file.read_text(), (obligation, seam)
+                assert file.is_file() and seam["symbol"] in file.read_text(encoding="utf-8"), (obligation, seam)
     assert manifest["semantic_obligations"]["13.25"] == [script_id]
     assert set(manifest["milestones"]) == {f"M{n}" for n in range(10)}
     for adaptation in manifest["fixture_adaptations"]:
