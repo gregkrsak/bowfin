@@ -1103,6 +1103,7 @@ impl FuzzScratchDir {
         let pid = std::process::id();
         let seq = TIER2_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("bowfin-tier2-fuzz-{tag}-{pid}-{seq}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
