@@ -1,9 +1,12 @@
 //! Program-specific Direct LLVM IR (-O0) emitter over sealed ValidatedNativePlanV2.
 //!
 //! Consumes only ValidatedNativePlanV2 (never raw MIR or unvalidated
-//! NativePlanV2) and emits self-contained textual LLVM IR targeting
-//! x86_64-unknown-linux-gnu (llc-18, zero Clang frontend dependency) with:
-//! - explicit .note.GNU-stack non-executable stack section directive,
+//! NativePlanV2) and emits self-contained textual LLVM IR targeting closed
+//! NativeTarget x86_64 descriptors (x86_64-unknown-linux-gnu ELF and
+//! x86_64-pc-windows-gnu PE-COFF via llc-18, zero Clang frontend dependency) with:
+//! - explicit .note.GNU-stack non-executable stack section directives gated
+//!   strictly on ObjectFormat::Elf (omitted on ObjectFormat::PeCoff where COFF
+//!   assemblers reject @progbits and .previous),
 //! - uniform BowfinAbiV2 v4 three-pointer entry signatures,
 //! - recursive scalar-by-scalar transfers across records, linear Sensor
 //!   resource handles, and two-payload tagged Result structs so -O0 codegen
@@ -24,10 +27,7 @@ use crate::hir::{
     ResultTag, ResultTypeId,
 };
 
-use super::abi::{
-    BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU, NO_RANGE_ID,
-    TARGET_TRIPLE_X86_64_LINUX_GNU,
-};
+use super::abi::{NativeTarget, ObjectFormat, BOWFIN_ABI_V2_VERSION, NO_RANGE_ID};
 use super::emit_c::compute_reachable_blocks;
 use super::plan::{
     NativePlanV2, NumericCmpOp, PlanFunctionV2, PlanOpV2, PlanRangeDeclV2, PlanRecordDeclV2,
@@ -488,10 +488,12 @@ pub(in crate::execution) fn emit_llvm_ir(
             "unsupported BowfinAbiV2 version",
         ));
     }
-    if plan.target_triple != TARGET_TRIPLE_X86_64_LINUX_GNU {
+    // Resolve the closed NativeTarget from plan.target_triple and verify that
+    // plan.llvm_datalayout matches that target's locked LLVM 18.1.7 datalayout.
+    let Some(target) = NativeTarget::from_triple(&plan.target_triple) else {
         return Err(LlvmEmitErrorV2::new(None, "unsupported target triple"));
-    }
-    if plan.llvm_datalayout != LLVM_DATALAYOUT_X86_64_LINUX_GNU {
+    };
+    if plan.llvm_datalayout != target.llvm_datalayout() {
         return Err(LlvmEmitErrorV2::new(None, "unsupported LLVM datalayout"));
     }
 
@@ -521,13 +523,20 @@ pub(in crate::execution) fn emit_llvm_ir(
         "; BED-038 Stage N2B-2a Direct LLVM IR (BowfinAbiV2 v{})",
         plan.abi_version
     );
-    let _ = writeln!(out, "target datalayout = \"{}\"", plan.llvm_datalayout);
-    let _ = writeln!(out, "target triple = \"{}\"\n", plan.target_triple);
-    let _ = writeln!(
-        out,
-        "module asm \".section \\22.note.GNU-stack\\22,\\22\\22,@progbits\""
-    );
-    let _ = writeln!(out, "module asm \".previous\"\n");
+    let _ = writeln!(out, "target datalayout = \"{}\"", target.llvm_datalayout());
+    let _ = writeln!(out, "target triple = \"{}\"\n", target.triple());
+    // Gate both ELF-only GAS section directives strictly on ObjectFormat::Elf;
+    // LLVM COFF assembly on ObjectFormat::PeCoff rejects @progbits and .previous.
+    match target.object_format() {
+        ObjectFormat::Elf => {
+            let _ = writeln!(
+                out,
+                "module asm \".section \\22.note.GNU-stack\\22,\\22\\22,@progbits\""
+            );
+            let _ = writeln!(out, "module asm \".previous\"\n");
+        }
+        ObjectFormat::PeCoff => {}
+    }
 
     // Fixed ABI v4 and metadata struct declarations.
     let _ = writeln!(out, "%BowfinCleanupFrameV2 = type {{ ptr, i32, i32 }}");

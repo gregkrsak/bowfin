@@ -28,9 +28,8 @@ use crate::trusted::Binding;
 use super::abi::{
     args_type_symbol, compute_result_abi_layout, encode_grants_mask, encode_sensor_scenario,
     encode_trusted_binding, function_symbol, result_type_symbol, ret_type_symbol, BowfinCallSiteV2,
-    BowfinStopSiteV2, BowfinTrustedInvocationMetaV2, BOWFIN_ABI_V2_VERSION,
-    LLVM_DATALAYOUT_X86_64_LINUX_GNU, MAX_ROOT_RET_BYTES, NO_SITE_ID,
-    TARGET_TRIPLE_X86_64_LINUX_GNU,
+    BowfinStopSiteV2, BowfinTrustedInvocationMetaV2, NativeTarget, BOWFIN_ABI_V2_VERSION,
+    MAX_ROOT_RET_BYTES, NO_SITE_ID,
 };
 use super::admit::{compute_owned_value_abi_layout, AdmittedProgramV2};
 
@@ -1906,8 +1905,20 @@ impl<'a, 'm> FunctionBuilder<'a, 'm> {
     }
 }
 
+// Lower an admitted program to NativePlanV2 using the default Target #1
+// x86_64-unknown-linux-gnu descriptor so existing Linux builds stay byte-identical.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) fn lower_plan(
     admitted: &AdmittedProgramV2<'_>,
+) -> Result<NativePlanV2, ExecutionError> {
+    lower_plan_for_target(admitted, NativeTarget::X86_64UnknownLinuxGnu)
+}
+
+// Lower an admitted program to NativePlanV2 stamped with the canonical target
+// triple and verified LLVM 18.1.7 datalayout owned by target.
+pub(in crate::execution) fn lower_plan_for_target(
+    admitted: &AdmittedProgramV2<'_>,
+    target: NativeTarget,
 ) -> Result<NativePlanV2, ExecutionError> {
     let executable = admitted.executable();
     let program = &executable.program;
@@ -2140,8 +2151,8 @@ pub(in crate::execution) fn lower_plan(
 
     Ok(NativePlanV2 {
         abi_version: BOWFIN_ABI_V2_VERSION,
-        target_triple: TARGET_TRIPLE_X86_64_LINUX_GNU.to_owned(),
-        llvm_datalayout: LLVM_DATALAYOUT_X86_64_LINUX_GNU.to_owned(),
+        target_triple: target.triple().to_owned(),
+        llvm_datalayout: target.llvm_datalayout().to_owned(),
         root,
         trusted_profile,
         ranges,
