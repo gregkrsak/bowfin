@@ -542,6 +542,30 @@ ISSUE_255_P2_LIVE_IGNORED_COUNT = 25
 ISSUE_255_P2_LIVE_IGNORED_SHA256 = "a73cac02d936b1f12f28e58a50763f6197252f6496bf03ed7b4791a0fe212bd2"
 ISSUE_255_P2_COMPLETE_COUNT = 2898
 ISSUE_255_P2_COMPLETE_SHA256 = "edd55b58bf79c8e865ac9181ae0ab0c1f897b24f343538f50b5d886dc2629d94"
+
+# Classified post-Issue-#255-Phase-2 multi-target native codegen controls for
+# Issue #255 Phase 3 (Windows PE-COFF .dll shared-object linking with lockstep
+# dllexport across bowfin_v2_module_meta and all 8 BowfinAbiV2 session runtime
+# symbols, pure-Rust PE32+ DLL hardening, OS-only DLL import, and 9-export
+# Export Directory verification wired into production compile_prepared_shared_object
+# and pre-LoadLibraryW session validation, default <stem>.dll output derivation,
+# and LoadLibraryW/GetProcAddress/FreeLibrary session unmap-before-scratch-delete
+# drop ordering). Peeled prior to Issue #255 Phase 2 projection so every
+# predecessor manifest, target count, and SHA-256 digest stays byte-identical
+# while hash-pinning the complete live 40-target active and 25-test Stage N2
+# ignored workspace inventories across both Linux and Windows runners.
+ISSUE_255_P3_ADDITIONS = {
+    "lib.rs::execution::native_v2::driver::tests::pecoff_production_shared_object_driver_audits_coff_and_dll_before_output_write": "issue_255_p3_production_driver_pecoff_object_and_dll_audit_gate",
+    "lib.rs::execution::native_v2::pe_audit::tests::pe_coff_dll_auditor_enforces_hardening_os_imports_and_export_directory_contract": "issue_255_p3_pe_coff_dll_hardening_imports_and_exports_auditor",
+    "lib.rs::execution::native_v2::session::tests::pecoff_session_container_gate_and_unmap_before_scratch_cleanup_drop_order": "issue_255_p3_session_pecoff_preload_gate_and_drop_order",
+    "main.rs::tests::derive_default_build_output_formats_target_executables_and_shared_objects": "issue_255_p3_cli_default_build_output_target_derivation",
+}
+ISSUE_255_P3_ADDITIONS_COUNT = 4
+ISSUE_255_P3_ADDITIONS_SHA256 = "3a205f28cb7e24bbc0559f3d3e32dde4eedbbdc67762fd5c9c34e954b47ec781"
+ISSUE_255_P3_LIVE_IGNORED_COUNT = 25
+ISSUE_255_P3_LIVE_IGNORED_SHA256 = "a73cac02d936b1f12f28e58a50763f6197252f6496bf03ed7b4791a0fe212bd2"
+ISSUE_255_P3_COMPLETE_COUNT = 2902
+ISSUE_255_P3_COMPLETE_SHA256 = "becc41bff15299200a805fbeeedc21291c47663f94e6f6511de4cd7c43a149c9"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -666,7 +690,35 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Issue-#255-Phase-2 active and ignored
+# First verify and hash-pin the live post-Issue-#255-Phase-3 active and ignored
+# test inventories across all 40 Cargo targets before peeling Issue #255 Phase 3
+# PE-COFF DLL linking, Export Directory audit, default output derivation, and
+# Windows session controls to recover the exact Issue #255 Phase 2 inventory.
+issue_255_p3_complete_actual = dict(actual)
+issue_255_p3_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_255_P3_ADDITIONS) == ISSUE_255_P3_ADDITIONS_COUNT, "unexpected Issue #255 Phase 3 addition definition count"
+assert inventory_digest(ISSUE_255_P3_ADDITIONS) == ISSUE_255_P3_ADDITIONS_SHA256, "changed Issue #255 Phase 3 addition inventory"
+assert all(issue_255_p3_complete_actual.get(identity) == "ok" for identity in ISSUE_255_P3_ADDITIONS), "missing or failing Issue #255 Phase 3 active control"
+assert not (set(ISSUE_255_P3_ADDITIONS) & (stage_n1_ignored | issue_255_p3_live_ignored)), "Issue #255 Phase 3 active and ignored inventories overlap"
+
+assert len(issue_255_p3_live_ignored) == ISSUE_255_P2_LIVE_IGNORED_COUNT == ISSUE_255_P3_LIVE_IGNORED_COUNT, "unexpected live Issue #255 Phase 3 ignored control count"
+assert inventory_digest(issue_255_p3_live_ignored) == ISSUE_255_P3_LIVE_IGNORED_SHA256, "changed live Issue #255 Phase 3 ignored control inventory"
+
+assert len(issue_255_p3_complete_actual) == ISSUE_255_P2_COMPLETE_COUNT + ISSUE_255_P3_ADDITIONS_COUNT == ISSUE_255_P3_COMPLETE_COUNT, "unexpected Issue #255 Phase 3 complete test count"
+assert inventory_digest(issue_255_p3_complete_actual) == ISSUE_255_P3_COMPLETE_SHA256, "changed Issue #255 Phase 3 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_255_p3_complete_actual.items()
+    if identity not in ISSUE_255_P3_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_255_P3_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+summaries = [len(group) for group in groups]
+
+# Next verify and hash-pin the projected post-Issue-#255-Phase-2 active and ignored
 # test inventories across all 40 Cargo targets before peeling Issue #255 Phase 2
 # PE-COFF executable linking, toolchain authenticity, binary audit, and CLI
 # target controls to recover the exact Issue #255 Phase 1 baseline inventory.
@@ -1848,3 +1900,17 @@ for identity, classification in sorted(ISSUE_255_P2_ADDITIONS.items()):
 print(f"Issue #255 Phase 2 additions SHA-256: {inventory_digest(ISSUE_255_P2_ADDITIONS)}")
 print(f"Issue #255 Phase 2 live ignored controls SHA-256: {inventory_digest(issue_255_p2_live_ignored)}")
 print(f"Issue #255 Phase 2 live complete inventory SHA-256: {inventory_digest(issue_255_p2_complete_actual)}")
+
+assert not (set(issue_255_p2_complete_actual) & set(ISSUE_255_P3_ADDITIONS)), "Issue #255 Phase 3 addition substitutes a predecessor identity"
+assert set(issue_255_p3_complete_actual) == set(issue_255_p2_complete_actual) | set(ISSUE_255_P3_ADDITIONS), "unexpected or missing Issue #255 Phase 3 complete-profile identity"
+print(
+    f"Issue #255 Phase 3 complete-profile reconciliation: {ISSUE_255_P2_COMPLETE_COUNT} exact Issue #255 Phase 2 predecessors + "
+    f"{ISSUE_255_P3_ADDITIONS_COUNT} classified Win64 PE-COFF DLL/session Phase 3 active additions = "
+    f"{ISSUE_255_P3_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_255_P3_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_255_P3_ADDITIONS.items()):
+    print(f"Issue #255 Phase 3 control: {identity}; class={classification}")
+print(f"Issue #255 Phase 3 additions SHA-256: {inventory_digest(ISSUE_255_P3_ADDITIONS)}")
+print(f"Issue #255 Phase 3 live ignored controls SHA-256: {inventory_digest(issue_255_p3_live_ignored)}")
+print(f"Issue #255 Phase 3 live complete inventory SHA-256: {inventory_digest(issue_255_p3_complete_actual)}")

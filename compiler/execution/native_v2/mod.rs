@@ -156,6 +156,7 @@ pub(in crate::execution) fn prepare_native_module_v2_for_target(
     })
 }
 
+#[cfg(test)]
 pub(in crate::execution) fn prepare_named_native_module_v2<'a>(
     executable: &'a CheckedExecutable,
     entry_name: &str,
@@ -2127,11 +2128,13 @@ fn demo() -> Result<success: Reading, failure: SensorError> effects io {
         assert!(!win_ll.contains(".note.GNU-stack"));
         assert!(!win_ll.contains(".previous"));
         assert!(!win_ll.contains("module asm"));
-        assert!(win_ll.contains("@bowfin_v2_module_meta = constant %BowfinModuleMetaV2"));
+        assert!(win_ll.contains("@bowfin_v2_module_meta = dllexport constant %BowfinModuleMetaV2"));
 
         let win_c = win_mod.emit_c17().expect("win64 c17");
         assert!(!win_c.as_bytes().contains(&0x60));
         assert!(win_c.contains("Target Triple  : x86_64-pc-windows-gnu"));
+        assert!(win_c
+            .contains("__declspec(dllexport) const BowfinModuleMetaV2 bowfin_v2_module_meta = {"));
         assert!(!win_c.contains("Target Triple  : x86_64-unknown-linux-gnu"));
         assert!(win_c.contains("Section 5: Root Invocation Thunk & Static Rodata Metadata Tables"));
 

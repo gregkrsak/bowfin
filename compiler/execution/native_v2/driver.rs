@@ -27,7 +27,9 @@ use crate::execution::{CheckedExecutable, ExecutionError};
 
 use super::abi::{NativeTarget, ObjectFormat};
 use super::admit::{NativeAdmitError, NativeRejectionReport, RejectionReason};
-use super::pe_audit::{audit_coff_object_bytes, audit_pe_coff_executable_bytes};
+use super::pe_audit::{
+    audit_coff_object_bytes, audit_pe_coff_dll_bytes, audit_pe_coff_executable_bytes,
+};
 use super::{
     prepare_named_native_module_v2_for_target, NativePrepareErrorV2, PreparedNativeModuleV2,
     BOWFIN_RT_V2_C, BOWFIN_RT_V2_H,
@@ -57,8 +59,9 @@ pub enum NativeBackend {
 pub enum NativeOutputMode {
     /// Compile and link a standalone `x86_64-unknown-linux-gnu` native ELF binary.
     Executable(NativeBackend),
-    /// Compile and link a hardened position-independent shared object for in-process
-    /// session loading on x86_64-unknown-linux-gnu without an OS main entrypoint.
+    /// Compile and link a hardened position-independent shared object (.so on
+    /// Linux, .dll on Windows) for in-process session loading without an OS main
+    /// entrypoint or global static custody buffer.
     SharedObject(NativeBackend),
     /// Emit Direct LLVM IR (`.ll`) offline without requiring `llc-18` or `gcc`.
     EmitLlvmIr,
@@ -343,6 +346,26 @@ fn audit_and_write_linked_executable(
     write_file_atomically(output_path, exe_bytes, true)
 }
 
+// Audit linked shared-object bytes against PE32+ DLL characteristics, exploit
+// mitigations, W^X, delay-import ban, OS-only DLL imports, and all 9 required
+// BowfinAbiV2 export symbols when targeting Windows PE-COFF, writing
+// output_path atomically only on success so non-compliant DLLs never
+// materialize at the requested destination.
+fn audit_and_write_linked_shared_object(
+    object_format: ObjectFormat,
+    so_bytes: &[u8],
+    output_path: &Path,
+) -> Result<(), NativeBuildError> {
+    if object_format == ObjectFormat::PeCoff {
+        audit_pe_coff_dll_bytes(so_bytes, "linked Windows shared library").map_err(|reason| {
+            NativeBuildError::Toolchain(format!(
+                "PE-COFF shared-library hardening verification failed ({reason})"
+            ))
+        })?;
+    }
+    write_file_atomically(output_path, so_bytes, true)
+}
+
 // Compile, link, audit, and atomically materialize a standalone native
 // executable for the current host platform, delegating to
 // compile_native_executable_with_host with NativeTarget::host().
@@ -482,9 +505,10 @@ fn compile_native_executable_with_host(
     audit_and_write_linked_executable(target.object_format(), &exe_bytes, &request.output_path)
 }
 
-// Compile and link a hardened position-independent ELF shared object (.so)
-// omitting the standalone CLI main entrypoint and mutable static host buffer
-// so multiple in-process dlopen sessions never alias global custody memory.
+// Compile, link, audit, and atomically materialize a hardened native shared
+// library (.so on Linux ELF, .dll on Windows PE-COFF) for the current host
+// platform, omitting the standalone CLI main entrypoint and mutable static host
+// custody buffer so concurrent in-process sessions never alias global memory.
 pub(in crate::execution) fn compile_prepared_shared_object(
     prepared: &PreparedNativeModuleV2<'_>,
     backend: NativeBackend,
@@ -492,23 +516,38 @@ pub(in crate::execution) fn compile_prepared_shared_object(
     llc_override: Option<&Path>,
     gcc_override: Option<&Path>,
 ) -> Result<(), NativeBuildError> {
+    compile_prepared_shared_object_with_host(
+        prepared,
+        backend,
+        output_path,
+        llc_override,
+        gcc_override,
+        NativeTarget::host(),
+    )
+}
+
+// Compile, link, and audit a hardened native shared library (.so or .dll)
+// against an explicit host_target descriptor so cross-platform regression tests
+// can exercise the production PE-COFF object and PE32+ DLL hardening gates.
+fn compile_prepared_shared_object_with_host(
+    prepared: &PreparedNativeModuleV2<'_>,
+    backend: NativeBackend,
+    output_path: &Path,
+    llc_override: Option<&Path>,
+    gcc_override: Option<&Path>,
+    host_target: Option<NativeTarget>,
+) -> Result<(), NativeBuildError> {
     let target = prepared.target();
-    match target.object_format() {
-        ObjectFormat::PeCoff => {
-            return Err(NativeBuildError::Toolchain(format!(
-                "PE-COFF shared-library linking for target {} is not yet enabled until Phase 3",
-                target.triple()
-            )));
-        }
-        ObjectFormat::Elf => {
-            if NativeTarget::host() != Some(target) {
-                return Err(NativeBuildError::Toolchain(format!(
-                    "Stage N2B-2b shared-object linking for target {} requires a matching {} host",
-                    target.triple(),
-                    target.triple()
-                )));
-            }
-        }
+    if host_target != Some(target) {
+        let host_desc = match host_target {
+            Some(host) => host.triple(),
+            None => "an unsupported host platform",
+        };
+        return Err(NativeBuildError::Toolchain(format!(
+            "Stage N2B-2b shared-object linking for target {} requires a matching host platform (current host is {}; use --emit-llvm or --emit-c for offline cross-target emission)",
+            target.triple(),
+            host_desc
+        )));
     }
 
     let gcc = resolve_authentic_gcc_for_target(gcc_override, target)
@@ -565,18 +604,23 @@ pub(in crate::execution) fn compile_prepared_shared_object(
                 NativeBuildError::Toolchain(format!("failed to stage emitted Restricted C17: {e}"))
             })?;
 
-            compile_c17_object(
+            compile_c17_object_for_format(
                 &gcc,
+                target.object_format(),
                 &scratch.dir,
                 &c_path,
                 &module_obj,
+                &[],
                 "Restricted C17 shared-object module",
             )?;
         }
     }
 
-    compile_c17_object_with_extra_args(
+    audit_compiled_module_object(target.object_format(), &module_obj)?;
+
+    compile_c17_object_for_format(
         &gcc,
+        target.object_format(),
         &scratch.dir,
         &rt_c,
         &rt_obj,
@@ -584,15 +628,28 @@ pub(in crate::execution) fn compile_prepared_shared_object(
         "bowfin_rt_v2 shared-object runtime adapter",
     )?;
 
-    let staged_so = scratch.dir.join("libbowfin_module_v2.so");
+    let staged_so = scratch.dir.join(format!(
+        "{}bowfin_module_v2{}",
+        target.shared_library_prefix(),
+        target.shared_library_suffix()
+    ));
+    let link_flags: &[&str] = match target.object_format() {
+        ObjectFormat::Elf => &[
+            "-m64",
+            "-shared",
+            "-fPIC",
+            "-Wl,-Bsymbolic,-z,relro,-z,now,-z,noexecstack",
+        ],
+        ObjectFormat::PeCoff => &[
+            "-m64",
+            "-shared",
+            "-static",
+            "-Wl,--nxcompat,--dynamicbase,--high-entropy-va",
+        ],
+    };
     run_checked_tool(
         Command::new(&gcc)
-            .args([
-                "-m64",
-                "-shared",
-                "-fPIC",
-                "-Wl,-Bsymbolic,-z,relro,-z,now,-z,noexecstack",
-            ])
+            .args(link_flags)
             .arg(&module_obj)
             .arg(&rt_obj)
             .arg("-o")
@@ -603,36 +660,7 @@ pub(in crate::execution) fn compile_prepared_shared_object(
     let so_bytes = fs::read(&staged_so).map_err(|e| {
         NativeBuildError::Toolchain(format!("failed to read linked native shared object: {e}"))
     })?;
-    write_file_atomically(output_path, &so_bytes, true)
-}
-
-fn compile_c17_object(
-    gcc: &Path,
-    include_dir: &Path,
-    src_path: &Path,
-    obj_path: &Path,
-    unit_label: &str,
-) -> Result<(), NativeBuildError> {
-    compile_c17_object_with_extra_args(gcc, include_dir, src_path, obj_path, &[], unit_label)
-}
-
-fn compile_c17_object_with_extra_args(
-    gcc: &Path,
-    include_dir: &Path,
-    src_path: &Path,
-    obj_path: &Path,
-    extra_args: &[&str],
-    unit_label: &str,
-) -> Result<(), NativeBuildError> {
-    compile_c17_object_for_format(
-        gcc,
-        ObjectFormat::Elf,
-        include_dir,
-        src_path,
-        obj_path,
-        extra_args,
-        unit_label,
-    )
+    audit_and_write_linked_shared_object(target.object_format(), &so_bytes, output_path)
 }
 
 // Compile a C17 translation unit with authentic GNU gcc, including -fPIC on
@@ -682,9 +710,23 @@ fn summarize_tool_stderr(stderr: &[u8]) -> String {
     format!("{}...", &detail[..end])
 }
 
+// Execute Command::output while retrying transient Linux ETXTBSY (errno 26)
+// races that occur when an unrelated thread in the same multithreaded test
+// binary calls fork() while a freshly written tool executable closes its FD.
+fn output_retrying_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    for attempt in 0..16 {
+        match cmd.output() {
+            Err(err) if cfg!(unix) && err.raw_os_error() == Some(26) && attempt < 15 => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+
 fn run_checked_tool(cmd: &mut Command, step_label: &str) -> Result<(), NativeBuildError> {
-    let out = cmd
-        .output()
+    let out = output_retrying_etxtbsy(cmd)
         .map_err(|e| NativeBuildError::Toolchain(format!("failed to spawn {step_label}: {e}")))?;
     if !out.status.success() {
         let detail = summarize_tool_stderr(&out.stderr);
@@ -909,10 +951,7 @@ fn verify_llc_version_banner(cand: &Path, text: &str, require_llvm_18: bool) -> 
 }
 
 fn verify_llc_candidate(cand: &Path, require_llvm_18: bool) -> Result<(), String> {
-    let out = Command::new(cand)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
+    let out = output_retrying_etxtbsy(Command::new(cand).arg("--version").stdin(Stdio::null()))
         .map_err(|e| format!("unable to execute llc candidate '{}': {e}", cand.display()))?;
     if !out.status.success() {
         return Err(format!(
@@ -1096,10 +1135,7 @@ fn verify_gcc_candidate_for_target(cand: &Path, target: NativeTarget) -> Result<
         ));
     }
 
-    let v_out = Command::new(cand)
-        .arg("-v")
-        .stdin(Stdio::null())
-        .output()
+    let v_out = output_retrying_etxtbsy(Command::new(cand).arg("-v").stdin(Stdio::null()))
         .map_err(|e| format!("unable to execute gcc candidate '{}': {e}", cand.display()))?;
     if !v_out.status.success() {
         return Err(format!(
@@ -1113,16 +1149,17 @@ fn verify_gcc_candidate_for_target(cand: &Path, target: NativeTarget) -> Result<
         String::from_utf8_lossy(&v_out.stderr)
     );
 
-    let dm_out = Command::new(cand)
-        .args(["-x", "c", "-E", "-dM", "-"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| {
-            format!(
-                "unable to probe predefined macros on gcc candidate '{}': {e}",
-                cand.display()
-            )
-        })?;
+    let dm_out = output_retrying_etxtbsy(
+        Command::new(cand)
+            .args(["-x", "c", "-E", "-dM", "-"])
+            .stdin(Stdio::null()),
+    )
+    .map_err(|e| {
+        format!(
+            "unable to probe predefined macros on gcc candidate '{}': {e}",
+            cand.display()
+        )
+    })?;
     if !dm_out.status.success() {
         return Err(format!(
             "gcc candidate '{}' failed predefined C macro probe",
@@ -1575,7 +1612,8 @@ mod tests {
             assert!(!err.to_string().as_bytes().contains(&0x60));
         }
 
-        // PeCoff SharedObject linking remains fail-closed on all hosts until Phase 3.
+        // PeCoff SharedObject linking fails closed on non-Windows hosts (cross-target
+        // rejection) and fails closed on Windows hosts when missing tool overrides are passed.
         for backend in [NativeBackend::Llvm, NativeBackend::C] {
             let never_dll = scratch.dir.join("never_linked.dll");
             let session =
@@ -1588,12 +1626,18 @@ mod tests {
                     llc_override: Some(missing_llc.clone()),
                     gcc_override: Some(missing_gcc.clone()),
                 })
-                .expect_err("PeCoff SharedObject linking must fail closed until Phase 3");
+                .expect_err(
+                    "PeCoff SharedObject with cross-host or missing tools must fail closed",
+                );
             assert!(!never_dll.exists());
             match &err {
                 NativeBuildError::Toolchain(msg) => {
-                    assert!(msg.contains("x86_64-pc-windows-gnu"));
-                    assert!(msg.contains("not yet enabled until Phase 3"));
+                    if NativeTarget::host() != Some(NativeTarget::X86_64PcWindowsGnu) {
+                        assert!(msg.contains("x86_64-pc-windows-gnu"), "{msg}");
+                        assert!(msg.contains("requires a matching host platform"), "{msg}");
+                    } else {
+                        assert!(msg.contains("missing-gcc"), "{msg}");
+                    }
                     assert!(!msg.as_bytes().contains(&0x60));
                 }
                 other => panic!("expected NativeBuildError::Toolchain, got {other:?}"),
@@ -1601,18 +1645,251 @@ mod tests {
             assert!(!err.to_string().as_bytes().contains(&0x60));
         }
 
-        // PeCoff in-process session loading remains fail-closed until Phase 3.
-        let sess_err = validate_session_target(NativeTarget::X86_64PcWindowsGnu)
-            .expect_err("PeCoff session target must fail closed until Phase 3");
-        match &sess_err {
-            NativeSessionError::UnsupportedPlatform(msg) => {
-                assert!(msg.contains("PE-COFF"));
-                assert!(msg.contains("not yet enabled until Phase 3"));
-                assert!(!msg.as_bytes().contains(&0x60));
+        // Session target validation succeeds for the running host target and fails
+        // closed with UnsupportedPlatform (and zero backticks) for foreign targets.
+        if NativeTarget::host() == Some(NativeTarget::X86_64PcWindowsGnu) {
+            assert!(validate_session_target(NativeTarget::X86_64PcWindowsGnu).is_ok());
+            let foreign_err = validate_session_target(NativeTarget::X86_64UnknownLinuxGnu)
+                .expect_err("foreign Linux ELF session target must fail closed on Windows");
+            assert!(matches!(
+                foreign_err,
+                NativeSessionError::UnsupportedPlatform(_)
+            ));
+            assert!(!foreign_err.to_string().as_bytes().contains(&0x60));
+        } else {
+            let sess_err = validate_session_target(NativeTarget::X86_64PcWindowsGnu)
+                .expect_err("foreign PeCoff session target must fail closed on non-Windows host");
+            match &sess_err {
+                NativeSessionError::UnsupportedPlatform(msg) => {
+                    assert!(msg.contains("PE-COFF"), "{msg}");
+                    assert!(!msg.as_bytes().contains(&0x60));
+                }
+                other => panic!("expected UnsupportedPlatform, got {other:?}"),
             }
-            other => panic!("expected UnsupportedPlatform, got {other:?}"),
+            assert!(!sess_err.to_string().as_bytes().contains(&0x60));
         }
-        assert!(!sess_err.to_string().as_bytes().contains(&0x60));
+    }
+
+    // Verify Phase 3 production PE-COFF shared-object compilation audits both
+    // the compiled COFF module object and the linked PE32+ DLL (including
+    // IMAGE_FILE_DLL, NX_COMPAT/DYNAMIC_BASE/HIGH_ENTROPY_VA, OS-only DLL
+    // imports, and all 9 BowfinAbiV2 exports) before materializing output_path,
+    // failing closed with zero-backtick NativeBuildError::Toolchain and leaving
+    // output_path absent on any violation.
+    #[test]
+    fn pecoff_production_shared_object_driver_audits_coff_and_dll_before_output_write() {
+        use super::super::abi::ObjectFormat;
+        use super::super::pe_audit::tests::{
+            build_synthetic_pe32_plus_dll, default_required_dll_exports_sorted,
+        };
+        use super::audit_and_write_linked_shared_object;
+
+        let scratch = ScratchWorkspace::new("phase3-pecoff-dll-gate").expect("scratch");
+        let req_exports = default_required_dll_exports_sorted();
+
+        let unhardened_dll = build_synthetic_pe32_plus_dll(
+            0x0002 | 0x2000,
+            0x0040 | 0x0020,
+            &["KERNEL32.dll"],
+            &req_exports,
+        );
+        let dyn_runtime_dll = build_synthetic_pe32_plus_dll(
+            0x0002 | 0x2000,
+            0x0100 | 0x0040 | 0x0020,
+            &["KERNEL32.dll", "libwinpthread-1.dll"],
+            &req_exports,
+        );
+        let missing_meta_exports: Vec<(&str, bool)> = req_exports
+            .iter()
+            .copied()
+            .filter(|(name, _)| *name != "bowfin_v2_module_meta")
+            .collect();
+        let missing_meta_dll = build_synthetic_pe32_plus_dll(
+            0x0002 | 0x2000,
+            0x0100 | 0x0040 | 0x0020,
+            &["KERNEL32.dll"],
+            &missing_meta_exports,
+        );
+
+        for (idx, (bad_dll, needle)) in [
+            (&unhardened_dll, "NX_COMPAT"),
+            (&dyn_runtime_dll, "libwinpthread-1.dll"),
+            (&missing_meta_dll, "bowfin_v2_module_meta"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let never_dll = scratch.dir.join(format!("never_written_{idx}.dll"));
+            let dll_err =
+                audit_and_write_linked_shared_object(ObjectFormat::PeCoff, bad_dll, &never_dll)
+                    .expect_err("non-compliant PE32+ DLL must fail closed");
+            assert!(
+                !never_dll.exists(),
+                "non-compliant PE32+ DLL must never materialize output_path"
+            );
+            match &dll_err {
+                NativeBuildError::Toolchain(msg) => {
+                    assert!(
+                        msg.contains("PE-COFF shared-library hardening verification failed"),
+                        "{msg}"
+                    );
+                    assert!(msg.contains(needle), "{msg}");
+                    assert!(!msg.as_bytes().contains(&0x60));
+                }
+                other => panic!("expected NativeBuildError::Toolchain, got {other:?}"),
+            }
+            assert!(!dll_err.to_string().as_bytes().contains(&0x60));
+        }
+
+        let valid_dll = build_synthetic_pe32_plus_dll(
+            0x0002 | 0x2000,
+            0x0100 | 0x0040 | 0x0020,
+            &["KERNEL32.dll", "msvcrt.dll"],
+            &req_exports,
+        );
+        let accepted_dll = scratch.dir.join("accepted_hardened.dll");
+        audit_and_write_linked_shared_object(ObjectFormat::PeCoff, &valid_dll, &accepted_dll)
+            .expect("compliant hardened PE32+ DLL must write atomically");
+        assert_eq!(
+            fs::read(&accepted_dll).expect("read accepted.dll"),
+            valid_dll
+        );
+
+        #[cfg(unix)]
+        {
+            use super::super::abi::NativeTarget;
+            use super::super::pe_audit::tests::build_synthetic_coff_object;
+            use super::super::prepare_named_native_module_v2_for_target;
+            use super::compile_prepared_shared_object_with_host;
+
+            let source = include_str!("../../../examples/ordinary_run.bow");
+            let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
+            let prepared = prepare_named_native_module_v2_for_target(
+                &exec,
+                "demo",
+                NativeTarget::X86_64PcWindowsGnu,
+            )
+            .expect("prepare win64 module");
+
+            let bad_coff_bytes = build_synthetic_coff_object(&[
+                ("bowfin_rt_v2_charge_fuel", 0, 2),
+                ("memcpy", 0, 2),
+            ]);
+            let valid_coff_bytes = build_synthetic_coff_object(&[
+                ("bowfin_fn_0", 1, 2),
+                ("bowfin_rt_v2_charge_fuel", 0, 2),
+                ("___chkstk_ms", 0, 2),
+            ]);
+
+            let bad_coff_fixture = scratch.dir.join("dll_fixture_bad.obj");
+            let good_coff_fixture = scratch.dir.join("dll_fixture_good.obj");
+            let bad_dll_fixture = scratch.dir.join("dll_fixture_bad.dll");
+            let good_dll_fixture = scratch.dir.join("dll_fixture_good.dll");
+            fs::write(&bad_coff_fixture, &bad_coff_bytes).unwrap();
+            fs::write(&good_coff_fixture, &valid_coff_bytes).unwrap();
+            fs::write(&bad_dll_fixture, &missing_meta_dll).unwrap();
+            fs::write(&good_dll_fixture, &valid_dll).unwrap();
+
+            let make_mock_mingw_dll_gcc =
+                |name: &str, obj_fixture: &std::path::Path, dll_fixture: &std::path::Path| {
+                    let script = scratch.dir.join(name);
+                    let body = format!(
+                        "#!/bin/sh\n\
+if [ \"$1\" = \"-v\" ]; then\n\
+  echo 'gcc version 16.2.0 (MinGW-W64)'\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"-x\" ]; then\n\
+  echo '#define __GNUC__ 16'\n\
+  echo '#define __x86_64__ 1'\n\
+  echo '#define __MINGW64__ 1'\n\
+  exit 0\n\
+fi\n\
+for arg in \"$@\"; do\n\
+  if [ \"$arg\" = \"-fPIC\" ]; then\n\
+    echo 'error: -fPIC must not be passed for PeCoff C17/DLL builds' >&2\n\
+    exit 1\n\
+  fi\n\
+done\n\
+is_c=0\n\
+out=''\n\
+prev=''\n\
+for arg in \"$@\"; do\n\
+  if [ \"$arg\" = \"-c\" ]; then is_c=1; fi\n\
+  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n\
+  prev=\"$arg\"\n\
+done\n\
+if [ \"$is_c\" = \"1\" ]; then\n\
+  cp '{}' \"$out\"\n\
+else\n\
+  cp '{}' \"$out\"\n\
+fi\n",
+                        obj_fixture.display(),
+                        dll_fixture.display()
+                    );
+                    fs::write(&script, body).unwrap();
+                    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+                    script
+                };
+
+            let mock_bad_coff = make_mock_mingw_dll_gcc(
+                "mock-mingw-dll-bad-coff",
+                &bad_coff_fixture,
+                &bad_dll_fixture,
+            );
+            let never_dll_1 = scratch.dir.join("never_e2e_1.dll");
+            let err_1 = compile_prepared_shared_object_with_host(
+                &prepared,
+                NativeBackend::C,
+                &never_dll_1,
+                None,
+                Some(&mock_bad_coff),
+                Some(NativeTarget::X86_64PcWindowsGnu),
+            )
+            .expect_err("forged COFF object must abort compile_prepared_shared_object");
+            assert!(!never_dll_1.exists());
+            assert!(err_1.to_string().contains("memcpy"), "{err_1}");
+            assert!(!err_1.to_string().as_bytes().contains(&0x60));
+
+            let mock_bad_dll = make_mock_mingw_dll_gcc(
+                "mock-mingw-dll-missing-export",
+                &good_coff_fixture,
+                &bad_dll_fixture,
+            );
+            let never_dll_2 = scratch.dir.join("never_e2e_2.dll");
+            let err_2 = compile_prepared_shared_object_with_host(
+                &prepared,
+                NativeBackend::C,
+                &never_dll_2,
+                None,
+                Some(&mock_bad_dll),
+                Some(NativeTarget::X86_64PcWindowsGnu),
+            )
+            .expect_err("DLL missing bowfin_v2_module_meta must abort before output write");
+            assert!(!never_dll_2.exists());
+            assert!(
+                err_2.to_string().contains("bowfin_v2_module_meta"),
+                "{err_2}"
+            );
+            assert!(!err_2.to_string().as_bytes().contains(&0x60));
+
+            let mock_good_dll = make_mock_mingw_dll_gcc(
+                "mock-mingw-dll-good",
+                &good_coff_fixture,
+                &good_dll_fixture,
+            );
+            let ok_dll = scratch.dir.join("ok_e2e.dll");
+            compile_prepared_shared_object_with_host(
+                &prepared,
+                NativeBackend::C,
+                &ok_dll,
+                None,
+                Some(&mock_good_dll),
+                Some(NativeTarget::X86_64PcWindowsGnu),
+            )
+            .expect("compliant COFF + PE32+ DLL must succeed end-to-end");
+            assert_eq!(fs::read(&ok_dll).unwrap(), valid_dll);
+        }
     }
 
     // Verify F-257-01: production PE-COFF executable compilation audits both the
@@ -2178,6 +2455,12 @@ fi
         assert!(
             def_text.contains("bowfin_v2_module_meta") && def_text.contains("bowfin_fn_0"),
             "expected unprefixed x64 PE-COFF module metadata and function symbols:\n{def_text}"
+        );
+        // Confirm LLVM 18 emits the COFF .drectve data-export directive for
+        // dllexport @bowfin_v2_module_meta in lockstep with BOWFIN_RT_V2_SESSION_EXPORT.
+        assert!(
+            String::from_utf8_lossy(&obj_bytes).contains("-export:bowfin_v2_module_meta,data"),
+            "expected COFF .drectve -export:bowfin_v2_module_meta,data in sentinel_win64.obj"
         );
     }
 }
