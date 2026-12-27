@@ -1458,9 +1458,12 @@ fn open_directory_for_observation(path: &std::path::Path) -> std::io::Result<Fil
 #[cfg(windows)]
 fn open_directory_for_observation(path: &std::path::Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
+    // Include FILE_FLAG_OPEN_REPARSE_POINT alongside FILE_FLAG_BACKUP_SEMANTICS
+    // so directory(&root) inspects the root entry itself and refuses any
+    // symlink or junction root symmetrically with child().
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
 }
 
