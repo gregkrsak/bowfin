@@ -36,7 +36,8 @@ pub use native_v2::driver::{
     NativeRejectionSiteSummary,
 };
 pub use native_v2::pe_audit::{
-    audit_coff_object_bytes, audit_pe_coff_executable_bytes, is_allowed_windows_os_dll,
+    audit_coff_object_bytes, audit_pe_coff_dll_bytes, audit_pe_coff_executable_bytes,
+    is_allowed_windows_os_dll, REQUIRED_PE_DLL_EXPORTS,
 };
 pub use native_v2::session::{
     NativeArtifactProvenanceV2, NativeExecutionSessionV2, NativeSessionConfigV2, NativeSessionError,

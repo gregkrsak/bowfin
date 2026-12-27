@@ -524,41 +524,64 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
     int64_t *out_err
 );
 
-/* Host adapter entrypoints and static handshake exported by bowfin_rt_v2.c. */
-extern const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake;
+/*
+ * Explicit PE-COFF shared-library export attribute for the 8 in-process
+ * session runtime symbols defined in bowfin_rt_v2.c when building a Windows
+ * DLL (BOWFIN_RT_V2_SHARED_OBJECT under _WIN32). Because MinGW-w64 ld disables
+ * automatic --export-all-symbols as soon as any linked object emits a
+ * dllexport directive, these 8 runtime symbols and bowfin_v2_module_meta must
+ * carry dllexport in lockstep so LoadLibraryW and GetProcAddress resolve the
+ * complete BowfinAbiV2 session surface.
+ */
+#if defined(_WIN32) && defined(BOWFIN_RT_V2_SHARED_OBJECT)
+#define BOWFIN_RT_V2_SESSION_EXPORT __declspec(dllexport)
+#else
+#define BOWFIN_RT_V2_SESSION_EXPORT
+#endif
 
-void bowfin_rt_v2_ctx_init(
+/* Host adapter entrypoints and static handshake exported by bowfin_rt_v2.c. */
+extern BOWFIN_RT_V2_SESSION_EXPORT const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake;
+
+BOWFIN_RT_V2_SESSION_EXPORT void bowfin_rt_v2_ctx_init(
     BowfinExecCtx *ctx,
     uint64_t steps,
     uint32_t call_depth_limit,
     uint32_t expr_depth_limit,
     uint32_t trace_limit
 );
-int bowfin_rt_v2_custody_session_init(
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_custody_session_init(
     BowfinCustodySessionV2 *session,
     uint32_t scenario,
     uint32_t grants_mask,
     uint32_t sensor_limit
 );
-int bowfin_rt_v2_ctx_bind_sensor_demo(
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_ctx_bind_sensor_demo(
     BowfinExecCtx *ctx,
     BowfinCustodySessionV2 *session
 );
-int bowfin_rt_v2_ctx_bind_host_ops(
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_ctx_bind_host_ops(
     BowfinExecCtx *ctx,
     BowfinCustodySessionV2 *session,
     const BowfinHostOpsV2 *host_ops
 );
-const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void);
-int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx);
-BowfinStatus bowfin_rt_v2_invoke_root(
+BOWFIN_RT_V2_SESSION_EXPORT const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void);
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx);
+BOWFIN_RT_V2_SESSION_EXPORT BowfinStatus bowfin_rt_v2_invoke_root(
     BowfinExecCtx *ctx,
     const BowfinModuleMetaV2 *meta,
     void *out_ret
 );
 int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta);
 
+/*
+ * Generated PE-COFF Restricted C17 modules define BOWFIN_V2_DEFINING_MODULE_META
+ * before including this header so they can forward-declare and define
+ * bowfin_v2_module_meta with __declspec(dllexport) under _WIN32 without
+ * mismatched attribute redeclarations under -Wall -Wextra -Werror.
+ */
+#ifndef BOWFIN_V2_DEFINING_MODULE_META
 extern const BowfinModuleMetaV2 bowfin_v2_module_meta;
+#endif
 
 #ifdef __cplusplus
 }

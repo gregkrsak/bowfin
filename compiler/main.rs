@@ -1275,6 +1275,10 @@ fn write_bounded_build_diagnostic(
     Err(exit_code)
 }
 
+// Derive the default output filename in the current working directory from the
+// input .bow file stem, requested NativeOutputMode, and closed NativeTarget
+// when -o / --output is omitted (producing <stem>.ll, <stem>.c, <stem> vs
+// <stem>.exe for executables, and lib<stem>.so vs <stem>.dll for shared objects).
 fn derive_default_build_output(
     input_path: &str,
     mode: execution::NativeOutputMode,
@@ -1382,5 +1386,72 @@ fn report_gated_error(
         execution::GatedError::Primary(error) | execution::GatedError::Operation(error) => {
             run_reporting::execution_error(artifact, &error, allowance, std::io::stderr().lock())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use bowfin_compiler::execution::{NativeBackend, NativeOutputMode, NativeTarget};
+
+    use super::derive_default_build_output;
+
+    // Verify default native build output filename derivation across Linux ELF
+    // and Windows PE-COFF targets for offline emission, standalone executables,
+    // and shared libraries (<stem>.dll on Windows, lib<stem>.so on Linux).
+    #[test]
+    fn derive_default_build_output_formats_target_executables_and_shared_objects() {
+        let linux = NativeTarget::X86_64UnknownLinuxGnu;
+        let win64 = NativeTarget::X86_64PcWindowsGnu;
+
+        assert_eq!(
+            derive_default_build_output(
+                "examples/sentinel.bow",
+                NativeOutputMode::EmitLlvmIr,
+                win64
+            ),
+            Ok(PathBuf::from("sentinel.ll"))
+        );
+        assert_eq!(
+            derive_default_build_output("examples/sentinel.bow", NativeOutputMode::EmitC17, win64),
+            Ok(PathBuf::from("sentinel.c"))
+        );
+        assert_eq!(
+            derive_default_build_output(
+                "examples/sentinel.bow",
+                NativeOutputMode::Executable(NativeBackend::Llvm),
+                linux
+            ),
+            Ok(PathBuf::from("sentinel"))
+        );
+        assert_eq!(
+            derive_default_build_output(
+                "examples/sentinel.bow",
+                NativeOutputMode::Executable(NativeBackend::Llvm),
+                win64
+            ),
+            Ok(PathBuf::from("sentinel.exe"))
+        );
+        assert_eq!(
+            derive_default_build_output(
+                "examples/sentinel.bow",
+                NativeOutputMode::SharedObject(NativeBackend::Llvm),
+                linux
+            ),
+            Ok(PathBuf::from("libsentinel.so"))
+        );
+        assert_eq!(
+            derive_default_build_output(
+                "examples/sentinel.bow",
+                NativeOutputMode::SharedObject(NativeBackend::C),
+                win64
+            ),
+            Ok(PathBuf::from("sentinel.dll"))
+        );
+        assert_eq!(
+            derive_default_build_output("", NativeOutputMode::EmitC17, win64),
+            Err(2)
+        );
     }
 }
