@@ -25,10 +25,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::execution::{CheckedExecutable, ExecutionError};
 
+use super::abi::{NativeTarget, ObjectFormat};
 use super::admit::{NativeAdmitError, NativeRejectionReport, RejectionReason};
 use super::{
-    prepare_named_native_module_v2, NativePrepareErrorV2, PreparedNativeModuleV2, BOWFIN_RT_V2_C,
-    BOWFIN_RT_V2_H,
+    prepare_named_native_module_v2_for_target, NativePrepareErrorV2, PreparedNativeModuleV2,
+    BOWFIN_RT_V2_C, BOWFIN_RT_V2_H,
 };
 
 static DRIVER_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -136,6 +137,12 @@ impl<'a> NativeBuildSession<'a> {
         &self.prepared.plan().functions[0].name
     }
 
+    // Closed NativeTarget stamped into this admitted build session.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::execution) const fn target(&self) -> NativeTarget {
+        self.prepared.target()
+    }
+
     /// Consume the admitted session and materialize the requested artifact.
     pub fn finish(self, request: &NativeBuildRequest) -> Result<(), NativeBuildError> {
         match request.mode {
@@ -173,7 +180,17 @@ pub fn admit_native_build<'a>(
     executable: &'a CheckedExecutable,
     entry_name: &str,
 ) -> Result<NativeBuildSession<'a>, NativeBuildError> {
-    let prepared = match prepare_named_native_module_v2(executable, entry_name) {
+    admit_native_build_for_target(executable, entry_name, NativeTarget::X86_64UnknownLinuxGnu)
+}
+
+// Admit entry_name over executable for an explicit closed NativeTarget without
+// exposing any unverified public CLI --target flag during Phase 1 of Issue #255.
+pub(in crate::execution) fn admit_native_build_for_target<'a>(
+    executable: &'a CheckedExecutable,
+    entry_name: &str,
+    target: NativeTarget,
+) -> Result<NativeBuildSession<'a>, NativeBuildError> {
+    let prepared = match prepare_named_native_module_v2_for_target(executable, entry_name, target) {
         Ok(prepared) => prepared,
         Err(NativePrepareErrorV2::Admit(NativeAdmitError::Entry(err)))
         | Err(NativePrepareErrorV2::Admit(NativeAdmitError::Integrity(err)))
@@ -289,12 +306,23 @@ fn compile_native_executable(
     backend: NativeBackend,
     request: &NativeBuildRequest,
 ) -> Result<(), NativeBuildError> {
-    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-        return Err(NativeBuildError::Toolchain(
-            "Stage N2A executable linking requires an x86_64-unknown-linux-gnu host \
-             (use --emit-llvm or --emit-c for offline source inspection)"
-                .to_owned(),
-        ));
+    let target = prepared.target();
+    match target.object_format() {
+        ObjectFormat::PeCoff => {
+            return Err(NativeBuildError::Toolchain(format!(
+                "PE-COFF executable linking for target {} is not yet enabled in Phase 1; use --emit-llvm or --emit-c for offline source inspection",
+                target.triple()
+            )));
+        }
+        ObjectFormat::Elf => {
+            if NativeTarget::host() != Some(target) {
+                return Err(NativeBuildError::Toolchain(format!(
+                    "Stage N2A executable linking for target {} requires a matching {} host (use --emit-llvm or --emit-c for offline source inspection)",
+                    target.triple(),
+                    target.triple()
+                )));
+            }
+        }
     }
 
     let gcc = resolve_authentic_gcc(request.gcc_override.as_deref())
@@ -326,11 +354,12 @@ fn compile_native_executable(
                 NativeBuildError::Toolchain(format!("failed to stage emitted LLVM IR: {e}"))
             })?;
 
+            let mtriple_arg = format!("-mtriple={}", target.triple());
             run_checked_tool(
                 Command::new(&llc)
+                    .arg("-O0")
+                    .arg(&mtriple_arg)
                     .args([
-                        "-O0",
-                        "-mtriple=x86_64-unknown-linux-gnu",
                         "-mcpu=x86-64",
                         "-relocation-model=pic",
                         "-code-model=small",
@@ -396,11 +425,23 @@ pub(in crate::execution) fn compile_prepared_shared_object(
     llc_override: Option<&Path>,
     gcc_override: Option<&Path>,
 ) -> Result<(), NativeBuildError> {
-    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-        return Err(NativeBuildError::Toolchain(
-            "Stage N2B-2b shared-object linking requires an x86_64-unknown-linux-gnu host"
-                .to_owned(),
-        ));
+    let target = prepared.target();
+    match target.object_format() {
+        ObjectFormat::PeCoff => {
+            return Err(NativeBuildError::Toolchain(format!(
+                "PE-COFF shared-library linking for target {} is not yet enabled in Phase 1",
+                target.triple()
+            )));
+        }
+        ObjectFormat::Elf => {
+            if NativeTarget::host() != Some(target) {
+                return Err(NativeBuildError::Toolchain(format!(
+                    "Stage N2B-2b shared-object linking for target {} requires a matching {} host",
+                    target.triple(),
+                    target.triple()
+                )));
+            }
+        }
     }
 
     let gcc = resolve_authentic_gcc(gcc_override).map_err(NativeBuildError::Toolchain)?;
@@ -430,11 +471,12 @@ pub(in crate::execution) fn compile_prepared_shared_object(
                 NativeBuildError::Toolchain(format!("failed to stage emitted LLVM IR: {e}"))
             })?;
 
+            let mtriple_arg = format!("-mtriple={}", target.triple());
             run_checked_tool(
                 Command::new(&llc)
+                    .arg("-O0")
+                    .arg(&mtriple_arg)
                     .args([
-                        "-O0",
-                        "-mtriple=x86_64-unknown-linux-gnu",
                         "-mcpu=x86-64",
                         "-relocation-model=pic",
                         "-code-model=small",
@@ -1164,5 +1206,347 @@ mod tests {
         let summary = super::summarize_tool_stderr(long_line.as_bytes());
         assert!(summary.ends_with("..."));
         assert!(summary.len() <= super::MAX_TOOL_STDERR_DETAIL_BYTES + 3);
+    }
+
+    // Verify Phase 1 driver and session target boundaries: offline EmitLlvmIr
+    // and EmitC17 succeed for NativeTarget::X86_64PcWindowsGnu without probing
+    // llc or gcc, whereas PeCoff Executable linking, PeCoff SharedObject
+    // linking, and PeCoff in-process session loading fail closed with plain,
+    // human-readable diagnostics containing zero Markdown backticks.
+    #[test]
+    fn win64_driver_offline_emission_succeeds_and_pecoff_linking_and_sessions_fail_closed() {
+        use super::super::abi::NativeTarget;
+        use super::super::session::{validate_session_target, NativeSessionError};
+        use super::admit_native_build_for_target;
+
+        let source = include_str!("../../../examples/ordinary_run.bow");
+        let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
+        let scratch = ScratchWorkspace::new("win64-phase1").expect("scratch");
+
+        let missing_llc = scratch.dir.join("missing-llc-18");
+        let missing_gcc = scratch.dir.join("missing-gcc");
+        let win_ll_path = scratch.dir.join("ordinary_win64.ll");
+        let win_c_path = scratch.dir.join("ordinary_win64.c");
+
+        let s_ll = admit_native_build_for_target(&exec, "demo", NativeTarget::X86_64PcWindowsGnu)
+            .expect("admit win64 llvm");
+        assert_eq!(s_ll.target(), NativeTarget::X86_64PcWindowsGnu);
+        assert_eq!(s_ll.root_function_name(), "demo");
+        s_ll.finish(&NativeBuildRequest {
+            mode: NativeOutputMode::EmitLlvmIr,
+            output_path: win_ll_path.clone(),
+            llc_override: Some(missing_llc.clone()),
+            gcc_override: Some(missing_gcc.clone()),
+        })
+        .expect("offline Win64 LLVM IR emission must not invoke host tools");
+
+        let ll_bytes = fs::read(&win_ll_path).expect("read win64 .ll");
+        assert!(!ll_bytes.contains(&0x60));
+        let ll_text = String::from_utf8(ll_bytes).expect("utf8 .ll");
+        assert!(ll_text.contains("target triple = \"x86_64-pc-windows-gnu\""));
+        assert!(ll_text.contains("target datalayout = \"e-m:w-"));
+        assert!(!ll_text.contains(".note.GNU-stack"));
+        assert!(!ll_text.contains(".previous"));
+
+        let s_c = admit_native_build_for_target(&exec, "demo", NativeTarget::X86_64PcWindowsGnu)
+            .expect("admit win64 c17");
+        s_c.finish(&NativeBuildRequest {
+            mode: NativeOutputMode::EmitC17,
+            output_path: win_c_path.clone(),
+            llc_override: Some(missing_llc.clone()),
+            gcc_override: Some(missing_gcc.clone()),
+        })
+        .expect("offline Win64 C17 emission must not invoke host tools");
+
+        let c_bytes = fs::read(&win_c_path).expect("read win64 .c");
+        assert!(!c_bytes.contains(&0x60));
+        let c_text = String::from_utf8(c_bytes).expect("utf8 .c");
+        assert!(c_text.contains("Target Triple  : x86_64-pc-windows-gnu"));
+
+        // PeCoff Executable and SharedObject linking fail closed across both backends.
+        for mode in [
+            NativeOutputMode::Executable(NativeBackend::Llvm),
+            NativeOutputMode::Executable(NativeBackend::C),
+            NativeOutputMode::SharedObject(NativeBackend::Llvm),
+            NativeOutputMode::SharedObject(NativeBackend::C),
+        ] {
+            let never_out = scratch.dir.join("never_linked.exe");
+            let session =
+                admit_native_build_for_target(&exec, "demo", NativeTarget::X86_64PcWindowsGnu)
+                    .expect("admit win64 link check");
+            let err = session
+                .finish(&NativeBuildRequest {
+                    mode,
+                    output_path: never_out.clone(),
+                    llc_override: Some(missing_llc.clone()),
+                    gcc_override: Some(missing_gcc.clone()),
+                })
+                .expect_err("PeCoff linking must fail closed in Phase 1");
+            assert!(!never_out.exists());
+            match &err {
+                NativeBuildError::Toolchain(msg) => {
+                    assert!(msg.contains("x86_64-pc-windows-gnu"));
+                    assert!(msg.contains("not yet enabled in Phase 1"));
+                    assert!(!msg.as_bytes().contains(&0x60));
+                }
+                other => panic!("expected NativeBuildError::Toolchain, got {other:?}"),
+            }
+            assert!(!err.to_string().as_bytes().contains(&0x60));
+        }
+
+        // PeCoff in-process session loading fails closed with UnsupportedPlatform.
+        let sess_err = validate_session_target(NativeTarget::X86_64PcWindowsGnu)
+            .expect_err("PeCoff session target must fail closed in Phase 1");
+        match &sess_err {
+            NativeSessionError::UnsupportedPlatform(msg) => {
+                assert!(msg.contains("PE-COFF"));
+                assert!(msg.contains("not yet enabled in Phase 1"));
+                assert!(!msg.as_bytes().contains(&0x60));
+            }
+            other => panic!("expected UnsupportedPlatform, got {other:?}"),
+        }
+        assert!(!sess_err.to_string().as_bytes().contains(&0x60));
+    }
+
+    // Resolve an authentic pinned LLVM 18 utility binary (such as opt or llvm-nm)
+    // across apt llvm-18 locations on ubuntu-latest, BOWFIN_LLC sibling directories,
+    // the active rustc 1.80.0 llvm-tools sysroot directory, and PATH, verifying that
+    // --version reports LLVM version 18. and is not a Clang driver wrapper.
+    fn resolve_pinned_llvm18_tool(stem: &str, versioned_name: &str) -> std::path::PathBuf {
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(llc_env) = std::env::var_os("BOWFIN_LLC").filter(|v| !v.is_empty()) {
+            if let Some(parent) = Path::new(&llc_env).parent() {
+                candidates.push(parent.join(versioned_name));
+                candidates.push(parent.join(stem));
+            }
+        }
+        candidates.push(PathBuf::from(versioned_name));
+        candidates.push(PathBuf::from(format!("/usr/bin/{versioned_name}")));
+        candidates.push(PathBuf::from(format!("/usr/lib/llvm-18/bin/{stem}")));
+
+        if let (Ok(sysroot_out), Ok(vv_out)) = (
+            Command::new("rustc").args(["--print", "sysroot"]).output(),
+            Command::new("rustc").arg("-vV").output(),
+        ) {
+            if sysroot_out.status.success() && vv_out.status.success() {
+                let sysroot = String::from_utf8_lossy(&sysroot_out.stdout)
+                    .trim()
+                    .to_owned();
+                let vv = String::from_utf8_lossy(&vv_out.stdout);
+                if let Some(host) = vv.lines().find_map(|l| l.strip_prefix("host: ")) {
+                    candidates.push(
+                        Path::new(&sysroot)
+                            .join("lib")
+                            .join("rustlib")
+                            .join(host.trim())
+                            .join("bin")
+                            .join(stem),
+                    );
+                }
+            }
+        }
+        candidates.push(PathBuf::from(stem));
+
+        for cand in candidates {
+            let Ok(out) = Command::new(&cand).arg("--version").output() else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let banner = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if !banner.to_ascii_lowercase().contains("clang version")
+                && banner.contains("LLVM version 18.")
+            {
+                return cand;
+            }
+        }
+        panic!(
+            "pinned LLVM 18 utility {versioned_name} ({stem}) not found; install llvm-18 or rustup component llvm-tools-preview"
+        );
+    }
+
+    // Verify Phase 1 of Issue #255 against authentic LLVM 18 tools on Linux:
+    // (a) opt-18 -mtriple=x86_64-pc-windows-gnu -S -passes=no-op-module synthesizes
+    //     the exact locked NativeTarget::X86_64PcWindowsGnu datalayout string; and
+    // (b) emitted Win64 LLVM IR for examples/sentinel.bow compiles cleanly via
+    //     llc-18 -O0 -filetype=obj -relocation-model=pic -mtriple=x86_64-pc-windows-gnu
+    //     into an AMD64 COFF object whose undefined symbols reported by llvm-nm-18
+    //     consist exclusively of expected bowfin_rt_v2_* runtime hooks plus ___chkstk_ms.
+    #[test]
+    #[ignore = "requires pinned LLVM 18 opt, llc, and llvm-nm; run with --ignored"]
+    fn win64_llvm18_synthesized_datalayout_and_sentinel_coff_object_symbols_match_phase1_contract()
+    {
+        use std::collections::BTreeSet;
+        use std::process::Command;
+
+        use crate::execution::prepare_execution_with_profile;
+        use crate::trusted::{Grants, Scenario, Selection};
+
+        use super::super::abi::NativeTarget;
+        use super::super::prepare_named_native_module_v2_for_target;
+        use super::resolve_pinned_llc;
+
+        let opt_bin = resolve_pinned_llvm18_tool("opt", "opt-18");
+        let llc_bin = resolve_pinned_llc(None)
+            .unwrap_or_else(|_| resolve_pinned_llvm18_tool("llc", "llc-18"));
+        let nm_bin = resolve_pinned_llvm18_tool("llvm-nm", "llvm-nm-18");
+        let scratch = ScratchWorkspace::new("win64-llvm18-coff").expect("scratch");
+
+        // Part (a): Confirm LLVM 18 synthesizes the exact locked Win64 datalayout.
+        let probe_in = scratch.dir.join("datalayout_probe.ll");
+        fs::write(
+            &probe_in,
+            "define void @bowfin_dl_probe() {\n  ret void\n}\n",
+        )
+        .expect("write datalayout probe");
+        let opt_out = Command::new(&opt_bin)
+            .args([
+                "-mtriple=x86_64-pc-windows-gnu",
+                "-S",
+                "-passes=no-op-module",
+            ])
+            .arg(&probe_in)
+            .output()
+            .expect("run opt-18 Win64 datalayout probe");
+        assert!(
+            opt_out.status.success(),
+            "opt-18 failed on Win64 datalayout probe:\n{}",
+            String::from_utf8_lossy(&opt_out.stderr)
+        );
+        let opt_ir = String::from_utf8_lossy(&opt_out.stdout);
+        let synthesized_dl = opt_ir
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("target datalayout = \"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+            })
+            .unwrap_or_else(|| panic!("opt-18 output missing target datalayout:\n{opt_ir}"));
+        assert_eq!(
+            synthesized_dl,
+            NativeTarget::X86_64PcWindowsGnu.llvm_datalayout(),
+            "LLVM 18 synthesized Win64 datalayout drifted from NativeTarget::X86_64PcWindowsGnu"
+        );
+
+        // Part (b): Emit Win64 LLVM IR for examples/sentinel.bow (monitor), compile
+        // to a 64-bit PE-COFF object with llc-18, and audit all undefined and
+        // defined global symbols with llvm-nm-18.
+        let sentinel_src = include_str!("../../../examples/sentinel.bow");
+        let sentinel_limits = AdmissionLimits {
+            tokens: 2048,
+            frontend_work: 10_000_000_000_000_000,
+            working_storage: 1_073_741_824,
+            diagnostic_storage: 4_194_304,
+            ..AdmissionLimits::default()
+        };
+        let selection = Selection::sensor_demo(Scenario::Warning, Grants::ALL, &["monitor"])
+            .expect("selection")
+            .with_sensor_limit(1)
+            .expect("sensor limit");
+        let sentinel_exec =
+            prepare_execution_with_profile(sentinel_src, sentinel_limits, &selection)
+                .expect("prepare examples/sentinel.bow");
+        let prepared = prepare_named_native_module_v2_for_target(
+            &sentinel_exec,
+            "monitor",
+            NativeTarget::X86_64PcWindowsGnu,
+        )
+        .expect("prepare sentinel.bow for x86_64-pc-windows-gnu");
+
+        let win_ir = prepared
+            .emit_llvm_ir()
+            .expect("emit sentinel Win64 LLVM IR");
+        assert!(!win_ir.as_bytes().contains(&0x60));
+        assert!(!win_ir.contains(".note.GNU-stack"));
+        assert!(!win_ir.contains(".previous"));
+
+        let sentinel_ll = scratch.dir.join("sentinel_win64.ll");
+        let sentinel_obj = scratch.dir.join("sentinel_win64.obj");
+        fs::write(&sentinel_ll, win_ir.as_bytes()).expect("write sentinel_win64.ll");
+
+        let llc_out = Command::new(&llc_bin)
+            .args([
+                "-O0",
+                "-filetype=obj",
+                "-relocation-model=pic",
+                "-mtriple=x86_64-pc-windows-gnu",
+            ])
+            .arg(&sentinel_ll)
+            .arg("-o")
+            .arg(&sentinel_obj)
+            .output()
+            .expect("run llc-18 on sentinel_win64.ll");
+        assert!(
+            llc_out.status.success(),
+            "llc-18 Win64 COFF compilation failed on sentinel.bow:\n{}",
+            String::from_utf8_lossy(&llc_out.stderr)
+        );
+
+        // Verify COFF IMAGE_FILE_MACHINE_AMD64 (0x8664 little-endian) header magic.
+        let obj_bytes = fs::read(&sentinel_obj).expect("read sentinel_win64.obj");
+        assert!(
+            obj_bytes.len() >= 20 && obj_bytes[0] == 0x64 && obj_bytes[1] == 0x86,
+            "expected IMAGE_FILE_MACHINE_AMD64 (0x8664) COFF header, got {:?}",
+            &obj_bytes[..obj_bytes.len().min(4)]
+        );
+
+        let nm_undef = Command::new(&nm_bin)
+            .arg("-u")
+            .arg(&sentinel_obj)
+            .output()
+            .expect("run llvm-nm-18 -u on sentinel_win64.obj");
+        assert!(
+            nm_undef.status.success(),
+            "llvm-nm-18 -u failed:\n{}",
+            String::from_utf8_lossy(&nm_undef.stderr)
+        );
+        let undef_text = String::from_utf8_lossy(&nm_undef.stdout);
+        let mut undef_syms = BTreeSet::new();
+        for line in undef_text.lines() {
+            if let Some(sym) = line.split_whitespace().last() {
+                if !sym.is_empty() && sym != "U" {
+                    undef_syms.insert(sym.to_owned());
+                }
+            }
+        }
+        assert!(
+            !undef_syms.is_empty(),
+            "expected undefined runtime symbols in sentinel_win64.obj, got empty output:\n{undef_text}"
+        );
+        for sym in &undef_syms {
+            let allowed = sym == "___chkstk_ms" || sym.starts_with("bowfin_rt_v2_");
+            assert!(
+                allowed,
+                "unexpected external COFF symbol {sym} in sentinel_win64.obj (full set: {undef_syms:?})"
+            );
+        }
+        assert!(
+            undef_syms.contains("___chkstk_ms"),
+            "expected Win64 stack probe ___chkstk_ms on sentinel.bow monitor frame: {undef_syms:?}"
+        );
+        assert!(
+            undef_syms.iter().any(|s| s.starts_with("bowfin_rt_v2_")),
+            "expected bowfin_rt_v2_* runtime imports in sentinel_win64.obj: {undef_syms:?}"
+        );
+
+        let nm_def = Command::new(&nm_bin)
+            .args(["--defined-only", "-g"])
+            .arg(&sentinel_obj)
+            .output()
+            .expect("run llvm-nm-18 --defined-only -g on sentinel_win64.obj");
+        assert!(nm_def.status.success());
+        let def_text = String::from_utf8_lossy(&nm_def.stdout);
+        assert!(
+            def_text.contains("bowfin_v2_module_meta") && def_text.contains("bowfin_fn_0"),
+            "expected unprefixed x64 PE-COFF module metadata and function symbols:\n{def_text}"
+        );
     }
 }
