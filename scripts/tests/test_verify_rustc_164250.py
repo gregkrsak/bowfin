@@ -115,7 +115,10 @@ class DefaultGuardTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # Resolve Windows 8.3 short paths (such as RUNNER~1) up front so
+        # file.relative_to(root.resolve()) inside GUARD.check matches while
+        # preserving GUARD.check's symlink-alias enforcement.
+        self.root = Path(tmp.name).resolve()
         self.git("init", "-q")
         self.allowlist()
 
@@ -125,7 +128,9 @@ class DefaultGuardTests(unittest.TestCase):
     def write(self, relative, text):
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        # Write explicit LF line endings on all hosts so Windows default CRLF
+        # translation does not shift UTF-8 byte offsets or SHA-256 digests.
+        path.write_text(text, encoding="utf-8", newline="\n")
         return path
 
     def allowlist(self, *entries):
