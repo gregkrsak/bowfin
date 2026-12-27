@@ -259,8 +259,13 @@ fn stage_n2a_cli_build_emit_llvm_and_emit_c_offline() {
         let ir_1 = fs::read_to_string(&ll_inline).unwrap();
         let ir_2 = fs::read_to_string(&ll_flag_o).unwrap();
         assert_eq!(ir_1, ir_2);
-        assert!(ir_1.contains("target triple = \"x86_64-unknown-linux-gnu\""));
-        assert!(ir_1.contains(".note.GNU-stack"));
+        let host_target = bowfin_compiler::execution::NativeTarget::host()
+            .expect("supported Stage N2B-2 host target");
+        assert!(ir_1.contains(&format!("target triple = \"{}\"", host_target.triple())));
+        assert_eq!(
+            ir_1.contains(".note.GNU-stack"),
+            host_target.object_format() == bowfin_compiler::execution::ObjectFormat::Elf
+        );
 
         // 3. Offline `--emit-c <path>` and `--backend c --emit-c -o <path>`.
         let out_c_1 = Command::new(bin)
@@ -604,8 +609,11 @@ fn stage_n2a_cli_build_honors_max_output_bytes_on_rejections_and_tool_failures()
 
         // 2. Host/toolchain failure with `--max-output-bytes 64` also stays strictly <= 64 bytes
         //    while preserving exit code 2.
-        if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-            let never_exe = scratch.0.join(format!("{cmd_name}_bounded_tool"));
+        if let Some(host_target) = bowfin_compiler::execution::NativeTarget::host() {
+            let never_exe = scratch.0.join(format!(
+                "{cmd_name}_bounded_tool{}",
+                host_target.executable_suffix()
+            ));
             let tool_64 = Command::new(bin)
                 .args([
                     "build",
@@ -732,11 +740,15 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
             assert!(String::from_utf8_lossy(&interp.stderr).contains(expected_err_sub));
         }
 
+        let host_target = bowfin_compiler::execution::NativeTarget::host()
+            .expect("supported Stage N2B-2 host target");
+        let exe_suffix = host_target.executable_suffix();
+
         for &(cli_bin, cmd_name) in &N2A_COMMANDS {
             for backend in ["llvm", "c"] {
-                let exe_path = scratch
-                    .0
-                    .join(format!("bin_{idx}_{cmd_name}_{entry_fn}_{backend}"));
+                let exe_path = scratch.0.join(format!(
+                    "bin_{idx}_{cmd_name}_{entry_fn}_{backend}{exe_suffix}"
+                ));
                 let build_out = Command::new(cli_bin)
                     .args([
                         "build",
@@ -760,54 +772,67 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
                 assert!(build_out.stderr.is_empty());
                 assert!(exe_path.is_file());
 
-                // Audit ELF file header (`ET_DYN` PIE via `-pie`), program headers (`GNU_STACK`
-                // non-executable + `GNU_RELRO`), and dynamic `BIND_NOW`.
-                let ehdr = Command::new("readelf")
-                    .args(["-h", exe_path.to_str().unwrap()])
-                    .output()
-                    .expect("invoke readelf -h on linked native binary");
-                assert!(ehdr.status.success());
-                let ehdr_text = String::from_utf8_lossy(&ehdr.stdout);
-                let type_line = ehdr_text
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| l.starts_with("Type:"))
-                    .unwrap_or_else(|| {
-                        panic!("missing ELF Type header in {exe_path:?}:\n{ehdr_text}")
-                    });
-                assert!(
-                    type_line.contains("DYN"),
-                    "expected ET_DYN PIE executable in {exe_path:?}, got `{type_line}`"
-                );
-                let phdrs = Command::new("readelf")
-                    .args(["-lW", exe_path.to_str().unwrap()])
-                    .output()
-                    .expect("invoke readelf -lW on linked native binary");
-                assert!(phdrs.status.success());
-                let phdr_text = String::from_utf8_lossy(&phdrs.stdout);
-                assert!(
-                    phdr_text.contains("GNU_RELRO"),
-                    "missing GNU_RELRO segment in {exe_path:?}:\n{phdr_text}"
-                );
-                let stack_seg = phdr_text
-                    .lines()
-                    .find(|l| l.contains("GNU_STACK"))
-                    .unwrap_or_else(|| panic!("missing GNU_STACK segment:\n{phdr_text}"));
-                assert!(
-                    !stack_seg.contains("RWE") && !stack_seg.contains(" E "),
-                    "executable stack detected in {exe_path:?}: `{stack_seg}`"
-                );
+                match host_target.object_format() {
+                    bowfin_compiler::execution::ObjectFormat::Elf => {
+                        // Audit ELF file header (ET_DYN PIE via -pie), program headers
+                        // (GNU_STACK non-executable + GNU_RELRO), and dynamic BIND_NOW.
+                        let ehdr = Command::new("readelf")
+                            .args(["-h", exe_path.to_str().unwrap()])
+                            .output()
+                            .expect("invoke readelf -h on linked native binary");
+                        assert!(ehdr.status.success());
+                        let ehdr_text = String::from_utf8_lossy(&ehdr.stdout);
+                        let type_line = ehdr_text
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| l.starts_with("Type:"))
+                            .unwrap_or_else(|| {
+                                panic!("missing ELF Type header in {exe_path:?}:\n{ehdr_text}")
+                            });
+                        assert!(
+                            type_line.contains("DYN"),
+                            "expected ET_DYN PIE executable in {exe_path:?}, got {type_line}"
+                        );
+                        let phdrs = Command::new("readelf")
+                            .args(["-lW", exe_path.to_str().unwrap()])
+                            .output()
+                            .expect("invoke readelf -lW on linked native binary");
+                        assert!(phdrs.status.success());
+                        let phdr_text = String::from_utf8_lossy(&phdrs.stdout);
+                        assert!(
+                            phdr_text.contains("GNU_RELRO"),
+                            "missing GNU_RELRO segment in {exe_path:?}:\n{phdr_text}"
+                        );
+                        let stack_seg = phdr_text
+                            .lines()
+                            .find(|l| l.contains("GNU_STACK"))
+                            .unwrap_or_else(|| panic!("missing GNU_STACK segment:\n{phdr_text}"));
+                        assert!(
+                            !stack_seg.contains("RWE") && !stack_seg.contains(" E "),
+                            "executable stack detected in {exe_path:?}: {stack_seg}"
+                        );
 
-                let dyn_sec = Command::new("readelf")
-                    .args(["-dW", exe_path.to_str().unwrap()])
-                    .output()
-                    .expect("invoke readelf -dW on linked native binary");
-                assert!(dyn_sec.status.success());
-                let dyn_text = String::from_utf8_lossy(&dyn_sec.stdout);
-                assert!(
-                    dyn_text.contains("BIND_NOW") || dyn_text.contains("NOW"),
-                    "missing BIND_NOW (-z now) in {exe_path:?}:\n{dyn_text}"
-                );
+                        let dyn_sec = Command::new("readelf")
+                            .args(["-dW", exe_path.to_str().unwrap()])
+                            .output()
+                            .expect("invoke readelf -dW on linked native binary");
+                        assert!(dyn_sec.status.success());
+                        let dyn_text = String::from_utf8_lossy(&dyn_sec.stdout);
+                        assert!(
+                            dyn_text.contains("BIND_NOW") || dyn_text.contains("NOW"),
+                            "missing BIND_NOW (-z now) in {exe_path:?}:\n{dyn_text}"
+                        );
+                    }
+                    bowfin_compiler::execution::ObjectFormat::PeCoff => {
+                        let pe_bytes = fs::read(&exe_path).expect("read linked PE32+ executable");
+                        let dlls = bowfin_compiler::execution::audit_pe_coff_executable_bytes(
+                            &pe_bytes,
+                            &exe_path.display().to_string(),
+                        )
+                        .unwrap_or_else(|e| panic!("{e}"));
+                        assert!(!dlls.is_empty());
+                    }
+                }
 
                 // Run the compiled native binary directly and verify exact stream & exit-code parity with `bowfin run`!
                 let native_out = Command::new(&exe_path).output().unwrap();
@@ -892,11 +917,15 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
         assert_eq!(String::from_utf8_lossy(&interp.stdout), expected_out);
         assert!(interp.stderr.is_empty());
 
+        let host_target = bowfin_compiler::execution::NativeTarget::host()
+            .expect("supported Stage N2B-2 host target");
+        let exe_suffix = host_target.executable_suffix();
+
         for &(cli_bin, cmd_name) in &N2A_COMMANDS {
             for backend in ["llvm", "c"] {
-                let exe_path = scratch
-                    .0
-                    .join(format!("n2b2a_bin_{p_idx}_{cmd_name}_{entry_fn}_{backend}"));
+                let exe_path = scratch.0.join(format!(
+                    "n2b2a_bin_{p_idx}_{cmd_name}_{entry_fn}_{backend}{exe_suffix}"
+                ));
                 let mut build_cmd = Command::new(cli_bin);
                 build_cmd.args([
                     "build",
@@ -917,6 +946,15 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
                     String::from_utf8_lossy(&build_out.stderr)
                 );
 
+                if host_target.object_format() == bowfin_compiler::execution::ObjectFormat::PeCoff {
+                    let pe_bytes = fs::read(&exe_path).expect("read linked Stage N2B-2a PE32+ exe");
+                    let _ = bowfin_compiler::execution::audit_pe_coff_executable_bytes(
+                        &pe_bytes,
+                        &exe_path.display().to_string(),
+                    )
+                    .unwrap_or_else(|e| panic!("{e}"));
+                }
+
                 let native_out = Command::new(&exe_path).output().unwrap();
                 assert_eq!(native_out.status.code(), Some(0));
                 assert_eq!(native_out.stdout, interp.stdout);
@@ -924,6 +962,47 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
             }
         }
     }
+
+    // Verify default output filename derivation when -o is omitted produces <stem>.exe
+    // on Windows PE-COFF hosts and <stem> on Linux ELF hosts.
+    let host_target = bowfin_compiler::execution::NativeTarget::host()
+        .expect("supported Stage N2B-2 host target");
+    let default_stem_bow = scratch.0.join("default_out_probe.bow");
+    fs::write(
+        &default_stem_bow,
+        "// BED-037 default output derivation probe\ntype Small = range 0..10;\nfn demo() -> Small { return 7; }\n",
+    )
+    .unwrap();
+    let expected_default_exe = scratch.0.join(format!(
+        "default_out_probe{}",
+        host_target.executable_suffix()
+    ));
+    let default_build = Command::new(N2A_COMMANDS[0].0)
+        .current_dir(&scratch.0)
+        .args([
+            "build",
+            default_stem_bow.to_str().unwrap(),
+            "--function",
+            "demo",
+            "--experimental-native",
+            "--backend",
+            "c",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        default_build.status.success(),
+        "default -o omitted build failed: {}",
+        String::from_utf8_lossy(&default_build.stderr)
+    );
+    assert!(expected_default_exe.is_file());
+    let default_run = Command::new(&expected_default_exe).output().unwrap();
+    assert_eq!(default_run.status.code(), Some(0));
+    assert_eq!(
+        default_run.stdout,
+        b"Small(7)
+"
+    );
 }
 
 // Verify tool-free offline Direct LLVM IR and 5-section Restricted C17 emission
@@ -972,7 +1051,9 @@ fn stage_n2b1_cli_build_emit_llvm_and_emit_c_for_results_and_owned_replacement()
                 assert!(res_ll.stdout.is_empty());
                 assert!(res_ll.stderr.is_empty());
                 let ll_text = fs::read_to_string(&ll_out).unwrap();
-                assert!(ll_text.contains("target triple = \"x86_64-unknown-linux-gnu\""));
+                let host_target = bowfin_compiler::execution::NativeTarget::host()
+                    .expect("supported Stage N2B-2 host target");
+                assert!(ll_text.contains(&format!("target triple = \"{}\"", host_target.triple())));
                 if expects_result_struct {
                     assert!(ll_text.contains("%BowfinRes_0 = type { i8, "));
                 }
@@ -1104,7 +1185,9 @@ fn stage_n2b2a_cli_build_emit_llvm_and_emit_c_for_effects_sensor_demo_and_sentin
                 assert!(res_ll.stdout.is_empty());
                 assert!(res_ll.stderr.is_empty());
                 let ll_text = fs::read_to_string(&ll_out).unwrap();
-                assert!(ll_text.contains("target triple = \"x86_64-unknown-linux-gnu\""));
+                let host_target = bowfin_compiler::execution::NativeTarget::host()
+                    .expect("supported Stage N2B-2 host target");
+                assert!(ll_text.contains(&format!("target triple = \"{}\"", host_target.triple())));
                 assert_eq!(
                     ll_text.contains("@bowfin_v2_trusted_invocations"),
                     expects_trusted
@@ -1155,4 +1238,261 @@ fn stage_n2b2a_cli_build_emit_llvm_and_emit_c_for_effects_sensor_demo_and_sentin
             }
         }
     }
+}
+
+// Verify Phase 2 of Issue #255 CLI targeting (--target <triple>):
+// 1. Offline --emit-llvm and --emit-c succeed on any host for both
+//    x86_64-unknown-linux-gnu and x86_64-pc-windows-gnu even with broken
+//    BOWFIN_LLC and BOWFIN_GCC overrides, stamping exact target triples,
+//    datalayouts, ELF-only .note.GNU-stack directives, and zero 0x60 bytes.
+// 2. Cross-OS --backend llvm and --backend c fail closed with exit code 2,
+//    creating zero output files and emitting plain human diagnostics with
+//    zero 0x60 bytes.
+// 3. Unknown, repeated, or adversarial --target values (including an untrusted
+//    value containing a 0x60 byte) fail closed with exit code 2 and zero 0x60
+//    bytes on stderr.
+// 4. High-arity examples/sentinel.bow build invocations combining --target,
+//    trusted profile options, lint options, all 10 --max-* admission limits,
+//    and toolchain overrides succeed within the raised 64-option loop cap.
+#[test]
+fn issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap() {
+    use bowfin_compiler::execution::{NativeTarget, ObjectFormat};
+
+    let scratch = CliScratchDir::new("issue255-phase2-target-cli");
+    let missing_llc = scratch.0.join("missing-llc-18");
+    let missing_gcc = scratch.0.join("missing-gcc");
+    let ordinary = example_path("ordinary_run.bow");
+    let sentinel = example_path("sentinel.bow");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+
+    // 1. Explicit cross-target --emit-llvm and --emit-c across all closed NativeTarget descriptors.
+    for target in NativeTarget::ALL {
+        let triple = target.triple();
+        let ll_out = scratch.0.join(format!("ordinary_{triple}.ll"));
+        let c_out = scratch.0.join(format!("ordinary_{triple}.c"));
+
+        let res_ll = Command::new(bin)
+            .env("BOWFIN_LLC", &missing_llc)
+            .env("BOWFIN_GCC", &missing_gcc)
+            .args([
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--target",
+                triple,
+                "--emit-llvm",
+                "-o",
+                ll_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res_ll.status.success(),
+            "--target {triple} --emit-llvm failed: {}",
+            String::from_utf8_lossy(&res_ll.stderr)
+        );
+        assert!(res_ll.stdout.is_empty());
+        assert!(res_ll.stderr.is_empty());
+
+        let ll_bytes = fs::read(&ll_out).unwrap();
+        assert!(!ll_bytes.contains(&0x60));
+        let ll_text = String::from_utf8(ll_bytes).unwrap();
+        assert!(ll_text.contains(&format!("target triple = \"{triple}\"")));
+        assert!(ll_text.contains(&format!(
+            "target datalayout = \"{}\"",
+            target.llvm_datalayout()
+        )));
+        match target.object_format() {
+            ObjectFormat::Elf => {
+                assert!(ll_text.contains(".note.GNU-stack"));
+                assert!(ll_text.contains(".previous"));
+            }
+            ObjectFormat::PeCoff => {
+                assert!(!ll_text.contains(".note.GNU-stack"));
+                assert!(!ll_text.contains(".previous"));
+            }
+        }
+
+        let res_c = Command::new(bin)
+            .env("BOWFIN_LLC", &missing_llc)
+            .env("BOWFIN_GCC", &missing_gcc)
+            .args([
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--target",
+                triple,
+                "--emit-c",
+                "-o",
+                c_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res_c.status.success(),
+            "--target {triple} --emit-c failed: {}",
+            String::from_utf8_lossy(&res_c.stderr)
+        );
+        assert!(res_c.stdout.is_empty());
+        assert!(res_c.stderr.is_empty());
+
+        let c_bytes = fs::read(&c_out).unwrap();
+        assert!(!c_bytes.contains(&0x60));
+        let c_text = String::from_utf8(c_bytes).unwrap();
+        assert!(c_text.contains(&format!("Target Triple  : {triple}")));
+    }
+
+    // 2. Cross-OS executable linking (--backend llvm or --backend c) fails closed with exit code 2.
+    if let Some(host) = NativeTarget::host() {
+        let foreign = match host {
+            NativeTarget::X86_64UnknownLinuxGnu => NativeTarget::X86_64PcWindowsGnu,
+            NativeTarget::X86_64PcWindowsGnu => NativeTarget::X86_64UnknownLinuxGnu,
+        };
+        for backend in ["llvm", "c"] {
+            let never_exe = scratch.0.join(format!(
+                "never_cross_{backend}{}",
+                foreign.executable_suffix()
+            ));
+            let cross = Command::new(bin)
+                .args([
+                    "build",
+                    &ordinary,
+                    "--function",
+                    "demo",
+                    "--experimental-native",
+                    "--target",
+                    foreign.triple(),
+                    "--backend",
+                    backend,
+                    "-o",
+                    never_exe.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(cross.status.code(), Some(2));
+            assert!(cross.stdout.is_empty());
+            assert!(!never_exe.exists());
+            assert!(!cross.stderr.contains(&0x60));
+            let err_text = String::from_utf8_lossy(&cross.stderr);
+            assert!(err_text.contains(host.triple()), "{err_text}");
+            assert!(err_text.contains(foreign.triple()), "{err_text}");
+            assert!(err_text.contains("--emit-llvm or --emit-c"), "{err_text}");
+        }
+    }
+
+    // 3. Unknown, backtick-bearing, or repeated --target options fail closed with exit code 2
+    //    and zero 0x60 bytes reflected onto stderr.
+    let backtick_target =
+        String::from_utf8(vec![b'b', b'a', b'd', 0x60, b't', b'g', b't']).unwrap();
+    for bad_target in [
+        "x86_64-pc-windows-msvc",
+        "aarch64-apple-darwin",
+        "",
+        backtick_target.as_str(),
+    ] {
+        let bad = Command::new(bin)
+            .args([
+                "build",
+                &ordinary,
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--target",
+                bad_target,
+                "--emit-c",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(bad.stdout.is_empty());
+        assert!(!bad.stderr.contains(&0x60));
+        let err_text = String::from_utf8_lossy(&bad.stderr);
+        assert!(err_text.contains("unsupported native target"), "{err_text}");
+    }
+
+    let dup_target = Command::new(bin)
+        .args([
+            "build",
+            &ordinary,
+            "--function",
+            "demo",
+            "--experimental-native",
+            "--target",
+            "x86_64-pc-windows-gnu",
+            "--target",
+            "x86_64-pc-windows-gnu",
+            "--emit-c",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dup_target.status.code(), Some(2));
+    assert!(!dup_target.stderr.contains(&0x60));
+
+    // 4. Full high-arity sentinel.bow build invocation combining --target, profile
+    //    options, lint options, all 10 --max-* admission limits, and tool overrides.
+    let sentinel_win_ll = scratch.0.join("sentinel_full_flags_win64.ll");
+    let high_arity = Command::new(bin)
+        .args([
+            "build",
+            &sentinel,
+            "--function",
+            "monitor",
+            "--experimental-native",
+            "--target",
+            "x86_64-pc-windows-gnu",
+            "--emit-llvm",
+            "-o",
+            sentinel_win_ll.to_str().unwrap(),
+            "--llc",
+            missing_llc.to_str().unwrap(),
+            "--gcc",
+            missing_gcc.to_str().unwrap(),
+            "--profile",
+            "sensor-demo",
+            "--scenario",
+            "warning",
+            "--grants",
+            "all",
+            "--sensor-limit",
+            "1",
+            "--allow",
+            "commentless-source",
+            "--max-lint-report-bytes",
+            "4096",
+            "--max-source-bytes",
+            "65536",
+            "--max-tokens",
+            "2048",
+            "--max-identifier-bytes",
+            "64",
+            "--max-frontend-work",
+            "10000000000000000",
+            "--max-traversal-depth",
+            "16",
+            "--max-alias-depth",
+            "8",
+            "--max-alias-work",
+            "64",
+            "--max-admission-storage",
+            "1073741824",
+            "--max-diagnostic-storage",
+            "4194304",
+            "--max-output-bytes",
+            "65536",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        high_arity.status.success(),
+        "high-arity sentinel.bow Win64 --emit-llvm failed: {}",
+        String::from_utf8_lossy(&high_arity.stderr)
+    );
+    let sentinel_ir = fs::read_to_string(&sentinel_win_ll).unwrap();
+    assert!(sentinel_ir.contains("target triple = \"x86_64-pc-windows-gnu\""));
+    assert!(!sentinel_ir.contains(".note.GNU-stack"));
+    assert!(!sentinel_ir.as_bytes().contains(&0x60));
 }

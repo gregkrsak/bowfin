@@ -414,10 +414,11 @@ run & audit Options:
 build Options:
   --function <name>                  Entry function identifier to compile (required)
   --experimental-native              Enable experimental Stage N2B-2 native compilation (required)
-  --backend <llvm|c>                 Compile a Linux x86-64 native binary via llvm or c
+  --target <triple>                  Select native target triple (x86_64-unknown-linux-gnu or x86_64-pc-windows-gnu)
+  --backend <llvm|c>                 Compile a native x86-64 executable via llvm or c
   --emit-llvm [<path>]               Emit textual LLVM IR (.ll) without running host native tools
   --emit-c [<path>]                  Emit Restricted C17 source (.c) without running host tools
-  -o, --output <path>                Output path (defaults to <stem>, <stem>.ll, or <stem>.c)
+  -o, --output <path>                Output path (defaults to <stem> or <stem>.exe, <stem>.ll, or <stem>.c)
   --llc <path>                       Override LLVM llc-18 binary path (or set BOWFIN_LLC)
   --gcc <path>                       Override authentic GNU gcc binary path (or set BOWFIN_GCC)
   (Also accepts trusted profile options from '{COMMAND} --help-profiles', --max-source-bytes,
@@ -845,8 +846,8 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
 
 fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     use execution::{
-        admit_native_build, AdmissionLimits, NativeBackend, NativeBuildError, NativeBuildRequest,
-        NativeOutputMode, NativeRejectionDiagnostic,
+        admit_native_build_for_target, AdmissionLimits, NativeBackend, NativeBuildError,
+        NativeBuildRequest, NativeOutputMode, NativeRejectionDiagnostic, NativeTarget,
     };
 
     let mut args = args.peekable();
@@ -860,6 +861,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     let mut admission = AdmissionLimits::default();
     let mut entry = None;
     let mut experimental_native = false;
+    let mut requested_target: Option<NativeTarget> = None;
     let mut backend = None;
     let mut emit_llvm = false;
     let mut emit_c = false;
@@ -876,7 +878,10 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     let mut capacity_seen = false;
     let mut flags = std::collections::BTreeSet::new();
 
-    for _ in 0..32 {
+    // Permit up to 64 distinct build option clauses so full profile, lint,
+    // admission-budget, toolchain-override, and --target invocations never
+    // crowd out valid CLI arguments.
+    for _ in 0..64 {
         let Some(flag) = args.next() else {
             break;
         };
@@ -957,6 +962,16 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
                     return Err(2);
                 }
                 entry = Some(value);
+                continue;
+            }
+            "--target" => {
+                let Some(parsed_target) = NativeTarget::from_triple(&value) else {
+                    eprintln!(
+                        "error: unsupported native target (expected x86_64-unknown-linux-gnu or x86_64-pc-windows-gnu)"
+                    );
+                    return Err(2);
+                };
+                requested_target = Some(parsed_target);
                 continue;
             }
             "--backend" => {
@@ -1070,6 +1085,35 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         eprintln!("error: output path specified more than once");
         return Err(2);
     }
+    let host_target = NativeTarget::host();
+    let selected_target = match requested_target.or(host_target) {
+        Some(target) => target,
+        None => {
+            eprintln!(
+                "error: current host platform has no default native target; pass --target <x86_64-unknown-linux-gnu|x86_64-pc-windows-gnu> with --emit-llvm or --emit-c"
+            );
+            return Err(2);
+        }
+    };
+    if matches!(
+        mode,
+        NativeOutputMode::Executable(_) | NativeOutputMode::SharedObject(_)
+    ) && host_target != Some(selected_target)
+    {
+        match host_target {
+            Some(host) => eprintln!(
+                "error: cross-target native executable linking from host {} to target {} is not supported in Stage N2B-2; pass --emit-llvm or --emit-c for offline cross-target emission",
+                host.triple(),
+                selected_target.triple()
+            ),
+            None => eprintln!(
+                "error: native executable linking for target {} requires a matching {} host; pass --emit-llvm or --emit-c for offline cross-target emission",
+                selected_target.triple(),
+                selected_target.triple()
+            ),
+        }
+        return Err(2);
+    }
     if admission.validate().is_err() {
         eprintln!("error: configured build limit is zero or exceeds supported maximum");
         return Err(2);
@@ -1079,7 +1123,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     require_bow_source_path(&path)?;
     let output_path = match inline_output.or(explicit_output) {
         Some(p) => p,
-        None => derive_default_build_output(&path, mode)?,
+        None => derive_default_build_output(&path, mode, selected_target)?,
     };
     if paths_collide(Path::new(&path), &output_path) {
         eprintln!("error: output path collides with input source path");
@@ -1158,7 +1202,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         )
     };
 
-    let session = match admit_native_build(&artifact, &entry) {
+    let session = match admit_native_build_for_target(&artifact, &entry, selected_target) {
         Ok(session) => session,
         Err(NativeBuildError::Execution(err)) => {
             return run_reporting::execution_error(
@@ -1234,6 +1278,7 @@ fn write_bounded_build_diagnostic(
 fn derive_default_build_output(
     input_path: &str,
     mode: execution::NativeOutputMode,
+    target: execution::NativeTarget,
 ) -> Result<PathBuf, i32> {
     let Some(stem) = Path::new(input_path)
         .file_stem()
@@ -1246,9 +1291,15 @@ fn derive_default_build_output(
     Ok(match mode {
         execution::NativeOutputMode::EmitLlvmIr => PathBuf::from(format!("{stem}.ll")),
         execution::NativeOutputMode::EmitC17 => PathBuf::from(format!("{stem}.c")),
-        execution::NativeOutputMode::Executable(_) => PathBuf::from(stem),
-        // Derive a conventional shared-object filename when shared-object mode is selected.
-        execution::NativeOutputMode::SharedObject(_) => PathBuf::from(format!("lib{stem}.so")),
+        execution::NativeOutputMode::Executable(_) => {
+            PathBuf::from(format!("{stem}{}", target.executable_suffix()))
+        }
+        // Derive a target-conventional shared-library filename when shared-object mode is selected.
+        execution::NativeOutputMode::SharedObject(_) => PathBuf::from(format!(
+            "{}{stem}{}",
+            target.shared_library_prefix(),
+            target.shared_library_suffix()
+        )),
     })
 }
 

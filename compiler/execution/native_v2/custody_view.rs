@@ -1261,10 +1261,17 @@ fn valid_sensor_root() -> Result<success: FinishReceipt, failure: SensorError> e
         )
         .err()
         .expect("missing shared-object path must fail closed");
-        assert!(matches!(missing_err, NativeSessionError::ArtifactIo(_)));
-        assert!(missing_err
-            .to_string()
-            .contains("shared-object I/O failure"));
+        if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            assert!(matches!(missing_err, NativeSessionError::ArtifactIo(_)));
+            assert!(missing_err
+                .to_string()
+                .contains("shared-object I/O failure"));
+        } else {
+            assert!(matches!(
+                missing_err,
+                NativeSessionError::UnsupportedPlatform(_)
+            ));
+        }
 
         // 4. CustodyCorrespondence::Mismatch diagnostics between two distinct
         // interpreter sessions (pending vs completed, and different entries).

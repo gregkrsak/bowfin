@@ -800,6 +800,24 @@ fn native_session_loader_fails_closed_on_missing_corrupt_invalid_limits_or_tampe
     let scratch = TestScratch::new("offline-fail-closed");
     let mut exec = prepare_sensor_program(SENSOR_FINISH_BOW, "sample", Scenario::Sample, 1);
 
+    // On non-Linux hosts (including Windows PE-COFF until Phase 3), in-process
+    // shared-object sessions fail closed immediately with UnsupportedPlatform.
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        let missing_so = scratch.dir.join("nonexistent.dll");
+        let err = NativeExecutionSessionV2::from_shared_object(
+            &exec,
+            "sample",
+            NativeBackend::C,
+            &missing_so,
+            ExecutionLimits::default(),
+        )
+        .err()
+        .expect("non-Linux host session must fail closed until Phase 3");
+        assert!(matches!(err, NativeSessionError::UnsupportedPlatform(_)));
+        assert!(!err.to_string().as_bytes().contains(&0x60));
+        return;
+    }
+
     // 1. Missing shared-object file fails closed with ArtifactIo.
     let missing_so = scratch.dir.join("nonexistent.so");
     assert!(matches!(

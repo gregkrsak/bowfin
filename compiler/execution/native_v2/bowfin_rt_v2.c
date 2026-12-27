@@ -18,6 +18,19 @@
  * 5. render.rs-identical bounded value and diagnostic rendering plus optional
  *    --machine-receipt structured verification output.
  */
+/*
+ * Force MinGW-w64 ANSI-compliant C99/C17 printf format specifiers before any
+ * CRT header (including <stddef.h> and <stdint.h> via bowfin_rt_v2.h -> <_mingw.h>)
+ * is included so PRId64 and PRIu64 never trip -Werror=format across MSVCRT and
+ * UCRT MinGW-w64 toolchains. Guard against predefinition on UCRT builds.
+ */
+#ifdef __MINGW32__
+#ifdef __USE_MINGW_ANSI_STDIO
+#undef __USE_MINGW_ANSI_STDIO
+#endif
+#define __USE_MINGW_ANSI_STDIO 1
+#endif
+
 #include "bowfin_rt_v2.h"
 
 #ifndef BOWFIN_RT_V2_SHARED_OBJECT
@@ -27,6 +40,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 __extension__ typedef unsigned __int128 bowfin_rt_u128;
 
@@ -1919,6 +1936,19 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
         sizeof(stack_ret_words) == BOWFIN_V2_MAX_ROOT_RET_BYTES,
         "stack_ret_words must match BOWFIN_V2_MAX_ROOT_RET_BYTES"
     );
+
+#ifdef _WIN32
+    /*
+     * Switch stdout and stderr to untranslated binary LF mode before any early
+     * CLI validation error, rendered value or diagnostic, or --machine-receipt
+     * write so standalone Windows .exe output matches Linux and reference
+     * interpreter output byte-for-byte without CRLF expansion. Scoped strictly
+     * inside bowfin_rt_v2_host_main (#ifndef BOWFIN_RT_V2_SHARED_OBJECT) so
+     * Phase 3 in-process DLL sessions never mutate host process descriptors.
+     */
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+    (void)_setmode(_fileno(stderr), _O_BINARY);
+#endif
 
     for (i = 1; i < argc; ++i) {
         uint64_t tmp = 0u;

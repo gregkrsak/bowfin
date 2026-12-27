@@ -16,7 +16,9 @@
 //! well-formedness source guard enforced by scripts/verify-rustc-164250.py.
 
 use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+use std::ffi::CString;
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::fmt;
 use std::fs;
 use std::mem::{align_of, offset_of, size_of};
@@ -66,6 +68,7 @@ static SESSION_SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_RESULT_DECODE_DEPTH: usize = 32;
 
 /// Maximum diagnostic byte length copied from POSIX dlerror strings.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const MAX_DLERROR_BYTES: usize = 256;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -556,7 +559,7 @@ pub(in crate::execution) fn validate_session_target(
 ) -> Result<(), NativeSessionError> {
     match target.object_format() {
         ObjectFormat::PeCoff => Err(NativeSessionError::UnsupportedPlatform(
-            "Windows PE-COFF in-process native sessions are not yet enabled in Phase 1",
+            "Windows PE-COFF in-process native sessions are not yet enabled until Phase 3",
         )),
         ObjectFormat::Elf => {
             if NativeTarget::host() != Some(target) {
@@ -698,6 +701,7 @@ impl SessionScratchDir {
     fn create() -> Result<Self, NativeSessionError> {
         let base = std::env::temp_dir();
         let pid = std::process::id();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

@@ -11,7 +11,7 @@ import re
 import sys
 
 root = Path(__file__).resolve().parents[1]
-baseline = json.loads((root / "docs/engineering/bed-034-predecessors.json").read_text())
+baseline = json.loads((root / "docs/engineering/bed-034-predecessors.json").read_text(encoding="utf-8"))
 def inventory_digest(identities):
     return hashlib.sha256(("\n".join(sorted(identities)) + "\n").encode("utf-8")).hexdigest()
 
@@ -518,6 +518,30 @@ ISSUE_255_P1_LIVE_IGNORED_COUNT = 25
 ISSUE_255_P1_LIVE_IGNORED_SHA256 = "a73cac02d936b1f12f28e58a50763f6197252f6496bf03ed7b4791a0fe212bd2"
 ISSUE_255_P1_COMPLETE_COUNT = 2893
 ISSUE_255_P1_COMPLETE_SHA256 = "2fcc1d608e20994d2fb796a0fcb1b312a2001dcb72a2c8b9fc3e7c2d0d78673e"
+
+# Classified post-Issue-#255-Phase-1 multi-target native codegen controls for
+# Issue #255 Phase 2 (Windows PE-COFF standalone executable linking with DEP,
+# ASLR, and High-Entropy VA hardening, rustc sysroot llc[.exe] discovery and
+# gcc[.exe] -x c -E -dM - target macro authenticity verification, pure-Rust
+# PE32+ executable and AMD64 COFF object binary auditors, and CLI --target
+# selection with cross-target offline emission and fail-closed cross-OS
+# linking). Peeled prior to Issue #255 Phase 1 projection so every predecessor
+# manifest, target count, and SHA-256 digest stays byte-identical while
+# hash-pinning the complete live 40-target active and 25-test Stage N2 ignored
+# workspace inventories across both Linux and Windows runners.
+ISSUE_255_P2_ADDITIONS = {
+    "lib.rs::execution::native_v2::driver::tests::pecoff_production_executable_driver_audits_coff_and_pe_before_output_write": "issue_255_p2_production_driver_pecoff_object_and_exe_audit_gate",
+    "lib.rs::execution::native_v2::driver::tests::phase2_sysroot_llc_paths_and_gcc_target_macro_authenticity_guards": "issue_255_p2_sysroot_llc_and_gcc_target_macro_authenticity",
+    "lib.rs::execution::native_v2::pe_audit::tests::pe_coff_auditors_reject_section_boundary_spill_delay_imports_bad_headers_and_coff_overlap": "issue_255_p2_pe_coff_section_window_delay_import_header_and_coff_bounds",
+    "lib.rs::execution::native_v2::pe_audit::tests::pe_coff_executable_and_coff_object_auditors_enforce_hardening_and_import_allowlists": "issue_255_p2_pe_coff_executable_and_coff_object_auditors",
+    "tests/execution_cli.rs::issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap": "issue_255_p2_cli_target_flag_cross_emit_and_option_cap",
+}
+ISSUE_255_P2_ADDITIONS_COUNT = 5
+ISSUE_255_P2_ADDITIONS_SHA256 = "5dd7ab46e8f9786820eea4d9a8fd7e2dedc5b99dfd6c7c0c27d49209759c8c76"
+ISSUE_255_P2_LIVE_IGNORED_COUNT = 25
+ISSUE_255_P2_LIVE_IGNORED_SHA256 = "a73cac02d936b1f12f28e58a50763f6197252f6496bf03ed7b4791a0fe212bd2"
+ISSUE_255_P2_COMPLETE_COUNT = 2898
+ISSUE_255_P2_COMPLETE_SHA256 = "edd55b58bf79c8e865ac9181ae0ab0c1f897b24f343538f50b5d886dc2629d94"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -559,12 +583,14 @@ groups = []
 ignored_groups = []
 current = None
 summaries = []
-for line in Path(sys.argv[1]).read_text().splitlines():
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
     # Also accepts decoded Actions job logs for independent evidence inspection.
+    # Normalize Windows backslash separators in Cargo target headers so target
+    # identities match identically across Linux and Windows test runners.
     line = re.sub(r"^\ufeff?\d{4}-\d\d-\d\dT\S+\s+", "", line)
     match = re.search(r"Running (?:unittests )?([^ ]+) \(", line)
     if match:
-        targets.append(match[1])
+        targets.append(match[1].replace("\\", "/"))
     match = re.search(r"Doc-tests (\S+)", line)
     if match:
         targets.append("doctest:" + match[1])
@@ -574,7 +600,12 @@ for line in Path(sys.argv[1]).read_text().splitlines():
     match = re.fullmatch(r"test (.+) \.\.\. (ok|FAILED|ignored)(?:.*)", line)
     if match:
         assert current is not None, "test outside group"
-        current.append((re.sub(r" \(line \d+\)", "", match[1]), match[2]))
+        test_name = re.sub(r" \(line \d+\)", "", match[1])
+        if targets and targets[-1].startswith("doctest:"):
+            # Normalize Windows backslash path separators in rustdoc doctest
+            # names so SHA-256 test inventory digests and M2 doctest maps match.
+            test_name = test_name.replace("\\", "/")
+        current.append((test_name, match[2]))
     if line.startswith("test result:"):
         assert current is not None, "summary outside group"
         summary_match = re.search(
@@ -635,10 +666,38 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Issue-#255-Phase-1 active and ignored
-# test inventories across all 40 Cargo targets before peeling Issue #255 Phase 1
-# NativeTarget and Win64 offline/COFF controls to recover the exact Issue #228
-# baseline inventory.
+# First verify and hash-pin the live post-Issue-#255-Phase-2 active and ignored
+# test inventories across all 40 Cargo targets before peeling Issue #255 Phase 2
+# PE-COFF executable linking, toolchain authenticity, binary audit, and CLI
+# target controls to recover the exact Issue #255 Phase 1 baseline inventory.
+issue_255_p2_complete_actual = dict(actual)
+issue_255_p2_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_255_P2_ADDITIONS) == ISSUE_255_P2_ADDITIONS_COUNT, "unexpected Issue #255 Phase 2 addition definition count"
+assert inventory_digest(ISSUE_255_P2_ADDITIONS) == ISSUE_255_P2_ADDITIONS_SHA256, "changed Issue #255 Phase 2 addition inventory"
+assert all(issue_255_p2_complete_actual.get(identity) == "ok" for identity in ISSUE_255_P2_ADDITIONS), "missing or failing Issue #255 Phase 2 active control"
+assert not (set(ISSUE_255_P2_ADDITIONS) & (stage_n1_ignored | issue_255_p2_live_ignored)), "Issue #255 Phase 2 active and ignored inventories overlap"
+
+assert len(issue_255_p2_live_ignored) == ISSUE_255_P1_LIVE_IGNORED_COUNT == ISSUE_255_P2_LIVE_IGNORED_COUNT, "unexpected live Issue #255 Phase 2 ignored control count"
+assert inventory_digest(issue_255_p2_live_ignored) == ISSUE_255_P2_LIVE_IGNORED_SHA256, "changed live Issue #255 Phase 2 ignored control inventory"
+
+assert len(issue_255_p2_complete_actual) == ISSUE_255_P1_COMPLETE_COUNT + ISSUE_255_P2_ADDITIONS_COUNT == ISSUE_255_P2_COMPLETE_COUNT, "unexpected Issue #255 Phase 2 complete test count"
+assert inventory_digest(issue_255_p2_complete_actual) == ISSUE_255_P2_COMPLETE_SHA256, "changed Issue #255 Phase 2 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_255_p2_complete_actual.items()
+    if identity not in ISSUE_255_P2_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_255_P2_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+summaries = [len(group) for group in groups]
+
+# Next verify and hash-pin the projected post-Issue-#255-Phase-1 active and
+# ignored test inventories across all 40 Cargo targets before peeling Issue #255
+# Phase 1 NativeTarget and Win64 offline/COFF controls to recover the exact
+# Issue #228 baseline inventory.
 issue_255_p1_complete_actual = dict(actual)
 issue_255_p1_live_ignored = set(stage_n2a_ignored)
 assert len(ISSUE_255_P1_ADDITIONS) == ISSUE_255_P1_ADDITIONS_COUNT, "unexpected Issue #255 Phase 1 addition definition count"
@@ -1259,7 +1318,7 @@ summaries = [len(group) for group in groups]
 # BED-037 adds only its explicitly enumerated identities. Preserve the complete
 # observations before projecting the old manifests' exact predecessor subset.
 # Unknown identities and targets remain visible to the full-profile checks below.
-bed037 = json.loads((root / "docs/engineering/bed-037-evidence.json").read_text())
+bed037 = json.loads((root / "docs/engineering/bed-037-evidence.json").read_text(encoding="utf-8"))
 assert bed037["decision"] == "BED-037"
 assert bed037["baseline_commit"] == "ac0382ea2299388a3557839316a8feeeed6d6990"
 assert bed037["baseline_tree"] == "6dd15d9a15e510095ac1c112eba756de1cb128d0"
@@ -1322,7 +1381,7 @@ for legacy, successor in identity_migrations.items():
     assert legacy not in observed and successor in observed, "missing or conflicting M2 doctest migration"
 actual = {inverse.get(identity, identity): outcome for identity, outcome in observed.items()}
 assert len(actual) == len(observed), "M2 mapping conflates observed identities"
-manifest = json.loads((root / "docs/engineering/bed-034-evidence.json").read_text())
+manifest = json.loads((root / "docs/engineering/bed-034-evidence.json").read_text(encoding="utf-8"))
 expected = {row["id"]: row["outcome"] for row in baseline["identities"]}
 assert baseline["commit"] == manifest["baseline_commit"] == "372230df1d359b13d28f5c136130ac031507716a"
 assert baseline["tree"] == manifest["baseline_tree"] == "a646e9576a9b7650ff9a95275f1080b591d06986"
@@ -1330,9 +1389,9 @@ assert len(expected) == manifest["predecessor_count"] == 1981
 assert manifest["migrations"] == {} and manifest["contract_corrections"] == []
 assert all(actual.get(k) == v for k, v in expected.items()), "missing or changed predecessor"
 additions = manifest["additions"]
-k35 = json.loads((root / "docs/engineering/bed-035-evidence.json").read_text())
+k35 = json.loads((root / "docs/engineering/bed-035-evidence.json").read_text(encoding="utf-8"))
 new = k35["additions"]
-sentinel = json.loads((root / "docs/engineering/sentinel-0-evidence.json").read_text())
+sentinel = json.loads((root / "docs/engineering/sentinel-0-evidence.json").read_text(encoding="utf-8"))
 application = sentinel["additions"]
 # M1 adds only these five machine-identity controls. Historical KED/Sentinel
 # manifests retain their original counts and meaning; they are not M1 records.
@@ -1404,12 +1463,12 @@ assert manifest["expected_per_profile"] == 1981 + len(additions)
 assert len(actual) == sum(summaries) == manifest["expected_per_profile"] + len(new) + len(application) + len(m1) + len(m2) + len(m3)
 assert set(manifest["classifications"]) == set(additions)
 assert set(manifest["classifications"].values()) <= {"ordinary_source", "private_canonical_catalog", "private_catalog_envelope", "trusted_boundary", "private_malformed_authority"}
-k33 = json.loads((root / "docs/engineering/bed-033-evidence.json").read_text())
-old = json.loads((root / "docs/engineering/bed-033-predecessors.json").read_text())
+k33 = json.loads((root / "docs/engineering/bed-033-evidence.json").read_text(encoding="utf-8"))
+old = json.loads((root / "docs/engineering/bed-033-predecessors.json").read_text(encoding="utf-8"))
 assert {row["id"] for row in old["identities"]} | set(k33["additions"]) == set(expected)
 assert len(old["identities"]) == 1875 and len(k33["additions"]) == 106
-pre32 = json.loads((root / "docs/engineering/bed-032-predecessors.json").read_text())
-k32 = json.loads((root / "docs/engineering/bed-032-evidence.json").read_text())
+pre32 = json.loads((root / "docs/engineering/bed-032-predecessors.json").read_text(encoding="utf-8"))
+k32 = json.loads((root / "docs/engineering/bed-032-evidence.json").read_text(encoding="utf-8"))
 assert {row["id"] for row in pre32["identities"]} | set(k32["additions"]) == {row["id"] for row in old["identities"]}
 assert len(pre32["identities"]) == 1846 and len(k32["additions"]) == 29
 assert k33["migrations"] == {} and k33["contract_corrections"] == []
@@ -1429,7 +1488,7 @@ if manifest["stage"] == "M9":
     # The frozen evidence names its original producer. Resolve only this
     # enumerated moved script; do not rewrite the historical JSON claim.
     current_script = "scripts/verify-bed034-tests.py"
-    assert script["meaning"] and script["assertion"] in (root / current_script).read_text()
+    assert script["meaning"] and script["assertion"] in (root / current_script).read_text(encoding="utf-8")
     for key, count, prefix in [("semantic_obligations", 26, "13."), ("malformed_controls", 12, "14."), ("constraints", 9, "K34-P")]:
         keys = {prefix + f"{n:02}" for n in range(1, count + 1)}
         assert set(manifest[key]) == keys
@@ -1442,7 +1501,7 @@ if manifest["stage"] == "M9":
             assert production
             for seam in production:
                 file = root / (current_script if seam["path"] == script["path"] else seam["path"])
-                assert file.is_file() and seam["symbol"] in file.read_text(), (obligation, seam)
+                assert file.is_file() and seam["symbol"] in file.read_text(encoding="utf-8"), (obligation, seam)
     assert manifest["semantic_obligations"]["13.25"] == [script_id]
     assert set(manifest["milestones"]) == {f"M{n}" for n in range(10)}
     for adaptation in manifest["fixture_adaptations"]:
@@ -1775,3 +1834,17 @@ for identity, classification in sorted(ISSUE_255_P1_IGNORED_ADDITIONS.items()):
 print(f"Issue #255 Phase 1 additions SHA-256: {inventory_digest(ISSUE_255_P1_ADDITIONS)}")
 print(f"Issue #255 Phase 1 live ignored controls SHA-256: {inventory_digest(issue_255_p1_live_ignored)}")
 print(f"Issue #255 Phase 1 live complete inventory SHA-256: {inventory_digest(issue_255_p1_complete_actual)}")
+
+assert not (set(issue_255_p1_complete_actual) & set(ISSUE_255_P2_ADDITIONS)), "Issue #255 Phase 2 addition substitutes a predecessor identity"
+assert set(issue_255_p2_complete_actual) == set(issue_255_p1_complete_actual) | set(ISSUE_255_P2_ADDITIONS), "unexpected or missing Issue #255 Phase 2 complete-profile identity"
+print(
+    f"Issue #255 Phase 2 complete-profile reconciliation: {ISSUE_255_P1_COMPLETE_COUNT} exact Issue #255 Phase 1 predecessors + "
+    f"{ISSUE_255_P2_ADDITIONS_COUNT} classified Win64 PE-COFF/CLI Phase 2 active additions = "
+    f"{ISSUE_255_P2_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_255_P2_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_255_P2_ADDITIONS.items()):
+    print(f"Issue #255 Phase 2 control: {identity}; class={classification}")
+print(f"Issue #255 Phase 2 additions SHA-256: {inventory_digest(ISSUE_255_P2_ADDITIONS)}")
+print(f"Issue #255 Phase 2 live ignored controls SHA-256: {inventory_digest(issue_255_p2_live_ignored)}")
+print(f"Issue #255 Phase 2 live complete inventory SHA-256: {inventory_digest(issue_255_p2_complete_actual)}")

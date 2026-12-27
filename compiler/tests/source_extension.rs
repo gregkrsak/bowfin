@@ -543,7 +543,16 @@ fn assert_result(output: &Output, expected: &str) {
 }
 
 fn assert_commentless_warning(output: &Output, path: &Path) {
-    assert_eq!(output.stderr, format!("warning[commentless-source]: this source file contains no comments\n  --> {}:1:1\nhelp: explain the file's purpose, domain meaning, or important assumptions\n", path.to_str().unwrap()).as_bytes());
+    // Match compiler/lint_reporting.rs byte-level backslash escaping so Windows
+    // directory separators in temporary test paths compare identically.
+    let escaped = path.to_str().unwrap().replace('\\', "\\\\");
+    assert_eq!(
+        output.stderr,
+        format!(
+            "warning[commentless-source]: this source file contains no comments\n  --> {escaped}:1:1\nhelp: explain the file's purpose, domain meaning, or important assumptions\n"
+        )
+        .as_bytes()
+    );
 }
 
 fn assert_result_with_warning(output: &Output, expected: &str, path: &Path) {
@@ -1098,8 +1107,16 @@ fn m3_same_stem_and_other_explicit_paths_select_actual_bytes() {
     let legacy = scratch.write("same.klx", b"fn demo()->bool{return false;}");
     let other = scratch.write("same.source", b"fn demo()->bool{return false;}");
     let txt = scratch.write("same.txt", b"fn demo()->bool{return false;}");
-    let upper = scratch.write("same.BOW", b"fn demo()->bool{return false;}");
-    let mixed = scratch.write("same.Bow", b"fn demo()->bool{return false;}");
+    // Place uppercase .BOW and mixed-case .Bow fixtures in dedicated subdirectories
+    // so case-insensitive filesystems such as Windows NTFS do not overwrite same.bow.
+    let upper_dir = scratch.0.join("upper_case");
+    let mixed_dir = scratch.0.join("mixed_case");
+    fs::create_dir(&upper_dir).unwrap();
+    fs::create_dir(&mixed_dir).unwrap();
+    let upper = upper_dir.join("same.BOW");
+    let mixed = mixed_dir.join("same.Bow");
+    fs::write(&upper, b"fn demo()->bool{return false;}").unwrap();
+    fs::write(&mixed, b"fn demo()->bool{return false;}").unwrap();
     let compound = scratch.write("same.bow.txt", b"fn demo()->bool{return false;}");
     let bare_dotfile = scratch.write(".bow", b"fn demo()->bool{return false;}");
     let no_suffix = scratch.write("plain", b"fn demo()->bool{return true;}");
