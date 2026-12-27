@@ -1071,7 +1071,7 @@ fn verify_negative_mutation_fails_closed_cleanly(case: &GeneratedTier2Case) {
                 }
             }
         }
-    };
+    }
 
     match prepare_execution(&case.negative_mutation, tier2_admission_limits()) {
         Ok(_) => panic!(
