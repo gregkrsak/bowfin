@@ -556,7 +556,7 @@ pub(in crate::execution) fn validate_session_target(
 ) -> Result<(), NativeSessionError> {
     match target.object_format() {
         ObjectFormat::PeCoff => Err(NativeSessionError::UnsupportedPlatform(
-            "Windows PE-COFF in-process native sessions are not yet enabled in Phase 1",
+            "Windows PE-COFF in-process native sessions are not yet enabled until Phase 3",
         )),
         ObjectFormat::Elf => {
             if NativeTarget::host() != Some(target) {
