@@ -78,7 +78,7 @@ archives and `SHA256SUMS.txt` are published live on `gregkrsak/bowfin`:
    `Bowfin vX.Y.Z (<Codename>)` `--version` check,
    `releases/download/vX.Y.Z/SHA256SUMS.txt` and `releases/tag/vX.Y.Z` links,
    and the keyword equivalence table version label and caption.
-4. **`app.js`**: Update `OS_GUIDES` (`macos`, `windows`, `linux`) headings,
+4. **`app.js`**: Update `OS_GUIDES` (`mac`, `windows`, `linux`) headings,
    plain-English descriptions, and prerequisite notes, the
    `FIRST_VERIFY_PASS_STDOUT` version comment, the copy-button toast string, and
    the `BD014` canonical/alias captions (zero Markdown backticks in code
