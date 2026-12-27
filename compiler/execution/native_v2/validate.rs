@@ -33,8 +33,8 @@ use crate::trusted::{Binding, PROFILE as SENSOR_DEMO_PROFILE_V1};
 use super::abi::{
     args_type_symbol, compute_result_abi_layout, encode_grants_mask, encode_sensor_scenario,
     encode_trusted_binding, function_symbol, result_type_symbol, ret_type_symbol, BowfinCallSiteV2,
-    BowfinStopSiteV2, BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU, MAX_ROOT_RET_BYTES,
-    NO_RANGE_ID, NO_SITE_ID, TARGET_TRIPLE_X86_64_LINUX_GNU,
+    BowfinStopSiteV2, NativeTarget, BOWFIN_ABI_V2_VERSION, MAX_ROOT_RET_BYTES, NO_RANGE_ID,
+    NO_SITE_ID,
 };
 use super::admit::AdmittedProgramV2;
 use super::plan::{
@@ -131,14 +131,17 @@ pub(in crate::execution) fn validate_plan<'p, 'a>(
             "mismatched BowfinAbiV2 version",
         ));
     }
-    if plan.target_triple != TARGET_TRIPLE_X86_64_LINUX_GNU {
+    // Resolve plan.target_triple through the closed NativeTarget descriptor and
+    // require plan.llvm_datalayout to match that exact target's verified LLVM
+    // 18.1.7 datalayout string so unknown triples and cross-wired pairs fail closed.
+    let Some(target) = NativeTarget::from_triple(&plan.target_triple) else {
         return Err(PlanValidationError::new(
             None,
             None,
             "mismatched target triple",
         ));
-    }
-    if plan.llvm_datalayout != LLVM_DATALAYOUT_X86_64_LINUX_GNU {
+    };
+    if plan.llvm_datalayout != target.llvm_datalayout() {
         return Err(PlanValidationError::new(
             None,
             None,
@@ -210,9 +213,10 @@ pub(in crate::execution) fn validate_plan<'p, 'a>(
     Ok(ValidatedNativePlanV2 { executable, plan })
 }
 
-// Compute the System V AMD64 (byte_size, align) of an owned non-reference
-// PlanTypeV2 using already-validated plan.trusted_profile, plan.ranges,
-// plan.records, and earlier topological entries in plan.results[..before_res_idx].
+// Compute the BowfinAbiV2 x86_64 (byte_size, align) of an owned non-reference
+// PlanTypeV2 (identical across SysV LP64 and Win64 LLP64 fixed-width types)
+// using already-validated plan.trusted_profile, plan.ranges, plan.records, and
+// earlier topological entries in plan.results[..before_res_idx].
 fn compute_plan_owned_layout(
     plan: &NativePlanV2,
     ty: PlanTypeV2,
@@ -581,7 +585,7 @@ fn validate_schema_tables(
             return Err(PlanValidationError::new(
                 None,
                 None,
-                "plan.results byte offsets or alignment disagree with System V AMD64 layout",
+                "plan.results byte offsets or alignment disagree with BowfinAbiV2 x86_64 layout",
             ));
         }
     }
