@@ -2636,9 +2636,16 @@ mod tests {
         };
 
         // 1. Elf container gate requires 0x7fELF header.
-        assert!(validate_shared_object_container_bytes(NativeTarget::X86_64UnknownLinuxGnu, b"\x7fELFvalid").is_ok());
-        let elf_err =
-            validate_shared_object_container_bytes(NativeTarget::X86_64UnknownLinuxGnu, b"MZnot_elf").unwrap_err();
+        assert!(validate_shared_object_container_bytes(
+            NativeTarget::X86_64UnknownLinuxGnu,
+            b"\x7fELFvalid"
+        )
+        .is_ok());
+        let elf_err = validate_shared_object_container_bytes(
+            NativeTarget::X86_64UnknownLinuxGnu,
+            b"MZnot_elf",
+        )
+        .unwrap_err();
         assert!(matches!(elf_err, NativeSessionError::DlopenFailed(_)));
         assert!(!elf_err.to_string().as_bytes().contains(&0x60));
         // Freestanding ARM ELF targets fail closed rather than passing the hosted Linux ELF container check.
@@ -2663,7 +2670,11 @@ mod tests {
             &["KERNEL32.dll", "msvcrt.dll"],
             &req_exports,
         );
-        assert!(validate_shared_object_container_bytes(NativeTarget::X86_64PcWindowsGnu, &valid_dll).is_ok());
+        assert!(validate_shared_object_container_bytes(
+            NativeTarget::X86_64PcWindowsGnu,
+            &valid_dll
+        )
+        .is_ok());
 
         let unhardened_dll = build_synthetic_pe32_plus_dll(
             0x0002 | 0x2000,
@@ -2671,9 +2682,11 @@ mod tests {
             &["KERNEL32.dll"],
             &req_exports,
         );
-        let unhardened_err =
-            validate_shared_object_container_bytes(NativeTarget::X86_64PcWindowsGnu, &unhardened_dll)
-                .unwrap_err();
+        let unhardened_err = validate_shared_object_container_bytes(
+            NativeTarget::X86_64PcWindowsGnu,
+            &unhardened_dll,
+        )
+        .unwrap_err();
         assert!(matches!(
             unhardened_err,
             NativeSessionError::DlopenFailed(_)
@@ -2692,9 +2705,11 @@ mod tests {
             &["KERNEL32.dll"],
             &no_handshake,
         );
-        let missing_hs_err =
-            validate_shared_object_container_bytes(NativeTarget::X86_64PcWindowsGnu, &no_handshake_dll)
-                .unwrap_err();
+        let missing_hs_err = validate_shared_object_container_bytes(
+            NativeTarget::X86_64PcWindowsGnu,
+            &no_handshake_dll,
+        )
+        .unwrap_err();
         assert!(matches!(
             missing_hs_err,
             NativeSessionError::MissingSymbol {
