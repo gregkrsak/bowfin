@@ -2545,8 +2545,7 @@ fi
             prepare_named_native_module_v2_for_target, BOWFIN_RT_V2_C, BOWFIN_RT_V2_H,
         };
 
-        let host_target =
-            NativeTarget::host().unwrap_or(NativeTarget::X86_64UnknownLinuxGnu);
+        let host_target = NativeTarget::host().unwrap_or(NativeTarget::X86_64UnknownLinuxGnu);
         let exe_suffix = host_target.executable_suffix();
         let scratch = ScratchWorkspace::new("portable-i128-c17").expect("scratch");
 
@@ -2677,7 +2676,9 @@ int main(void) {
 "#;
         let harness_c = scratch.dir.join("portable_i128_harness.c");
         let harness_obj = scratch.dir.join("portable_i128_harness.o");
-        let harness_exe = scratch.dir.join(format!("portable_i128_harness{exe_suffix}"));
+        let harness_exe = scratch
+            .dir
+            .join(format!("portable_i128_harness{exe_suffix}"));
         fs::write(&harness_c, harness_src).expect("write portable_i128_harness.c");
 
         let mut compile_obj_cmd = Command::new(gcc_bin);
@@ -2688,11 +2689,7 @@ int main(void) {
             compile_obj_cmd.arg("-fPIC");
         }
         let obj_out = compile_obj_cmd
-            .args([
-                "-fno-strict-aliasing",
-                "-DBOWFIN_FORCE_PORTABLE_I128",
-                "-I",
-            ])
+            .args(["-fno-strict-aliasing", "-DBOWFIN_FORCE_PORTABLE_I128", "-I"])
             .arg(&scratch.dir)
             .args(["-Wall", "-Wextra", "-Werror", "-c"])
             .arg(&harness_c)
@@ -2796,11 +2793,7 @@ int main(void) {
             rt_cmd.arg("-fPIC");
         }
         let rt_out = rt_cmd
-            .args([
-                "-fno-strict-aliasing",
-                "-DBOWFIN_FORCE_PORTABLE_I128",
-                "-I",
-            ])
+            .args(["-fno-strict-aliasing", "-DBOWFIN_FORCE_PORTABLE_I128", "-I"])
             .arg(&scratch.dir)
             .args(["-Wall", "-Wextra", "-Werror", "-c"])
             .arg(&rt_c)
@@ -2847,9 +2840,8 @@ int main(void) {
                 "{root}: interpreter output '{interp_text}' missing '{expected_substr}'"
             );
 
-            let prepared =
-                prepare_named_native_module_v2_for_target(&bow_exec, root, host_target)
-                    .expect("prepare root");
+            let prepared = prepare_named_native_module_v2_for_target(&bow_exec, root, host_target)
+                .expect("prepare root");
             let c17 = prepared.emit_c17().expect("emit c17");
             let mod_c = scratch.dir.join(format!("{root}.c"));
             let mod_o = scratch.dir.join(format!("{root}.o"));
@@ -2864,11 +2856,7 @@ int main(void) {
                 mod_cmd.arg("-fPIC");
             }
             let mod_out = mod_cmd
-                .args([
-                    "-fno-strict-aliasing",
-                    "-DBOWFIN_FORCE_PORTABLE_I128",
-                    "-I",
-                ])
+                .args(["-fno-strict-aliasing", "-DBOWFIN_FORCE_PORTABLE_I128", "-I"])
                 .arg(&scratch.dir)
                 .args(["-Wall", "-Wextra", "-Werror", "-c"])
                 .arg(&mod_c)
@@ -2896,18 +2884,18 @@ int main(void) {
                 String::from_utf8_lossy(&link_mod.stderr)
             );
 
-            let exec_out = Command::new(&mod_exe).output().expect("run portable mod exe");
+            let exec_out = Command::new(&mod_exe)
+                .output()
+                .expect("run portable mod exe");
             if expect_ok {
                 assert_eq!(exec_out.status.code(), Some(0));
                 assert!(exec_out.stderr.is_empty());
-                let stdout_norm =
-                    String::from_utf8_lossy(&exec_out.stdout).replace("\r\n", "\n");
+                let stdout_norm = String::from_utf8_lossy(&exec_out.stdout).replace("\r\n", "\n");
                 assert_eq!(stdout_norm, interp_text);
             } else {
                 assert_eq!(exec_out.status.code(), Some(1));
                 assert!(exec_out.stdout.is_empty());
-                let stderr_norm =
-                    String::from_utf8_lossy(&exec_out.stderr).replace("\r\n", "\n");
+                let stderr_norm = String::from_utf8_lossy(&exec_out.stderr).replace("\r\n", "\n");
                 assert_eq!(stderr_norm, interp_text);
             }
         }
@@ -2920,8 +2908,8 @@ int main(void) {
     // llc-18 / gcc are present, Cortex-M4F ELF object compilation and the portable
     // two-limb -DBOWFIN_FORCE_PORTABLE_I128 C17 fallback execute and pass.
     #[test]
-    fn cortex_m4f_driver_offline_emission_succeeds_and_freestanding_linking_and_sessions_fail_closed()
-    {
+    fn cortex_m4f_driver_offline_emission_succeeds_and_freestanding_linking_and_sessions_fail_closed(
+    ) {
         use super::super::abi::NativeTarget;
         use super::super::prepare_named_native_module_v2_for_target;
         use super::super::session::{validate_session_target, NativeSessionError};
@@ -2951,9 +2939,8 @@ int main(void) {
         let arm_ll_path = scratch.dir.join("ordinary_cm4f.ll");
         let arm_c_path = scratch.dir.join("ordinary_cm4f.c");
 
-        let s_ll =
-            admit_native_build_for_target(&exec, "demo", NativeTarget::Thumbv7emNoneEabihf)
-                .expect("admit cm4f llvm");
+        let s_ll = admit_native_build_for_target(&exec, "demo", NativeTarget::Thumbv7emNoneEabihf)
+            .expect("admit cm4f llvm");
         assert_eq!(s_ll.target(), NativeTarget::Thumbv7emNoneEabihf);
         assert_eq!(s_ll.root_function_name(), "demo");
         s_ll.finish(&NativeBuildRequest {
@@ -3207,12 +3194,8 @@ int main(void) {
                 40,
                 "{stem}: expected EM_ARM (40)"
             );
-            let e_flags = u32::from_le_bytes([
-                obj_bytes[36],
-                obj_bytes[37],
-                obj_bytes[38],
-                obj_bytes[39],
-            ]);
+            let e_flags =
+                u32::from_le_bytes([obj_bytes[36], obj_bytes[37], obj_bytes[38], obj_bytes[39]]);
             assert_ne!(
                 e_flags & 0x0500_0000,
                 0,
