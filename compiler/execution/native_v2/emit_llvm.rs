@@ -2,11 +2,16 @@
 //!
 //! Consumes only ValidatedNativePlanV2 (never raw MIR or unvalidated
 //! NativePlanV2) and emits self-contained textual LLVM IR targeting closed
-//! NativeTarget x86_64 descriptors (x86_64-unknown-linux-gnu ELF and
-//! x86_64-pc-windows-gnu PE-COFF via llc-18, zero Clang frontend dependency) with:
-//! - explicit .note.GNU-stack non-executable stack section directives gated
-//!   strictly on ObjectFormat::Elf (omitted on ObjectFormat::PeCoff where COFF
-//!   assemblers reject @progbits and .previous),
+//! NativeTarget descriptors (64-bit x86_64-unknown-linux-gnu hosted ELF,
+//! 64-bit x86_64-pc-windows-gnu hosted PE-COFF, and 32-bit freestanding ARM
+//! Cortex-M4F thumbv7em-none-eabihf ELF via llc-18, zero Clang frontend) with:
+//! - explicit .note.GNU-stack non-executable stack section directives emitted
+//!   only on (ObjectFormat::Elf, TargetEnvironment::HostedOs) and omitted on
+//!   freestanding bare-metal ELF and Windows PE-COFF targets,
+//! - target-driven pointer natural alignment (target.pointer_align(): 8 on
+//!   64-bit x86_64 targets, 4 on 32-bit ARM AAPCS) across all ptr allocas,
+//!   loads, stores, and pointer-only metadata aggregates while keeping 64-bit
+//!   scalar i64 alignment at 8 bytes per AAPCS and x86_64 datalayouts,
 //! - uniform BowfinAbiV2 v4 three-pointer entry signatures,
 //! - recursive scalar-by-scalar transfers across records, linear Sensor
 //!   resource handles, and two-payload tagged Result structs so -O0 codegen
@@ -27,7 +32,7 @@ use crate::hir::{
     ResultTag, ResultTypeId,
 };
 
-use super::abi::{NativeTarget, ObjectFormat, BOWFIN_ABI_V2_VERSION, NO_RANGE_ID};
+use super::abi::{NativeTarget, ObjectFormat, TargetEnvironment, BOWFIN_ABI_V2_VERSION, NO_RANGE_ID};
 use super::emit_c::compute_reachable_blocks;
 use super::plan::{
     NativePlanV2, NumericCmpOp, PlanFunctionV2, PlanOpV2, PlanRangeDeclV2, PlanRecordDeclV2,
@@ -149,9 +154,15 @@ fn llvm_storage_type(ty: PlanTypeV2) -> Result<String, &'static str> {
     }
 }
 
+// Compute the target-accurate LLVM natural alignment in bytes for a PlanTypeV2:
+// 1 byte for Bool, 8 bytes for 64-bit integer/range/record/resource storage
+// (both x86_64 and 32-bit ARM AAPCS i64:64), ptr_align (8 on x86_64, 4 on
+// 32-bit ARM AAPCS) for references, and the precomputed aggregate alignment
+// for tagged Result structs.
 fn llvm_type_align(
     plan: &NativePlanV2,
     ty: PlanTypeV2,
+    ptr_align: u32,
     fn_id: Option<FunctionId>,
 ) -> Result<u32, LlvmEmitErrorV2> {
     match ty {
@@ -159,9 +170,8 @@ fn llvm_type_align(
         PlanTypeV2::IntLiteral
         | PlanTypeV2::Range(_)
         | PlanTypeV2::Record(_)
-        | PlanTypeV2::Resource(_)
-        | PlanTypeV2::SharedRef(_)
-        | PlanTypeV2::MutableRef(_) => Ok(8),
+        | PlanTypeV2::Resource(_) => Ok(8),
+        PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => Ok(ptr_align),
         PlanTypeV2::Result(res_id) => Ok(find_result(plan, res_id, fn_id)?.align),
     }
 }
@@ -330,6 +340,7 @@ fn emit_zero_init_slot(
     fn_id: FunctionId,
     slot_ptr: &str,
     ty: PlanTypeV2,
+    ptr_align: u32,
     ssa: &mut SsaCounter,
 ) -> Result<(), LlvmEmitErrorV2> {
     match ty {
@@ -340,7 +351,7 @@ fn emit_zero_init_slot(
             let _ = writeln!(out, "  store i64 0, ptr {slot_ptr}, align 8");
         }
         PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => {
-            let _ = writeln!(out, "  store ptr null, ptr {slot_ptr}, align 8");
+            let _ = writeln!(out, "  store ptr null, ptr {slot_ptr}, align {ptr_align}");
         }
         PlanTypeV2::Record(rid) => {
             let rec = find_record(plan, rid, Some(fn_id))?;
@@ -370,13 +381,13 @@ fn emit_zero_init_slot(
                 "  {ok_ptr} = getelementptr %{}, ptr {slot_ptr}, i32 0, i32 1",
                 res.symbol
             );
-            emit_zero_init_slot(out, plan, fn_id, &ok_ptr, res.ok_ty, ssa)?;
+            emit_zero_init_slot(out, plan, fn_id, &ok_ptr, res.ok_ty, ptr_align, ssa)?;
             let _ = writeln!(
                 out,
                 "  {err_ptr} = getelementptr %{}, ptr {slot_ptr}, i32 0, i32 2",
                 res.symbol
             );
-            emit_zero_init_slot(out, plan, fn_id, &err_ptr, res.err_ty, ssa)?;
+            emit_zero_init_slot(out, plan, fn_id, &err_ptr, res.err_ty, ptr_align, ssa)?;
         }
     }
     Ok(())
@@ -384,6 +395,7 @@ fn emit_zero_init_slot(
 
 // Copy any scalar, pointer, Resource handle, record, or nested two-payload
 // Result value between pointers leaf-by-leaf without emitting @llvm.memcpy.
+#[allow(clippy::too_many_arguments)]
 fn emit_copy_value_between_ptrs(
     out: &mut String,
     plan: &NativePlanV2,
@@ -391,6 +403,7 @@ fn emit_copy_value_between_ptrs(
     src_ptr: &str,
     dst_ptr: &str,
     ty: PlanTypeV2,
+    ptr_align: u32,
     ssa: &mut SsaCounter,
 ) -> Result<(), LlvmEmitErrorV2> {
     match ty {
@@ -406,8 +419,8 @@ fn emit_copy_value_between_ptrs(
         }
         PlanTypeV2::SharedRef(_) | PlanTypeV2::MutableRef(_) => {
             let v = ssa.reg("p");
-            let _ = writeln!(out, "  {v} = load ptr, ptr {src_ptr}, align 8");
-            let _ = writeln!(out, "  store ptr {v}, ptr {dst_ptr}, align 8");
+            let _ = writeln!(out, "  {v} = load ptr, ptr {src_ptr}, align {ptr_align}");
+            let _ = writeln!(out, "  store ptr {v}, ptr {dst_ptr}, align {ptr_align}");
         }
         PlanTypeV2::Record(rid) => {
             let rec = find_record(plan, rid, Some(fn_id))?;
@@ -460,7 +473,7 @@ fn emit_copy_value_between_ptrs(
                 "  {dok} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 1",
                 res.symbol
             );
-            emit_copy_value_between_ptrs(out, plan, fn_id, &sok, &dok, res.ok_ty, ssa)?;
+            emit_copy_value_between_ptrs(out, plan, fn_id, &sok, &dok, res.ok_ty, ptr_align, ssa)?;
             let _ = writeln!(
                 out,
                 "  {serr} = getelementptr %{}, ptr {src_ptr}, i32 0, i32 2",
@@ -471,7 +484,9 @@ fn emit_copy_value_between_ptrs(
                 "  {derr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 2",
                 res.symbol
             );
-            emit_copy_value_between_ptrs(out, plan, fn_id, &serr, &derr, res.err_ty, ssa)?;
+            emit_copy_value_between_ptrs(
+                out, plan, fn_id, &serr, &derr, res.err_ty, ptr_align, ssa,
+            )?;
         }
     }
     Ok(())
@@ -525,17 +540,22 @@ pub(in crate::execution) fn emit_llvm_ir(
     );
     let _ = writeln!(out, "target datalayout = \"{}\"", target.llvm_datalayout());
     let _ = writeln!(out, "target triple = \"{}\"\n", target.triple());
-    // Gate both ELF-only GAS section directives strictly on ObjectFormat::Elf;
-    // LLVM COFF assembly on ObjectFormat::PeCoff rejects @progbits and .previous.
-    match target.object_format() {
-        ObjectFormat::Elf => {
+    // Emit hosted GNU non-executable stack ELF note directives strictly on
+    // (ObjectFormat::Elf, TargetEnvironment::HostedOs). Bare-metal freestanding
+    // ARM EABI ELF targets omit hosted Linux .note.GNU-stack notes (and ARM GAS
+    // uses %progbits rather than @progbits), while Windows PE-COFF assemblers
+    // reject ELF section directives altogether.
+    match (target.object_format(), target.environment()) {
+        (ObjectFormat::Elf, TargetEnvironment::HostedOs) => {
             let _ = writeln!(
                 out,
                 "module asm \".section \\22.note.GNU-stack\\22,\\22\\22,@progbits\""
             );
             let _ = writeln!(out, "module asm \".previous\"\n");
         }
-        ObjectFormat::PeCoff => {}
+        (ObjectFormat::Elf, TargetEnvironment::Freestanding)
+        | (ObjectFormat::PeCoff, TargetEnvironment::HostedOs)
+        | (ObjectFormat::PeCoff, TargetEnvironment::Freestanding) => {}
     }
 
     // Fixed ABI v4 and metadata struct declarations.
@@ -681,12 +701,14 @@ pub(in crate::execution) fn emit_llvm_ir(
         "declare i32 @bowfin_rt_v2_trusted_finish(ptr, ptr, i32, i32, i64, ptr, ptr, ptr) nounwind\n"
     );
 
+    let ptr_align = target.pointer_align();
+
     // Static rodata metadata tables (marking @bowfin_v2_module_meta dllexport on PeCoff).
-    emit_rodata_metadata(&mut out, plan, root_fn, target.object_format())?;
+    emit_rodata_metadata(&mut out, plan, root_fn, target.object_format(), ptr_align)?;
 
     // Emit every function in the transitive closure.
     for func in &plan.functions {
-        emit_function_ir(&mut out, plan, func)?;
+        emit_function_ir(&mut out, plan, func, ptr_align)?;
     }
 
     // Emit internal root thunk invoked by bowfin_rt_v2_invoke_root without C UB casts.
@@ -719,6 +741,7 @@ fn emit_rodata_metadata(
     plan: &NativePlanV2,
     root_fn: &PlanFunctionV2,
     object_format: ObjectFormat,
+    ptr_align: u32,
 ) -> Result<(), LlvmEmitErrorV2> {
     let mut pool = StringPoolLlvm::new();
 
@@ -762,7 +785,7 @@ fn emit_rodata_metadata(
         let ftab_sym = format!("@bowfin_v2_rec_fields_{}", rec.id.0);
         let _ = writeln!(
             field_tables,
-            "{ftab_sym} = private unnamed_addr constant [{} x %BowfinFieldMetaV2] [{}], align 8",
+            "{ftab_sym} = private unnamed_addr constant [{} x %BowfinFieldMetaV2] [{}], align {ptr_align}",
             rec.fields.len(),
             f_rows.join(", ")
         );
@@ -815,7 +838,7 @@ fn emit_rodata_metadata(
     } else {
         let _ = writeln!(
             out,
-            "@bowfin_v2_records = private unnamed_addr constant [{} x %BowfinRecordMetaV2] [{}], align 8",
+            "@bowfin_v2_records = private unnamed_addr constant [{} x %BowfinRecordMetaV2] [{}], align {ptr_align}",
             record_rows.len(),
             record_rows.join(", ")
         );
@@ -871,7 +894,7 @@ fn emit_rodata_metadata(
     } else {
         let _ = writeln!(
             out,
-            "@bowfin_v2_functions = private unnamed_addr constant [{} x %BowfinFunctionMetaV2] [{}], align 8",
+            "@bowfin_v2_functions = private unnamed_addr constant [{} x %BowfinFunctionMetaV2] [{}], align {ptr_align}",
             fn_rows.len(),
             fn_rows.join(", ")
         );
@@ -976,7 +999,7 @@ fn emit_rodata_metadata(
          i32 {default_sensor_limit}, i32 {program_trusted_invocation_count}, i32 {trusted_invocation_count}, \
          ptr @bowfin_v2_root_thunk, ptr {ranges_ptr}, ptr {records_ptr}, \
          ptr {stop_sites_ptr}, ptr {call_sites_ptr}, ptr {functions_ptr}, ptr {results_ptr}, \
-         ptr {trusted_invocations_ptr} }}, align 8\n",
+         ptr {trusted_invocations_ptr} }}, align {ptr_align}\n",
         plan.abi_version, plan.root.fuel_site.0, plan.root.call_depth_site.0, plan.root.call_site.0
     );
 
@@ -1056,6 +1079,7 @@ fn emit_function_ir(
     out: &mut String,
     plan: &NativePlanV2,
     func: &PlanFunctionV2,
+    ptr_align: u32,
 ) -> Result<(), LlvmEmitErrorV2> {
     let mut ssa = SsaCounter::new();
     let fn_id_u32 = u32::try_from(func.id.0)
@@ -1123,17 +1147,17 @@ fn emit_function_ir(
 
     for (idx, p) in func.parameters.iter().enumerate() {
         let ir_ty = llvm_storage_type(p.ty).map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
-        let align = llvm_type_align(plan, p.ty, Some(func.id))?;
+        let align = llvm_type_align(plan, p.ty, ptr_align, Some(func.id))?;
         let _ = writeln!(out, "  %param_{idx} = alloca {ir_ty}, align {align}");
     }
     for (idx, l) in func.locals.iter().enumerate() {
         let ir_ty = llvm_storage_type(l.ty).map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
-        let align = llvm_type_align(plan, l.ty, Some(func.id))?;
+        let align = llvm_type_align(plan, l.ty, ptr_align, Some(func.id))?;
         let _ = writeln!(out, "  %local_{idx} = alloca {ir_ty}, align {align}");
     }
     for (idx, t) in func.temps.iter().enumerate() {
         let ir_ty = llvm_storage_type(t.ty).map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
-        let align = llvm_type_align(plan, t.ty, Some(func.id))?;
+        let align = llvm_type_align(plan, t.ty, ptr_align, Some(func.id))?;
         let _ = writeln!(out, "  %tmp_{idx} = alloca {ir_ty}, align {align}");
     }
     for idx in 0..func.short_circuit_slots.len() {
@@ -1143,7 +1167,7 @@ fn emit_function_ir(
         let slot_ty = PlanTypeV2::Result(slot.result);
         let ir_ty =
             llvm_storage_type(slot_ty).map_err(|m| LlvmEmitErrorV2::new(Some(func.id), m))?;
-        let align = llvm_type_align(plan, slot_ty, Some(func.id))?;
+        let align = llvm_type_align(plan, slot_ty, ptr_align, Some(func.id))?;
         let _ = writeln!(out, "  %rslot_{idx} = alloca {ir_ty}, align {align}");
     }
     for idx in 0..func.temp_region_counters.len() {
@@ -1152,7 +1176,7 @@ fn emit_function_ir(
     if func.has_resource_custody_frame {
         let _ = writeln!(
             out,
-            "  %cleanup_frame = alloca %BowfinCleanupFrameV2, align 8"
+            "  %cleanup_frame = alloca %BowfinCleanupFrameV2, align {ptr_align}"
         );
         for (idx, l) in func.locals.iter().enumerate() {
             if is_cleanup_local_owner(func, l.id) {
@@ -1216,10 +1240,10 @@ fn emit_function_ir(
     // Deterministically zero-initialize locals, temps, merge slots, scrutinee
     // slots, region counters, and cleanup flags leaf-by-leaf.
     for (idx, l) in func.locals.iter().enumerate() {
-        emit_zero_init_slot(out, plan, func.id, &format!("%local_{idx}"), l.ty, &mut ssa)?;
+        emit_zero_init_slot(out, plan, func.id, &format!("%local_{idx}"), l.ty, ptr_align, &mut ssa)?;
     }
     for (idx, t) in func.temps.iter().enumerate() {
-        emit_zero_init_slot(out, plan, func.id, &format!("%tmp_{idx}"), t.ty, &mut ssa)?;
+        emit_zero_init_slot(out, plan, func.id, &format!("%tmp_{idx}"), t.ty, ptr_align, &mut ssa)?;
     }
     for idx in 0..func.short_circuit_slots.len() {
         let _ = writeln!(out, "  store i8 0, ptr %sc_{idx}, align 1");
@@ -1231,6 +1255,7 @@ fn emit_function_ir(
             func.id,
             &format!("%rslot_{idx}"),
             PlanTypeV2::Result(slot.result),
+            ptr_align,
             &mut ssa,
         )?;
     }
@@ -1253,6 +1278,7 @@ fn emit_function_ir(
             &arg_gep,
             &format!("%param_{idx}"),
             p.ty,
+            ptr_align,
             &mut ssa,
         )?;
     }
@@ -1266,7 +1292,7 @@ fn emit_function_ir(
             out,
             "  {cf_prev} = getelementptr %BowfinCleanupFrameV2, ptr %cleanup_frame, i32 0, i32 0"
         );
-        let _ = writeln!(out, "  store ptr null, ptr {cf_prev}, align 8");
+        let _ = writeln!(out, "  store ptr null, ptr {cf_prev}, align {ptr_align}");
         let _ = writeln!(
             out,
             "  {cf_fn} = getelementptr %BowfinCleanupFrameV2, ptr %cleanup_frame, i32 0, i32 1"
@@ -1319,12 +1345,13 @@ fn emit_function_ir(
                 plan,
                 func,
                 op,
+                ptr_align,
                 &call_slots,
                 &mut next_call_ord,
                 &mut ssa,
             )?;
         }
-        emit_terminator_ir(out, plan, func, &block.terminator, &mut ssa)?;
+        emit_terminator_ir(out, plan, func, &block.terminator, ptr_align, &mut ssa)?;
     }
 
     let _ = writeln!(out, "}}\n");
@@ -1388,11 +1415,13 @@ fn emit_checked_i128_range_store(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_op_ir(
     out: &mut String,
     plan: &NativePlanV2,
     func: &PlanFunctionV2,
     op: &PlanOpV2,
+    ptr_align: u32,
     call_slots: &[CallScratchSlot],
     next_call_ord: &mut usize,
     ssa: &mut SsaCounter,
@@ -1453,6 +1482,7 @@ fn emit_op_ir(
                 &slot_ptr,
                 &format!("%tmp_{}", dst.0),
                 ty,
+                ptr_align,
                 ssa,
             )?;
         }
@@ -1465,9 +1495,10 @@ fn emit_op_ir(
                 &slot_ptr,
                 &format!("%tmp_{}", dst.0),
                 ty,
+                ptr_align,
                 ssa,
             )?;
-            emit_zero_init_slot(out, plan, func.id, &slot_ptr, ty, ssa)?;
+            emit_zero_init_slot(out, plan, func.id, &slot_ptr, ty, ptr_align, ssa)?;
             if func.has_resource_custody_frame
                 && matches!(ty, PlanTypeV2::Result(_))
                 && plan_type_contains_resource(plan, ty)
@@ -1490,7 +1521,7 @@ fn emit_op_ir(
         }
         PlanOpV2::BorrowPlace { dst, place, .. } => {
             let (slot_ptr, _) = resolve_place_ptr(func, *place)?;
-            let _ = writeln!(out, "  store ptr {slot_ptr}, ptr %tmp_{}, align 8", dst.0);
+            let _ = writeln!(out, "  store ptr {slot_ptr}, ptr %tmp_{}, align {ptr_align}", dst.0);
         }
         PlanOpV2::DerefRead {
             dst,
@@ -1499,7 +1530,7 @@ fn emit_op_ir(
         } => {
             let (ref_slot, _) = resolve_place_ptr(func, *reference)?;
             let target_ptr = ssa.reg("dptr");
-            let _ = writeln!(out, "  {target_ptr} = load ptr, ptr {ref_slot}, align 8");
+            let _ = writeln!(out, "  {target_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}");
             match referent {
                 ReferentType::Bool => {
                     let v = ssa.reg("db");
@@ -1548,7 +1579,7 @@ fn emit_op_ir(
             let decl_idx = find_field_decl_index(plan, *record, *field, Some(func.id))?;
             let fptr = ssa.reg("rfptr");
             let fv = ssa.reg("rfval");
-            let _ = writeln!(out, "  {rec_ptr} = load ptr, ptr {ref_slot}, align 8");
+            let _ = writeln!(out, "  {rec_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}");
             let _ = writeln!(
                 out,
                 "  {fptr} = getelementptr %BowfinRec_{}, ptr {rec_ptr}, i32 0, i32 {decl_idx}",
@@ -1687,14 +1718,14 @@ fn emit_op_ir(
             match tag {
                 ResultTag::Ok => {
                     emit_copy_value_between_ptrs(
-                        out, plan, func.id, &src_ptr, &ok_ptr, res.ok_ty, ssa,
+                        out, plan, func.id, &src_ptr, &ok_ptr, res.ok_ty, ptr_align, ssa,
                     )?;
-                    emit_zero_init_slot(out, plan, func.id, &err_ptr, res.err_ty, ssa)?;
+                    emit_zero_init_slot(out, plan, func.id, &err_ptr, res.err_ty, ptr_align, ssa)?;
                 }
                 ResultTag::Error => {
-                    emit_zero_init_slot(out, plan, func.id, &ok_ptr, res.ok_ty, ssa)?;
+                    emit_zero_init_slot(out, plan, func.id, &ok_ptr, res.ok_ty, ptr_align, ssa)?;
                     emit_copy_value_between_ptrs(
-                        out, plan, func.id, &src_ptr, &err_ptr, res.err_ty, ssa,
+                        out, plan, func.id, &src_ptr, &err_ptr, res.err_ty, ptr_align, ssa,
                     )?;
                 }
             }
@@ -1718,6 +1749,7 @@ fn emit_op_ir(
                 call_site.0,
                 invoke_site.0,
                 Some(*dst),
+                ptr_align,
                 ssa,
             )?;
         }
@@ -1739,6 +1771,7 @@ fn emit_op_ir(
                 call_site.0,
                 invoke_site.0,
                 None,
+                ptr_align,
                 ssa,
             )?;
         }
@@ -1791,7 +1824,7 @@ fn emit_op_ir(
             let st = ssa.reg("tread_st");
             let _ = writeln!(
                 out,
-                "  {sref} = load ptr, ptr %tmp_{}, align 8",
+                "  {sref} = load ptr, ptr %tmp_{}, align {ptr_align}",
                 sensor_ref.0
             );
             let _ = writeln!(
@@ -1864,6 +1897,7 @@ fn emit_op_ir(
                 &format!("%tmp_{}", src.0),
                 &format!("%local_{idx}"),
                 ty,
+                ptr_align,
                 ssa,
             )?;
             if *is_init
@@ -1885,6 +1919,7 @@ fn emit_op_ir(
                 &format!("%tmp_{}", src.0),
                 &format!("%local_{idx}"),
                 ty,
+                ptr_align,
                 ssa,
             )?;
         }
@@ -1917,7 +1952,7 @@ fn emit_op_ir(
             let decl_idx = find_field_decl_index(plan, *record, *field, Some(func.id))?;
             let fv = ssa.reg("wrfv");
             let fp = ssa.reg("wrfp");
-            let _ = writeln!(out, "  {rec_ptr} = load ptr, ptr {ref_slot}, align 8");
+            let _ = writeln!(out, "  {rec_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}");
             let _ = writeln!(out, "  {fv} = load i64, ptr %tmp_{}, align 8", src.0);
             let _ = writeln!(
                 out,
@@ -1933,7 +1968,7 @@ fn emit_op_ir(
         } => {
             let (ref_slot, _) = resolve_place_ptr(func, *reference)?;
             let target_ptr = ssa.reg("dwptr");
-            let _ = writeln!(out, "  {target_ptr} = load ptr, ptr {ref_slot}, align 8");
+            let _ = writeln!(out, "  {target_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}");
             match referent {
                 ReferentType::Bool => {
                     let v = ssa.reg("dwb");
@@ -1971,6 +2006,7 @@ fn emit_op_ir(
                 &format!("%tmp_{}", src.0),
                 &format!("%rslot_{}", slot.0),
                 PlanTypeV2::Result(*result),
+                ptr_align,
                 ssa,
             )?;
         }
@@ -1999,6 +2035,7 @@ fn emit_op_ir(
                 &payload_ptr,
                 &format!("%local_{local_idx}"),
                 local_ty,
+                ptr_align,
                 ssa,
             )?;
             if func.has_resource_custody_frame
@@ -2037,7 +2074,7 @@ fn emit_op_ir(
                 "  {ok_ptr} = getelementptr %{}, ptr {dst_ptr}, i32 0, i32 1",
                 outer_res.symbol
             );
-            emit_zero_init_slot(out, plan, func.id, &ok_ptr, outer_res.ok_ty, ssa)?;
+            emit_zero_init_slot(out, plan, func.id, &ok_ptr, outer_res.ok_ty, ptr_align, ssa)?;
             let _ = writeln!(
                 out,
                 "  {src_err_ptr} = getelementptr %{}, ptr %rslot_{}, i32 0, i32 2",
@@ -2055,6 +2092,7 @@ fn emit_op_ir(
                 &src_err_ptr,
                 &dst_err_ptr,
                 outer_res.err_ty,
+                ptr_align,
                 ssa,
             )?;
         }
@@ -2209,6 +2247,7 @@ fn emit_call_ir(
     call_site_id: u32,
     invoke_site_id: u32,
     dst: Option<TempId>,
+    ptr_align: u32,
     ssa: &mut SsaCounter,
 ) -> Result<(), LlvmEmitErrorV2> {
     let callee_fn = find_function(plan, callee, Some(func.id))?;
@@ -2236,6 +2275,7 @@ fn emit_call_ir(
                 &format!("%tmp_{}", arg_tid.0),
                 &gep,
                 arg_ty,
+                ptr_align,
                 ssa,
             )?;
         }
@@ -2322,6 +2362,7 @@ fn emit_call_ir(
             &ret_gep,
             &format!("%tmp_{}", dst_tid.0),
             dst_ty,
+            ptr_align,
             ssa,
         )?;
     }
@@ -2334,6 +2375,7 @@ fn emit_terminator_ir(
     plan: &NativePlanV2,
     func: &PlanFunctionV2,
     term: &PlanTerminatorV2,
+    ptr_align: u32,
     ssa: &mut SsaCounter,
 ) -> Result<(), LlvmEmitErrorV2> {
     match term {
@@ -2401,6 +2443,7 @@ fn emit_terminator_ir(
                 &format!("%tmp_{}", value.0),
                 &out_gep,
                 val_ty,
+                ptr_align,
                 ssa,
             )?;
             let _ = writeln!(

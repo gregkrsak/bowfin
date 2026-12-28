@@ -1843,7 +1843,7 @@ static int bowfin_render_stop_error(
             } else {
                 (void)bowfin_out_push_cstr(out, "invalid function");
             }
-            (void)bowfin_out_push_cstr(out, "\n  at "[3] == 't' ? " at " : " at ");
+            (void)bowfin_out_push_cstr(out, " at ");
             (void)bowfin_out_push_u32(out, cs->call_line);
             (void)bowfin_out_push_cstr(out, ":");
             (void)bowfin_out_push_u32(out, cs->call_col);
