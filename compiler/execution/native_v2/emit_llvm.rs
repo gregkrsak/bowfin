@@ -32,7 +32,9 @@ use crate::hir::{
     ResultTag, ResultTypeId,
 };
 
-use super::abi::{NativeTarget, ObjectFormat, TargetEnvironment, BOWFIN_ABI_V2_VERSION, NO_RANGE_ID};
+use super::abi::{
+    NativeTarget, ObjectFormat, TargetEnvironment, BOWFIN_ABI_V2_VERSION, NO_RANGE_ID,
+};
 use super::emit_c::compute_reachable_blocks;
 use super::plan::{
     NativePlanV2, NumericCmpOp, PlanFunctionV2, PlanOpV2, PlanRangeDeclV2, PlanRecordDeclV2,
@@ -1240,10 +1242,26 @@ fn emit_function_ir(
     // Deterministically zero-initialize locals, temps, merge slots, scrutinee
     // slots, region counters, and cleanup flags leaf-by-leaf.
     for (idx, l) in func.locals.iter().enumerate() {
-        emit_zero_init_slot(out, plan, func.id, &format!("%local_{idx}"), l.ty, ptr_align, &mut ssa)?;
+        emit_zero_init_slot(
+            out,
+            plan,
+            func.id,
+            &format!("%local_{idx}"),
+            l.ty,
+            ptr_align,
+            &mut ssa,
+        )?;
     }
     for (idx, t) in func.temps.iter().enumerate() {
-        emit_zero_init_slot(out, plan, func.id, &format!("%tmp_{idx}"), t.ty, ptr_align, &mut ssa)?;
+        emit_zero_init_slot(
+            out,
+            plan,
+            func.id,
+            &format!("%tmp_{idx}"),
+            t.ty,
+            ptr_align,
+            &mut ssa,
+        )?;
     }
     for idx in 0..func.short_circuit_slots.len() {
         let _ = writeln!(out, "  store i8 0, ptr %sc_{idx}, align 1");
@@ -1521,7 +1539,11 @@ fn emit_op_ir(
         }
         PlanOpV2::BorrowPlace { dst, place, .. } => {
             let (slot_ptr, _) = resolve_place_ptr(func, *place)?;
-            let _ = writeln!(out, "  store ptr {slot_ptr}, ptr %tmp_{}, align {ptr_align}", dst.0);
+            let _ = writeln!(
+                out,
+                "  store ptr {slot_ptr}, ptr %tmp_{}, align {ptr_align}",
+                dst.0
+            );
         }
         PlanOpV2::DerefRead {
             dst,
@@ -1530,7 +1552,10 @@ fn emit_op_ir(
         } => {
             let (ref_slot, _) = resolve_place_ptr(func, *reference)?;
             let target_ptr = ssa.reg("dptr");
-            let _ = writeln!(out, "  {target_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}");
+            let _ = writeln!(
+                out,
+                "  {target_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}"
+            );
             match referent {
                 ReferentType::Bool => {
                     let v = ssa.reg("db");
@@ -1579,7 +1604,10 @@ fn emit_op_ir(
             let decl_idx = find_field_decl_index(plan, *record, *field, Some(func.id))?;
             let fptr = ssa.reg("rfptr");
             let fv = ssa.reg("rfval");
-            let _ = writeln!(out, "  {rec_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}");
+            let _ = writeln!(
+                out,
+                "  {rec_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}"
+            );
             let _ = writeln!(
                 out,
                 "  {fptr} = getelementptr %BowfinRec_{}, ptr {rec_ptr}, i32 0, i32 {decl_idx}",
@@ -1952,7 +1980,10 @@ fn emit_op_ir(
             let decl_idx = find_field_decl_index(plan, *record, *field, Some(func.id))?;
             let fv = ssa.reg("wrfv");
             let fp = ssa.reg("wrfp");
-            let _ = writeln!(out, "  {rec_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}");
+            let _ = writeln!(
+                out,
+                "  {rec_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}"
+            );
             let _ = writeln!(out, "  {fv} = load i64, ptr %tmp_{}, align 8", src.0);
             let _ = writeln!(
                 out,
@@ -1968,7 +1999,10 @@ fn emit_op_ir(
         } => {
             let (ref_slot, _) = resolve_place_ptr(func, *reference)?;
             let target_ptr = ssa.reg("dwptr");
-            let _ = writeln!(out, "  {target_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}");
+            let _ = writeln!(
+                out,
+                "  {target_ptr} = load ptr, ptr {ref_slot}, align {ptr_align}"
+            );
             match referent {
                 ReferentType::Bool => {
                     let v = ssa.reg("dwb");
