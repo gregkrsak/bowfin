@@ -18,7 +18,7 @@ use crate::hir::{FunctionId, RangeTypeId, ResultTag};
 use crate::trusted::{Grants, Scenario, Selection};
 
 use super::abi::{
-    encode_trusted_binding, reconstruct_trap_value, BowfinStatus, NativeTarget, ObjectFormat,
+    encode_trusted_binding, reconstruct_trap_value, BowfinStatus, NativeTarget, ObjectFormat, TargetEnvironment,
     BOWFIN_ABI_V2_VERSION, NO_RANGE_ID, NO_SITE_ID,
 };
 use super::driver::{
@@ -86,15 +86,22 @@ fn audit_llvm_ir_zero_libc_and_abi(ir: &str, plan: &NativePlanV2, label: &str) {
         ir.contains(&format!("target triple = \"{expected_triple}\"")),
         "{label}: missing frozen target triple {expected_triple}"
     );
-    match target.object_format() {
-        ObjectFormat::Elf => {
+    match (target.object_format(), target.environment()) {
+        (ObjectFormat::Elf, TargetEnvironment::HostedOs) => {
             assert!(
                 ir.contains("module asm \".section \\22.note.GNU-stack\\22,\\22\\22,@progbits\"")
                     && ir.contains("module asm \".previous\""),
-                "{label}: missing .note.GNU-stack module asm directive on ELF target"
+                "{label}: missing .note.GNU-stack module asm directive on hosted ELF target"
             );
         }
-        ObjectFormat::PeCoff => {
+        (ObjectFormat::Elf, TargetEnvironment::Freestanding) => {
+            assert!(
+                !ir.contains(".note.GNU-stack") && !ir.contains(".previous"),
+                "{label}: freestanding ELF LLVM IR must omit hosted .note.GNU-stack and .previous directives"
+            );
+        }
+        (ObjectFormat::PeCoff, TargetEnvironment::HostedOs)
+        | (ObjectFormat::PeCoff, TargetEnvironment::Freestanding) => {
             assert!(
                 !ir.contains(".note.GNU-stack") && !ir.contains(".previous"),
                 "{label}: PE-COFF LLVM IR must omit ELF .note.GNU-stack and .previous directives"
@@ -242,9 +249,15 @@ fn audit_c17_zero_libc_and_abi(c_src: &str, plan: &NativePlanV2, label: &str) {
         c_src.contains("#include \"bowfin_rt_v2.h\""),
         "{label}: missing #include \"bowfin_rt_v2.h\""
     );
+    // Emitted C17 must route all 128-bit range math through bowfin_i128 in
+    // bowfin_rt_v2.h with zero unguarded __int128 tokens in module source.
     assert!(
-        c_src.contains("__extension__ typedef __int128 bowfin_i128;"),
-        "{label}: missing __extension__ typedef __int128 bowfin_i128;"
+        !c_src.contains("__int128"),
+        "{label}: emitted C17 must not contain raw unguarded __int128 tokens"
+    );
+    assert!(
+        c_src.contains("_Static_assert(sizeof(bowfin_i128) == 16u"),
+        "{label}: missing _Static_assert(sizeof(bowfin_i128) == 16u) in Section 1"
     );
 
     for line in c_src.lines() {
@@ -394,7 +407,22 @@ fn runtime_adapter_sources_match_frozen_abi_v2_layout_and_status_codes() {
         "offsetof(BowfinExecCtx, custody_table) == 328u",
         "offsetof(BowfinExecCtx, host_ops) == 336u",
         "offsetof(BowfinExecCtx, terminal_state_tag) == 344u",
-        "offsetof(BowfinExecCtx, reserved_flags) == 348u",
+        "offsetof(BowfinExecCtx, stop_subkind) == 348u",
+        "#if defined(__SIZEOF_INT128__) && !defined(BOWFIN_FORCE_PORTABLE_I128)",
+        "__extension__ typedef __int128 bowfin_i128;",
+        "bowfin_i128_from_i64",
+        "bowfin_i128_add",
+        "bowfin_i128_sub",
+        "bowfin_i128_cmp",
+        "#elif INTPTR_MAX == INT32_MAX",
+        "sizeof(BowfinExecCtx) == 344u",
+        "offsetof(BowfinExecCtx, stop_subkind) == 336u",
+        "sizeof(BowfinCleanupFrameV2) == 12u",
+        "offsetof(BowfinRangeMetaV2, min_val) == 16u",
+        "sizeof(BowfinFieldMetaV2) == 20u",
+        "sizeof(BowfinRecordMetaV2) == 24u",
+        "sizeof(BowfinFunctionMetaV2) == 12u",
+        "sizeof(BowfinModuleMetaV2) == 112u",
     ] {
         assert!(
             BOWFIN_RT_V2_H.contains(expected_snippet),
@@ -562,7 +590,7 @@ impl AuthenticToolchain {
 
         let mut rt_cmd = Command::new(&gcc);
         rt_cmd.args(["-std=c17", "-O0", "-m64"]);
-        if target.object_format() == ObjectFormat::Elf {
+        if (target.object_format(), target.environment()) == (ObjectFormat::Elf, TargetEnvironment::HostedOs) {
             rt_cmd.arg("-fPIC");
         }
         let out = rt_cmd
@@ -654,7 +682,7 @@ impl AuthenticToolchain {
         // 2. Restricted C17 object emission via authentic gcc (omitting -fPIC on PeCoff).
         let mut gcc_c_cmd = Command::new(&self.gcc);
         gcc_c_cmd.args(["-std=c17", "-O0", "-m64"]);
-        if self.target.object_format() == ObjectFormat::Elf {
+        if (self.target.object_format(), self.target.environment()) == (ObjectFormat::Elf, TargetEnvironment::HostedOs) {
             gcc_c_cmd.arg("-fPIC");
         }
         let gcc_c_out = gcc_c_cmd
@@ -674,13 +702,19 @@ impl AuthenticToolchain {
         audit_compiled_object(&c_obj, self.target.object_format(), &format!("{stem}.c.o"));
 
         // 3. Hardened link for both executables (ELF RELRO/NOW/noexecstack vs PE-COFF static + NX/ASLR/HEVA).
-        let link_flags: &[&str] = match self.target.object_format() {
-            ObjectFormat::Elf => &["-m64", "-Wl,-z,relro,-z,now,-z,noexecstack"],
-            ObjectFormat::PeCoff => &[
+        let link_flags: &[&str] = match (self.target.object_format(), self.target.environment()) {
+            (ObjectFormat::Elf, TargetEnvironment::HostedOs) => {
+                &["-m64", "-Wl,-z,relro,-z,now,-z,noexecstack"]
+            }
+            (ObjectFormat::PeCoff, TargetEnvironment::HostedOs) => &[
                 "-m64",
                 "-static",
                 "-Wl,--nxcompat,--dynamicbase,--high-entropy-va",
             ],
+            (ObjectFormat::Elf, TargetEnvironment::Freestanding)
+            | (ObjectFormat::PeCoff, TargetEnvironment::Freestanding) => {
+                panic!("AuthenticToolchain hosts only HostedOs targets")
+            }
         };
         for (obj, bin, tag) in [
             (&llvm_obj, &llvm_bin, "llvm-link"),
@@ -2249,19 +2283,23 @@ int main(int argc, char **argv) {
 
     let mut harness_cmd = Command::new(&gcc);
     harness_cmd.args(["-std=c17", "-O0", "-m64"]);
-    if host_target.object_format() == ObjectFormat::Elf {
+    if (host_target.object_format(), host_target.environment()) == (ObjectFormat::Elf, TargetEnvironment::HostedOs) {
         harness_cmd.arg("-fPIC");
     }
     harness_cmd
         .args(["-fno-strict-aliasing", "-DBOWFIN_RT_V2_NO_MAIN", "-I"])
         .arg(&scratch.path)
         .args(["-Wall", "-Wextra", "-Werror"]);
-    match host_target.object_format() {
-        ObjectFormat::Elf => {
+    match (host_target.object_format(), host_target.environment()) {
+        (ObjectFormat::Elf, TargetEnvironment::HostedOs) => {
             harness_cmd.arg("-Wl,-z,relro,-z,now,-z,noexecstack");
         }
-        ObjectFormat::PeCoff => {
+        (ObjectFormat::PeCoff, TargetEnvironment::HostedOs) => {
             harness_cmd.args(["-static", "-Wl,--nxcompat,--dynamicbase,--high-entropy-va"]);
+        }
+        (ObjectFormat::Elf, TargetEnvironment::Freestanding)
+        | (ObjectFormat::PeCoff, TargetEnvironment::Freestanding) => {
+            panic!("host_target is never Freestanding")
         }
     }
     let out = harness_cmd
