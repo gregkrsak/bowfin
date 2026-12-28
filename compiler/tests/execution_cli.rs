@@ -1256,7 +1256,7 @@ fn stage_n2b2a_cli_build_emit_llvm_and_emit_c_for_effects_sensor_demo_and_sentin
 //    and toolchain overrides succeed within the raised 64-option loop cap.
 #[test]
 fn issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap() {
-    use bowfin_compiler::execution::{NativeTarget, ObjectFormat};
+    use bowfin_compiler::execution::{NativeTarget, ObjectFormat, TargetEnvironment};
 
     let scratch = CliScratchDir::new("issue255-phase2-target-cli");
     let missing_llc = scratch.0.join("missing-llc-18");
@@ -1304,12 +1304,14 @@ fn issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap()
             "target datalayout = \"{}\"",
             target.llvm_datalayout()
         )));
-        match target.object_format() {
-            ObjectFormat::Elf => {
+        match (target.object_format(), target.environment()) {
+            (ObjectFormat::Elf, TargetEnvironment::HostedOs) => {
                 assert!(ll_text.contains(".note.GNU-stack"));
                 assert!(ll_text.contains(".previous"));
             }
-            ObjectFormat::PeCoff => {
+            (ObjectFormat::Elf, TargetEnvironment::Freestanding)
+            | (ObjectFormat::PeCoff, TargetEnvironment::HostedOs)
+            | (ObjectFormat::PeCoff, TargetEnvironment::Freestanding) => {
                 assert!(!ll_text.contains(".note.GNU-stack"));
                 assert!(!ll_text.contains(".previous"));
             }
@@ -1346,13 +1348,11 @@ fn issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap()
         assert!(c_text.contains(&format!("Target Triple  : {triple}")));
     }
 
-    // 2. Cross-OS executable linking (--backend llvm or --backend c) fails closed with exit code 2.
+    // 2. Cross-OS and freestanding executable linking (--backend llvm or --backend c)
+    //    fails closed with exit code 2 and zero backticks across every non-host target.
     if let Some(host) = NativeTarget::host() {
-        let foreign = match host {
-            NativeTarget::X86_64UnknownLinuxGnu => NativeTarget::X86_64PcWindowsGnu,
-            NativeTarget::X86_64PcWindowsGnu => NativeTarget::X86_64UnknownLinuxGnu,
-        };
-        for backend in ["llvm", "c"] {
+        for foreign in NativeTarget::ALL.into_iter().filter(|&t| t != host) {
+            for backend in ["llvm", "c"] {
             let never_exe = scratch.0.join(format!(
                 "never_cross_{backend}{}",
                 foreign.executable_suffix()
@@ -1380,7 +1380,8 @@ fn issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap()
             let err_text = String::from_utf8_lossy(&cross.stderr);
             assert!(err_text.contains(host.triple()), "{err_text}");
             assert!(err_text.contains(foreign.triple()), "{err_text}");
-            assert!(err_text.contains("--emit-llvm or --emit-c"), "{err_text}");
+                assert!(err_text.contains("--emit-llvm or --emit-c"), "{err_text}");
+            }
         }
     }
 
@@ -1495,4 +1496,150 @@ fn issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap()
     assert!(sentinel_ir.contains("target triple = \"x86_64-pc-windows-gnu\""));
     assert!(!sentinel_ir.contains(".note.GNU-stack"));
     assert!(!sentinel_ir.as_bytes().contains(&0x60));
+}
+
+// Verify Target #3 Phase 1 CLI support for --target thumbv7em-none-eabihf:
+// - --help documents thumbv7em-none-eabihf and <stem>.elf with zero backticks,
+// - offline --emit-llvm and --emit-c succeed with zero host tool dependencies,
+//   emitting 4-byte AAPCS pointer alignments, omitting .note.GNU-stack, and
+//   routing C17 128-bit range math through bowfin_i128_* helpers,
+// - executable linking (--backend llvm or --backend c) fails closed with exit
+//   code 2, zero backticks on stderr, and zero output file materialized.
+#[test]
+fn target_3_phase1_cli_cortex_m4f_offline_emit_default_elf_derivation_and_fail_closed_link() {
+    use bowfin_compiler::execution::NativeTarget;
+
+    let scratch = CliScratchDir::new("target3-phase1-cm4f-cli");
+    let missing_llc = scratch.0.join("missing-llc-18");
+    let missing_gcc = scratch.0.join("missing-arm-none-eabi-gcc");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+
+    // 1. CLI --help lists thumbv7em-none-eabihf and <stem>.elf with zero 0x60 bytes.
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(!help.stdout.contains(&0x60));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("thumbv7em-none-eabihf"), "{help_text}");
+    assert!(help_text.contains("<stem>.elf"), "{help_text}");
+
+    // 2. Stage a borrow-heavy .bow file in scratch and run default-output
+    //    --emit-llvm and --emit-c with --target thumbv7em-none-eabihf.
+    let src_bow = scratch.0.join("cm4f_sample.bow");
+    fs::write(
+        &src_bow,
+        "// CLI Cortex-M4F offline emission sample.\n\
+         type Reading = range -20..120;\n\
+         fn mk_reading(v: Reading) -> Reading { return v; }\n\
+         fn step(r: &Reading, out: &mut Reading) -> Reading {\n\
+             *out = *r + 10;\n\
+             return *out - 2;\n\
+         }\n\
+         fn main_entry() -> Reading {\n\
+             let base = mk_reading(30);\n\
+             let mut slot = mk_reading(0);\n\
+             return step(&base, &mut slot);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let emit_ll = Command::new(bin)
+        .current_dir(&scratch.0)
+        .env("BOWFIN_LLC", &missing_llc)
+        .env("BOWFIN_GCC", &missing_gcc)
+        .args([
+            "build",
+            src_bow.to_str().unwrap(),
+            "--function",
+            "main_entry",
+            "--experimental-native",
+            "--target",
+            "thumbv7em-none-eabihf",
+            "--emit-llvm",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        emit_ll.status.success(),
+        "CLI Cortex-M4F --emit-llvm failed: {}",
+        String::from_utf8_lossy(&emit_ll.stderr)
+    );
+    assert!(emit_ll.stdout.is_empty());
+    assert!(emit_ll.stderr.is_empty());
+
+    let derived_ll = scratch.0.join("cm4f_sample.ll");
+    let ll_bytes = fs::read(&derived_ll).expect("derived cm4f_sample.ll");
+    assert!(!ll_bytes.contains(&0x60));
+    let ll_text = String::from_utf8(ll_bytes).unwrap();
+    assert!(ll_text.contains(
+        "target datalayout = \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\""
+    ));
+    assert!(ll_text.contains("target triple = \"thumbv7em-none-eabihf\""));
+    assert!(!ll_text.contains(".note.GNU-stack"));
+    assert!(!ll_text.contains(".previous"));
+    assert!(ll_text.contains("alloca ptr, align 4"));
+    assert!(!ll_text.contains("alloca ptr, align 8"));
+
+    let emit_c = Command::new(bin)
+        .current_dir(&scratch.0)
+        .env("BOWFIN_LLC", &missing_llc)
+        .env("BOWFIN_GCC", &missing_gcc)
+        .args([
+            "build",
+            src_bow.to_str().unwrap(),
+            "--function",
+            "main_entry",
+            "--experimental-native",
+            "--target",
+            "thumbv7em-none-eabihf",
+            "--emit-c",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        emit_c.status.success(),
+        "CLI Cortex-M4F --emit-c failed: {}",
+        String::from_utf8_lossy(&emit_c.stderr)
+    );
+    assert!(emit_c.stdout.is_empty());
+    assert!(emit_c.stderr.is_empty());
+
+    let derived_c = scratch.0.join("cm4f_sample.c");
+    let c_bytes = fs::read(&derived_c).expect("derived cm4f_sample.c");
+    assert!(!c_bytes.contains(&0x60));
+    let c_text = String::from_utf8(c_bytes).unwrap();
+    assert!(c_text.contains("Target Triple  : thumbv7em-none-eabihf"));
+    assert!(!c_text.contains("__int128"));
+    assert!(c_text.contains("bowfin_i128_add("));
+    assert!(c_text.contains("bowfin_i128_sub("));
+
+    // 3. Executable linking without -o (defaulting to cm4f_sample.elf) fails closed
+    //    with exit code 2, zero backticks, and never creates cm4f_sample.elf.
+    let never_default_elf = scratch.0.join(format!(
+        "cm4f_sample{}",
+        NativeTarget::Thumbv7emNoneEabihf.executable_suffix()
+    ));
+    for backend in ["llvm", "c"] {
+        let link_attempt = Command::new(bin)
+            .current_dir(&scratch.0)
+            .args([
+                "build",
+                src_bow.to_str().unwrap(),
+                "--function",
+                "main_entry",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                backend,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(link_attempt.status.code(), Some(2));
+        assert!(link_attempt.stdout.is_empty());
+        assert!(!never_default_elf.exists());
+        assert!(!link_attempt.stderr.contains(&0x60));
+        let err_str = String::from_utf8_lossy(&link_attempt.stderr);
+        assert!(err_str.contains("thumbv7em-none-eabihf"), "{err_str}");
+        assert!(err_str.contains("--emit-llvm or --emit-c"), "{err_str}");
+    }
 }
