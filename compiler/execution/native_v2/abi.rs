@@ -52,8 +52,7 @@ pub(in crate::execution) const LLVM_DATALAYOUT_X86_64_WINDOWS_GNU: &str =
 // 8-byte natural alignment (i64:64), aggregates align up to 32 bits (a:0:32)
 // unless promoted by an 8-byte member, native registers are 32-bit (n32), and
 // the call stack maintains 64-bit alignment (S64).
-pub(in crate::execution) const TARGET_TRIPLE_THUMBV7EM_NONE_EABIHF: &str =
-    "thumbv7em-none-eabihf";
+pub(in crate::execution) const TARGET_TRIPLE_THUMBV7EM_NONE_EABIHF: &str = "thumbv7em-none-eabihf";
 pub(in crate::execution) const LLVM_DATALAYOUT_THUMBV7EM_NONE_EABIHF: &str =
     "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64";
 

@@ -847,7 +847,8 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
 fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     use execution::{
         admit_native_build_for_target, AdmissionLimits, NativeBackend, NativeBuildError,
-        NativeBuildRequest, NativeOutputMode, NativeRejectionDiagnostic, NativeTarget, TargetEnvironment,
+        NativeBuildRequest, NativeOutputMode, NativeRejectionDiagnostic, NativeTarget,
+        TargetEnvironment,
     };
 
     let mut args = args.peekable();
