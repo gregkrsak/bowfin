@@ -18,8 +18,8 @@ use crate::hir::{FunctionId, RangeTypeId, ResultTag};
 use crate::trusted::{Grants, Scenario, Selection};
 
 use super::abi::{
-    encode_trusted_binding, reconstruct_trap_value, BowfinStatus, NativeTarget, ObjectFormat, TargetEnvironment,
-    BOWFIN_ABI_V2_VERSION, NO_RANGE_ID, NO_SITE_ID,
+    encode_trusted_binding, reconstruct_trap_value, BowfinStatus, NativeTarget, ObjectFormat,
+    TargetEnvironment, BOWFIN_ABI_V2_VERSION, NO_RANGE_ID, NO_SITE_ID,
 };
 use super::driver::{
     resolve_authentic_gcc as driver_resolve_gcc, resolve_authentic_gcc_for_target,
@@ -590,7 +590,9 @@ impl AuthenticToolchain {
 
         let mut rt_cmd = Command::new(&gcc);
         rt_cmd.args(["-std=c17", "-O0", "-m64"]);
-        if (target.object_format(), target.environment()) == (ObjectFormat::Elf, TargetEnvironment::HostedOs) {
+        if (target.object_format(), target.environment())
+            == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+        {
             rt_cmd.arg("-fPIC");
         }
         let out = rt_cmd
@@ -682,7 +684,9 @@ impl AuthenticToolchain {
         // 2. Restricted C17 object emission via authentic gcc (omitting -fPIC on PeCoff).
         let mut gcc_c_cmd = Command::new(&self.gcc);
         gcc_c_cmd.args(["-std=c17", "-O0", "-m64"]);
-        if (self.target.object_format(), self.target.environment()) == (ObjectFormat::Elf, TargetEnvironment::HostedOs) {
+        if (self.target.object_format(), self.target.environment())
+            == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+        {
             gcc_c_cmd.arg("-fPIC");
         }
         let gcc_c_out = gcc_c_cmd
@@ -2283,7 +2287,9 @@ int main(int argc, char **argv) {
 
     let mut harness_cmd = Command::new(&gcc);
     harness_cmd.args(["-std=c17", "-O0", "-m64"]);
-    if (host_target.object_format(), host_target.environment()) == (ObjectFormat::Elf, TargetEnvironment::HostedOs) {
+    if (host_target.object_format(), host_target.environment())
+        == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+    {
         harness_cmd.arg("-fPIC");
     }
     harness_cmd
