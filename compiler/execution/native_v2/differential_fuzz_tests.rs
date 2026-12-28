@@ -1153,7 +1153,9 @@ impl PrecompiledSharedObjectToolchain {
 
         let mut rt_cmd = Command::new(&gcc);
         rt_cmd.args(["-std=c17", "-O0", "-m64"]);
-        if (target.object_format(), target.environment()) == (ObjectFormat::Elf, TargetEnvironment::HostedOs) {
+        if (target.object_format(), target.environment())
+            == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+        {
             rt_cmd.arg("-fPIC");
         }
         let out = rt_cmd
@@ -1282,7 +1284,9 @@ impl PrecompiledSharedObjectToolchain {
 
         let mut gcc_c_cmd = Command::new(&self.gcc);
         gcc_c_cmd.args(["-std=c17", "-O0", "-m64"]);
-        if (self.target.object_format(), self.target.environment()) == (ObjectFormat::Elf, TargetEnvironment::HostedOs) {
+        if (self.target.object_format(), self.target.environment())
+            == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+        {
             gcc_c_cmd.arg("-fPIC");
         }
         let gcc_c_out = gcc_c_cmd

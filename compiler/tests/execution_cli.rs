@@ -1353,33 +1353,33 @@ fn issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap()
     if let Some(host) = NativeTarget::host() {
         for foreign in NativeTarget::ALL.into_iter().filter(|&t| t != host) {
             for backend in ["llvm", "c"] {
-            let never_exe = scratch.0.join(format!(
-                "never_cross_{backend}{}",
-                foreign.executable_suffix()
-            ));
-            let cross = Command::new(bin)
-                .args([
-                    "build",
-                    &ordinary,
-                    "--function",
-                    "demo",
-                    "--experimental-native",
-                    "--target",
-                    foreign.triple(),
-                    "--backend",
-                    backend,
-                    "-o",
-                    never_exe.to_str().unwrap(),
-                ])
-                .output()
-                .unwrap();
-            assert_eq!(cross.status.code(), Some(2));
-            assert!(cross.stdout.is_empty());
-            assert!(!never_exe.exists());
-            assert!(!cross.stderr.contains(&0x60));
-            let err_text = String::from_utf8_lossy(&cross.stderr);
-            assert!(err_text.contains(host.triple()), "{err_text}");
-            assert!(err_text.contains(foreign.triple()), "{err_text}");
+                let never_exe = scratch.0.join(format!(
+                    "never_cross_{backend}{}",
+                    foreign.executable_suffix()
+                ));
+                let cross = Command::new(bin)
+                    .args([
+                        "build",
+                        &ordinary,
+                        "--function",
+                        "demo",
+                        "--experimental-native",
+                        "--target",
+                        foreign.triple(),
+                        "--backend",
+                        backend,
+                        "-o",
+                        never_exe.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert_eq!(cross.status.code(), Some(2));
+                assert!(cross.stdout.is_empty());
+                assert!(!never_exe.exists());
+                assert!(!cross.stderr.contains(&0x60));
+                let err_text = String::from_utf8_lossy(&cross.stderr);
+                assert!(err_text.contains(host.triple()), "{err_text}");
+                assert!(err_text.contains(foreign.triple()), "{err_text}");
                 assert!(err_text.contains("--emit-llvm or --emit-c"), "{err_text}");
             }
         }
@@ -1570,9 +1570,8 @@ fn target_3_phase1_cli_cortex_m4f_offline_emit_default_elf_derivation_and_fail_c
     let ll_bytes = fs::read(&derived_ll).expect("derived cm4f_sample.ll");
     assert!(!ll_bytes.contains(&0x60));
     let ll_text = String::from_utf8(ll_bytes).unwrap();
-    assert!(ll_text.contains(
-        "target datalayout = \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\""
-    ));
+    assert!(ll_text
+        .contains("target datalayout = \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\""));
     assert!(ll_text.contains("target triple = \"thumbv7em-none-eabihf\""));
     assert!(!ll_text.contains(".note.GNU-stack"));
     assert!(!ll_text.contains(".previous"));
