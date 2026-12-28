@@ -250,7 +250,7 @@ jobs:
 
           ## Current scope
           - Full frontend (`check`), static verifier (`verify`), and Reference Machine Interpreter (`run`) work across Linux, macOS, and Windows.
-          - Experimental Stage N2B-2 native compilation (`Direct LLVM` and `Restricted C17`) is currently verified on `x86_64` Linux.
+          - Experimental Stage N2B-2 native compilation (`Direct LLVM` and `Restricted C17`) is currently verified on `x86_64` Linux and `x86_64` Windows.
           NOTES
           gh release create "$TAG" "${ARCHIVES[@]}" artifacts/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \

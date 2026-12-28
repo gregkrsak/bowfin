@@ -37,7 +37,7 @@
 
 > **Memory safety is the beginning of the argument, not the end.**
 
-**Bowfin** is a systems programming language in development that combines **ownership-based memory safety**, **first-class contracts**, **explicit effects**, **domain-aware types**, and **incremental formal verification**, backed today by a verified frontend, a bounded MIR interpreter, and an experimental dual-backend native compiler for 64-bit Linux.
+**Bowfin** is a systems programming language in development that combines **ownership-based memory safety**, **first-class contracts**, **explicit effects**, **domain-aware types**, and **incremental formal verification**, backed today by a verified frontend, a bounded MIR interpreter, and an experimental dual-backend native compiler for 64-bit Linux and 64-bit Windows.
 
 ---
 
@@ -112,7 +112,7 @@ The goal is engineering clarity: making visible what the compiler knows, what th
 
 **New to Bowfin?** Follow the guided macOS, Linux, and Windows install walkthrough at **[bowfin-lang.com/#start](https://bowfin-lang.com/#start)**, or see [compiler/README.md](compiler/README.md) for direct source-build instructions (a Rust toolchain is used to build the prototype binary; no Rust knowledge is needed to write Bowfin).
 
-With the `bowfin` binary installed, you can verify contracts, compile an ordinary or `sensor-demo` program to a standalone native Linux x86-64 binary, inspect emitted LLVM IR or C17 offline, or execute ordinary MIR through the reference interpreter:
+With the `bowfin` binary installed, you can verify contracts, compile an ordinary or `sensor-demo` program to a standalone native 64-bit Linux or Windows executable, inspect emitted LLVM IR or C17 offline, or execute ordinary MIR through the reference interpreter:
 
 ```sh
 # Check preconditions and postconditions in examples/battery_ok.bow
@@ -138,9 +138,9 @@ bowfin run examples/ordinary_run.bow --function demo
 > [!CAUTION]
 > **Honest experimental boundary (Stage N2B-2, not production-ready)**
 >
-> Native executable linking currently targets `x86_64-unknown-linux-gnu` at `-O0` for ordinary functions, explicit `effects` clauses, `Result` / `match` / `or return` propagation, resource-free owned Move record replacement, and retained linear `Sensor` custody under `--profile sensor-demo`, pairing Direct LLVM (pinned `llc-18`, no Clang frontend) and Restricted C17 (authentic GNU `gcc`) under 3-way differential parity against the reference interpreter.
+> Native executable linking currently targets host-matched `x86_64-unknown-linux-gnu` (Linux ELF) and `x86_64-pc-windows-gnu` (Windows PE-COFF) at `-O0` for ordinary functions, explicit `effects` clauses, `Result` / `match` / `or return` propagation, resource-free owned Move record replacement, and retained linear `Sensor` custody under `--profile sensor-demo`, pairing Direct LLVM (pinned `llc-18`, no Clang frontend) and Restricted C17 (authentic GNU `gcc`) under 3-way differential parity against the reference interpreter.
 >
-> In-process `dlopen` custody inspection via hardened PIC `.so` sessions and the Native [Sentinel 0](docs/SENTINEL.md) fault and fuel-cut conformance matrix are live under Stage N2B-2b; external non-`sensor-demo` host profiles, mutable `&mutable Resource` borrows, resource-bearing record replacement, and payloads above the `4,096`-byte `BowfinAbiV2` ceiling fail closed at compile time with guidance to execute via `bowfin run`.
+> In-process custody inspection via hardened PIC `.so` (`dlopen` on Linux) and PE-COFF `.dll` (`LoadLibraryW` on Windows) sessions and the Native [Sentinel 0](docs/SENTINEL.md) fault and fuel-cut conformance matrix are live under Stage N2B-2b; external non-`sensor-demo` host profiles, mutable `&mutable Resource` borrows, resource-bearing record replacement, and payloads above the `4,096`-byte `BowfinAbiV2` ceiling fail closed at compile time with guidance to execute via `bowfin run`.
 
 ---
 
@@ -226,7 +226,7 @@ Bowfin is an early-stage language project. CI workflows report regression and do
 |---|---|
 | ✅ Executable frontend, ownership/borrowing, opt-in linear must-consume custody, and static `on error` compensation | 🔜 External non-`sensor-demo` host profiles and artifact signing/association controls |
 | ✅ Contract verification (`bowfin verify`) and bounded MIR interpreter (`bowfin run`) | 🔜 Optimization passes beyond `-O0` and broader verifier integration |
-| ✅ Experimental Stage N2B-2 native compiler (`BowfinAbiV2` v4, Direct LLVM 18 + Restricted C17, `sensor-demo` custody & PIC `.so` sessions, Sentinel 0 fault/fuel-cut matrix, hardened PIE Linux x86-64) | 🔜 Additional native platforms in the [Native Target Roadmap](docs/TARGET_ROADMAP.md) (including embedded ARM Cortex-M4F) |
+| ✅ Experimental Stage N2B-2 native compiler (`BowfinAbiV2` v4, Direct LLVM 18 + Restricted C17, `sensor-demo` custody & Linux `.so` / Windows `.dll` sessions, Sentinel 0 fault/fuel-cut matrix, hardened PIE Linux & PE-COFF Windows x86-64) | 🔜 Additional native platforms in the [Native Target Roadmap](docs/TARGET_ROADMAP.md) (including embedded ARM Cortex-M4F) |
 | ✅ 75 canonical explicit examples (`examples/*.bow`) and [Sentinel 0](docs/SENTINEL.md) sensor-monitoring reference app | 🔜 Standard library, package ecosystem, and self-hosting |
 
 ### Go deeper in `docs/`

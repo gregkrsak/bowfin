@@ -30,7 +30,7 @@ use source_facts::{SourceFacts, SourcePrepared};
 /// workflows parse this exact declaration line alongside compiler/Cargo.toml
 /// version as the single repository source of truth for release identity; keep
 /// it on a single top-level line in this exact format when updating codenames.
-pub const RELEASE_CODENAME: &str = "Tetra";
+pub const RELEASE_CODENAME: &str = "Darter";
 
 #[derive(Debug)]
 pub enum FrontendError {

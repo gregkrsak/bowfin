@@ -8525,7 +8525,7 @@ fn compute_joined_timeline_reconciles_original_payloads_and_all_stops() {
     );
     assert_eq!(
         candidate,
-        "76d1c22b5c48ebff225db04fe6599526286e7b0d9295c19357e5d7c5c92caed2"
+        "6dcfa68dacc720423bd7e1e19f11d6a27a6c174a36dcaa3198560cdf6544b0dc"
     );
     eprintln!(
         "compute joined pre-emission timeline binding {timeline}; candidate binding {candidate}; {joined_work} joined work units, {used} measured total work units, {peak} peak bytes, {disposed} disposals",

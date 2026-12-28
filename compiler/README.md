@@ -95,7 +95,7 @@ bowfin --version
 ```
 You should see:
 ```text
-Bowfin v0.0.2 (Tetra)
+Bowfin v0.0.3 (Darter)
 ```
 
 > **Seeing `command not found` after restarting your terminal?**
@@ -165,9 +165,9 @@ bowfin audit examples/trusted_sensor.bow --function sample --profile sensor-demo
 
 ---
 
-## Step 5 (Optional): Compile standalone native binaries (Linux x86-64)
+## Step 5 (Optional): Compile standalone native binaries (64-bit Linux & Windows x86-64)
 
-Everything in Steps 1–4 works on macOS, Windows, and Linux. You can also inspect the C17 or LLVM code Bowfin generates on **any** operating system with no extra tools installed:
+Everything in Steps 1–4 works on macOS, Windows, and Linux. You can also inspect the Restricted C17 or LLVM IR code Bowfin generates on **any** operating system with no extra tools installed (pass `--target x86_64-unknown-linux-gnu` or `--target x86_64-pc-windows-gnu` to select either supported target offline):
 
 ```sh
 # Generate readable Restricted C17 code
@@ -177,7 +177,9 @@ bowfin build examples/ordinary_run.bow --function demo --experimental-native --e
 bowfin build examples/ordinary_run.bow --function demo --experimental-native --emit-llvm -o ordinary_demo.ll
 ```
 
-If you are on **64-bit Linux (`x86_64`)** and want to compile an admitted ordinary or `--profile sensor-demo` Bowfin function all the way into a standalone executable program:
+If you are running directly on **64-bit Linux (`x86_64`)** or **64-bit Windows (`x86_64`)**, you can compile an admitted ordinary or `--profile sensor-demo` Bowfin function all the way into a standalone native executable for that same host operating system (cross-compiling linked binaries across operating systems or for other CPU architectures is not supported):
+
+### On 64-bit Linux (`x86_64`)
 
 1. **Install the optional native tools (Ubuntu / Debian):**
    ```sh
@@ -198,6 +200,27 @@ If you are on **64-bit Linux (`x86_64`)** and want to compile an admitted ordina
    /tmp/ordinary_demo_c
    ```
 
+### On 64-bit Windows (`x86_64`, PowerShell)
+
+1. **Install the optional native tools (MinGW-w64 UCRT GCC + LLVM `llc`):**
+   ```powershell
+   winget install --id MSYS2.MSYS2 -e --source winget
+   C:\msys64\usr\bin\pacman.exe -S --noconfirm mingw-w64-ucrt-x86_64-gcc
+   rustup component add llvm-tools-preview --toolchain 1.80.0-x86_64-pc-windows-msvc
+   ```
+   *(Bowfin requires authentic 64-bit MinGW-w64 GNU `gcc.exe`, such as MSYS2 UCRT64 at `C:\msys64\ucrt64\bin\gcc.exe`—Clang or MSVC `cl.exe` wrappers are rejected—plus LLVM 18 `llc.exe` for `--backend llvm`, discovered automatically from `llvm-tools-preview` or `PATH`. Override paths if needed with `--gcc <path>` / `BOWFIN_GCC` and `--llc <path>` / `BOWFIN_LLC`.)*
+
+2. **Compile and run:**
+   ```powershell
+   # Direct LLVM backend (uses LLVM 18 llc + MinGW-w64 UCRT gcc)
+   bowfin build examples/ordinary_run.bow --function demo --experimental-native --backend llvm -o .\ordinary_demo.exe
+   .\ordinary_demo.exe
+
+   # Restricted C17 backend (uses MinGW-w64 UCRT gcc)
+   bowfin build examples/ordinary_run.bow --function demo --experimental-native --backend c -o .\ordinary_demo_c.exe
+   .\ordinary_demo_c.exe
+   ```
+
 ---
 
 ## Quick Command Reference
@@ -208,7 +231,7 @@ If you are on **64-bit Linux (`x86_64`)** and want to compile an admitted ordina
 | `bowfin check <file.bow>` | Checks syntax, types, ownership, borrowing, and effects (same current pass as `verify`) |
 | `bowfin run <file.bow> --function <name>` | Runs a function in the safe, cross-platform interpreter ([details](../docs/BOUNDED_EXECUTION.md)) |
 | `bowfin audit <file.bow> --function <name> --profile sensor-demo` | Audits resource handling and limits under the `sensor-demo` profile |
-| `bowfin build <file.bow> --function <name> --experimental-native (--backend <llvm\|c> \| --emit-llvm \| --emit-c) [-o <path>] [--profile sensor-demo ...]` | Compiles an admitted ordinary or `sensor-demo` function to a Linux x86-64 binary or writes out LLVM IR / Restricted C17 |
+| `bowfin build <file.bow> --function <name> --experimental-native (--backend <llvm\|c> \| --emit-llvm \| --emit-c) [--target <triple>] [-o <path>] [--profile sensor-demo ...]` | Compiles an admitted ordinary or `sensor-demo` function to a host-matched 64-bit Linux or 64-bit Windows (`x86_64`) executable, or writes offline LLVM IR / Restricted C17 for `x86_64-unknown-linux-gnu` or `x86_64-pc-windows-gnu` |
 | `bowfin` | Prints the Bowfin welcome screen and quick command overview |
 | `bowfin --help` / `-h` / `help` | Prints the complete CLI reference (commands, options, budget ceilings, and exit codes) |
 | `bowfin --version` / `-V` | Prints the installed Bowfin version and release codename |
