@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::execution::{CheckedExecutable, ExecutionError};
 
-use super::abi::{NativeTarget, ObjectFormat};
+use super::abi::{NativeTarget, ObjectFormat, TargetEnvironment};
 use super::admit::{NativeAdmitError, NativeRejectionReport, RejectionReason};
 use super::pe_audit::{
     audit_coff_object_bytes, audit_pe_coff_dll_bytes, audit_pe_coff_executable_bytes,
@@ -387,6 +387,14 @@ fn compile_native_executable_with_host(
     host_target: Option<NativeTarget>,
 ) -> Result<(), NativeBuildError> {
     let target = prepared.target();
+    // Fail closed before invoking host tools whenever a freestanding bare-metal
+    // target is requested in Phase 1 (freestanding cross-linking lands in Phase 2).
+    if target.environment() == TargetEnvironment::Freestanding {
+        return Err(NativeBuildError::Toolchain(format!(
+            "freestanding native executable linking for target {} is not yet supported in Stage N2B-2; use --emit-llvm or --emit-c for offline cross-target emission",
+            target.triple()
+        )));
+    }
     if host_target != Some(target) {
         let host_desc = match host_target {
             Some(host) => host.triple(),
@@ -454,9 +462,9 @@ fn compile_native_executable_with_host(
                 NativeBuildError::Toolchain(format!("failed to stage emitted Restricted C17: {e}"))
             })?;
 
-            compile_c17_object_for_format(
+            compile_c17_object_for_target(
                 &gcc,
-                target.object_format(),
+                target,
                 &scratch.dir,
                 &c_path,
                 &module_obj,
@@ -468,9 +476,9 @@ fn compile_native_executable_with_host(
 
     audit_compiled_module_object(target.object_format(), &module_obj)?;
 
-    compile_c17_object_for_format(
+    compile_c17_object_for_target(
         &gcc,
-        target.object_format(),
+        target,
         &scratch.dir,
         &rt_c,
         &rt_obj,
@@ -481,13 +489,24 @@ fn compile_native_executable_with_host(
     let staged_exe = scratch
         .dir
         .join(format!("bowfin_native_exe{}", target.executable_suffix()));
-    let link_flags: &[&str] = match target.object_format() {
-        ObjectFormat::Elf => &["-m64", "-pie", "-Wl,-z,relro,-z,now,-z,noexecstack"],
-        ObjectFormat::PeCoff => &[
+    // Pair ObjectFormat with TargetEnvironment so bare-metal ARM EABI ELF is
+    // never conflated with hosted 64-bit Linux GNU PIE flags.
+    let link_flags: &[&str] = match (target.object_format(), target.environment()) {
+        (ObjectFormat::Elf, TargetEnvironment::HostedOs) => {
+            &["-m64", "-pie", "-Wl,-z,relro,-z,now,-z,noexecstack"]
+        }
+        (ObjectFormat::PeCoff, TargetEnvironment::HostedOs) => &[
             "-m64",
             "-static",
             "-Wl,--nxcompat,--dynamicbase,--high-entropy-va",
         ],
+        (ObjectFormat::Elf, TargetEnvironment::Freestanding)
+        | (ObjectFormat::PeCoff, TargetEnvironment::Freestanding) => {
+            return Err(NativeBuildError::Toolchain(format!(
+                "freestanding native executable linking for target {} is not yet supported in Stage N2B-2",
+                target.triple()
+            )));
+        }
     };
     run_checked_tool(
         Command::new(&gcc)
@@ -538,6 +557,14 @@ fn compile_prepared_shared_object_with_host(
     host_target: Option<NativeTarget>,
 ) -> Result<(), NativeBuildError> {
     let target = prepared.target();
+    // Bare-metal freestanding targets have no dynamic shared-library loader and
+    // always reject SharedObject linking fail-closed.
+    if target.environment() == TargetEnvironment::Freestanding {
+        return Err(NativeBuildError::Toolchain(format!(
+            "shared-object linking is not supported on freestanding target {}; use --emit-llvm or --emit-c for offline cross-target emission",
+            target.triple()
+        )));
+    }
     if host_target != Some(target) {
         let host_desc = match host_target {
             Some(host) => host.triple(),
@@ -604,9 +631,9 @@ fn compile_prepared_shared_object_with_host(
                 NativeBuildError::Toolchain(format!("failed to stage emitted Restricted C17: {e}"))
             })?;
 
-            compile_c17_object_for_format(
+            compile_c17_object_for_target(
                 &gcc,
-                target.object_format(),
+                target,
                 &scratch.dir,
                 &c_path,
                 &module_obj,
@@ -618,9 +645,9 @@ fn compile_prepared_shared_object_with_host(
 
     audit_compiled_module_object(target.object_format(), &module_obj)?;
 
-    compile_c17_object_for_format(
+    compile_c17_object_for_target(
         &gcc,
-        target.object_format(),
+        target,
         &scratch.dir,
         &rt_c,
         &rt_obj,
@@ -633,19 +660,26 @@ fn compile_prepared_shared_object_with_host(
         target.shared_library_prefix(),
         target.shared_library_suffix()
     ));
-    let link_flags: &[&str] = match target.object_format() {
-        ObjectFormat::Elf => &[
+    let link_flags: &[&str] = match (target.object_format(), target.environment()) {
+        (ObjectFormat::Elf, TargetEnvironment::HostedOs) => &[
             "-m64",
             "-shared",
             "-fPIC",
             "-Wl,-Bsymbolic,-z,relro,-z,now,-z,noexecstack",
         ],
-        ObjectFormat::PeCoff => &[
+        (ObjectFormat::PeCoff, TargetEnvironment::HostedOs) => &[
             "-m64",
             "-shared",
             "-static",
             "-Wl,--nxcompat,--dynamicbase,--high-entropy-va",
         ],
+        (ObjectFormat::Elf, TargetEnvironment::Freestanding)
+        | (ObjectFormat::PeCoff, TargetEnvironment::Freestanding) => {
+            return Err(NativeBuildError::Toolchain(format!(
+                "shared-object linking is not supported on freestanding target {}",
+                target.triple()
+            )));
+        }
     };
     run_checked_tool(
         Command::new(&gcc)
@@ -663,12 +697,13 @@ fn compile_prepared_shared_object_with_host(
     audit_and_write_linked_shared_object(target.object_format(), &so_bytes, output_path)
 }
 
-// Compile a C17 translation unit with authentic GNU gcc, including -fPIC on
-// ELF targets and omitting -fPIC on 64-bit Windows PE-COFF targets where x64
-// code is inherently RIP-relative and -fPIC triggers MinGW warnings under -Werror.
-fn compile_c17_object_for_format(
+// Compile a C17 translation unit with authentic GNU gcc for a hosted NativeTarget,
+// passing -m64 -fPIC on hosted 64-bit Linux ELF, omitting -fPIC on 64-bit Windows
+// PE-COFF where x64 code is RIP-relative, and failing closed on freestanding
+// targets in Phase 1 so ObjectFormat::Elf never silently inherits -m64 -fPIC.
+fn compile_c17_object_for_target(
     gcc: &Path,
-    object_format: ObjectFormat,
+    target: NativeTarget,
     include_dir: &Path,
     src_path: &Path,
     obj_path: &Path,
@@ -676,9 +711,19 @@ fn compile_c17_object_for_format(
     unit_label: &str,
 ) -> Result<(), NativeBuildError> {
     let mut cmd = Command::new(gcc);
-    cmd.args(["-std=c17", "-O0", "-m64"]);
-    if object_format == ObjectFormat::Elf {
-        cmd.arg("-fPIC");
+    match target {
+        NativeTarget::X86_64UnknownLinuxGnu => {
+            cmd.args(["-std=c17", "-O0", "-m64", "-fPIC"]);
+        }
+        NativeTarget::X86_64PcWindowsGnu => {
+            cmd.args(["-std=c17", "-O0", "-m64"]);
+        }
+        NativeTarget::Thumbv7emNoneEabihf => {
+            return Err(NativeBuildError::Toolchain(format!(
+                "freestanding C17 object compilation for target {} is not yet enabled in Stage N2B-2",
+                target.triple()
+            )));
+        }
     }
     cmd.args(["-fno-strict-aliasing", "-I"])
         .arg(include_dir)
@@ -1027,6 +1072,12 @@ fn resolve_authentic_gcc_with_env_for_target(
             r"C:\msys64\mingw64\bin\gcc.exe",
             r"C:\mingw64\bin\gcc.exe",
         ],
+        NativeTarget::Thumbv7emNoneEabihf => {
+            return Err(format!(
+                "freestanding GNU C toolchain discovery for target {} is not yet enabled; use --emit-llvm or --emit-c for offline emission",
+                target.triple()
+            ));
+        }
     };
 
     for &raw in candidates {
@@ -1099,15 +1150,14 @@ fn verify_gcc_banners_and_macros(
         ));
     }
 
-    if !has_defined_c_macro(macros, "__x86_64__") {
-        return Err(format!(
-            "gcc candidate '{}' does not target 64-bit x86_64 (missing __x86_64__ macro)",
-            cand.display()
-        ));
-    }
-
     match target {
         NativeTarget::X86_64UnknownLinuxGnu => {
+            if !has_defined_c_macro(macros, "__x86_64__") {
+                return Err(format!(
+                    "gcc candidate '{}' does not target 64-bit x86_64 (missing __x86_64__ macro)",
+                    cand.display()
+                ));
+            }
             if !has_defined_c_macro(macros, "__linux__") {
                 return Err(format!(
                     "gcc candidate '{}' does not target x86_64-unknown-linux-gnu (missing __linux__ macro)",
@@ -1116,12 +1166,24 @@ fn verify_gcc_banners_and_macros(
             }
         }
         NativeTarget::X86_64PcWindowsGnu => {
+            if !has_defined_c_macro(macros, "__x86_64__") {
+                return Err(format!(
+                    "gcc candidate '{}' does not target 64-bit x86_64 (missing __x86_64__ macro)",
+                    cand.display()
+                ));
+            }
             if !has_defined_c_macro(macros, "__MINGW64__") {
                 return Err(format!(
                     "gcc candidate '{}' does not target x86_64-pc-windows-gnu (missing __MINGW64__ macro)",
                     cand.display()
                 ));
             }
+        }
+        NativeTarget::Thumbv7emNoneEabihf => {
+            return Err(format!(
+                "freestanding GNU C toolchain macro verification for target {} is not yet enabled; use --emit-llvm or --emit-c for offline emission",
+                target.triple()
+            ));
         }
     }
     Ok(())
@@ -2462,5 +2524,770 @@ fi
             String::from_utf8_lossy(&obj_bytes).contains("-export:bowfin_v2_module_meta,data"),
             "expected COFF .drectve -export:bowfin_v2_module_meta,data in sentinel_win64.obj"
         );
+    }
+
+    // Compile and execute a standalone ISO C17 verification harness under
+    // -DBOWFIN_FORCE_PORTABLE_I128 alongside a 6-root Bowfin 128-bit range-math
+    // and trap fixture linked with bowfin_rt_v2.c under -DBOWFIN_FORCE_PORTABLE_I128,
+    // verifying edge-case two-limb arithmetic (i64::MIN, i64::MAX, i128::MIN,
+    // i128::MAX, unsigned low-limb carry and borrow), limb decimal formatting
+    // (zero __udivmodti4 libcalls), and byte-for-byte range-trap parity with
+    // the Bowfin reference interpreter.
+    fn run_portable_i128_c17_verification_suite(gcc_bin: &std::path::Path) {
+        use std::process::Command;
+
+        use crate::execution::{
+            execute, prepare_execution, write_output, AdmissionLimits, ExecutionLimits,
+        };
+
+        use super::super::abi::{NativeTarget, ObjectFormat, TargetEnvironment};
+        use super::super::{
+            prepare_named_native_module_v2_for_target, BOWFIN_RT_V2_C, BOWFIN_RT_V2_H,
+        };
+
+        let host_target =
+            NativeTarget::host().unwrap_or(NativeTarget::X86_64UnknownLinuxGnu);
+        let exe_suffix = host_target.executable_suffix();
+        let scratch = ScratchWorkspace::new("portable-i128-c17").expect("scratch");
+
+        let rt_h = scratch.dir.join("bowfin_rt_v2.h");
+        let rt_c = scratch.dir.join("bowfin_rt_v2.c");
+        fs::write(&rt_h, BOWFIN_RT_V2_H).expect("write bowfin_rt_v2.h");
+        fs::write(&rt_c, BOWFIN_RT_V2_C).expect("write bowfin_rt_v2.c");
+
+        // Part 1: Standalone C17 harness directly testing bowfin_i128 struct
+        // fallback and bowfin_format_i128 under -DBOWFIN_FORCE_PORTABLE_I128.
+        let harness_src = r#"
+#define BOWFIN_FORCE_PORTABLE_I128 1
+#define BOWFIN_RT_V2_NO_MAIN 1
+#include "bowfin_rt_v2.c"
+
+static int check_fmt(uint64_t lo, int64_t hi, const char *expected) {
+    char buf[48];
+    bowfin_format_i128(lo, hi, buf);
+    if (strcmp(buf, expected) != 0) {
+        fprintf(stderr, "format mismatch: got '%s', expected '%s'\n", buf, expected);
+        return 0;
+    }
+    return 1;
+}
+
+static bowfin_i128 make_limbs(uint64_t lo, int64_t hi) {
+    bowfin_i128 v;
+    v.lo = lo;
+    v.hi = hi;
+    return v;
+}
+
+int main(void) {
+    const int64_t i64_min = (-INT64_C(9223372036854775807) - INT64_C(1));
+    const int64_t i64_max = INT64_C(9223372036854775807);
+
+    /* Ensure the portable two-limb struct branch is active, not native __int128. */
+    bowfin_i128 zero = bowfin_i128_from_i64(INT64_C(0));
+    if (zero.lo != UINT64_C(0) || zero.hi != INT64_C(0)) return 10;
+
+    bowfin_i128 pos1 = bowfin_i128_from_i64(INT64_C(1));
+    if (pos1.lo != UINT64_C(1) || pos1.hi != INT64_C(0)) return 11;
+
+    bowfin_i128 neg1 = bowfin_i128_from_i64(INT64_C(-1));
+    if (neg1.lo != UINT64_MAX || neg1.hi != INT64_C(-1)) return 12;
+
+    bowfin_i128 vmin64 = bowfin_i128_from_i64(i64_min);
+    if (vmin64.lo != UINT64_C(0x8000000000000000) || vmin64.hi != INT64_C(-1)) return 13;
+
+    bowfin_i128 vmax64 = bowfin_i128_from_i64(i64_max);
+    if (vmax64.lo != UINT64_C(0x7FFFFFFFFFFFFFFF) || vmax64.hi != INT64_C(0)) return 14;
+
+    /* Unsigned low-limb carry and borrow across 0xFFFFFFFFFFFFFFFF <-> 2^64. */
+    bowfin_i128 u64_max_pos = make_limbs(UINT64_MAX, INT64_C(0));
+    bowfin_i128 two_pow_64 = bowfin_i128_add(u64_max_pos, pos1);
+    if (two_pow_64.lo != UINT64_C(0) || two_pow_64.hi != INT64_C(1)) return 20;
+
+    bowfin_i128 borrow_back = bowfin_i128_sub(two_pow_64, pos1);
+    if (borrow_back.lo != UINT64_MAX || borrow_back.hi != INT64_C(0)) return 21;
+
+    /* Signed zero-crossing borrow and carry: 0 - 1 == -1 and -1 + 1 == 0. */
+    bowfin_i128 z_sub_1 = bowfin_i128_sub(zero, pos1);
+    if (z_sub_1.lo != UINT64_MAX || z_sub_1.hi != INT64_C(-1)) return 22;
+    bowfin_i128 n1_add_1 = bowfin_i128_add(neg1, pos1);
+    if (n1_add_1.lo != UINT64_C(0) || n1_add_1.hi != INT64_C(0)) return 23;
+
+    /* 64-bit overflow boundaries into 128-bit range witnesses. */
+    bowfin_i128 max_plus_max = bowfin_i128_add(vmax64, vmax64);
+    if (max_plus_max.lo != UINT64_C(0xFFFFFFFFFFFFFFFE) || max_plus_max.hi != INT64_C(0)) return 30;
+
+    bowfin_i128 min_plus_min = bowfin_i128_add(vmin64, vmin64);
+    if (min_plus_min.lo != UINT64_C(0) || min_plus_min.hi != INT64_C(-1)) return 31;
+
+    bowfin_i128 min_minus_1 = bowfin_i128_sub(vmin64, pos1);
+    if (min_minus_1.lo != UINT64_C(0x7FFFFFFFFFFFFFFF) || min_minus_1.hi != INT64_C(-1)) return 32;
+
+    bowfin_i128 max_minus_min = bowfin_i128_sub(vmax64, vmin64);
+    if (max_minus_min.lo != UINT64_MAX || max_minus_min.hi != INT64_C(0)) return 33;
+
+    bowfin_i128 min_minus_max = bowfin_i128_sub(vmin64, vmax64);
+    if (min_minus_max.lo != UINT64_C(1) || min_minus_max.hi != INT64_C(-1)) return 34;
+
+    bowfin_i128 i128_min = make_limbs(UINT64_C(0), i64_min);
+    bowfin_i128 i128_max = make_limbs(UINT64_MAX, i64_max);
+
+    /* Strict total order check across negative, zero, and multi-limb positive values. */
+    bowfin_i128 ordered[14];
+    size_t i, j;
+    ordered[0] = i128_min;
+    ordered[1] = make_limbs(UINT64_MAX, INT64_C(-2));
+    ordered[2] = min_plus_min;
+    ordered[3] = min_minus_max;
+    ordered[4] = min_minus_1;
+    ordered[5] = vmin64;
+    ordered[6] = neg1;
+    ordered[7] = zero;
+    ordered[8] = pos1;
+    ordered[9] = vmax64;
+    ordered[10] = max_plus_max;
+    ordered[11] = max_minus_min;
+    ordered[12] = two_pow_64;
+    ordered[13] = i128_max;
+    for (i = 0u; i < 14u; ++i) {
+        for (j = 0u; j < 14u; ++j) {
+            int c = bowfin_i128_cmp(ordered[i], ordered[j]);
+            if (i < j && c >= 0) return 40;
+            if (i == j && c != 0) return 41;
+            if (i > j && c <= 0) return 42;
+        }
+    }
+
+    /* Decimal formatting across zero, positive, negative, 64-bit, and 128-bit extremes. */
+    if (!check_fmt(zero.lo, zero.hi, "0")) return 50;
+    if (!check_fmt(pos1.lo, pos1.hi, "1")) return 51;
+    if (!check_fmt(neg1.lo, neg1.hi, "-1")) return 52;
+    if (!check_fmt(vmin64.lo, vmin64.hi, "-9223372036854775808")) return 53;
+    if (!check_fmt(vmax64.lo, vmax64.hi, "9223372036854775807")) return 54;
+    if (!check_fmt(min_minus_1.lo, min_minus_1.hi, "-9223372036854775809")) return 55;
+    if (!check_fmt(max_plus_max.lo, max_plus_max.hi, "18446744073709551614")) return 56;
+    if (!check_fmt(max_minus_min.lo, max_minus_min.hi, "18446744073709551615")) return 57;
+    if (!check_fmt(two_pow_64.lo, two_pow_64.hi, "18446744073709551616")) return 58;
+    if (!check_fmt(min_minus_max.lo, min_minus_max.hi, "-18446744073709551615")) return 59;
+    if (!check_fmt(min_plus_min.lo, min_plus_min.hi, "-18446744073709551616")) return 60;
+    if (!check_fmt(i128_max.lo, i128_max.hi, "170141183460469231731687303715884105727")) return 61;
+    if (!check_fmt(i128_min.lo, i128_min.hi, "-170141183460469231731687303715884105728")) return 62;
+    return 0;
+}
+"#;
+        let harness_c = scratch.dir.join("portable_i128_harness.c");
+        let harness_obj = scratch.dir.join("portable_i128_harness.o");
+        let harness_exe = scratch.dir.join(format!("portable_i128_harness{exe_suffix}"));
+        fs::write(&harness_c, harness_src).expect("write portable_i128_harness.c");
+
+        let mut compile_obj_cmd = Command::new(gcc_bin);
+        compile_obj_cmd.args(["-std=c17", "-O0", "-m64"]);
+        if (host_target.object_format(), host_target.environment())
+            == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+        {
+            compile_obj_cmd.arg("-fPIC");
+        }
+        let obj_out = compile_obj_cmd
+            .args([
+                "-fno-strict-aliasing",
+                "-DBOWFIN_FORCE_PORTABLE_I128",
+                "-I",
+            ])
+            .arg(&scratch.dir)
+            .args(["-Wall", "-Wextra", "-Werror", "-c"])
+            .arg(&harness_c)
+            .arg("-o")
+            .arg(&harness_obj)
+            .output()
+            .expect("compile portable_i128_harness.o");
+        assert!(
+            obj_out.status.success(),
+            "portable_i128_harness.c failed strict C17 compile:\n{}",
+            String::from_utf8_lossy(&obj_out.stderr)
+        );
+        // Confirm zero __udivmodti4 / __divti3 / __modti3 128-bit division helpers in object bytes.
+        let obj_bytes = fs::read(&harness_obj).expect("read portable_i128_harness.o");
+        let obj_ascii = String::from_utf8_lossy(&obj_bytes);
+        assert!(
+            !obj_ascii.contains("__udivmodti4")
+                && !obj_ascii.contains("__divti3")
+                && !obj_ascii.contains("__modti3"),
+            "portable_i128_harness.o emitted forbidden 128-bit division helper symbol"
+        );
+
+        let link_flags: &[&str] = match (host_target.object_format(), host_target.environment()) {
+            (ObjectFormat::Elf, TargetEnvironment::HostedOs) => {
+                &["-m64", "-Wl,-z,relro,-z,now,-z,noexecstack"]
+            }
+            (ObjectFormat::PeCoff, TargetEnvironment::HostedOs) => &[
+                "-m64",
+                "-static",
+                "-Wl,--nxcompat,--dynamicbase,--high-entropy-va",
+            ],
+            _ => panic!("host target must be HostedOs"),
+        };
+        let link_out = Command::new(gcc_bin)
+            .args(link_flags)
+            .arg(&harness_obj)
+            .arg("-o")
+            .arg(&harness_exe)
+            .output()
+            .expect("link portable_i128_harness");
+        assert!(
+            link_out.status.success(),
+            "portable_i128_harness link failed:\n{}",
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+        let run_out = Command::new(&harness_exe)
+            .output()
+            .expect("run portable_i128_harness");
+        assert!(
+            run_out.status.success(),
+            "portable_i128_harness failed with status {:?}:\n{}",
+            run_out.status.code(),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+
+        // Part 2: End-to-end emitted Restricted C17 + bowfin_rt_v2.c compiled with
+        // -DBOWFIN_FORCE_PORTABLE_I128 across in-range extremes and 128-bit range traps,
+        // proving exact parity with the Bowfin reference interpreter.
+        let bow_src = "// Portable two-limb C17 range-math and 128-bit trap parity fixture.\n\
+            type Full64 = range -9223372036854775808..9223372036854775807;\n\
+            type Narrow = range -100..100;\n\
+            fn mk_narrow(v: Narrow) -> Narrow { return v; }\n\
+            fn mk_full(v: Full64) -> Full64 { return v; }\n\
+            fn max_i64() -> Full64 { return mk_full(9223372036854775807); }\n\
+            fn min_i64() -> Full64 { return mk_full(-9223372036854775807) - 1; }\n\
+            fn ok_extremes() -> Narrow {\n\
+                let hi = max_i64();\n\
+                let lo = min_i64();\n\
+                let sum = hi + lo;\n\
+                if sum == -1 {\n\
+                    let n = mk_narrow(42);\n\
+                    return n - 2;\n\
+                }\n\
+                return mk_narrow(0);\n\
+            }\n\
+            fn trap_const_high() -> Narrow {\n\
+                let n = mk_narrow(90);\n\
+                return n + 11;\n\
+            }\n\
+            fn trap_add_max_max() -> Full64 {\n\
+                return max_i64() + max_i64();\n\
+            }\n\
+            fn trap_add_min_min() -> Full64 {\n\
+                return min_i64() + min_i64();\n\
+            }\n\
+            fn trap_sub_min_max() -> Full64 {\n\
+                return min_i64() - max_i64();\n\
+            }\n\
+            fn trap_sub_max_min() -> Full64 {\n\
+                return max_i64() - min_i64();\n\
+            }\n";
+        let bow_exec = prepare_execution(bow_src, AdmissionLimits::default())
+            .expect("prepare portable i128 Bowfin fixture");
+
+        let rt_portable_obj = scratch.dir.join("rt_portable.o");
+        let mut rt_cmd = Command::new(gcc_bin);
+        rt_cmd.args(["-std=c17", "-O0", "-m64"]);
+        if (host_target.object_format(), host_target.environment())
+            == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+        {
+            rt_cmd.arg("-fPIC");
+        }
+        let rt_out = rt_cmd
+            .args([
+                "-fno-strict-aliasing",
+                "-DBOWFIN_FORCE_PORTABLE_I128",
+                "-I",
+            ])
+            .arg(&scratch.dir)
+            .args(["-Wall", "-Wextra", "-Werror", "-c"])
+            .arg(&rt_c)
+            .arg("-o")
+            .arg(&rt_portable_obj)
+            .output()
+            .expect("compile rt_portable.o");
+        assert!(
+            rt_out.status.success(),
+            "bowfin_rt_v2.c failed -DBOWFIN_FORCE_PORTABLE_I128 compile:\n{}",
+            String::from_utf8_lossy(&rt_out.stderr)
+        );
+
+        for (root, expect_ok, expected_substr) in [
+            ("ok_extremes", true, "Narrow(40)"),
+            ("trap_const_high", false, "computed 101"),
+            ("trap_add_max_max", false, "computed 18446744073709551614"),
+            ("trap_add_min_min", false, "computed -18446744073709551616"),
+            ("trap_sub_min_max", false, "computed -18446744073709551615"),
+            ("trap_sub_max_min", false, "computed 18446744073709551615"),
+        ] {
+            let entry_id = bow_exec.entry(root).expect("entry");
+            let interp_res = execute(&bow_exec, entry_id, ExecutionLimits::default());
+            let mut interp_buf: Vec<u8> = Vec::new();
+            match &interp_res {
+                Ok(val) => {
+                    assert!(expect_ok, "{root} expected trap");
+                    let rendered = bow_exec
+                        .render_result(val, ExecutionLimits::default().rendered_output)
+                        .expect("render ok");
+                    write_output(&mut interp_buf, &rendered).expect("write ok");
+                }
+                Err(err) => {
+                    assert!(!expect_ok, "{root} expected ok, got {err}");
+                    let rendered = bow_exec
+                        .render_error(err, ExecutionLimits::default().rendered_output)
+                        .expect("render err");
+                    write_output(&mut interp_buf, &rendered).expect("write err");
+                }
+            }
+            let interp_text = String::from_utf8(interp_buf).expect("utf8 interp");
+            assert!(
+                interp_text.contains(expected_substr),
+                "{root}: interpreter output '{interp_text}' missing '{expected_substr}'"
+            );
+
+            let prepared =
+                prepare_named_native_module_v2_for_target(&bow_exec, root, host_target)
+                    .expect("prepare root");
+            let c17 = prepared.emit_c17().expect("emit c17");
+            let mod_c = scratch.dir.join(format!("{root}.c"));
+            let mod_o = scratch.dir.join(format!("{root}.o"));
+            let mod_exe = scratch.dir.join(format!("{root}{exe_suffix}"));
+            fs::write(&mod_c, c17.as_bytes()).expect("write mod .c");
+
+            let mut mod_cmd = Command::new(gcc_bin);
+            mod_cmd.args(["-std=c17", "-O0", "-m64"]);
+            if (host_target.object_format(), host_target.environment())
+                == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+            {
+                mod_cmd.arg("-fPIC");
+            }
+            let mod_out = mod_cmd
+                .args([
+                    "-fno-strict-aliasing",
+                    "-DBOWFIN_FORCE_PORTABLE_I128",
+                    "-I",
+                ])
+                .arg(&scratch.dir)
+                .args(["-Wall", "-Wextra", "-Werror", "-c"])
+                .arg(&mod_c)
+                .arg("-o")
+                .arg(&mod_o)
+                .output()
+                .expect("compile portable mod .o");
+            assert!(
+                mod_out.status.success(),
+                "{root}.c failed -DBOWFIN_FORCE_PORTABLE_I128 compile:\n{}",
+                String::from_utf8_lossy(&mod_out.stderr)
+            );
+
+            let link_mod = Command::new(gcc_bin)
+                .args(link_flags)
+                .arg(&mod_o)
+                .arg(&rt_portable_obj)
+                .arg("-o")
+                .arg(&mod_exe)
+                .output()
+                .expect("link portable mod exe");
+            assert!(
+                link_mod.status.success(),
+                "{root} link failed:\n{}",
+                String::from_utf8_lossy(&link_mod.stderr)
+            );
+
+            let exec_out = Command::new(&mod_exe).output().expect("run portable mod exe");
+            if expect_ok {
+                assert_eq!(exec_out.status.code(), Some(0));
+                assert!(exec_out.stderr.is_empty());
+                let stdout_norm =
+                    String::from_utf8_lossy(&exec_out.stdout).replace("\r\n", "\n");
+                assert_eq!(stdout_norm, interp_text);
+            } else {
+                assert_eq!(exec_out.status.code(), Some(1));
+                assert!(exec_out.stdout.is_empty());
+                let stderr_norm =
+                    String::from_utf8_lossy(&exec_out.stderr).replace("\r\n", "\n");
+                assert_eq!(stderr_norm, interp_text);
+            }
+        }
+    }
+
+    // Verify Target #3 Phase 1 driver, toolchain-discovery, and session boundaries
+    // for NativeTarget::Thumbv7emNoneEabihf: offline EmitLlvmIr and EmitC17 succeed
+    // without host tools; Executable, SharedObject, gcc target probing, and
+    // in-process session loading fail closed with zero backticks; and when host
+    // llc-18 / gcc are present, Cortex-M4F ELF object compilation and the portable
+    // two-limb -DBOWFIN_FORCE_PORTABLE_I128 C17 fallback execute and pass.
+    #[test]
+    fn cortex_m4f_driver_offline_emission_succeeds_and_freestanding_linking_and_sessions_fail_closed()
+    {
+        use super::super::abi::NativeTarget;
+        use super::super::prepare_named_native_module_v2_for_target;
+        use super::super::session::{validate_session_target, NativeSessionError};
+        use super::{
+            admit_native_build_for_target, compile_native_executable_with_host,
+            compile_prepared_shared_object_with_host, resolve_authentic_gcc,
+            resolve_authentic_gcc_for_target, resolve_pinned_llc, verify_gcc_banners_and_macros,
+        };
+
+        let source = "// Cortex-M4F driver and pointer-alignment smoke fixture.\n\
+            type Percent = range 0..100;\n\
+            fn mk_pct(p: Percent) -> Percent { return p; }\n\
+            fn bump(a: &Percent, b: &mut Percent) -> Percent {\n\
+                *b = *a + 5;\n\
+                return *b;\n\
+            }\n\
+            fn demo() -> Percent {\n\
+                let a = mk_pct(40);\n\
+                let mut b = mk_pct(0);\n\
+                return bump(&a, &mut b);\n\
+            }\n";
+        let exec = prepare_execution(source, AdmissionLimits::default()).expect("prepare");
+        let scratch = ScratchWorkspace::new("cm4f-phase1").expect("scratch");
+
+        let missing_llc = scratch.dir.join("missing-llc-18");
+        let missing_gcc = scratch.dir.join("missing-arm-none-eabi-gcc");
+        let arm_ll_path = scratch.dir.join("ordinary_cm4f.ll");
+        let arm_c_path = scratch.dir.join("ordinary_cm4f.c");
+
+        let s_ll =
+            admit_native_build_for_target(&exec, "demo", NativeTarget::Thumbv7emNoneEabihf)
+                .expect("admit cm4f llvm");
+        assert_eq!(s_ll.target(), NativeTarget::Thumbv7emNoneEabihf);
+        assert_eq!(s_ll.root_function_name(), "demo");
+        s_ll.finish(&NativeBuildRequest {
+            mode: NativeOutputMode::EmitLlvmIr,
+            output_path: arm_ll_path.clone(),
+            llc_override: Some(missing_llc.clone()),
+            gcc_override: Some(missing_gcc.clone()),
+        })
+        .expect("offline Cortex-M4F LLVM IR emission must not probe host tools");
+
+        let ll_bytes = fs::read(&arm_ll_path).expect("read cm4f .ll");
+        assert!(!ll_bytes.contains(&0x60));
+        let ll_text = String::from_utf8(ll_bytes).expect("utf8 .ll");
+        assert!(ll_text.contains("target triple = \"thumbv7em-none-eabihf\""));
+        assert!(ll_text.contains(
+            "target datalayout = \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\""
+        ));
+        assert!(!ll_text.contains(".note.GNU-stack"));
+        assert!(!ll_text.contains(".previous"));
+        assert!(ll_text.contains("alloca ptr, align 4"));
+        assert!(!ll_text.contains("alloca ptr, align 8"));
+
+        let s_c = admit_native_build_for_target(&exec, "demo", NativeTarget::Thumbv7emNoneEabihf)
+            .expect("admit cm4f c17");
+        s_c.finish(&NativeBuildRequest {
+            mode: NativeOutputMode::EmitC17,
+            output_path: arm_c_path.clone(),
+            llc_override: Some(missing_llc.clone()),
+            gcc_override: Some(missing_gcc.clone()),
+        })
+        .expect("offline Cortex-M4F C17 emission must not probe host tools");
+
+        let c_bytes = fs::read(&arm_c_path).expect("read cm4f .c");
+        assert!(!c_bytes.contains(&0x60));
+        let c_text = String::from_utf8(c_bytes).expect("utf8 .c");
+        assert!(c_text.contains("Target Triple  : thumbv7em-none-eabihf"));
+        assert!(!c_text.contains("__int128"));
+
+        // Executable and SharedObject linking fail closed for Thumbv7emNoneEabihf
+        // (even if host_target is synthetically forced to Some(Thumbv7emNoneEabihf))
+        // with plain-text zero-backtick diagnostics and zero output file created.
+        let prepared = prepare_named_native_module_v2_for_target(
+            &exec,
+            "demo",
+            NativeTarget::Thumbv7emNoneEabihf,
+        )
+        .expect("prepare cm4f");
+        for backend in [NativeBackend::Llvm, NativeBackend::C] {
+            let never_elf = scratch.dir.join("never_linked.elf");
+            let req_exe = NativeBuildRequest {
+                mode: NativeOutputMode::Executable(backend),
+                output_path: never_elf.clone(),
+                llc_override: None,
+                gcc_override: None,
+            };
+            let exe_err = compile_native_executable_with_host(
+                &prepared,
+                backend,
+                &req_exe,
+                Some(NativeTarget::Thumbv7emNoneEabihf),
+            )
+            .expect_err("freestanding executable linking must fail closed in Phase 1");
+            assert!(!never_elf.exists());
+            assert!(exe_err.to_string().contains("thumbv7em-none-eabihf"));
+            assert!(exe_err.to_string().contains("--emit-llvm or --emit-c"));
+            assert!(!exe_err.to_string().as_bytes().contains(&0x60));
+
+            let never_so = scratch.dir.join("never_linked_so");
+            let so_err = compile_prepared_shared_object_with_host(
+                &prepared,
+                backend,
+                &never_so,
+                None,
+                None,
+                Some(NativeTarget::Thumbv7emNoneEabihf),
+            )
+            .expect_err("freestanding shared-object linking must fail closed");
+            assert!(!never_so.exists());
+            assert!(so_err.to_string().contains("thumbv7em-none-eabihf"));
+            assert!(!so_err.to_string().as_bytes().contains(&0x60));
+        }
+
+        let gcc_probe_err =
+            resolve_authentic_gcc_for_target(None, NativeTarget::Thumbv7emNoneEabihf)
+                .expect_err("Phase 1 freestanding gcc discovery must fail closed");
+        assert!(gcc_probe_err.contains("thumbv7em-none-eabihf"));
+        assert!(!gcc_probe_err.as_bytes().contains(&0x60));
+
+        let macro_err = verify_gcc_banners_and_macros(
+            std::path::Path::new("arm-none-eabi-gcc"),
+            "gcc version 13.2.1\n",
+            "#define __GNUC__ 13\n#define __arm__ 1\n",
+            NativeTarget::Thumbv7emNoneEabihf,
+        )
+        .expect_err("Phase 1 freestanding macro gate must fail closed");
+        assert!(!macro_err.as_bytes().contains(&0x60));
+
+        let sess_err = validate_session_target(NativeTarget::Thumbv7emNoneEabihf)
+            .expect_err("freestanding session target must fail closed");
+        assert!(matches!(
+            sess_err,
+            NativeSessionError::UnsupportedPlatform(_)
+        ));
+        assert!(!sess_err.to_string().as_bytes().contains(&0x60));
+
+        // When pinned LLVM 18 llc is available in the current environment, also
+        // compile the emitted Cortex-M4F LLVM IR directly to a 32-bit ARM ELF object.
+        if let Ok(llc_bin) = resolve_pinned_llc(None) {
+            let arm_obj = scratch.dir.join("ordinary_cm4f.o");
+            let llc_out = std::process::Command::new(&llc_bin)
+                .args([
+                    "-O0",
+                    "-mtriple=thumbv7em-none-eabihf",
+                    "-mcpu=cortex-m4",
+                    "-filetype=obj",
+                ])
+                .arg(&arm_ll_path)
+                .arg("-o")
+                .arg(&arm_obj)
+                .output()
+                .expect("spawn llc Cortex-M4F smoke compile");
+            assert!(
+                llc_out.status.success(),
+                "llc-18 Cortex-M4F compilation failed:\n{}",
+                String::from_utf8_lossy(&llc_out.stderr)
+            );
+            let obj_bytes = fs::read(&arm_obj).expect("read Cortex-M4F ELF object");
+            // 0x7fELF, ELFCLASS32 (1), ELFDATA2LSB (1), ET_REL (1), EM_ARM (40 = 0x28).
+            assert!(obj_bytes.len() >= 52);
+            assert_eq!(&obj_bytes[0..4], b"\x7fELF");
+            assert_eq!(obj_bytes[4], 1, "expected 32-bit ELFCLASS32");
+            assert_eq!(obj_bytes[5], 1, "expected little-endian ELFDATA2LSB");
+            assert_eq!(u16::from_le_bytes([obj_bytes[16], obj_bytes[17]]), 1);
+            assert_eq!(u16::from_le_bytes([obj_bytes[18], obj_bytes[19]]), 40);
+        }
+
+        // When authentic GNU gcc is available on the host, execute the full
+        // -DBOWFIN_FORCE_PORTABLE_I128 two-limb C17 arithmetic, decimal formatting,
+        // and range-trap parity verification suite during standard cargo test too.
+        if let Ok(gcc_bin) = resolve_authentic_gcc(None) {
+            run_portable_i128_c17_verification_suite(&gcc_bin);
+        }
+    }
+
+    // Mandatory Stage N2 toolchain-backed verification for Target #3 Phase 1
+    // (executed in Linux stage-n2a-native and Windows stage-n2-windows-authentic-parity):
+    // 1. Confirm opt-18 -mtriple=thumbv7em-none-eabihf -mcpu=cortex-m4 synthesizes
+    //    the exact locked NativeTarget::Thumbv7emNoneEabihf datalayout string.
+    // 2. Compile emitted thumbv7em-none-eabihf LLVM IR across all 38 eligible
+    //    corpus examples plus sentinel.bow via llc-18 -O0 -mtriple=thumbv7em-none-eabihf
+    //    -mcpu=cortex-m4 -filetype=obj, verifying 32-bit EM_ARM hard-float EABI
+    //    ELF headers and bowfin_rt_v2_*-only undefined external symbols.
+    // 3. Compile and execute the -DBOWFIN_FORCE_PORTABLE_I128 C17 two-limb
+    //    arithmetic, decimal formatting, and range-trap parity suite via authentic gcc.
+    #[test]
+    #[ignore = "requires pinned LLVM 18 opt, llc, and llvm-nm plus authentic GNU gcc; run with --ignored"]
+    fn cortex_m4f_llvm18_corpus_object_codegen_and_portable_i128_c17_parity() {
+        use std::collections::BTreeSet;
+        use std::path::Path;
+        use std::process::Command;
+
+        use crate::execution::prepare_execution_with_profile;
+        use crate::trusted::{Grants, Scenario, Selection};
+
+        use super::super::abi::NativeTarget;
+        use super::super::prepare_named_native_module_v2_for_target;
+        use super::super::tests::{prepare_example_executable, ELIGIBLE_EXAMPLE_SPECS};
+        use super::{resolve_authentic_gcc, resolve_pinned_llc};
+
+        let opt_bin = resolve_pinned_llvm18_tool("opt", "opt-18");
+        let llc_bin = resolve_pinned_llc(None)
+            .unwrap_or_else(|_| resolve_pinned_llvm18_tool("llc", "llc-18"));
+        let nm_bin = resolve_pinned_llvm18_tool("llvm-nm", "llvm-nm-18");
+        let gcc_bin =
+            resolve_authentic_gcc(None).expect("authentic GNU gcc required for Stage N2 parity");
+        let scratch = ScratchWorkspace::new("cm4f-llvm18-corpus").expect("scratch");
+
+        // 1. Confirm LLVM 18 synthesizes the exact locked Cortex-M4F AAPCS datalayout.
+        let probe_in = scratch.dir.join("cm4f_dl_probe.ll");
+        fs::write(
+            &probe_in,
+            "define void @bowfin_cm4f_dl_probe() {\n  ret void\n}\n",
+        )
+        .expect("write Cortex-M4F datalayout probe");
+        let opt_out = Command::new(&opt_bin)
+            .args([
+                "-mtriple=thumbv7em-none-eabihf",
+                "-mcpu=cortex-m4",
+                "-S",
+                "-passes=no-op-module",
+            ])
+            .arg(&probe_in)
+            .output()
+            .expect("run opt-18 Cortex-M4F datalayout probe");
+        assert!(
+            opt_out.status.success(),
+            "opt-18 failed on Cortex-M4F datalayout probe:\n{}",
+            String::from_utf8_lossy(&opt_out.stderr)
+        );
+        let opt_ir = String::from_utf8_lossy(&opt_out.stdout);
+        let synthesized_dl = opt_ir
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("target datalayout = \"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+            })
+            .unwrap_or_else(|| panic!("opt-18 output missing target datalayout:\n{opt_ir}"));
+        assert_eq!(
+            synthesized_dl,
+            NativeTarget::Thumbv7emNoneEabihf.llvm_datalayout(),
+            "LLVM 18 synthesized Cortex-M4F datalayout drifted from NativeTarget::Thumbv7emNoneEabihf"
+        );
+
+        // Helper compiling one thumbv7em-none-eabihf LLVM IR module to an ARM ELF
+        // object via llc-18 -O0 -mtriple=thumbv7em-none-eabihf -mcpu=cortex-m4 and
+        // auditing ELF32 EM_ARM headers + bowfin_rt_v2_*-only undefined symbols.
+        let compile_and_audit_arm_ir = |stem: &str, ir: &str| {
+            let ll_file = scratch.dir.join(format!("{stem}.ll"));
+            let obj_file = scratch.dir.join(format!("{stem}.o"));
+            fs::write(&ll_file, ir.as_bytes()).expect("write arm .ll");
+            let llc_out = Command::new(&llc_bin)
+                .args([
+                    "-O0",
+                    "-mtriple=thumbv7em-none-eabihf",
+                    "-mcpu=cortex-m4",
+                    "-filetype=obj",
+                ])
+                .arg(&ll_file)
+                .arg("-o")
+                .arg(&obj_file)
+                .output()
+                .expect("run llc-18 for thumbv7em-none-eabihf");
+            assert!(
+                llc_out.status.success(),
+                "{stem}: llc-18 Cortex-M4F compile failed:\n{}",
+                String::from_utf8_lossy(&llc_out.stderr)
+            );
+            let obj_bytes = fs::read(&obj_file).expect("read arm .o");
+            assert!(obj_bytes.len() >= 52, "{stem}: truncated ELF32 header");
+            assert_eq!(&obj_bytes[0..4], b"\x7fELF", "{stem}: bad ELF magic");
+            assert_eq!(obj_bytes[4], 1, "{stem}: expected ELFCLASS32");
+            assert_eq!(obj_bytes[5], 1, "{stem}: expected ELFDATA2LSB");
+            assert_eq!(
+                u16::from_le_bytes([obj_bytes[16], obj_bytes[17]]),
+                1,
+                "{stem}: expected ET_REL"
+            );
+            assert_eq!(
+                u16::from_le_bytes([obj_bytes[18], obj_bytes[19]]),
+                40,
+                "{stem}: expected EM_ARM (40)"
+            );
+            let e_flags = u32::from_le_bytes([
+                obj_bytes[36],
+                obj_bytes[37],
+                obj_bytes[38],
+                obj_bytes[39],
+            ]);
+            assert_ne!(
+                e_flags & 0x0500_0000,
+                0,
+                "{stem}: expected ARM EABI version5 flags in e_flags (0x{e_flags:08x})"
+            );
+
+            let nm_undef = Command::new(&nm_bin)
+                .arg("-u")
+                .arg(&obj_file)
+                .output()
+                .expect("run llvm-nm-18 -u on Cortex-M4F ELF object");
+            assert!(nm_undef.status.success());
+            let undef_text = String::from_utf8_lossy(&nm_undef.stdout);
+            let mut undef_syms = BTreeSet::new();
+            for line in undef_text.lines() {
+                if let Some(sym) = line.split_whitespace().last() {
+                    if !sym.is_empty() && sym != "U" {
+                        undef_syms.insert(sym.to_owned());
+                    }
+                }
+            }
+            for sym in &undef_syms {
+                assert!(
+                    sym.starts_with("bowfin_rt_v2_"),
+                    "{stem}: unauthorized external ARM ELF symbol {sym} (full set: {undef_syms:?})"
+                );
+            }
+        };
+
+        // 2. Compile all 38 eligible corpus examples + sentinel.bow monitor via llc-18.
+        let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("examples");
+        assert_eq!(ELIGIBLE_EXAMPLE_SPECS.len(), 38);
+        for (idx, &(file_name, _, driver_suffix, _)) in ELIGIBLE_EXAMPLE_SPECS.iter().enumerate() {
+            let source = fs::read_to_string(examples_dir.join(file_name)).expect("read example");
+            let wrapped = format!("{source}\n{driver_suffix}\n");
+            let executable = prepare_example_executable(file_name, &wrapped, &["__n2a_driver"]);
+            let prepared = prepare_named_native_module_v2_for_target(
+                &executable,
+                "__n2a_driver",
+                NativeTarget::Thumbv7emNoneEabihf,
+            )
+            .expect("prepare Cortex-M4F example");
+            let arm_ir = prepared.emit_llvm_ir().expect("emit Cortex-M4F LLVM IR");
+            compile_and_audit_arm_ir(&format!("ex_{idx}_{file_name}"), &arm_ir);
+        }
+
+        let sentinel_src = include_str!("../../../examples/sentinel.bow");
+        let sentinel_limits = AdmissionLimits {
+            tokens: 2048,
+            frontend_work: 10_000_000_000_000_000,
+            working_storage: 1_073_741_824,
+            diagnostic_storage: 4_194_304,
+            ..AdmissionLimits::default()
+        };
+        let selection = Selection::sensor_demo(Scenario::Warning, Grants::ALL, &["monitor"])
+            .expect("selection")
+            .with_sensor_limit(1)
+            .expect("sensor limit");
+        let sentinel_exec =
+            prepare_execution_with_profile(sentinel_src, sentinel_limits, &selection)
+                .expect("prepare sentinel");
+        let sentinel_arm = prepare_named_native_module_v2_for_target(
+            &sentinel_exec,
+            "monitor",
+            NativeTarget::Thumbv7emNoneEabihf,
+        )
+        .expect("prepare sentinel arm");
+        let sentinel_ir = sentinel_arm.emit_llvm_ir().expect("sentinel arm ir");
+        compile_and_audit_arm_ir("sentinel_monitor_cm4f", &sentinel_ir);
+
+        // 3. Execute the mandatory -DBOWFIN_FORCE_PORTABLE_I128 C17 arithmetic,
+        //    decimal formatting, and range-trap parity suite.
+        run_portable_i128_c17_verification_suite(&gcc_bin);
     }
 }
