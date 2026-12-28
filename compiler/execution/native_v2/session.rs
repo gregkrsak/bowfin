@@ -1516,8 +1516,7 @@ impl<'a> NativeExecutionSessionV2<'a> {
                         CustodyHolder::ReleasingCursor
                     } else {
                         CustodyHolder::ActiveExecution
-                    }
-                ;
+                    };
 
                 slots.push(CustodySlotSnapshot {
                     slot_index: idx,
