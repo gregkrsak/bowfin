@@ -1516,7 +1516,8 @@ impl<'a> NativeExecutionSessionV2<'a> {
                         CustodyHolder::ReleasingCursor
                     } else {
                         CustodyHolder::ActiveExecution
-                    };
+                    }
+                ;
 
                 slots.push(CustodySlotSnapshot {
                     slot_index: idx,
@@ -2423,7 +2424,7 @@ fn decode_result_layers(
                 });
                 return Ok(layers);
             }
-            PlanTypeV2::Record(record_id)) => {
+            PlanTypeV2::Record(record_id) => {
                 let fields = decode_record_fields(executable, plan, record_id, payload_bytes)?;
                 layers.push(ResultLayer {
                     ty: current_id,
