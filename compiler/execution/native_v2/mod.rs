@@ -2250,15 +2250,13 @@ fn demo() -> Result<success: Reading, failure: SensorError> effects io {
     // enforcing 4-byte AAPCS pointer alignment, freestanding .note.GNU-stack
     // omission, cross-wired triple/datalayout rejection, and x86_64 parity.
     #[test]
-    fn cortex_m4f_target_emits_all_38_examples_enforces_4_byte_ptr_alignment_and_preserves_x86_64_parity()
-    {
+    fn cortex_m4f_target_emits_all_38_examples_enforces_4_byte_ptr_alignment_and_preserves_x86_64_parity(
+    ) {
         use super::abi::{
             NativeTarget, LLVM_DATALAYOUT_THUMBV7EM_NONE_EABIHF, LLVM_DATALAYOUT_X86_64_LINUX_GNU,
             LLVM_DATALAYOUT_X86_64_WINDOWS_GNU, TARGET_TRIPLE_THUMBV7EM_NONE_EABIHF,
         };
-        use super::driver::{
-            admit_native_build_for_target, NativeBuildRequest, NativeOutputMode,
-        };
+        use super::driver::{admit_native_build_for_target, NativeBuildRequest, NativeOutputMode};
         use super::emit_c::emit_c17;
         use super::emit_llvm::emit_llvm_ir;
         use super::plan::lower_plan_for_target;
@@ -2386,8 +2384,8 @@ fn demo() -> Result<success: Reading, failure: SensorError> effects io {
         //    on 64-bit x86_64) plus DerefRead, DerefWrite, ReadRefField, WriteRefField,
         //    and CheckedAdd/CheckedSub range math.
         let multi_ref_src = "// Multi-reference alignment and range math regression fixture.\n            type Small = range -50..150;\n            record Pair { left: Small, right: Small }\n            fn mk_small(v: Small) -> Small { return v; }\n            fn combine_refs(a: &Small, b: &mut Small, p: &mut Pair, flag: &mut bool) -> Small {\n                *flag = !(*flag);\n                p.right = p.left + *a;\n                *b = p.right - 5;\n                return *b;\n            }\n            fn demo() -> Small {\n                let a = mk_small(20);\n                let mut b = mk_small(10);\n                let mut p = Pair { left: 30, right: 0 };\n                let mut flag = false;\n                let out = combine_refs(&a, &mut b, &mut p, &mut flag);\n                if flag { return out; }\n                return b;\n            }\n";
-        let multi_exec =
-            prepare_execution(multi_ref_src, AdmissionLimits::default()).expect("prepare multi_ref");
+        let multi_exec = prepare_execution(multi_ref_src, AdmissionLimits::default())
+            .expect("prepare multi_ref");
 
         let linux_multi = prepare_named_native_module_v2_for_target(
             &multi_exec,
@@ -2469,7 +2467,8 @@ fn demo() -> Result<success: Reading, failure: SensorError> effects io {
             linux_c
         );
         assert!(win_c.contains("#define BOWFIN_V2_DEFINING_MODULE_META 1"));
-        assert!(win_c.contains("__declspec(dllexport) const BowfinModuleMetaV2 bowfin_v2_module_meta = {"));
+        assert!(win_c
+            .contains("__declspec(dllexport) const BowfinModuleMetaV2 bowfin_v2_module_meta = {"));
 
         // 3. Sentinel custody frames (cleanup_frame + TrustedRead ptr load) also
         //    use align 4 on Cortex-M4F and align 8 on Linux/Win64.
