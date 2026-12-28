@@ -24,7 +24,7 @@ use crate::{
 };
 pub use machine::conformance;
 pub use machine::trusted::{Event as TrustedEvent, ExecutionSession};
-pub use native_v2::abi::{NativeTarget, ObjectFormat};
+pub use native_v2::abi::{NativeTarget, ObjectFormat, TargetEnvironment};
 pub use native_v2::custody_view::{
     ActualCustodyView, CustodyCompletionPhase, CustodyCompletionState, CustodyCorrespondence,
     CustodyEngineKind, CustodyEngineProvenance, CustodyHolder, CustodyLiveSensor,

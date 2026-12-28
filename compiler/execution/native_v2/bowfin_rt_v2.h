@@ -25,6 +25,132 @@ extern "C" {
 #define BOWFIN_V2_NO_RANGE_ID UINT32_MAX
 #define BOWFIN_V2_RESOURCE_HANDLE_NULL UINT64_C(0)
 
+/*
+ * Portable 128-bit signed range-check integer abstraction (bowfin_i128).
+ *
+ * On 64-bit targets where the C compiler defines __SIZEOF_INT128__ and
+ * BOWFIN_FORCE_PORTABLE_I128 is not requested, bowfin_i128 lowers directly to
+ * native hardware 128-bit integers (performing addition and subtraction on
+ * unsigned 128-bit bit patterns so wraparound never triggers C17 signed
+ * overflow undefined behavior).
+ *
+ * On 32-bit freestanding targets such as ARM Cortex-M4F (thumbv7em-none-eabihf)
+ * where __SIZEOF_INT128__ is absent, or when BOWFIN_FORCE_PORTABLE_I128 is
+ * defined for cross-platform verification, bowfin_i128 lowers to a pure ISO C17
+ * freestanding two-limb two's-complement struct { uint64_t lo; int64_t hi; }
+ * requiring zero compiler-rt or libgcc 128-bit helper symbols.
+ */
+#if defined(__SIZEOF_INT128__) && !defined(BOWFIN_FORCE_PORTABLE_I128)
+__extension__ typedef __int128 bowfin_i128;
+__extension__ typedef unsigned __int128 bowfin_u128;
+
+/* Sign-extend a 64-bit signed integer into a 128-bit signed range value. */
+static inline bowfin_i128 bowfin_i128_from_i64(int64_t v) {
+    return (bowfin_i128)v;
+}
+
+/* Compute two's-complement 128-bit sum without C17 signed-overflow UB. */
+static inline bowfin_i128 bowfin_i128_add(bowfin_i128 a, bowfin_i128 b) {
+    return (bowfin_i128)((bowfin_u128)a + (bowfin_u128)b);
+}
+
+/* Compute two's-complement 128-bit difference without C17 signed-overflow UB. */
+static inline bowfin_i128 bowfin_i128_sub(bowfin_i128 a, bowfin_i128 b) {
+    return (bowfin_i128)((bowfin_u128)a - (bowfin_u128)b);
+}
+
+/* Compare two signed 128-bit values, returning -1, 0, or +1. */
+static inline int bowfin_i128_cmp(bowfin_i128 a, bowfin_i128 b) {
+    return (a > b) - (a < b);
+}
+
+/* Extract the low 64-bit unsigned limb of a 128-bit signed trap witness. */
+static inline uint64_t bowfin_i128_lo(bowfin_i128 v) {
+    return (uint64_t)(bowfin_u128)v;
+}
+
+/* Extract the high 64-bit signed limb of a 128-bit signed trap witness. */
+static inline int64_t bowfin_i128_hi(bowfin_i128 v) {
+    return (int64_t)(uint64_t)(((bowfin_u128)v) >> 64);
+}
+
+/* Narrow an in-range 128-bit signed value back to int64_t after bounds checks. */
+static inline int64_t bowfin_i128_to_i64(bowfin_i128 v) {
+    return (int64_t)(uint64_t)(bowfin_u128)v;
+}
+#else
+typedef struct bowfin_i128 {
+    uint64_t lo;
+    int64_t hi;
+} bowfin_i128;
+
+/* Sign-extend a 64-bit signed integer into { lo, hi } two's-complement limbs. */
+static inline bowfin_i128 bowfin_i128_from_i64(int64_t v) {
+    bowfin_i128 r;
+    r.lo = (uint64_t)v;
+    r.hi = v < INT64_C(0) ? INT64_C(-1) : INT64_C(0);
+    return r;
+}
+
+/* Add two 128-bit signed two-limb values with explicit unsigned low-limb carry. */
+static inline bowfin_i128 bowfin_i128_add(bowfin_i128 a, bowfin_i128 b) {
+    bowfin_i128 r;
+    uint64_t sum_lo = a.lo + b.lo;
+    uint64_t carry = sum_lo < a.lo ? UINT64_C(1) : UINT64_C(0);
+    uint64_t sum_hi = (uint64_t)a.hi + (uint64_t)b.hi + carry;
+    r.lo = sum_lo;
+    r.hi = (int64_t)sum_hi;
+    return r;
+}
+
+/* Subtract two 128-bit signed two-limb values with explicit unsigned borrow. */
+static inline bowfin_i128 bowfin_i128_sub(bowfin_i128 a, bowfin_i128 b) {
+    bowfin_i128 r;
+    uint64_t borrow = a.lo < b.lo ? UINT64_C(1) : UINT64_C(0);
+    uint64_t diff_lo = a.lo - b.lo;
+    uint64_t diff_hi = (uint64_t)a.hi - (uint64_t)b.hi - borrow;
+    r.lo = diff_lo;
+    r.hi = (int64_t)diff_hi;
+    return r;
+}
+
+/* Compare two signed 128-bit two's-complement values (-1, 0, or +1): signed
+ * high limbs determine sign and coarse magnitude; unsigned low limbs break ties. */
+static inline int bowfin_i128_cmp(bowfin_i128 a, bowfin_i128 b) {
+    if (a.hi < b.hi) {
+        return -1;
+    }
+    if (a.hi > b.hi) {
+        return 1;
+    }
+    if (a.lo < b.lo) {
+        return -1;
+    }
+    if (a.lo > b.lo) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Extract the low 64-bit unsigned limb of a 128-bit signed trap witness. */
+static inline uint64_t bowfin_i128_lo(bowfin_i128 v) {
+    return v.lo;
+}
+
+/* Extract the high 64-bit signed limb of a 128-bit signed trap witness. */
+static inline int64_t bowfin_i128_hi(bowfin_i128 v) {
+    return v.hi;
+}
+
+/* Narrow an in-range 128-bit signed value back to int64_t after bounds checks. */
+static inline int64_t bowfin_i128_to_i64(bowfin_i128 v) {
+    return (int64_t)v.lo;
+}
+#endif
+
+_Static_assert(sizeof(bowfin_i128) == 16u, "bowfin_i128 size");
+_Static_assert(_Alignof(bowfin_i128) >= 8u, "bowfin_i128 align");
+
 typedef uint32_t BowfinStatus;
 
 enum BowfinStatusCode {
@@ -40,7 +166,7 @@ enum BowfinStatusCode {
 };
 
 /*
- * Stop subkind flags stored in BowfinExecCtx::reserved_flags to refine
+ * Stop subkind flags stored in BowfinExecCtx::stop_subkind to refine
  * configured-limit and host-failure diagnostics without changing BowfinStatus.
  */
 enum BowfinStopSubkindV2 {
@@ -285,12 +411,12 @@ typedef struct BowfinExecCtx {
     uint32_t trace_align_pad;
     uint32_t trace_call_sites[BOWFIN_V2_TRACE_CAPACITY];
 
-    /* Stage N2B-2 native custody and stop-subkind tail (offsets 320..352). */
+    /* Stage N2B-2 native custody and stop-subkind tail (320..352 on 64-bit; 320..344 on 32-bit). */
     void *cleanup_frame_head;
     void *custody_table;
     void *host_ops;
     uint32_t terminal_state_tag;
-    uint32_t reserved_flags;
+    uint32_t stop_subkind;
 } BowfinExecCtx;
 
 typedef struct BowfinRangeMetaV2 {
@@ -446,17 +572,44 @@ _Static_assert(offsetof(BowfinExecCtx, cleanup_frame_head) == 320u, "offset clea
 _Static_assert(offsetof(BowfinExecCtx, custody_table) == 328u, "offset custody_table");
 _Static_assert(offsetof(BowfinExecCtx, host_ops) == 336u, "offset host_ops");
 _Static_assert(offsetof(BowfinExecCtx, terminal_state_tag) == 344u, "offset terminal_state_tag");
-_Static_assert(offsetof(BowfinExecCtx, reserved_flags) == 348u, "offset reserved_flags");
+_Static_assert(offsetof(BowfinExecCtx, stop_subkind) == 348u, "offset stop_subkind");
 _Static_assert(sizeof(BowfinExecCtx) == 352u, "BowfinExecCtx 64-bit size");
 
 _Static_assert(sizeof(BowfinCleanupFrameV2) == 16u, "BowfinCleanupFrameV2 64-bit size");
 _Static_assert(sizeof(BowfinHostOpsV2) == 40u, "BowfinHostOpsV2 64-bit size");
 _Static_assert(sizeof(BowfinRangeMetaV2) == 32u, "BowfinRangeMetaV2 64-bit size");
+_Static_assert(offsetof(BowfinRangeMetaV2, min_val) == 16u, "offset min_val 64-bit");
 _Static_assert(sizeof(BowfinFieldMetaV2) == 24u, "BowfinFieldMetaV2 64-bit size");
 _Static_assert(sizeof(BowfinRecordMetaV2) == 32u, "BowfinRecordMetaV2 64-bit size");
 _Static_assert(sizeof(BowfinFunctionMetaV2) == 16u, "BowfinFunctionMetaV2 64-bit size");
 _Static_assert(offsetof(BowfinModuleMetaV2, root_thunk) == 80u, "offset root_thunk");
 _Static_assert(sizeof(BowfinModuleMetaV2) == 144u, "BowfinModuleMetaV2 64-bit size");
+#elif INTPTR_MAX == INT32_MAX
+/*
+ * 32-bit AAPCS (thumbv7em-none-eabihf) layout and field-offset invariants:
+ * pointers are 4 bytes (align 4) while int64_t and uint64_t remain 8-byte
+ * aligned, placing 4 bytes of padding before BowfinRangeMetaV2::min_val
+ * (offset 16, size 32) and 4 bytes of trailing padding at the end of
+ * BowfinExecCtx (offset 340 -> size 344).
+ */
+_Static_assert(offsetof(BowfinExecCtx, custody_table) == 324u, "offset custody_table 32-bit");
+_Static_assert(offsetof(BowfinExecCtx, host_ops) == 328u, "offset host_ops 32-bit");
+_Static_assert(offsetof(BowfinExecCtx, terminal_state_tag) == 332u, "offset terminal_state_tag 32-bit");
+_Static_assert(offsetof(BowfinExecCtx, stop_subkind) == 336u, "offset stop_subkind 32-bit");
+_Static_assert(sizeof(BowfinExecCtx) == 344u, "BowfinExecCtx 32-bit size");
+
+_Static_assert(sizeof(BowfinCleanupFrameV2) == 12u, "BowfinCleanupFrameV2 32-bit size");
+_Static_assert(_Alignof(BowfinCleanupFrameV2) == 4u, "BowfinCleanupFrameV2 32-bit align");
+_Static_assert(sizeof(BowfinHostOpsV2) == 20u, "BowfinHostOpsV2 32-bit size");
+_Static_assert(sizeof(BowfinRangeMetaV2) == 32u, "BowfinRangeMetaV2 32-bit size");
+_Static_assert(offsetof(BowfinRangeMetaV2, min_val) == 16u, "offset min_val 32-bit");
+_Static_assert(sizeof(BowfinFieldMetaV2) == 20u, "BowfinFieldMetaV2 32-bit size");
+_Static_assert(sizeof(BowfinRecordMetaV2) == 24u, "BowfinRecordMetaV2 32-bit size");
+_Static_assert(sizeof(BowfinFunctionMetaV2) == 12u, "BowfinFunctionMetaV2 32-bit size");
+_Static_assert(offsetof(BowfinModuleMetaV2, root_thunk) == 80u, "offset root_thunk 32-bit");
+_Static_assert(sizeof(BowfinModuleMetaV2) == 112u, "BowfinModuleMetaV2 32-bit size");
+#else
+_Static_assert(0, "BowfinAbiV2 supports only 32-bit and 64-bit pointer targets");
 #endif
 
 /* Versioned runtime primitive boundary invoked by Direct LLVM and Restricted C17. */
