@@ -2,15 +2,20 @@
 //!
 //! Consumes only ValidatedNativePlanV2 (never raw MIR or unvalidated
 //! NativePlanV2) and emits self-contained C17 translation units targeting
-//! authentic gcc with -std=c17 -O0 -m64 -fPIC -fno-strict-aliasing -Wall -Wextra -Werror:
+//! authentic GNU C17 compilers across 64-bit hosted x86_64 and 32-bit
+//! freestanding ARM Cortex-M4F (thumbv7em-none-eabihf) targets:
 //! - includes only bowfin_rt_v2.h (freestanding stddef.h and stdint.h),
-//! - declares __extension__ typedef __int128 bowfin_i128,
+//! - routes all 128-bit signed range conversions, additions, subtractions,
+//!   bounds checks, and trap-witness extractions through portable bowfin_i128
+//!   inline helpers (native 128-bit integers on 64-bit targets; freestanding
+//!   two-limb { uint64_t lo; int64_t hi; } ISO C17 fallback on 32-bit targets
+//!   or under BOWFIN_FORCE_PORTABLE_I128),
 //! - uses canonical numeric C identifiers so Bowfin identifiers can never
 //!   collide with C17 keywords or runtime symbols,
 //! - performs recursive scalar-by-scalar transfers and zero-initializations
 //!   across records, linear Sensor resource handles, and two-payload Result
-//!   structs (without C17 unions) so gcc -O0 never synthesizes implicit memcpy
-//!   or memset calls,
+//!   structs (without C17 unions) so -O0 compilation never synthesizes
+//!   implicit memcpy or memset calls,
 //! - manages stack-allocated BowfinCleanupFrameV2 LIFO custody nodes, lexical
 //!   and parameter cleanup::Flow release schedules, and sensor-demo trusted
 //!   host bindings,
@@ -545,11 +550,10 @@ pub(in crate::execution) fn emit_c17(
         let _ = writeln!(out, "#define BOWFIN_V2_DEFINING_MODULE_META 1");
     }
     let _ = writeln!(out, "#include \"bowfin_rt_v2.h\"\n");
-    let _ = writeln!(out, "__extension__ typedef __int128 bowfin_i128;");
-    let _ = writeln!(
-        out,
-        "__extension__ typedef unsigned __int128 bowfin_u128;\n"
-    );
+    // bowfin_rt_v2.h provides bowfin_i128 and bowfin_i128_* inline helpers
+    // (native 128-bit integers when __SIZEOF_INT128__ is available, or pure
+    // ISO C17 freestanding two-limb { uint64_t lo; int64_t hi; } math on
+    // 32-bit targets and under BOWFIN_FORCE_PORTABLE_I128).
     let _ = writeln!(
         out,
         "_Static_assert(sizeof(bowfin_i128) == 16u, \"Stage N2B-2a requires 128-bit integer support\");\n"
@@ -1652,6 +1656,10 @@ fn emit_op_comment_c(
     Ok(())
 }
 
+// Emit a portable 128-bit range check and narrowing assignment in C17, routing
+// comparisons, trap-witness limb extraction, and int64_t narrowing exclusively
+// through bowfin_i128_* inline helpers so emitted C17 compiles identically both
+// with native __int128 and with the pure C17 32-bit two-limb struct fallback.
 fn emit_checked_i128_range_store_c(
     out: &mut String,
     plan: &NativePlanV2,
@@ -1668,20 +1676,16 @@ fn emit_checked_i128_range_store_c(
     let _ = writeln!(out, "        bowfin_i128 v128 = {val128_expr};");
     let _ = writeln!(
         out,
-        "        if (v128 < (bowfin_i128){min_lit} || v128 > (bowfin_i128){max_lit}) {{"
+        "        if (bowfin_i128_cmp(v128, bowfin_i128_from_i64({min_lit})) < 0 || bowfin_i128_cmp(v128, bowfin_i128_from_i64({max_lit})) > 0) {{"
     );
-    let _ = writeln!(out, "            bowfin_u128 bits = (bowfin_u128)v128;");
-    let _ = writeln!(out, "            uint64_t lo = (uint64_t)bits;");
-    let _ = writeln!(
-        out,
-        "            int64_t hi = (int64_t)(uint64_t)(bits >> 64);"
-    );
+    let _ = writeln!(out, "            uint64_t lo = bowfin_i128_lo(v128);");
+    let _ = writeln!(out, "            int64_t hi = bowfin_i128_hi(v128);");
     let _ = writeln!(
         out,
         "            return bowfin_rt_v2_trap_range(ctx, UINT32_C({site_id}), lo, hi);"
     );
     let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "        tmp_{} = (int64_t)v128;", dst.0);
+    let _ = writeln!(out, "        tmp_{} = bowfin_i128_to_i64(v128);", dst.0);
     let _ = writeln!(out, "    }}");
     Ok(())
 }
@@ -1729,7 +1733,7 @@ fn emit_op_c(
             value,
             site,
         } => {
-            let expr = format!("(bowfin_i128){}", c_i64_literal(*value));
+            let expr = format!("bowfin_i128_from_i64({})", c_i64_literal(*value));
             emit_checked_i128_range_store_c(out, plan, func.id, &expr, *range, site.0, *dst)?;
         }
         PlanOpV2::ReadPlace { dst, place } => {
@@ -1857,7 +1861,7 @@ fn emit_op_c(
             site,
         } => {
             let expr = format!(
-                "((bowfin_i128)tmp_{} + (bowfin_i128)tmp_{})",
+                "bowfin_i128_add(bowfin_i128_from_i64(tmp_{}), bowfin_i128_from_i64(tmp_{}))",
                 left.0, right.0
             );
             emit_checked_i128_range_store_c(out, plan, func.id, &expr, *range, site.0, *dst)?;
@@ -1870,7 +1874,7 @@ fn emit_op_c(
             site,
         } => {
             let expr = format!(
-                "((bowfin_i128)tmp_{} - (bowfin_i128)tmp_{})",
+                "bowfin_i128_sub(bowfin_i128_from_i64(tmp_{}), bowfin_i128_from_i64(tmp_{}))",
                 left.0, right.0
             );
             emit_checked_i128_range_store_c(out, plan, func.id, &expr, *range, site.0, *dst)?;
