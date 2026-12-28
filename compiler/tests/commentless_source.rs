@@ -39,7 +39,10 @@ fn invoke(binary: &str, command: &str, input: &Input, options: &[&str]) -> Outpu
         .unwrap()
 }
 fn warning(path: &str, line: usize, column: usize) -> Vec<u8> {
-    format!("warning[commentless-source]: this source file contains no comments\n  --> {path}:{line}:{column}\nhelp: explain the file's purpose, domain meaning, or important assumptions\n").into_bytes()
+    // Match compiler/lint_reporting.rs byte-level backslash escaping so Windows
+    // directory separators in temporary test paths compare and size identically.
+    let escaped = path.replace('\\', "\\\\");
+    format!("warning[commentless-source]: this source file contains no comments\n  --> {escaped}:{line}:{column}\nhelp: explain the file's purpose, domain meaning, or important assumptions\n").into_bytes()
 }
 fn stderr(output: &Output) -> &str {
     std::str::from_utf8(&output.stderr).unwrap()

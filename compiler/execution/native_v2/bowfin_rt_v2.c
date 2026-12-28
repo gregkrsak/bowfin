@@ -18,6 +18,19 @@
  * 5. render.rs-identical bounded value and diagnostic rendering plus optional
  *    --machine-receipt structured verification output.
  */
+/*
+ * Force MinGW-w64 ANSI-compliant C99/C17 printf format specifiers before any
+ * CRT header (including <stddef.h> and <stdint.h> via bowfin_rt_v2.h -> <_mingw.h>)
+ * is included so PRId64 and PRIu64 never trip -Werror=format across MSVCRT and
+ * UCRT MinGW-w64 toolchains. Guard against predefinition on UCRT builds.
+ */
+#ifdef __MINGW32__
+#ifdef __USE_MINGW_ANSI_STDIO
+#undef __USE_MINGW_ANSI_STDIO
+#endif
+#define __USE_MINGW_ANSI_STDIO 1
+#endif
+
 #include "bowfin_rt_v2.h"
 
 #ifndef BOWFIN_RT_V2_SHARED_OBJECT
@@ -27,6 +40,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 __extension__ typedef unsigned __int128 bowfin_rt_u128;
 
@@ -43,7 +60,7 @@ __extension__ typedef unsigned __int128 bowfin_rt_u128;
 #define BOWFIN_V2_MAX_RENDERED_OUTPUT ((size_t)1048576u)
 #endif
 
-const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {
+BOWFIN_RT_V2_SESSION_EXPORT const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {
     BOWFIN_ABI_V2_VERSION,
     (uint32_t)sizeof(BowfinExecCtx),
     (uint32_t)_Alignof(BowfinExecCtx),
@@ -54,7 +71,7 @@ const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake = {
     BOWFIN_V2_MAX_AUDIT_EVENTS
 };
 
-int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx) {
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx) {
     if (ctx == NULL) {
         return 0;
     }
@@ -75,7 +92,7 @@ static int bowfin_rt_v2_ctx_custody_shape_valid(const BowfinExecCtx *ctx) {
     return ctx->custody_table != NULL && ctx->host_ops != NULL;
 }
 
-void bowfin_rt_v2_ctx_init(
+BOWFIN_RT_V2_SESSION_EXPORT void bowfin_rt_v2_ctx_init(
     BowfinExecCtx *ctx,
     uint64_t steps,
     uint32_t call_depth_limit,
@@ -265,11 +282,11 @@ static const BowfinHostOpsV2 BOWFIN_SENSOR_DEMO_HOST_OPS = {
     NULL
 };
 
-const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void) {
+BOWFIN_RT_V2_SESSION_EXPORT const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void) {
     return &BOWFIN_SENSOR_DEMO_HOST_OPS;
 }
 
-int bowfin_rt_v2_custody_session_init(
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_custody_session_init(
     BowfinCustodySessionV2 *session,
     uint32_t scenario,
     uint32_t grants_mask,
@@ -310,7 +327,7 @@ int bowfin_rt_v2_custody_session_init(
     return 1;
 }
 
-int bowfin_rt_v2_ctx_bind_host_ops(
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_ctx_bind_host_ops(
     BowfinExecCtx *ctx,
     BowfinCustodySessionV2 *session,
     const BowfinHostOpsV2 *host_ops
@@ -326,7 +343,7 @@ int bowfin_rt_v2_ctx_bind_host_ops(
     return 1;
 }
 
-int bowfin_rt_v2_ctx_bind_sensor_demo(
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_ctx_bind_sensor_demo(
     BowfinExecCtx *ctx,
     BowfinCustodySessionV2 *session
 ) {
@@ -1248,7 +1265,7 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
     return BOWFIN_STATUS_OK;
 }
 
-BowfinStatus bowfin_rt_v2_invoke_root(
+BOWFIN_RT_V2_SESSION_EXPORT BowfinStatus bowfin_rt_v2_invoke_root(
     BowfinExecCtx *ctx,
     const BowfinModuleMetaV2 *meta,
     void *out_ret
@@ -1919,6 +1936,19 @@ int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta
         sizeof(stack_ret_words) == BOWFIN_V2_MAX_ROOT_RET_BYTES,
         "stack_ret_words must match BOWFIN_V2_MAX_ROOT_RET_BYTES"
     );
+
+#ifdef _WIN32
+    /*
+     * Switch stdout and stderr to untranslated binary LF mode before any early
+     * CLI validation error, rendered value or diagnostic, or --machine-receipt
+     * write so standalone Windows .exe output matches Linux and reference
+     * interpreter output byte-for-byte without CRLF expansion. Scoped strictly
+     * inside bowfin_rt_v2_host_main (#ifndef BOWFIN_RT_V2_SHARED_OBJECT) so
+     * Phase 3 in-process DLL sessions never mutate host process descriptors.
+     */
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+    (void)_setmode(_fileno(stderr), _O_BINARY);
+#endif
 
     for (i = 1; i < argc; ++i) {
         uint64_t tmp = 0u;

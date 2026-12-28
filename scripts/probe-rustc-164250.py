@@ -23,7 +23,13 @@ PROBES = ROOT / "tools" / "rustc-164250" / "probes"
 PINNED_RELEASE = "1.80.0"
 PINNED_COMMIT = "051478957371ee0084a7c0913941d2a8c4757bb9"
 PINNED_DATE = "2024-07-21"
-DEFAULT_HOST = "x86_64-unknown-linux-gnu"
+# Select the pinned x86_64 Rust 1.80.0 host triple matching the active runner OS
+# when --expected-host is omitted (Windows MSVC vs Linux GNU).
+DEFAULT_HOST = (
+    "x86_64-pc-windows-msvc"
+    if sys.platform == "win32"
+    else "x86_64-unknown-linux-gnu"
+)
 TIMEOUT_SECONDS = 90
 
 # Updating a fixture requires rechecking both its identity and diagnostic site.

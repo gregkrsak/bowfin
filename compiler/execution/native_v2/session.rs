@@ -16,7 +16,9 @@
 //! well-formedness source guard enforced by scripts/verify-rustc-164250.py.
 
 use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+use std::ffi::CString;
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::fmt;
 use std::fs;
 use std::mem::{align_of, offset_of, size_of};
@@ -35,15 +37,15 @@ use crate::trusted::Binding;
 use super::abi::{
     reconstruct_trap_value, BowfinCustodySessionV2, BowfinExecCtx, BowfinHostOpsV2,
     BowfinModuleMetaV2, BowfinResourceHandleV2, BowfinRuntimeHandshakeV2, BowfinStatus,
-    AUDIT_KIND_ATTEMPT, AUDIT_KIND_FINISH_PREFIX, AUDIT_KIND_FINISH_PROTECTED,
-    AUDIT_KIND_PUBLISHED, AUDIT_KIND_RECEIVED, AUDIT_KIND_RELEASE_ATTEMPT,
-    AUDIT_KIND_RELEASE_COMPLETE, AUDIT_KIND_RELEASE_FAILURE, BOWFIN_ABI_V2_VERSION,
-    FINISH_PHASE_ATTEMPTED, FINISH_PHASE_CONSUMED, FINISH_PHASE_DELIVERED, FINISH_PHASE_NONE,
-    FINISH_PHASE_OUTCOME_PROTECTED, FINISH_PHASE_RELEASED, FINISH_PHASE_RELEASE_PENDING,
-    FINISH_PHASE_RELEASING, FINISH_PHASE_RESERVED, HOST_PHASE_AFTER_PROTECTION,
-    HOST_PHASE_BEFORE_ATTEMPT, HOST_PHASE_BEFORE_DELIVERY, HOST_PHASE_BEFORE_HANDOFF,
-    HOST_PHASE_HANDOFF_ACCEPTED, MAX_AUDIT_EVENTS, MAX_CUSTODY_SLOTS, MAX_ROOT_RET_BYTES,
-    NO_SITE_ID, RET_KIND_VOID, STOP_SUBKIND_HOST_BOUNDARY_FAILURE,
+    NativeTarget, ObjectFormat, AUDIT_KIND_ATTEMPT, AUDIT_KIND_FINISH_PREFIX,
+    AUDIT_KIND_FINISH_PROTECTED, AUDIT_KIND_PUBLISHED, AUDIT_KIND_RECEIVED,
+    AUDIT_KIND_RELEASE_ATTEMPT, AUDIT_KIND_RELEASE_COMPLETE, AUDIT_KIND_RELEASE_FAILURE,
+    BOWFIN_ABI_V2_VERSION, FINISH_PHASE_ATTEMPTED, FINISH_PHASE_CONSUMED, FINISH_PHASE_DELIVERED,
+    FINISH_PHASE_NONE, FINISH_PHASE_OUTCOME_PROTECTED, FINISH_PHASE_RELEASED,
+    FINISH_PHASE_RELEASE_PENDING, FINISH_PHASE_RELEASING, FINISH_PHASE_RESERVED,
+    HOST_PHASE_AFTER_PROTECTION, HOST_PHASE_BEFORE_ATTEMPT, HOST_PHASE_BEFORE_DELIVERY,
+    HOST_PHASE_BEFORE_HANDOFF, HOST_PHASE_HANDOFF_ACCEPTED, MAX_AUDIT_EVENTS, MAX_CUSTODY_SLOTS,
+    MAX_ROOT_RET_BYTES, NO_SITE_ID, RET_KIND_VOID, STOP_SUBKIND_HOST_BOUNDARY_FAILURE,
     STOP_SUBKIND_HOST_RELEASE_FAILURE, STOP_SUBKIND_LIVE_SENSOR_COUNT,
 };
 use super::admit::NativeAdmitError;
@@ -56,9 +58,12 @@ use super::driver::{
     compile_prepared_shared_object, NativeBackend, NativeBuildError, NativeOutputMode,
 };
 use super::emit_llvm::{plan_type_meta_tag, root_return_metadata};
+use super::pe_audit::{audit_pe_coff_dll_bytes_classified, PeDllAuditError};
 use super::plan::{NativePlanV2, PlanResultDeclV2, PlanTypeV2};
 use super::validate::ValidatedNativePlanV2;
-use super::{prepare_named_native_module_v2, NativePrepareErrorV2, PreparedNativeModuleV2};
+use super::{
+    prepare_named_native_module_v2_for_target, NativePrepareErrorV2, PreparedNativeModuleV2,
+};
 
 static SESSION_SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -66,6 +71,7 @@ static SESSION_SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_RESULT_DECODE_DEPTH: usize = 32;
 
 /// Maximum diagnostic byte length copied from POSIX dlerror strings.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const MAX_DLERROR_BYTES: usize = 256;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -80,6 +86,17 @@ extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> c_int;
     fn dlerror() -> *const c_char;
+}
+
+// Win32 dynamic-link library loader bindings from kernel32.dll for Windows
+// PE-COFF (.dll) in-process execution sessions on x86_64-pc-windows-gnu hosts.
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+    fn FreeLibrary(h_lib_module: *mut c_void) -> c_int;
+    fn GetLastError() -> u32;
 }
 
 type FnCtxInitV2 = unsafe extern "C" fn(
@@ -537,10 +554,77 @@ static HOSTED_CONTROLLED_OPS_V2: BowfinHostOpsV2 = BowfinHostOpsV2 {
     phase_gate: Some(controlled_phase_gate),
 };
 
-/// Safe RAII wrapper around a POSIX dlopen handle opened with RTLD_NOW | RTLD_LOCAL.
+// Enforce that the running host supports in-process shared-library sessions
+// (x86_64-unknown-linux-gnu via dlopen or x86_64-pc-windows-gnu via LoadLibraryW).
+fn validate_host_session_platform() -> Result<NativeTarget, NativeSessionError> {
+    let Some(host_target) = NativeTarget::host() else {
+        return Err(NativeSessionError::UnsupportedPlatform(
+            "in-process native shared-library sessions require x86_64-unknown-linux-gnu or x86_64-pc-windows-gnu",
+        ));
+    };
+    validate_session_target(host_target)?;
+    Ok(host_target)
+}
+
+// Validate that target supports in-process dynamic shared-library loading and
+// matches the running host platform, failing closed on cross-OS or unsupported hosts.
+pub(in crate::execution) fn validate_session_target(
+    target: NativeTarget,
+) -> Result<(), NativeSessionError> {
+    if NativeTarget::host() != Some(target) {
+        return Err(NativeSessionError::UnsupportedPlatform(match target {
+            NativeTarget::X86_64UnknownLinuxGnu => {
+                "in-process ELF shared-object sessions require an x86_64-unknown-linux-gnu host"
+            }
+            NativeTarget::X86_64PcWindowsGnu => {
+                "in-process Windows PE-COFF DLL sessions require an x86_64-pc-windows-gnu host"
+            }
+        }));
+    }
+    Ok(())
+}
+
+// Verify container integrity of shared-object bytes in memory before mapping
+// them into the host process, enforcing 0x7fELF header presence on Linux ELF
+// targets and full PE32+ DLL hardening, OS-only import allowlist, and 9-symbol
+// BowfinAbiV2 Export Directory auditing before LoadLibraryW runs on Windows.
+fn validate_shared_object_container_bytes(
+    object_format: ObjectFormat,
+    so_bytes: &[u8],
+) -> Result<(), NativeSessionError> {
+    match object_format {
+        ObjectFormat::Elf => {
+            if so_bytes.len() < 4 || &so_bytes[..4] != b"\x7fELF" {
+                return Err(NativeSessionError::DlopenFailed(
+                    "shared-object image lacks valid 0x7fELF magic header".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        ObjectFormat::PeCoff => {
+            match audit_pe_coff_dll_bytes_classified(so_bytes, "staged Windows session DLL") {
+                Ok(_) => Ok(()),
+                Err(PeDllAuditError::ContainerOrHardening(reason)) => {
+                    Err(NativeSessionError::DlopenFailed(format!(
+                        "PE-COFF DLL verification failed before LoadLibraryW ({reason})"
+                    )))
+                }
+                Err(PeDllAuditError::MissingRequiredExport { symbol, detail }) => {
+                    Err(NativeSessionError::MissingSymbol { symbol, detail })
+                }
+            }
+        }
+    }
+}
+
+/// Safe RAII wrapper around an in-process shared-library handle (POSIX dlopen
+/// with RTLD_NOW | RTLD_LOCAL on Linux; Win32 LoadLibraryW on Windows).
 struct LoadedSharedObject {
     #[cfg_attr(
-        not(all(target_arch = "x86_64", target_os = "linux")),
+        not(any(
+            all(target_arch = "x86_64", target_os = "linux"),
+            all(target_arch = "x86_64", target_os = "windows")
+        )),
         allow(dead_code)
     )]
     handle: *mut c_void,
@@ -567,10 +651,39 @@ impl LoadedSharedObject {
         }
     }
 
-    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    fn open(path: &Path) -> Result<Self, NativeSessionError> {
+        use std::os::windows::ffi::OsStrExt;
+        let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide_path.contains(&0) {
+            return Err(NativeSessionError::ArtifactIo(
+                "shared-object path contains interior NUL code unit".to_owned(),
+            ));
+        }
+        wide_path.push(0);
+        // SAFETY: wide_path is a valid NUL-terminated UTF-16 absolute path to
+        // the private staged and pre-audited PE32+ DLL image inside
+        // SessionScratchDir. LoadLibraryW returns NULL on failure and sets the
+        // calling thread's Win32 error code inspected via GetLastError.
+        unsafe {
+            let handle = LoadLibraryW(wide_path.as_ptr());
+            if handle.is_null() {
+                let err_code = GetLastError();
+                return Err(NativeSessionError::DlopenFailed(format!(
+                    "LoadLibraryW failed with Win32 error code {err_code} (0x{err_code:08x})"
+                )));
+            }
+            Ok(Self { handle })
+        }
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "x86_64", target_os = "windows")
+    )))]
     fn open(_path: &Path) -> Result<Self, NativeSessionError> {
         Err(NativeSessionError::UnsupportedPlatform(
-            "in-process dlopen native sessions require x86_64-unknown-linux-gnu",
+            "in-process native shared-library sessions require x86_64-unknown-linux-gnu or x86_64-pc-windows-gnu",
         ))
     }
 
@@ -603,7 +716,33 @@ impl LoadedSharedObject {
         }
     }
 
-    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    fn lookup_raw(
+        &self,
+        symbol: &'static str,
+        c_symbol: &CStr,
+    ) -> Result<*const c_void, NativeSessionError> {
+        // SAFETY: self.handle is a live non-null HMODULE returned by LoadLibraryW
+        // and c_symbol is a static NUL-terminated ASCII export symbol name.
+        unsafe {
+            let ptr = GetProcAddress(self.handle, c_symbol.as_ptr());
+            if ptr.is_null() {
+                let err_code = GetLastError();
+                return Err(NativeSessionError::MissingSymbol {
+                    symbol,
+                    detail: format!(
+                        "GetProcAddress failed with Win32 error code {err_code} (0x{err_code:08x})"
+                    ),
+                });
+            }
+            Ok(ptr.cast_const())
+        }
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "x86_64", target_os = "windows")
+    )))]
     fn lookup_raw(
         &self,
         symbol: &'static str,
@@ -625,6 +764,18 @@ impl Drop for LoadedSharedObject {
             // session fields declared earlier in NativeExecutionSessionV2 have dropped.
             unsafe {
                 let _ = dlclose(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+
+        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+        if !self.handle.is_null() {
+            // SAFETY: self.handle was returned by a successful LoadLibraryW call
+            // and is released once via FreeLibrary before _staged_scratch
+            // (declared after _dso in NativeExecutionSessionV2) deletes the
+            // backing DLL directory on Windows.
+            unsafe {
+                let _ = FreeLibrary(self.handle);
             }
             self.handle = std::ptr::null_mut();
         }
@@ -666,6 +817,7 @@ impl SessionScratchDir {
     fn create() -> Result<Self, NativeSessionError> {
         let base = std::env::temp_dir();
         let pid = std::process::id();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -690,12 +842,22 @@ impl SessionScratchDir {
         ))
     }
 
-    // Materialize a freshly hashed ELF shared-object byte buffer into an
-    // exclusive private file inside this 0o700 scratch directory so dlopen maps
-    // a unique pathname and private inode decoupled from the caller's path.
-    fn stage_shared_object_bytes(&self, so_bytes: &[u8]) -> Result<PathBuf, NativeSessionError> {
+    // Materialize a freshly audited and SHA-256-hashed shared-object byte buffer
+    // into an exclusive private file inside this scratch directory using the
+    // target's canonical shared-library naming convention (libbowfin_staged_v2.so
+    // on Linux, bowfin_staged_v2.dll on Windows) so dlopen / LoadLibraryW maps a
+    // unique pathname decoupled from the caller's path.
+    fn stage_shared_object_bytes(
+        &self,
+        so_bytes: &[u8],
+        target: NativeTarget,
+    ) -> Result<PathBuf, NativeSessionError> {
         use std::io::Write as _;
-        let staged_path = self.dir.join("libbowfin_staged_v2.so");
+        let staged_path = self.dir.join(format!(
+            "{}bowfin_staged_v2{}",
+            target.shared_library_prefix(),
+            target.shared_library_suffix()
+        ));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -764,8 +926,13 @@ pub struct NativeExecutionSessionV2<'a> {
     module_meta_snapshot: BowfinModuleMetaV2,
     n2b_slots_are_zeroed_fn: FnN2bSlotsAreZeroedV2,
     invoke_root_fn: FnInvokeRootV2,
-    // Declared last so dlclose runs only after all pointers and session state drop.
+    // Declared after all session pointers/state and strictly BEFORE
+    // _staged_scratch so Rust's top-to-bottom field drop order unmaps the
+    // shared library via dlclose / FreeLibrary before _staged_scratch removes
+    // the backing staged .dll / .so directory (preventing Windows NT mapped-file
+    // delete-lock leaks in %TEMP%).
     _dso: LoadedSharedObject,
+    _staged_scratch: SessionScratchDir,
 }
 
 impl<'a> NativeExecutionSessionV2<'a> {
@@ -845,11 +1012,7 @@ impl<'a> NativeExecutionSessionV2<'a> {
         config: &NativeSessionConfigV2,
         control: Option<NativeHostControlV2>,
     ) -> Result<Self, NativeSessionError> {
-        if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-            return Err(NativeSessionError::UnsupportedPlatform(
-                "in-process dlopen native sessions require x86_64-unknown-linux-gnu",
-            ));
-        }
+        let host_target = validate_host_session_platform()?;
         executable
             .validate()
             .map_err(NativeSessionError::InvalidLimits)?;
@@ -858,9 +1021,17 @@ impl<'a> NativeExecutionSessionV2<'a> {
             .validate()
             .map_err(|f| NativeSessionError::InvalidLimits(ExecutionError::from(f)))?;
 
-        let prepared = map_prepare_error(prepare_named_native_module_v2(executable, entry_name))?;
+        let prepared = map_prepare_error(prepare_named_native_module_v2_for_target(
+            executable,
+            entry_name,
+            host_target,
+        ))?;
         let scratch = SessionScratchDir::create()?;
-        let so_path = scratch.dir.join("libbowfin_session_v2.so");
+        let so_path = scratch.dir.join(format!(
+            "{}bowfin_session_v2{}",
+            host_target.shared_library_prefix(),
+            host_target.shared_library_suffix()
+        ));
 
         // Ensure NativeOutputMode::SharedObject and compile_prepared_shared_object stay aligned.
         let _mode = NativeOutputMode::SharedObject(config.backend);
@@ -873,8 +1044,9 @@ impl<'a> NativeExecutionSessionV2<'a> {
         )
         .map_err(NativeSessionError::Build)?;
 
-        // SessionScratchDir drops at the end of this function, unlinking the
-        // temporary directory after dlopen has mapped the DSO into memory.
+        // open_prepared_shared_object stages its own private copy inside
+        // _staged_scratch, so this build-time scratch directory is never mapped
+        // by LoadLibraryW and cleans up cleanly on both Linux and Windows.
         Self::open_prepared_shared_object(
             executable,
             prepared,
@@ -893,11 +1065,7 @@ impl<'a> NativeExecutionSessionV2<'a> {
         limits: ExecutionLimits,
         control: Option<NativeHostControlV2>,
     ) -> Result<Self, NativeSessionError> {
-        if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-            return Err(NativeSessionError::UnsupportedPlatform(
-                "in-process dlopen native sessions require x86_64-unknown-linux-gnu",
-            ));
-        }
+        let host_target = validate_host_session_platform()?;
         executable
             .validate()
             .map_err(NativeSessionError::InvalidLimits)?;
@@ -905,7 +1073,11 @@ impl<'a> NativeExecutionSessionV2<'a> {
             .validate()
             .map_err(|f| NativeSessionError::InvalidLimits(ExecutionError::from(f)))?;
 
-        let prepared = map_prepare_error(prepare_named_native_module_v2(executable, entry_name))?;
+        let prepared = map_prepare_error(prepare_named_native_module_v2_for_target(
+            executable,
+            entry_name,
+            host_target,
+        ))?;
         Self::open_prepared_shared_object(
             executable,
             prepared,
@@ -924,35 +1096,31 @@ impl<'a> NativeExecutionSessionV2<'a> {
         limits: ExecutionLimits,
         control: Option<NativeHostControlV2>,
     ) -> Result<Self, NativeSessionError> {
+        let target = prepared.target();
+        validate_session_target(target)?;
         let so_bytes = fs::read(shared_object_path).map_err(|e| {
             NativeSessionError::ArtifactIo(format!(
                 "unable to read shared object {}: {e}",
                 shared_object_path.display()
             ))
         })?;
-        if so_bytes.len() < 4 || &so_bytes[..4] != b"\x7fELF" {
-            return Err(NativeSessionError::DlopenFailed(
-                "shared-object image lacks valid 0x7fELF magic header".to_owned(),
-            ));
-        }
+        validate_shared_object_container_bytes(target.object_format(), &so_bytes)?;
         let artifact_sha256 = sha256_digest(&so_bytes);
         let byte_len = so_bytes.len();
 
         // Stage the exact validated and SHA-256-hashed byte buffer into a fresh
-        // private 0o700 SessionScratchDir before calling dlopen, then unlink the
-        // private scratch directory immediately after dlopen maps the inode. This
-        // guarantees 1-to-1 identity between artifact_sha256 and the mapped ELF
-        // image, prevents glibc pathname-cache aliasing when a caller rebuilds a
-        // shared object at the same output path while an older session is live,
-        // closes any pathname TOCTOU gap between fs::read and dlopen, and isolates
-        // the live process mapping from later in-place mutations to shared_object_path.
+        // private SessionScratchDir before calling dlopen / LoadLibraryW, and
+        // retain staged_scratch inside NativeExecutionSessionV2 AFTER _dso so
+        // FreeLibrary / dlclose unmaps the image before the scratch directory is
+        // removed on drop. Notice local variable declaration order here as well:
+        // staged_scratch is declared BEFORE dso so any early error return drops
+        // dso (FreeLibrary / dlclose) first and staged_scratch (remove_dir_all)
+        // second, guaranteeing zero leaked temporary directories on Windows.
         let staged_scratch = SessionScratchDir::create()?;
-        let staged_so_path = staged_scratch.stage_shared_object_bytes(&so_bytes)?;
+        let staged_so_path = staged_scratch.stage_shared_object_bytes(&so_bytes, target)?;
         drop(so_bytes);
 
-        let dso_result = LoadedSharedObject::open(&staged_so_path);
-        drop(staged_scratch);
-        let dso = dso_result?;
+        let dso = LoadedSharedObject::open(&staged_so_path)?;
         let symbols = resolve_and_verify_dso_symbols(&dso)?;
 
         let validated = prepared
@@ -1053,6 +1221,7 @@ impl<'a> NativeExecutionSessionV2<'a> {
             n2b_slots_are_zeroed_fn: symbols.n2b_slots_are_zeroed,
             invoke_root_fn: symbols.invoke_root,
             _dso: dso,
+            _staged_scratch: staged_scratch,
         })
     }
 
@@ -1099,6 +1268,11 @@ impl<'a> NativeExecutionSessionV2<'a> {
     /// (recording caller-supplied backend on from_shared_object until Stage N3).
     pub const fn provenance(&self) -> &NativeArtifactProvenanceV2 {
         &self.provenance
+    }
+
+    #[cfg(test)]
+    pub(super) fn staged_scratch_dir(&self) -> &Path {
+        &self._staged_scratch.dir
     }
 
     #[cfg(test)]
@@ -2425,5 +2599,131 @@ mod tests {
             verify_runtime_handshake(&wrong_custody_size),
             Err(NativeSessionError::HandshakeMismatch(_))
         ));
+    }
+
+    // Verify Phase 3 container-byte validation across Elf and PeCoff formats,
+    // staged shared-object filename conventions, and top-to-bottom struct drop
+    // ordering ensuring LoadedSharedObject unmaps before SessionScratchDir deletes
+    // the backing directory on Windows.
+    #[test]
+    fn pecoff_session_container_gate_and_unmap_before_scratch_cleanup_drop_order() {
+        use std::cell::RefCell;
+
+        use super::super::pe_audit::tests::{
+            build_synthetic_pe32_plus_dll, default_required_dll_exports_sorted,
+        };
+
+        // 1. Elf container gate requires 0x7fELF header.
+        assert!(validate_shared_object_container_bytes(ObjectFormat::Elf, b"\x7fELFvalid").is_ok());
+        let elf_err =
+            validate_shared_object_container_bytes(ObjectFormat::Elf, b"MZnot_elf").unwrap_err();
+        assert!(matches!(elf_err, NativeSessionError::DlopenFailed(_)));
+        assert!(!elf_err.to_string().as_bytes().contains(&0x60));
+
+        // 2. PeCoff container gate runs full PE32+ DLL hardening, OS-import, and
+        //    9-export verification before LoadLibraryW, mapping structural/hardening
+        //    failures to DlopenFailed and missing required exports to MissingSymbol.
+        let req_exports = default_required_dll_exports_sorted();
+        let valid_dll = build_synthetic_pe32_plus_dll(
+            0x0002 | 0x2000,
+            0x0100 | 0x0040 | 0x0020,
+            &["KERNEL32.dll", "msvcrt.dll"],
+            &req_exports,
+        );
+        assert!(validate_shared_object_container_bytes(ObjectFormat::PeCoff, &valid_dll).is_ok());
+
+        let unhardened_dll = build_synthetic_pe32_plus_dll(
+            0x0002 | 0x2000,
+            0x0040 | 0x0020,
+            &["KERNEL32.dll"],
+            &req_exports,
+        );
+        let unhardened_err =
+            validate_shared_object_container_bytes(ObjectFormat::PeCoff, &unhardened_dll)
+                .unwrap_err();
+        assert!(matches!(
+            unhardened_err,
+            NativeSessionError::DlopenFailed(_)
+        ));
+        assert!(unhardened_err.to_string().contains("NX_COMPAT"));
+        assert!(!unhardened_err.to_string().as_bytes().contains(&0x60));
+
+        let no_handshake: Vec<(&str, bool)> = req_exports
+            .iter()
+            .copied()
+            .filter(|(name, _)| *name != "bowfin_v2_runtime_handshake")
+            .collect();
+        let no_handshake_dll = build_synthetic_pe32_plus_dll(
+            0x0002 | 0x2000,
+            0x0100 | 0x0040 | 0x0020,
+            &["KERNEL32.dll"],
+            &no_handshake,
+        );
+        let missing_hs_err =
+            validate_shared_object_container_bytes(ObjectFormat::PeCoff, &no_handshake_dll)
+                .unwrap_err();
+        assert!(matches!(
+            missing_hs_err,
+            NativeSessionError::MissingSymbol {
+                symbol: "bowfin_v2_runtime_handshake",
+                ..
+            }
+        ));
+        assert!(!missing_hs_err.to_string().as_bytes().contains(&0x60));
+
+        // 3. Staged shared-object filenames follow target shared-library conventions.
+        let scratch_win = SessionScratchDir::create().expect("win scratch");
+        let staged_win = scratch_win
+            .stage_shared_object_bytes(b"dll-bytes", NativeTarget::X86_64PcWindowsGnu)
+            .expect("stage win dll");
+        assert_eq!(
+            staged_win.file_name().and_then(|s| s.to_str()),
+            Some("bowfin_staged_v2.dll")
+        );
+        let scratch_win_dir = scratch_win.dir.clone();
+        assert!(scratch_win_dir.exists());
+        drop(scratch_win);
+        assert!(!scratch_win_dir.exists());
+
+        let scratch_lin = SessionScratchDir::create().expect("linux scratch");
+        let staged_lin = scratch_lin
+            .stage_shared_object_bytes(b"so-bytes", NativeTarget::X86_64UnknownLinuxGnu)
+            .expect("stage linux so");
+        assert_eq!(
+            staged_lin.file_name().and_then(|s| s.to_str()),
+            Some("libbowfin_staged_v2.so")
+        );
+        drop(scratch_lin);
+
+        // 4. Confirm Rust struct field drop order (top-to-bottom) and local stack
+        //    drop order (reverse declaration) both unmap before removing scratch.
+        let log: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        struct DropRecorder<'b> {
+            tag: &'static str,
+            log: &'b RefCell<Vec<&'static str>>,
+        }
+        impl Drop for DropRecorder<'_> {
+            fn drop(&mut self) {
+                self.log.borrow_mut().push(self.tag);
+            }
+        }
+        struct SessionDropLayout<'b> {
+            _dso: DropRecorder<'b>,
+            _staged_scratch: DropRecorder<'b>,
+        }
+        {
+            let layout = SessionDropLayout {
+                _dso: DropRecorder {
+                    tag: "unmap_dso",
+                    log: &log,
+                },
+                _staged_scratch: DropRecorder {
+                    tag: "remove_scratch_dir",
+                    log: &log,
+                },
+            };
+            drop(layout);
+        }
+        assert_eq!(*log.borrow(), vec!["unmap_dso", "remove_scratch_dir"]);
     }
 }

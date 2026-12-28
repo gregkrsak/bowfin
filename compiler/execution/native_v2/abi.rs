@@ -35,6 +35,126 @@ pub(in crate::execution) const TARGET_TRIPLE_X86_64_LINUX_GNU: &str = "x86_64-un
 pub(in crate::execution) const LLVM_DATALAYOUT_X86_64_LINUX_GNU: &str =
     "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
 
+// Canonical target triple and pinned LLVM 18.1.7 datalayout for 64-bit Windows
+// MinGW-w64 PE-COFF native codegen (Target #2 in docs/TARGET_ROADMAP.md).
+// Every pointer width, scalar alignment (i64:64, i128:128), f80:128 width,
+// native integer register set, and 128-bit stack alignment (S128) matches
+// x86_64-unknown-linux-gnu; only the symbol-mangling token changes from ELF
+// (m:e) to 64-bit Windows PE-COFF (m:w, zero leading underscore on x86_64).
+pub(in crate::execution) const TARGET_TRIPLE_X86_64_WINDOWS_GNU: &str = "x86_64-pc-windows-gnu";
+pub(in crate::execution) const LLVM_DATALAYOUT_X86_64_WINDOWS_GNU: &str =
+    "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+
+// Binary container and object-file format targeted by Stage N2B-2 codegen.
+// Kept concrete and zero-generic to satisfy TC-001 (scripts/verify-rustc-164250.py).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectFormat {
+    // Executable and Linkable Format used on x86_64-unknown-linux-gnu.
+    Elf,
+    // Portable Executable / Common Object File Format used on x86_64-pc-windows-gnu.
+    PeCoff,
+}
+
+// Closed descriptor for supported Stage N2B-2 x86_64 native compilation targets.
+// Owns target triple, verified LLVM 18.1.7 datalayout, binary object format,
+// standalone executable suffix, and dynamic shared-library naming conventions.
+// Kept concrete and zero-generic to satisfy TC-001 (scripts/verify-rustc-164250.py).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeTarget {
+    // Target #1: 64-bit Linux GNU System V AMD64 ELF.
+    X86_64UnknownLinuxGnu,
+    // Target #2: 64-bit Windows MinGW-w64 Win64 PE-COFF.
+    X86_64PcWindowsGnu,
+}
+
+impl NativeTarget {
+    // Complete closed list of supported Stage N2B-2 native compilation targets.
+    pub const ALL: [Self; 2] = [Self::X86_64UnknownLinuxGnu, Self::X86_64PcWindowsGnu];
+
+    // Canonical LLVM and toolchain target triple string for this target.
+    pub const fn triple(self) -> &'static str {
+        match self {
+            Self::X86_64UnknownLinuxGnu => TARGET_TRIPLE_X86_64_LINUX_GNU,
+            Self::X86_64PcWindowsGnu => TARGET_TRIPLE_X86_64_WINDOWS_GNU,
+        }
+    }
+
+    // Verified LLVM 18.1.7 target datalayout string for this target.
+    pub const fn llvm_datalayout(self) -> &'static str {
+        match self {
+            Self::X86_64UnknownLinuxGnu => LLVM_DATALAYOUT_X86_64_LINUX_GNU,
+            Self::X86_64PcWindowsGnu => LLVM_DATALAYOUT_X86_64_WINDOWS_GNU,
+        }
+    }
+
+    // Binary object-file and executable container format for this target.
+    pub const fn object_format(self) -> ObjectFormat {
+        match self {
+            Self::X86_64UnknownLinuxGnu => ObjectFormat::Elf,
+            Self::X86_64PcWindowsGnu => ObjectFormat::PeCoff,
+        }
+    }
+
+    // Default filename suffix appended to linked standalone executables.
+    pub const fn executable_suffix(self) -> &'static str {
+        match self {
+            Self::X86_64UnknownLinuxGnu => "",
+            Self::X86_64PcWindowsGnu => ".exe",
+        }
+    }
+
+    // Default filename prefix prepended to linked dynamic shared libraries.
+    pub const fn shared_library_prefix(self) -> &'static str {
+        match self {
+            Self::X86_64UnknownLinuxGnu => "lib",
+            Self::X86_64PcWindowsGnu => "",
+        }
+    }
+
+    // Default filename suffix appended to linked dynamic shared libraries.
+    pub const fn shared_library_suffix(self) -> &'static str {
+        match self {
+            Self::X86_64UnknownLinuxGnu => ".so",
+            Self::X86_64PcWindowsGnu => ".dll",
+        }
+    }
+
+    // Parse an exact canonical target triple into a closed NativeTarget,
+    // returning None fail-closed for any unknown or unimplemented target.
+    pub fn from_triple(triple: &str) -> Option<Self> {
+        match triple {
+            TARGET_TRIPLE_X86_64_LINUX_GNU => Some(Self::X86_64UnknownLinuxGnu),
+            TARGET_TRIPLE_X86_64_WINDOWS_GNU => Some(Self::X86_64PcWindowsGnu),
+            _ => None,
+        }
+    }
+
+    // Resolve a host (target_arch, target_os) pair to its native codegen target.
+    // On 64-bit Windows hosts, both MSVC-built bowfin.exe release binaries and
+    // GNU-built developer binaries map directly to X86_64PcWindowsGnu because
+    // both toolchains share the Microsoft x64 calling convention and BowfinAbiV2
+    // passes only fixed-width integer scalars and pointers across boundaries.
+    pub fn resolve_host_target(arch: &str, os: &str) -> Option<Self> {
+        match (arch, os) {
+            ("x86_64", "linux") => Some(Self::X86_64UnknownLinuxGnu),
+            ("x86_64", "windows") => Some(Self::X86_64PcWindowsGnu),
+            _ => None,
+        }
+    }
+
+    // Detect the NativeTarget corresponding to the running compiler host binary,
+    // returning None on hosts without a supported native linking target.
+    pub const fn host() -> Option<Self> {
+        if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            Some(Self::X86_64UnknownLinuxGnu)
+        } else if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+            Some(Self::X86_64PcWindowsGnu)
+        } else {
+            None
+        }
+    }
+}
+
 // Maximum materialized byte width permitted for any root return value or
 // BowfinAbiV2 aggregate slot, matching BOWFIN_V2_MAX_ROOT_RET_BYTES (4096) in
 // bowfin_rt_v2.h so admitted roots never exceed the fixed stack return buffer.
@@ -191,11 +311,14 @@ pub(in crate::execution) const fn align_up_u32(offset: u32, align: u32) -> Optio
     }
 }
 
-// Compute the System V AMD64 C17 and Direct LLVM IR layout (byte_size, align,
-// ok_offset, err_offset) for a two-payload tagged Result struct:
+// Compute the BowfinAbiV2 x86_64 C17 and Direct LLVM IR layout (byte_size,
+// align, ok_offset, err_offset) for a two-payload tagged Result struct:
 //   struct BowfinRes_N { uint8_t tag; ok_type ok_val; err_type err_val; }
-// Returns None if any offset or total size overflows u32 or exceeds the
-// 4096-byte MAX_ROOT_RET_BYTES ceiling.
+// Because every BowfinAbiV2 aggregate member uses fixed-width uint8_t, int64_t,
+// uint64_t, or 64-bit pointer storage (never C long or bitfields), C17 struct
+// alignment and padding are byte-identical across SysV AMD64 (LP64) and Win64
+// MinGW-w64 (LLP64). Returns None if any offset or total size overflows u32 or
+// exceeds the 4096-byte MAX_ROOT_RET_BYTES ceiling.
 pub(in crate::execution) const fn compute_result_abi_layout(
     ok_size: u32,
     ok_align: u32,
@@ -839,7 +962,8 @@ mod tests {
         assert!(BowfinExecCtx::for_limits(oversized_trace_depth).is_err());
     }
 
-    // Verify System V AMD64 layout computation across pure-Bool, mixed Bool/Range,
+    // Verify BowfinAbiV2 x86_64 layout computation (identical across SysV LP64
+    // and Win64 LLP64 fixed-width types) across pure-Bool, mixed Bool/Range,
     // multi-field Record, Resource-bearing Result, nested Result, and 4096-byte
     // ceiling overflow cases.
     #[test]
@@ -921,5 +1045,89 @@ mod tests {
         assert_eq!(encode_trusted_binding(Binding::SensorReadV1), 1);
         assert_eq!(encode_trusted_binding(Binding::SensorFinishV1), 2);
         assert_eq!(encode_trusted_binding(Binding::SensorReleaseV1), 3);
+    }
+
+    // Verify closed NativeTarget and ObjectFormat descriptor properties, exact
+    // LLVM 18.1.7 datalayout parity (differing solely in m:e vs m:w mangling),
+    // fail-closed triple parsing, and MSVC-compatible Windows host resolution.
+    #[test]
+    fn native_target_and_object_format_descriptors_and_host_resolution() {
+        let linux = super::NativeTarget::X86_64UnknownLinuxGnu;
+        let win64 = super::NativeTarget::X86_64PcWindowsGnu;
+        assert_eq!(super::NativeTarget::ALL, [linux, win64]);
+
+        assert_eq!(linux.triple(), "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            linux.llvm_datalayout(),
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        );
+        assert_eq!(linux.object_format(), super::ObjectFormat::Elf);
+        assert_eq!(linux.executable_suffix(), "");
+        assert_eq!(linux.shared_library_prefix(), "lib");
+        assert_eq!(linux.shared_library_suffix(), ".so");
+
+        assert_eq!(win64.triple(), "x86_64-pc-windows-gnu");
+        assert_eq!(
+            win64.llvm_datalayout(),
+            "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        );
+        assert_eq!(win64.object_format(), super::ObjectFormat::PeCoff);
+        assert_eq!(win64.executable_suffix(), ".exe");
+        assert_eq!(win64.shared_library_prefix(), "");
+        assert_eq!(win64.shared_library_suffix(), ".dll");
+
+        // Confirm every datalayout field outside the mangling token (m:e vs m:w)
+        // is character-for-character identical across both x86_64 targets.
+        assert_eq!(
+            linux.llvm_datalayout().replacen("m:e", "m:w", 1),
+            win64.llvm_datalayout()
+        );
+
+        assert_eq!(
+            super::NativeTarget::from_triple("x86_64-unknown-linux-gnu"),
+            Some(linux)
+        );
+        assert_eq!(
+            super::NativeTarget::from_triple("x86_64-pc-windows-gnu"),
+            Some(win64)
+        );
+        for unsupported in [
+            "",
+            "x86_64-pc-windows-msvc",
+            "x86_64-w64-mingw32",
+            "x86_64-pc-linux-gnu",
+            "i686-pc-windows-gnu",
+            "aarch64-unknown-linux-gnu",
+            "thumbv7em-none-eabihf",
+        ] {
+            assert_eq!(super::NativeTarget::from_triple(unsupported), None);
+        }
+
+        // Verify arch and OS host mapping treats 64-bit Windows hosts identically
+        // regardless of whether bowfin.exe itself was compiled by MSVC or MinGW.
+        assert_eq!(
+            super::NativeTarget::resolve_host_target("x86_64", "linux"),
+            Some(linux)
+        );
+        assert_eq!(
+            super::NativeTarget::resolve_host_target("x86_64", "windows"),
+            Some(win64)
+        );
+        assert_eq!(
+            super::NativeTarget::resolve_host_target("aarch64", "linux"),
+            None
+        );
+        assert_eq!(
+            super::NativeTarget::resolve_host_target("x86", "windows"),
+            None
+        );
+        assert_eq!(
+            super::NativeTarget::resolve_host_target("aarch64", "macos"),
+            None
+        );
+        assert_eq!(
+            super::NativeTarget::host(),
+            super::NativeTarget::resolve_host_target(std::env::consts::ARCH, std::env::consts::OS,)
+        );
     }
 }

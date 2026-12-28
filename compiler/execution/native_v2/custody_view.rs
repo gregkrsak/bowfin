@@ -690,14 +690,14 @@ mod issue_226_coverage_tests {
 
     use crate::execution::native_v2::{
         abi::{
-            compute_result_abi_layout, BOWFIN_ABI_V2_VERSION, LLVM_DATALAYOUT_X86_64_LINUX_GNU,
-            TARGET_TRIPLE_X86_64_LINUX_GNU,
+            compute_result_abi_layout, NativeTarget, BOWFIN_ABI_V2_VERSION,
+            LLVM_DATALAYOUT_X86_64_LINUX_GNU, TARGET_TRIPLE_X86_64_LINUX_GNU,
         },
         admit::{admit_entry, admit_named_entry, NativeAdmitError, RejectionReason},
         custody_view::{ActualCustodyView, CustodyCorrespondence, CustodyViewError},
         driver::{
-            admit_native_build, resolve_authentic_gcc, resolve_pinned_llc, NativeBackend,
-            NativeBuildError, NativeBuildRequest, NativeOutputMode,
+            admit_native_build_for_target, resolve_authentic_gcc_for_target, resolve_pinned_llc,
+            NativeBackend, NativeBuildError, NativeBuildRequest, NativeOutputMode,
         },
         emit_c::emit_c17,
         emit_llvm::emit_llvm_ir,
@@ -934,8 +934,11 @@ function root_resource_result_cleanup() -> Result<success: Reading, failure: Sen
     #[test]
     #[ignore = "requires authentic llc (BOWFIN_LLC / llc-18 / llc) and gcc (BOWFIN_GCC / gcc); run with --ignored"]
     fn three_way_issue_226_bool_eq_temp_regions_resource_results_and_session_roots() {
+        let host_target =
+            NativeTarget::host().expect("Issue 226 3-way test requires a supported host target");
         let llc = resolve_pinned_llc(None).expect("resolve pinned llc");
-        let gcc = resolve_authentic_gcc(None).expect("resolve authentic gcc");
+        let gcc =
+            resolve_authentic_gcc_for_target(None, host_target).expect("resolve authentic gcc");
         let wide_limits = AdmissionLimits {
             tokens: 2048,
             frontend_work: 10_000_000_000_000_000,
@@ -961,8 +964,11 @@ function root_resource_result_cleanup() -> Result<success: Reading, failure: Sen
 
             // Verify linked native executables on both LLVM and C17 backends.
             for (backend, tag) in [(NativeBackend::Llvm, "llvm"), (NativeBackend::C, "c17")] {
-                let exe_path = scratch_dir.join(format!("{root}_{tag}_exe"));
-                admit_native_build(&ord_exec, root)
+                let exe_path = scratch_dir.join(format!(
+                    "{root}_{tag}_exe{}",
+                    host_target.executable_suffix()
+                ));
+                admit_native_build_for_target(&ord_exec, root, host_target)
                     .expect("admit native executable")
                     .finish(&NativeBuildRequest {
                         mode: NativeOutputMode::Executable(backend),
@@ -1016,11 +1022,14 @@ function root_resource_result_cleanup() -> Result<success: Reading, failure: Sen
             let full_iv = ActualCustodyView::from_interpreter_session(&full_interp).unwrap();
             let exact_fuel = full_iv.fuel_spent();
 
-            let llvm_so = scratch_dir.join(format!("res_cleanup_{scenario:?}_llvm.so"));
-            let c17_so = scratch_dir.join(format!("res_cleanup_{scenario:?}_c17.so"));
+            let prefix = host_target.shared_library_prefix();
+            let suffix = host_target.shared_library_suffix();
+            let llvm_so =
+                scratch_dir.join(format!("{prefix}res_cleanup_{scenario:?}_llvm{suffix}"));
+            let c17_so = scratch_dir.join(format!("{prefix}res_cleanup_{scenario:?}_c17{suffix}"));
             for (backend, so_path) in [(NativeBackend::Llvm, &llvm_so), (NativeBackend::C, &c17_so)]
             {
-                admit_native_build(&res_exec, root)
+                admit_native_build_for_target(&res_exec, root, host_target)
                     .unwrap()
                     .finish(&NativeBuildRequest {
                         mode: NativeOutputMode::SharedObject(backend),
@@ -1251,7 +1260,8 @@ fn valid_sensor_root() -> Result<success: FinishReceipt, failure: SensorError> e
             AdmissionLimits::default(),
         )
         .unwrap();
-        let missing_so = std::path::PathBuf::from("/tmp/bowfin-issue226-nonexistent-shared.so");
+        let missing_so =
+            std::env::temp_dir().join("bowfin-issue226-nonexistent-shared-artifact.dll");
         let missing_err = NativeExecutionSessionV2::from_shared_object(
             &ord_exec,
             "demo",
@@ -1261,10 +1271,17 @@ fn valid_sensor_root() -> Result<success: FinishReceipt, failure: SensorError> e
         )
         .err()
         .expect("missing shared-object path must fail closed");
-        assert!(matches!(missing_err, NativeSessionError::ArtifactIo(_)));
-        assert!(missing_err
-            .to_string()
-            .contains("shared-object I/O failure"));
+        if NativeTarget::host().is_some() {
+            assert!(matches!(missing_err, NativeSessionError::ArtifactIo(_)));
+            assert!(missing_err
+                .to_string()
+                .contains("shared-object I/O failure"));
+        } else {
+            assert!(matches!(
+                missing_err,
+                NativeSessionError::UnsupportedPlatform(_)
+            ));
+        }
 
         // 4. CustodyCorrespondence::Mismatch diagnostics between two distinct
         // interpreter sessions (pending vs completed, and different entries).

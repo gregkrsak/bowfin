@@ -14,8 +14,9 @@
 //! - [validate]: Two-pass SSA-dominance/type-soundness and 1-to-1 MIR cursor
 //!   correspondence validator minting [ValidatedNativePlanV2].
 //! - [emit_llvm]: Program-specific Direct LLVM IR (-O0) emitter over
-//!   [ValidatedNativePlanV2] (x86_64-unknown-linux-gnu, .note.GNU-stack,
-//!   recursive scalar aggregate transfers, zero raw libc symbols).
+//!   [ValidatedNativePlanV2] across closed NativeTarget x86_64 descriptors
+//!   (ELF .note.GNU-stack gating, recursive scalar aggregate transfers, zero
+//!   raw libc symbols).
 //! - [emit_c]: Program-specific Restricted C17 (-O0) emitter over
 //!   [ValidatedNativePlanV2] (authentic gcc, explicit two-payload Result
 //!   structs without unions, zero raw libc symbols).
@@ -29,6 +30,7 @@ pub(in crate::execution) mod custody_view;
 pub(in crate::execution) mod driver;
 pub(in crate::execution) mod emit_c;
 pub(in crate::execution) mod emit_llvm;
+pub(in crate::execution) mod pe_audit;
 pub(in crate::execution) mod plan;
 pub(in crate::execution) mod session;
 pub(in crate::execution) mod validate;
@@ -38,10 +40,11 @@ use std::fmt;
 use crate::execution::{CheckedExecutable, ExecutionError};
 use crate::hir::FunctionId;
 
+use self::abi::NativeTarget;
 use self::admit::{admit_entry, AdmittedProgramV2, NativeAdmitError};
 use self::emit_c::{emit_c17, CEmitErrorV2};
 use self::emit_llvm::{emit_llvm_ir, LlvmEmitErrorV2};
-use self::plan::{lower_plan, NativePlanV2};
+use self::plan::{lower_plan_for_target, NativePlanV2};
 use self::validate::{validate_plan, PlanValidationError, ValidatedNativePlanV2};
 
 /// Embedded bowfin_rt_v2.h freestanding ABI header staged by the Stage N2B-2a
@@ -86,16 +89,23 @@ impl fmt::Display for NativeEmitErrorV2 {
     }
 }
 
-/// Owned bundle pairing an AdmittedProgramV2 and its lowered NativePlanV2
-/// after passing 1-to-1 MIR validation. Consumed by driver and CLI bowfin build.
+/// Owned bundle pairing an AdmittedProgramV2, its closed NativeTarget, and its
+/// lowered NativePlanV2 after passing 1-to-1 MIR validation. Consumed by driver
+/// and CLI bowfin build.
 pub(in crate::execution) struct PreparedNativeModuleV2<'a> {
     admitted: AdmittedProgramV2<'a>,
+    target: NativeTarget,
     plan: NativePlanV2,
 }
 
 impl<'a> PreparedNativeModuleV2<'a> {
     pub(in crate::execution) fn admitted(&self) -> &AdmittedProgramV2<'a> {
         &self.admitted
+    }
+
+    // Closed NativeTarget stamped into this prepared module's validated plan.
+    pub(in crate::execution) const fn target(&self) -> NativeTarget {
+        self.target
     }
 
     pub(in crate::execution) fn validated(
@@ -119,24 +129,55 @@ impl<'a> PreparedNativeModuleV2<'a> {
     }
 }
 
+// Prepare an admitted and 1-to-1 MIR-validated native module for the default
+// Target #1 x86_64-unknown-linux-gnu descriptor.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::execution) fn prepare_native_module_v2(
     executable: &CheckedExecutable,
     entry: FunctionId,
 ) -> Result<PreparedNativeModuleV2<'_>, NativePrepareErrorV2> {
-    let admitted = admit_entry(executable, entry).map_err(NativePrepareErrorV2::Admit)?;
-    let plan = lower_plan(&admitted).map_err(NativePrepareErrorV2::Lower)?;
-    let _ = validate_plan(&admitted, &plan).map_err(NativePrepareErrorV2::Validate)?;
-    Ok(PreparedNativeModuleV2 { admitted, plan })
+    prepare_native_module_v2_for_target(executable, entry, NativeTarget::X86_64UnknownLinuxGnu)
 }
 
+// Prepare an admitted and 1-to-1 MIR-validated native module for an explicit
+// closed NativeTarget descriptor.
+pub(in crate::execution) fn prepare_native_module_v2_for_target(
+    executable: &CheckedExecutable,
+    entry: FunctionId,
+    target: NativeTarget,
+) -> Result<PreparedNativeModuleV2<'_>, NativePrepareErrorV2> {
+    let admitted = admit_entry(executable, entry).map_err(NativePrepareErrorV2::Admit)?;
+    let plan = lower_plan_for_target(&admitted, target).map_err(NativePrepareErrorV2::Lower)?;
+    let _ = validate_plan(&admitted, &plan).map_err(NativePrepareErrorV2::Validate)?;
+    Ok(PreparedNativeModuleV2 {
+        admitted,
+        target,
+        plan,
+    })
+}
+
+#[cfg(test)]
 pub(in crate::execution) fn prepare_named_native_module_v2<'a>(
     executable: &'a CheckedExecutable,
     entry_name: &str,
 ) -> Result<PreparedNativeModuleV2<'a>, NativePrepareErrorV2> {
+    prepare_named_native_module_v2_for_target(
+        executable,
+        entry_name,
+        NativeTarget::X86_64UnknownLinuxGnu,
+    )
+}
+
+// Prepare a named root entry for an explicit closed NativeTarget descriptor.
+pub(in crate::execution) fn prepare_named_native_module_v2_for_target<'a>(
+    executable: &'a CheckedExecutable,
+    entry_name: &str,
+    target: NativeTarget,
+) -> Result<PreparedNativeModuleV2<'a>, NativePrepareErrorV2> {
     let entry = executable
         .entry(entry_name)
         .map_err(|e| NativePrepareErrorV2::Admit(NativeAdmitError::Entry(e)))?;
-    prepare_native_module_v2(executable, entry)
+    prepare_native_module_v2_for_target(executable, entry, target)
 }
 
 #[cfg(test)]
@@ -1980,5 +2021,171 @@ fn demo() -> Result<success: Reading, failure: SensorError> effects io {
         }
         assert!(removed_cleanup);
         assert!(validate_plan(&admitted, &missing_cleanup).is_err());
+    }
+
+    // Verify Phase 1 of Issue #255: offline dual-backend (.ll and .c) emission
+    // for NativeTarget::X86_64PcWindowsGnu across ordinary and linear Sensor
+    // programs, byte-for-byte preservation of Linux defaults, strict ELF gating
+    // of .note.GNU-stack and .previous, and fail-closed rejection of cross-wired
+    // or unsupported target triples and LLVM datalayouts.
+    #[test]
+    fn win64_target_lowers_validates_emits_offline_llvm_and_c17_and_preserves_linux_byte_identity()
+    {
+        use super::abi::{
+            NativeTarget, LLVM_DATALAYOUT_X86_64_LINUX_GNU, LLVM_DATALAYOUT_X86_64_WINDOWS_GNU,
+            TARGET_TRIPLE_X86_64_LINUX_GNU, TARGET_TRIPLE_X86_64_WINDOWS_GNU,
+        };
+        use super::emit_c::emit_c17;
+        use super::emit_llvm::emit_llvm_ir;
+        use super::plan::lower_plan_for_target;
+        use super::validate::ValidatedNativePlanV2;
+        use super::{
+            prepare_named_native_module_v2_for_target, prepare_native_module_v2_for_target,
+        };
+
+        let sentinel_src = include_str!("../../../examples/sentinel.bow");
+        let sentinel_limits = AdmissionLimits {
+            tokens: 2048,
+            frontend_work: 10_000_000_000_000_000,
+            working_storage: 1_073_741_824,
+            diagnostic_storage: 4_194_304,
+            ..AdmissionLimits::default()
+        };
+        let selection = Selection::sensor_demo(Scenario::Warning, Grants::ALL, &["monitor"])
+            .expect("selection");
+        let sentinel_exec =
+            prepare_execution_with_profile(sentinel_src, sentinel_limits, &selection)
+                .expect("prepare sentinel.bow");
+
+        // 1. Default Linux preparation remains byte-identical to explicit Linux target.
+        let default_mod =
+            prepare_named_native_module_v2(&sentinel_exec, "monitor").expect("default linux");
+        let explicit_linux = prepare_named_native_module_v2_for_target(
+            &sentinel_exec,
+            "monitor",
+            NativeTarget::X86_64UnknownLinuxGnu,
+        )
+        .expect("explicit linux");
+        assert_eq!(default_mod.target(), NativeTarget::X86_64UnknownLinuxGnu);
+        assert_eq!(explicit_linux.target(), NativeTarget::X86_64UnknownLinuxGnu);
+        assert_eq!(default_mod.plan(), explicit_linux.plan());
+
+        let linux_ll = default_mod.emit_llvm_ir().expect("linux llvm ir");
+        let linux_c = default_mod.emit_c17().expect("linux c17");
+        assert_eq!(
+            linux_ll,
+            explicit_linux.emit_llvm_ir().expect("explicit linux ll")
+        );
+        assert_eq!(
+            linux_c,
+            explicit_linux.emit_c17().expect("explicit linux c")
+        );
+        assert!(linux_ll.contains(&format!(
+            "target datalayout = \"{LLVM_DATALAYOUT_X86_64_LINUX_GNU}\""
+        )));
+        assert!(linux_ll.contains(&format!(
+            "target triple = \"{TARGET_TRIPLE_X86_64_LINUX_GNU}\""
+        )));
+        assert!(
+            linux_ll.contains("module asm \".section \\22.note.GNU-stack\\22,\\22\\22,@progbits\"")
+        );
+        assert!(linux_ll.contains("module asm \".previous\""));
+
+        // 2. Win64 preparation stamps m:w datalayout and x86_64-pc-windows-gnu triple,
+        //    omits BOTH ELF-only module asm lines, and emits valid zero-backtick C17.
+        let monitor_id = sentinel_exec.entry("monitor").expect("monitor id");
+        let win_by_id = prepare_native_module_v2_for_target(
+            &sentinel_exec,
+            monitor_id,
+            NativeTarget::X86_64PcWindowsGnu,
+        )
+        .expect("win64 by id");
+        let win_mod = prepare_named_native_module_v2_for_target(
+            &sentinel_exec,
+            "monitor",
+            NativeTarget::X86_64PcWindowsGnu,
+        )
+        .expect("win64 by name");
+        assert_eq!(win_mod.target(), NativeTarget::X86_64PcWindowsGnu);
+        assert_eq!(win_by_id.plan(), win_mod.plan());
+        assert_eq!(
+            win_mod.plan().target_triple,
+            TARGET_TRIPLE_X86_64_WINDOWS_GNU
+        );
+        assert_eq!(
+            win_mod.plan().llvm_datalayout,
+            LLVM_DATALAYOUT_X86_64_WINDOWS_GNU
+        );
+
+        let win_ll = win_mod.emit_llvm_ir().expect("win64 llvm ir");
+        assert!(!win_ll.as_bytes().contains(&0x60));
+        assert!(win_ll.contains(&format!(
+            "target datalayout = \"{LLVM_DATALAYOUT_X86_64_WINDOWS_GNU}\""
+        )));
+        assert!(win_ll.contains(&format!(
+            "target triple = \"{TARGET_TRIPLE_X86_64_WINDOWS_GNU}\""
+        )));
+        assert!(!win_ll.contains(".note.GNU-stack"));
+        assert!(!win_ll.contains(".previous"));
+        assert!(!win_ll.contains("module asm"));
+        assert!(win_ll.contains("@bowfin_v2_module_meta = dllexport constant %BowfinModuleMetaV2"));
+
+        let win_c = win_mod.emit_c17().expect("win64 c17");
+        assert!(!win_c.as_bytes().contains(&0x60));
+        assert!(win_c.contains("Target Triple  : x86_64-pc-windows-gnu"));
+        assert!(win_c
+            .contains("__declspec(dllexport) const BowfinModuleMetaV2 bowfin_v2_module_meta = {"));
+        assert!(!win_c.contains("Target Triple  : x86_64-unknown-linux-gnu"));
+        assert!(win_c.contains("Section 5: Root Invocation Thunk & Static Rodata Metadata Tables"));
+
+        // Every plan table outside target_triple and llvm_datalayout matches Linux 1-to-1.
+        assert_eq!(win_mod.plan().results, default_mod.plan().results);
+        assert_eq!(win_mod.plan().records, default_mod.plan().records);
+        assert_eq!(win_mod.plan().functions, default_mod.plan().functions);
+
+        // 3. Cross-wired triple/datalayout pairs and unsupported triples fail closed
+        //    across validate_plan, emit_llvm_ir, and emit_c17 with zero backticks.
+        let admitted = admit_named_entry(&sentinel_exec, "monitor").expect("admit monitor");
+        let base_win_plan =
+            lower_plan_for_target(&admitted, NativeTarget::X86_64PcWindowsGnu).expect("lower win");
+        assert!(validate_plan(&admitted, &base_win_plan).is_ok());
+
+        let mut win_triple_linux_dl = base_win_plan.clone();
+        win_triple_linux_dl.llvm_datalayout = LLVM_DATALAYOUT_X86_64_LINUX_GNU.to_owned();
+        let val_err_1 = validate_plan(&admitted, &win_triple_linux_dl)
+            .err()
+            .expect("reject cross-wired Win64 triple with Linux datalayout");
+        assert!(!val_err_1.to_string().as_bytes().contains(&0x60));
+        let forged_1 =
+            ValidatedNativePlanV2::forge_for_emitter_test(&sentinel_exec, &win_triple_linux_dl);
+        let llvm_err_1 = emit_llvm_ir(&forged_1).unwrap_err();
+        let c_err_1 = emit_c17(&forged_1).unwrap_err();
+        assert!(llvm_err_1
+            .to_string()
+            .contains("unsupported LLVM datalayout"));
+        assert!(c_err_1.to_string().contains("unsupported LLVM datalayout"));
+        assert!(!llvm_err_1.to_string().as_bytes().contains(&0x60));
+        assert!(!c_err_1.to_string().as_bytes().contains(&0x60));
+
+        let mut linux_triple_win_dl = default_mod.plan().clone();
+        linux_triple_win_dl.llvm_datalayout = LLVM_DATALAYOUT_X86_64_WINDOWS_GNU.to_owned();
+        assert!(validate_plan(&admitted, &linux_triple_win_dl).is_err());
+        let forged_2 =
+            ValidatedNativePlanV2::forge_for_emitter_test(&sentinel_exec, &linux_triple_win_dl);
+        assert!(emit_llvm_ir(&forged_2).is_err());
+        assert!(emit_c17(&forged_2).is_err());
+
+        let mut msvc_triple = base_win_plan;
+        msvc_triple.target_triple = "x86_64-pc-windows-msvc".to_owned();
+        assert!(validate_plan(&admitted, &msvc_triple).is_err());
+        let forged_3 = ValidatedNativePlanV2::forge_for_emitter_test(&sentinel_exec, &msvc_triple);
+        assert!(emit_llvm_ir(&forged_3)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported target triple"));
+        assert!(emit_c17(&forged_3)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported target triple"));
     }
 }

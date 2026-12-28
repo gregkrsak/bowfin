@@ -51,10 +51,12 @@ use crate::execution::{
 use crate::hir::FieldId;
 use crate::{compile_source, compile_source_with_facts, FrontendError};
 
-use super::abi::BOWFIN_ABI_V2_VERSION;
-use super::driver::{resolve_authentic_gcc, resolve_pinned_llc};
+use super::abi::{NativeTarget, ObjectFormat, BOWFIN_ABI_V2_VERSION};
+use super::driver::{resolve_authentic_gcc_for_target, resolve_pinned_llc};
+use super::pe_audit::{audit_coff_object_bytes, audit_pe_coff_dll_bytes};
 use super::{
-    prepare_named_native_module_v2, PreparedNativeModuleV2, BOWFIN_RT_V2_C, BOWFIN_RT_V2_H,
+    prepare_named_native_module_v2, prepare_named_native_module_v2_for_target,
+    PreparedNativeModuleV2, BOWFIN_RT_V2_C, BOWFIN_RT_V2_H,
 };
 
 // Monotonic counter ensuring concurrent or repeated scratch workspaces never collide.
@@ -1100,6 +1102,7 @@ impl FuzzScratchDir {
         let pid = std::process::id();
         let seq = TIER2_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("bowfin-tier2-fuzz-{tag}-{pid}-{seq}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -1119,42 +1122,42 @@ impl Drop for FuzzScratchDir {
     }
 }
 
-// Cached native toolchain handle that precompiles bowfin_rt_v2.c with -fPIC,
-// -DBOWFIN_RT_V2_SHARED_OBJECT, and -DBOWFIN_RT_V2_NO_MAIN once per fuzz sweep
-// so each case only compiles its own module object and links against rt_pic_obj.
+// Cached native toolchain handle that precompiles bowfin_rt_v2.c with
+// -DBOWFIN_RT_V2_SHARED_OBJECT and -DBOWFIN_RT_V2_NO_MAIN once per fuzz sweep
+// (including -fPIC on ELF and dllexport on PE-COFF) so each case only compiles
+// its own module object and links hardened .so or .dll shared libraries.
 struct PrecompiledSharedObjectToolchain {
+    target: NativeTarget,
     llc: PathBuf,
     gcc: PathBuf,
     scratch: FuzzScratchDir,
-    rt_pic_obj: PathBuf,
+    rt_shared_obj: PathBuf,
 }
 
 impl PrecompiledSharedObjectToolchain {
-    // Resolve pinned llc and authentic GNU gcc, stage bowfin_rt_v2.{h,c}, and
-    // precompile the PIC shared-object runtime adapter object once.
-    fn resolve_and_precompile_runtime(tag: &str) -> Self {
+    // Resolve pinned llc and target-authentic GNU gcc, stage bowfin_rt_v2.{h,c},
+    // and precompile the shared-object runtime adapter object once.
+    fn resolve_and_precompile_runtime(tag: &str, target: NativeTarget) -> Self {
         let llc = resolve_pinned_llc(None)
             .unwrap_or_else(|e| panic!("Tier 2 fuzzer failed to resolve pinned llc: {e}"));
-        let gcc = resolve_authentic_gcc(None)
+        let gcc = resolve_authentic_gcc_for_target(None, target)
             .unwrap_or_else(|e| panic!("Tier 2 fuzzer failed to resolve authentic gcc: {e}"));
         let scratch = FuzzScratchDir::create(tag);
 
         let rt_h = scratch.dir.join("bowfin_rt_v2.h");
         let rt_c = scratch.dir.join("bowfin_rt_v2.c");
-        let rt_pic_obj = scratch.dir.join("bowfin_rt_v2_shared_pic.o");
+        let rt_shared_obj = scratch.dir.join("bowfin_rt_v2_shared.o");
 
         fs::write(&rt_h, BOWFIN_RT_V2_H).expect("stage bowfin_rt_v2.h");
         fs::write(&rt_c, BOWFIN_RT_V2_C).expect("stage bowfin_rt_v2.c");
 
-        let out = Command::new(&gcc)
-            .args([
-                "-std=c17",
-                "-O0",
-                "-m64",
-                "-fPIC",
-                "-fno-strict-aliasing",
-                "-I",
-            ])
+        let mut rt_cmd = Command::new(&gcc);
+        rt_cmd.args(["-std=c17", "-O0", "-m64"]);
+        if target.object_format() == ObjectFormat::Elf {
+            rt_cmd.arg("-fPIC");
+        }
+        let out = rt_cmd
+            .args(["-fno-strict-aliasing", "-I"])
             .arg(&scratch.dir)
             .args([
                 "-DBOWFIN_RT_V2_SHARED_OBJECT",
@@ -1166,25 +1169,27 @@ impl PrecompiledSharedObjectToolchain {
             ])
             .arg(&rt_c)
             .arg("-o")
-            .arg(&rt_pic_obj)
+            .arg(&rt_shared_obj)
             .output()
-            .expect("invoke authentic gcc to precompile PIC bowfin_rt_v2.c");
+            .expect("invoke authentic gcc to precompile shared-object bowfin_rt_v2.c");
         assert!(
             out.status.success(),
-            "precompiling PIC bowfin_rt_v2.c failed:\n{}",
+            "precompiling shared-object bowfin_rt_v2.c failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
 
         Self {
+            target,
             llc,
             gcc,
             scratch,
-            rt_pic_obj,
+            rt_shared_obj,
         }
     }
 
-    // Emit, compile, and link both Direct LLVM IR (-O0) and Restricted C17 (-O0)
-    // PIC shared objects against the precompiled bowfin_rt_v2_shared_pic.o.
+    // Emit, compile, audit, and link both Direct LLVM IR (-O0) and Restricted
+    // C17 (-O0) shared libraries (.so on Linux, .dll on Windows) against the
+    // precompiled bowfin_rt_v2_shared.o runtime object.
     fn compile_case_shared_objects(
         &self,
         prepared: &PreparedNativeModuleV2<'_>,
@@ -1224,22 +1229,28 @@ impl PrecompiledSharedObjectToolchain {
             );
         }
 
+        let prefix = self.target.shared_library_prefix();
+        let suffix = self.target.shared_library_suffix();
         let stem = format!("fuzz_s{}_c{}", case.seed, case.case_index);
         let ll_path = self.scratch.dir.join(format!("{stem}.ll"));
         let llvm_obj = self.scratch.dir.join(format!("{stem}.llvm.o"));
-        let llvm_so = self.scratch.dir.join(format!("lib{stem}_llvm.so"));
+        let llvm_so = self
+            .scratch
+            .dir
+            .join(format!("{prefix}{stem}_llvm{suffix}"));
 
         let c_path = self.scratch.dir.join(format!("{stem}.c"));
         let c_obj = self.scratch.dir.join(format!("{stem}.c.o"));
-        let c17_so = self.scratch.dir.join(format!("lib{stem}_c17.so"));
+        let c17_so = self.scratch.dir.join(format!("{prefix}{stem}_c17{suffix}"));
 
         fs::write(&ll_path, ir.as_bytes()).expect("write case .ll");
         fs::write(&c_path, c_src.as_bytes()).expect("write case .c");
 
+        let mtriple_arg = format!("-mtriple={}", self.target.triple());
         let llc_out = Command::new(&self.llc)
+            .arg("-O0")
+            .arg(&mtriple_arg)
             .args([
-                "-O0",
-                "-mtriple=x86_64-unknown-linux-gnu",
                 "-mcpu=x86-64",
                 "-relocation-model=pic",
                 "-code-model=small",
@@ -1262,16 +1273,20 @@ impl PrecompiledSharedObjectToolchain {
                 )
             );
         }
+        if self.target.object_format() == ObjectFormat::PeCoff {
+            let obj_bytes = fs::read(&llvm_obj).expect("read Direct LLVM COFF object");
+            if let Err(err) = audit_coff_object_bytes(&obj_bytes, &format!("{stem}.llvm.o")) {
+                panic!("{}", format_tier2_reproducer_report(case, &err));
+            }
+        }
 
-        let gcc_c_out = Command::new(&self.gcc)
-            .args([
-                "-std=c17",
-                "-O0",
-                "-m64",
-                "-fPIC",
-                "-fno-strict-aliasing",
-                "-I",
-            ])
+        let mut gcc_c_cmd = Command::new(&self.gcc);
+        gcc_c_cmd.args(["-std=c17", "-O0", "-m64"]);
+        if self.target.object_format() == ObjectFormat::Elf {
+            gcc_c_cmd.arg("-fPIC");
+        }
+        let gcc_c_out = gcc_c_cmd
+            .args(["-fno-strict-aliasing", "-I"])
             .arg(&self.scratch.dir)
             .args(["-Wall", "-Wextra", "-Werror", "-c"])
             .arg(&c_path)
@@ -1291,20 +1306,35 @@ impl PrecompiledSharedObjectToolchain {
                 )
             );
         }
+        if self.target.object_format() == ObjectFormat::PeCoff {
+            let obj_bytes = fs::read(&c_obj).expect("read Restricted C17 COFF object");
+            if let Err(err) = audit_coff_object_bytes(&obj_bytes, &format!("{stem}.c.o")) {
+                panic!("{}", format_tier2_reproducer_report(case, &err));
+            }
+        }
 
+        let link_flags: &[&str] = match self.target.object_format() {
+            ObjectFormat::Elf => &[
+                "-m64",
+                "-shared",
+                "-fPIC",
+                "-Wl,-Bsymbolic,-z,relro,-z,now,-z,noexecstack",
+            ],
+            ObjectFormat::PeCoff => &[
+                "-m64",
+                "-shared",
+                "-static",
+                "-Wl,--nxcompat,--dynamicbase,--high-entropy-va",
+            ],
+        };
         for (obj, so_path, label) in [
             (&llvm_obj, &llvm_so, "Direct LLVM shared-object link"),
             (&c_obj, &c17_so, "Restricted C17 shared-object link"),
         ] {
             let link_out = Command::new(&self.gcc)
-                .args([
-                    "-m64",
-                    "-shared",
-                    "-fPIC",
-                    "-Wl,-Bsymbolic,-z,relro,-z,now,-z,noexecstack",
-                ])
+                .args(link_flags)
                 .arg(obj)
-                .arg(&self.rt_pic_obj)
+                .arg(&self.rt_shared_obj)
                 .arg("-o")
                 .arg(so_path)
                 .output()
@@ -1320,6 +1350,12 @@ impl PrecompiledSharedObjectToolchain {
                         )
                     )
                 );
+            }
+            if self.target.object_format() == ObjectFormat::PeCoff {
+                let dll_bytes = fs::read(so_path).expect("read linked PE32+ DLL");
+                if let Err(err) = audit_pe_coff_dll_bytes(&dll_bytes, label) {
+                    panic!("{}", format_tier2_reproducer_report(case, &err));
+                }
             }
         }
 
@@ -1686,6 +1722,29 @@ fn tier2_offline_skeleton_families_admit_emit_zero_backticks_and_reject_mutation
         assert_eq!(c_a, c_b);
         assert!(!c_a.as_bytes().contains(&BACKTICK_BYTE));
 
+        // Also verify offline Win64 (Target #2) lowering and emission determinism across every skeleton case.
+        let win_prepared = prepare_named_native_module_v2_for_target(
+            &exec,
+            "fuzz_root",
+            NativeTarget::X86_64PcWindowsGnu,
+        )
+        .expect("prepare offline Win64 module");
+        let win_ir_a = win_prepared
+            .emit_llvm_ir()
+            .expect("offline Win64 emit_llvm_ir A");
+        let win_ir_b = win_prepared
+            .emit_llvm_ir()
+            .expect("offline Win64 emit_llvm_ir B");
+        assert_eq!(win_ir_a, win_ir_b);
+        assert!(!win_ir_a.as_bytes().contains(&BACKTICK_BYTE));
+        assert!(win_ir_a.contains("target triple = \"x86_64-pc-windows-gnu\""));
+        assert!(!win_ir_a.contains(".note.GNU-stack"));
+        let win_c_a = win_prepared.emit_c17().expect("offline Win64 emit_c17 A");
+        let win_c_b = win_prepared.emit_c17().expect("offline Win64 emit_c17 B");
+        assert_eq!(win_c_a, win_c_b);
+        assert!(!win_c_a.as_bytes().contains(&BACKTICK_BYTE));
+        assert!(win_c_a.contains("Target Triple  : x86_64-pc-windows-gnu"));
+
         let entry = exec.entry("fuzz_root").expect("fuzz_root entry");
         let interp_res = execute(&exec, entry, ExecutionLimits::default());
         let _ = render_outcome_checked(&exec, &interp_res, &case, "Offline Interpreter");
@@ -1715,8 +1774,13 @@ fn tier2_offline_skeleton_families_admit_emit_zero_backticks_and_reject_mutation
 #[ignore = "requires authentic llc (BOWFIN_LLC / llc-18 / llc) and gcc (BOWFIN_GCC / gcc); run with --ignored --test-threads=1"]
 fn three_way_tier2_differential_fuzzer_across_all_four_skeleton_families() {
     let config = Tier2FuzzConfig::from_env();
-    let toolchain =
-        PrecompiledSharedObjectToolchain::resolve_and_precompile_runtime("three-way-tier2");
+    let host_target = NativeTarget::host()
+        .expect("Tier 2 differential fuzzer requires a supported Stage N2B-2 native host target");
+
+    let toolchain = PrecompiledSharedObjectToolchain::resolve_and_precompile_runtime(
+        "three-way-tier2",
+        host_target,
+    );
     let admission_limits = tier2_admission_limits();
 
     for case_index in config.case_indices() {
@@ -1729,15 +1793,16 @@ fn three_way_tier2_differential_fuzzer_across_all_four_skeleton_families() {
                 format_tier2_reproducer_report(&case, &format!("prepare_execution failed: {e}"))
             )
         });
-        let prepared = prepare_named_native_module_v2(&exec, "fuzz_root").unwrap_or_else(|e| {
-            panic!(
-                "{}",
-                format_tier2_reproducer_report(
-                    &case,
-                    &format!("prepare_named_native_module_v2 failed: {e}")
+        let prepared = prepare_named_native_module_v2_for_target(&exec, "fuzz_root", host_target)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}",
+                    format_tier2_reproducer_report(
+                        &case,
+                        &format!("prepare_named_native_module_v2_for_target failed: {e}")
+                    )
                 )
-            )
-        });
+            });
 
         let (llvm_so, c17_so, cleanup_paths) =
             toolchain.compile_case_shared_objects(&prepared, &case);

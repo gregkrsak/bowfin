@@ -27,7 +27,7 @@ use crate::hir::{
     ReferentType, ResultTag, ResultTypeId,
 };
 
-use super::abi::{BOWFIN_ABI_V2_VERSION, TARGET_TRIPLE_X86_64_LINUX_GNU};
+use super::abi::{NativeTarget, ObjectFormat, BOWFIN_ABI_V2_VERSION};
 use super::emit_llvm::{plan_type_contains_resource, plan_type_meta_tag, root_return_metadata};
 use super::plan::{
     NativePlanV2, NumericCmpOp, PlanFunctionV2, PlanOpV2, PlanRangeDeclV2, PlanRecordDeclV2,
@@ -479,8 +479,13 @@ pub(in crate::execution) fn emit_c17(
     if plan.abi_version != BOWFIN_ABI_V2_VERSION {
         return Err(CEmitErrorV2::new(None, "unsupported BowfinAbiV2 version"));
     }
-    if plan.target_triple != TARGET_TRIPLE_X86_64_LINUX_GNU {
+    // Verify plan.target_triple resolves to a closed NativeTarget and carries
+    // that target's locked LLVM 18.1.7 datalayout before emitting C17 source.
+    let Some(target) = NativeTarget::from_triple(&plan.target_triple) else {
         return Err(CEmitErrorV2::new(None, "unsupported target triple"));
+    };
+    if plan.llvm_datalayout != target.llvm_datalayout() {
+        return Err(CEmitErrorV2::new(None, "unsupported LLVM datalayout"));
     }
 
     if validated
@@ -521,7 +526,7 @@ pub(in crate::execution) fn emit_c17(
          *                  trap witnesses, and static rodata descriptors.\n \
          * ========================================================================== */\n",
         plan.abi_version,
-        sanitize_c_comment(&plan.target_triple),
+        sanitize_c_comment(target.triple()),
         root_sig,
         root_fn.id.0,
         root_fn.symbol
@@ -533,6 +538,12 @@ pub(in crate::execution) fn emit_c17(
          * Section 1: Runtime Include & 128-Bit Integer Typedefs\n \
          * -------------------------------------------------------------------------- */\n"
     );
+    // On Windows PE-COFF targets, opt into explicit dllexport declaration and
+    // definition of bowfin_v2_module_meta in lockstep with bowfin_rt_v2.h's
+    // BOWFIN_RT_V2_SESSION_EXPORT symbols while keeping ELF C17 output unchanged.
+    if target.object_format() == ObjectFormat::PeCoff {
+        let _ = writeln!(out, "#define BOWFIN_V2_DEFINING_MODULE_META 1");
+    }
     let _ = writeln!(out, "#include \"bowfin_rt_v2.h\"\n");
     let _ = writeln!(out, "__extension__ typedef __int128 bowfin_i128;");
     let _ = writeln!(
@@ -543,6 +554,19 @@ pub(in crate::execution) fn emit_c17(
         out,
         "_Static_assert(sizeof(bowfin_i128) == 16u, \"Stage N2B-2a requires 128-bit integer support\");\n"
     );
+    if target.object_format() == ObjectFormat::PeCoff {
+        let _ = writeln!(out, "#ifdef _WIN32");
+        let _ = writeln!(
+            out,
+            "extern __declspec(dllexport) const BowfinModuleMetaV2 bowfin_v2_module_meta;"
+        );
+        let _ = writeln!(out, "#else");
+        let _ = writeln!(
+            out,
+            "extern const BowfinModuleMetaV2 bowfin_v2_module_meta;"
+        );
+        let _ = writeln!(out, "#endif\n");
+    }
 
     let _ = writeln!(
         out,
@@ -582,7 +606,8 @@ pub(in crate::execution) fn emit_c17(
         }
 
         // Emit two-payload tagged Result structs in topological ResultTypeId
-        // order alongside compile-time System V AMD64 layout assertions.
+        // order alongside compile-time BowfinAbiV2 x86_64 layout assertions
+        // (identical across SysV LP64 and Win64 LLP64 fixed-width storage).
         for res in &plan.results {
             let res_label = bowfin_type_name(plan, PlanTypeV2::Result(res.id), None)?;
             let ok_c = c_storage_type(res.ok_ty).map_err(|m| CEmitErrorV2::new(None, m))?;
@@ -720,7 +745,7 @@ pub(in crate::execution) fn emit_c17(
     }
     let _ = writeln!(out, "}}\n");
 
-    emit_rodata_metadata_c(&mut out, plan, root_fn)?;
+    emit_rodata_metadata_c(&mut out, plan, root_fn, target.object_format())?;
     Ok(out)
 }
 
@@ -728,6 +753,7 @@ fn emit_rodata_metadata_c(
     out: &mut String,
     plan: &NativePlanV2,
     root_fn: &PlanFunctionV2,
+    object_format: ObjectFormat,
 ) -> Result<(), CEmitErrorV2> {
     let ranges_ptr = if plan.ranges.is_empty() {
         "NULL".to_owned()
@@ -1001,7 +1027,21 @@ fn emit_rodata_metadata_c(
         out,
         "/* Module entry & rodata manifest consumed by bowfin_rt_v2 host adapter */"
     );
-    let _ = writeln!(out, "const BowfinModuleMetaV2 bowfin_v2_module_meta = {{");
+    match object_format {
+        ObjectFormat::Elf => {
+            let _ = writeln!(out, "const BowfinModuleMetaV2 bowfin_v2_module_meta = {{");
+        }
+        ObjectFormat::PeCoff => {
+            let _ = writeln!(out, "#ifdef _WIN32");
+            let _ = writeln!(
+                out,
+                "__declspec(dllexport) const BowfinModuleMetaV2 bowfin_v2_module_meta = {{"
+            );
+            let _ = writeln!(out, "#else");
+            let _ = writeln!(out, "const BowfinModuleMetaV2 bowfin_v2_module_meta = {{");
+            let _ = writeln!(out, "#endif");
+        }
+    }
     let _ = writeln!(out, "    UINT32_C({}), /* abi_version */", plan.abi_version);
     let _ = writeln!(
         out,
