@@ -31,9 +31,18 @@ pub use native_v2::custody_view::{
     CustodyPrimaryState, CustodyProtectedOutcome, CustodySlotSnapshot, CustodyViewError,
 };
 pub use native_v2::driver::{
-    admit_native_build, admit_native_build_for_target, NativeBackend, NativeBuildError,
-    NativeBuildRequest, NativeBuildSession, NativeOutputMode, NativeRejectionDiagnostic,
-    NativeRejectionSiteSummary,
+    admit_native_build, admit_native_build_for_target, compile_cortex_m4f_qemu_semihosting_elf,
+    encode_trusted_audit_event, NativeBackend, NativeBuildError, NativeBuildRequest,
+    NativeBuildSession, NativeOutputMode, NativeRejectionDiagnostic, NativeRejectionSiteSummary,
+};
+pub use native_v2::elf_arm_audit::{
+    audit_arm_cortex_m4f_elf_bytes, audit_arm_elf_object_bytes,
+    is_allowed_freestanding_arm_undefined_symbol, ArmCortexM4fElfSummary, ArmElfObjectSummary,
+    ALLOWED_FREESTANDING_ARM_COMPILER_SYMBOLS, CORTEX_M4F_FLASH_LIMIT_BYTES,
+    CORTEX_M4F_FLASH_ORIGIN, CORTEX_M4F_SRAM_END, CORTEX_M4F_SRAM_ORIGIN,
+    CORTEX_M4F_SRAM_SIZE_BYTES, EF_ARM_ABI_FLOAT_HARD, EF_ARM_EABIMASK, EF_ARM_EABI_VER5,
+    MAX_CORTEX_M4F_NORMAL_SRAM_BYTES, MAX_CORTEX_M4F_SENSOR_DEMO_SRAM_BYTES,
+    MIN_CORTEX_M4F_STACK_RESERVE_BYTES,
 };
 pub use native_v2::pe_audit::{
     audit_coff_object_bytes, audit_pe_coff_dll_bytes, audit_pe_coff_executable_bytes,
