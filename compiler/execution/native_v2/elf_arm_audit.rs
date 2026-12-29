@@ -1452,18 +1452,25 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
                 ph.p_filesz, ph.p_memsz
             ));
         }
-        let p_off = usize::try_from(ph.p_offset)
-            .map_err(|_| format!("{label}: PT_LOAD segment {idx} p_offset overflow"))?;
-        let p_fsz = usize::try_from(ph.p_filesz)
-            .map_err(|_| format!("{label}: PT_LOAD segment {idx} p_filesz overflow"))?;
-        let p_end = p_off
-            .checked_add(p_fsz)
-            .ok_or_else(|| format!("{label}: PT_LOAD segment {idx} file range overflow"))?;
-        if p_end > bytes.len() {
-            return Err(format!(
-                "{label}: PT_LOAD segment {idx} [0x{p_off:x}..0x{p_end:x}] exceeds file length {}",
-                bytes.len()
-            ));
+        // Validate file-backed segment slice bounds whenever p_filesz > 0.
+        // Zero-initialized NOLOAD (.bss) PT_LOAD segments carry p_filesz == 0
+        // and consume zero bytes from the ELF file; GNU ld 2.45+ on 64 KiB
+        // MAXPAGESIZE ARM targets assigns page-congruent p_offset values (such
+        // as 0x10000) past EOF without padding the on-disk file.
+        if ph.p_filesz > 0 {
+            let p_off = usize::try_from(ph.p_offset)
+                .map_err(|_| format!("{label}: PT_LOAD segment {idx} p_offset overflow"))?;
+            let p_fsz = usize::try_from(ph.p_filesz)
+                .map_err(|_| format!("{label}: PT_LOAD segment {idx} p_filesz overflow"))?;
+            let p_end = p_off
+                .checked_add(p_fsz)
+                .ok_or_else(|| format!("{label}: PT_LOAD segment {idx} file range overflow"))?;
+            if p_end > bytes.len() {
+                return Err(format!(
+                    "{label}: PT_LOAD segment {idx} [0x{p_off:x}..0x{p_end:x}] exceeds file length {}",
+                    bytes.len()
+                ));
+            }
         }
         if (ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
             return Err(format!(
@@ -2480,17 +2487,17 @@ pub(in crate::execution) mod tests {
             sh_name_offs[1],
             SHT_PROGBITS,
             SHF_ALLOC | SHF_EXECINSTR,
-            spec.flash_base + 0x0000_0040,
+            spec.flash_base + 0x40,
             text_off,
             u32::try_from(spec.text_bytes.len()).unwrap(),
             0,
             0,
         );
-        let mut next_name = 2usize;
+        let mut name_idx = 2usize;
         if has_data {
             push_shdr(
                 &mut out,
-                sh_name_offs[next_name],
+                sh_name_offs[name_idx],
                 SHT_PROGBITS,
                 SHF_ALLOC | SHF_WRITE,
                 spec.sram_base,
@@ -2499,27 +2506,27 @@ pub(in crate::execution) mod tests {
                 0,
                 0,
             );
-            next_name += 1;
+            name_idx += 1;
         }
-        // .bss in SRAM
+        // .bss (SHT_NOBITS)
         push_shdr(
             &mut out,
-            sh_name_offs[next_name],
+            sh_name_offs[name_idx],
             SHT_NOBITS,
             SHF_ALLOC | SHF_WRITE,
             bss_vma,
-            symtab_off,
+            data_off + spec.data_bytes.len(),
             spec.bss_size,
             0,
             0,
         );
-        next_name += 1;
+        name_idx += 1;
 
         if spec.include_symtab {
-            let strtab_sec_idx = u32::try_from(next_name + 2).unwrap();
+            let strtab_sec_idx = u32::try_from(name_idx + 2).unwrap();
             push_shdr(
                 &mut out,
-                sh_name_offs[next_name],
+                sh_name_offs[name_idx],
                 SHT_SYMTAB,
                 0,
                 0,
@@ -2528,10 +2535,10 @@ pub(in crate::execution) mod tests {
                 strtab_sec_idx,
                 u32::try_from(ELF32_SYM_SIZE).unwrap(),
             );
-            next_name += 1;
+            name_idx += 1;
             push_shdr(
                 &mut out,
-                sh_name_offs[next_name],
+                sh_name_offs[name_idx],
                 SHT_STRTAB,
                 0,
                 0,
@@ -2540,12 +2547,12 @@ pub(in crate::execution) mod tests {
                 0,
                 0,
             );
-            next_name += 1;
+            name_idx += 1;
         }
-        // Final: .shstrtab
+        // Final section: .shstrtab
         push_shdr(
             &mut out,
-            sh_name_offs[next_name],
+            sh_name_offs[name_idx],
             SHT_STRTAB,
             0,
             0,
@@ -3123,5 +3130,37 @@ pub(in crate::execution) mod tests {
             "{flash_overflow_err}"
         );
         assert!(!flash_overflow_err.as_bytes().contains(&0x60));
+
+        // 6. GNU ld 2.45+ 64 KiB ARM MAXPAGESIZE assigns page-congruent
+        //    p_offset = 0x0001_0000 past EOF on NOLOAD .bss PT_LOAD segments
+        //    (p_filesz == 0) when Flash begins at 0x0000_4000 and the ELF file
+        //    is smaller than 64 KiB; accept p_filesz == 0 past EOF while still
+        //    rejecting any file-backed p_filesz > 0 PT_LOAD past EOF.
+        let mut bss_64k_off_elf = uf2_elf.clone();
+        assert!(bss_64k_off_elf.len() < 0x0001_0000);
+        let bss_phdr_p_offset = ELF32_EHDR_SIZE + 2 * ELF32_PHDR_SIZE + 4;
+        bss_64k_off_elf[bss_phdr_p_offset..bss_phdr_p_offset + 4]
+            .copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        audit_arm_cortex_m4f_elf_bytes_with_map(
+            &bss_64k_off_elf,
+            &uf2_map,
+            false,
+            "gnu_ld_245_bss_64k_offset.elf",
+        )
+        .expect("NOLOAD p_filesz == 0 PT_LOAD with 64 KiB page-congruent p_offset must pass");
+
+        let mut trunc_flash_elf = uf2_elf.clone();
+        let flash_phdr_p_offset = ELF32_EHDR_SIZE + 4;
+        trunc_flash_elf[flash_phdr_p_offset..flash_phdr_p_offset + 4]
+            .copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        let trunc_err = audit_arm_cortex_m4f_elf_bytes_with_map(
+            &trunc_flash_elf,
+            &uf2_map,
+            false,
+            "trunc_flash_load.elf",
+        )
+        .expect_err("file-backed p_filesz > 0 PT_LOAD past EOF must fail closed");
+        assert!(trunc_err.contains("exceeds file length"), "{trunc_err}");
+        assert!(!trunc_err.as_bytes().contains(&0x60));
     }
 }
