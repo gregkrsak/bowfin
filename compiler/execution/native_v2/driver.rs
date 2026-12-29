@@ -27,7 +27,10 @@ use crate::execution::{CheckedExecutable, ExecutionError};
 
 use super::abi::{NativeTarget, ObjectFormat, TargetEnvironment};
 use super::admit::{NativeAdmitError, NativeRejectionReport, RejectionReason};
-use super::elf_arm_audit::{audit_arm_cortex_m4f_elf_bytes, audit_arm_elf_object_bytes};
+use super::elf_arm_audit::{
+    audit_arm_cortex_m4f_elf_bytes, audit_arm_cortex_m4f_qemu_semihosting_elf_bytes,
+    audit_arm_elf_object_bytes, audit_arm_elf_runtime_object_bytes,
+};
 use super::emit_llvm::root_return_metadata;
 use super::pe_audit::{
     audit_coff_object_bytes, audit_pe_coff_dll_bytes, audit_pe_coff_executable_bytes,
@@ -310,8 +313,9 @@ impl Drop for ScratchWorkspace {
 // Audit a compiled module object in memory before invoking the linker:
 // - Windows PE-COFF: COFF W^X section permissions and bowfin_rt_v2_* / ___chkstk_ms
 //   undefined external symbol allowlist.
-// - Freestanding ARM Cortex-M4F ELF: ELF32 EM_ARM EABI5 headers, section W^X, and
-//   bowfin_rt_v2_* / freestanding ARM EABI memory-and-shift symbol allowlist.
+// - Freestanding ARM Cortex-M4F ELF: ELF32 EM_ARM EABI5 headers, .ARM.attributes
+//   hard-float VFP tags, mandatory SHT_SYMTAB, section W^X, zero bkpt 0xab traps,
+//   and bowfin_rt_v2_* / freestanding ARM EABI memory-and-shift symbol allowlist.
 fn audit_compiled_module_object(
     target: NativeTarget,
     module_obj: &Path,
@@ -346,15 +350,48 @@ fn audit_compiled_module_object(
     Ok(())
 }
 
+// Audit every non-module freestanding ARM ELF32 support object (core runtime,
+// optional sensor-demo custody harness, Cortex-M4F startup/vector table, and
+// optional Layer-A QEMU semihosting shim) before invoking the linker so every
+// object entering the Cortex-M4F link satisfies ELF32, EABI5, .ARM.attributes
+// Tag_ABI_VFP_args == 1 hard-float ABI, mandatory SHT_SYMTAB, section W^X, and
+// zero-libc / zero-software-division invariants.
+fn audit_compiled_runtime_object(
+    target: NativeTarget,
+    obj_path: &Path,
+    allow_qemu_semihosting: bool,
+    obj_label: &str,
+) -> Result<(), NativeBuildError> {
+    if let (ObjectFormat::Elf, TargetEnvironment::Freestanding) =
+        (target.object_format(), target.environment())
+    {
+        let obj_bytes = fs::read(obj_path).map_err(|e| {
+            NativeBuildError::Toolchain(format!(
+                "failed to read compiled ARM ELF runtime object {obj_label}: {e}"
+            ))
+        })?;
+        audit_arm_elf_runtime_object_bytes(&obj_bytes, allow_qemu_semihosting, obj_label).map_err(
+            |reason| {
+                NativeBuildError::Toolchain(format!(
+                    "ARM ELF runtime object verification failed ({reason})"
+                ))
+            },
+        )?;
+    }
+    Ok(())
+}
+
 // Audit linked executable bytes against target binary-hardening invariants
 // (PE32+ exploit mitigations and OS-only DLL imports on Windows PE-COFF;
-// ELF32 EM_ARM EABI5 hard-float flags, strict W^X segments, Cortex-M4 vector
-// table, and bounded SRAM footprint on freestanding ARM Cortex-M4F), writing
-// output_path atomically only on success so non-compliant binaries never
-// materialize at the requested destination.
+// ELF32 EM_ARM EABI5 hard-float flags, strict W^X segments, all 16 Cortex-M4
+// architectural vectors, mandatory SHT_SYMTAB hygiene, zero semihosting traps
+// on production builds, and bounded SRAM footprint on freestanding ARM
+// Cortex-M4F), writing output_path atomically only on success so non-compliant
+// binaries never materialize at the requested destination.
 fn audit_and_write_linked_executable(
     target: NativeTarget,
     allow_sensor_demo_sram: bool,
+    allow_qemu_semihosting: bool,
     exe_bytes: &[u8],
     output_path: &Path,
 ) -> Result<(), NativeBuildError> {
@@ -369,12 +406,20 @@ fn audit_and_write_linked_executable(
             )?;
         }
         (ObjectFormat::Elf, TargetEnvironment::Freestanding) => {
-            audit_arm_cortex_m4f_elf_bytes(
-                exe_bytes,
-                allow_sensor_demo_sram,
-                "linked Cortex-M4F executable",
-            )
-            .map_err(|reason| {
+            let audit_res = if allow_qemu_semihosting {
+                audit_arm_cortex_m4f_qemu_semihosting_elf_bytes(
+                    exe_bytes,
+                    allow_sensor_demo_sram,
+                    "linked Cortex-M4F QEMU semihosting executable",
+                )
+            } else {
+                audit_arm_cortex_m4f_elf_bytes(
+                    exe_bytes,
+                    allow_sensor_demo_sram,
+                    "linked Cortex-M4F executable",
+                )
+            };
+            audit_res.map_err(|reason| {
                 NativeBuildError::Toolchain(format!(
                     "ARM Cortex-M4F ELF verification failed ({reason})"
                 ))
@@ -411,6 +456,7 @@ fn audit_and_write_linked_shared_object(
 // bowfin_cm4f_entry hook. Shares the exact production llc-18,
 // arm-none-eabi-gcc, linker-script, runtime-split, and ARM ELF32 audit
 // pipeline with NativeBuildSession::finish.
+#[doc(hidden)]
 pub fn compile_cortex_m4f_qemu_semihosting_elf(
     session: NativeBuildSession<'_>,
     backend: NativeBackend,
@@ -630,6 +676,7 @@ fn compile_native_executable_internal(
         &rt_extra_args,
         "bowfin_rt_v2 lean core runtime adapter",
     )?;
+    audit_compiled_runtime_object(target, &rt_obj, false, "bowfin_rt_v2.o")?;
 
     let sensor_demo_obj = if needs_sensor_demo {
         let sd_c = scratch.dir.join("bowfin_rt_v2_sensor_demo.c");
@@ -651,6 +698,7 @@ fn compile_native_executable_internal(
             sd_extra,
             "bowfin_rt_v2_sensor_demo custody adapter",
         )?;
+        audit_compiled_runtime_object(target, &sd_obj, false, "bowfin_rt_v2_sensor_demo.o")?;
         Some(sd_obj)
     } else {
         None
@@ -718,6 +766,7 @@ fn compile_native_executable_internal(
                 &startup_defines,
                 "Cortex-M4F freestanding startup and vector table",
             )?;
+            audit_compiled_runtime_object(target, &startup_obj, false, "bowfin_cm4f_startup.o")?;
 
             let qemu_semihost_obj = if link_qemu_semihost {
                 let semi_c = scratch.dir.join("bowfin_cm4f_qemu_semihost.c");
@@ -735,6 +784,12 @@ fn compile_native_executable_internal(
                     &semi_obj,
                     &startup_defines,
                     "Cortex-M4F Layer-A QEMU semihosting shim",
+                )?;
+                audit_compiled_runtime_object(
+                    target,
+                    &semi_obj,
+                    true,
+                    "bowfin_cm4f_qemu_semihost.o",
                 )?;
                 Some(semi_obj)
             } else {
@@ -780,7 +835,13 @@ fn compile_native_executable_internal(
     let exe_bytes = fs::read(&staged_exe).map_err(|e| {
         NativeBuildError::Toolchain(format!("failed to read linked native executable: {e}"))
     })?;
-    audit_and_write_linked_executable(target, needs_sensor_demo, &exe_bytes, &request.output_path)
+    audit_and_write_linked_executable(
+        target,
+        needs_sensor_demo,
+        link_qemu_semihost,
+        &exe_bytes,
+        &request.output_path,
+    )
 }
 
 // Compile, link, audit, and atomically materialize a hardened native shared
@@ -2405,6 +2466,7 @@ fi\n",
             let pe_err = audit_and_write_linked_executable(
                 super::super::abi::NativeTarget::X86_64PcWindowsGnu,
                 false,
+                false,
                 bad_pe.0,
                 &never_exe,
             )
@@ -2438,6 +2500,7 @@ fi\n",
         let accepted_exe = scratch.dir.join("accepted_hardened.exe");
         audit_and_write_linked_executable(
             super::super::abi::NativeTarget::X86_64PcWindowsGnu,
+            false,
             false,
             &valid_pe,
             &accepted_exe,
@@ -3752,6 +3815,7 @@ int main(void) {
         let bloat_err = audit_and_write_linked_executable(
             NativeTarget::Thumbv7emNoneEabihf,
             false,
+            false,
             &bloated_elf,
             &never_bloated,
         )
@@ -3769,6 +3833,7 @@ int main(void) {
         audit_and_write_linked_executable(
             NativeTarget::Thumbv7emNoneEabihf,
             true,
+            false,
             &bloated_elf,
             &ok_sensor_elf_path,
         )
@@ -3781,11 +3846,34 @@ int main(void) {
         audit_and_write_linked_executable(
             NativeTarget::Thumbv7emNoneEabihf,
             false,
+            false,
             &lean_elf,
             &ok_lean_elf_path,
         )
         .expect("lean Cortex-M4F ELF must write atomically");
         assert_eq!(fs::read(&ok_lean_elf_path).unwrap(), lean_elf);
+
+        // 1c. [F-264-02] Production audit_and_write_linked_executable rejects a linked
+        //     Cortex-M4F ELF containing Thumb bkpt 0xab without creating output_path.
+        let bkpt_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            text_bytes: &[0x70, 0x47, 0x00, 0xBF, 0xAB, 0xBE, 0xFE, 0xE7],
+            ..SyntheticCortexM4fElfSpec::compliant_default()
+        });
+        let never_bkpt = scratch.dir.join("never_bkpt.elf");
+        let bkpt_write_err = audit_and_write_linked_executable(
+            NativeTarget::Thumbv7emNoneEabihf,
+            false,
+            false,
+            &bkpt_elf,
+            &never_bkpt,
+        )
+        .expect_err("production Cortex-M4F build must reject bkpt 0xab before output write");
+        assert!(!never_bkpt.exists());
+        assert!(
+            bkpt_write_err.to_string().contains("bkpt 0xab"),
+            "{bkpt_write_err}"
+        );
+        assert!(!bkpt_write_err.to_string().as_bytes().contains(&0x60));
 
         // 2. End-to-end mock arm-none-eabi-gcc cross-linking check on Unix.
         #[cfg(unix)]
@@ -3909,14 +3997,12 @@ fi
             ] {
                 assert!(
                     log_text.contains(required_flag),
-                    "missing required Cortex-M4F flag {required_flag} in:
-{log_text}"
+                    "missing required Cortex-M4F flag {required_flag} in:\n{log_text}"
                 );
             }
             assert!(
                 !log_text.contains("bowfin_rt_v2_sensor_demo"),
-                "normal untrusted build must NOT compile or link bowfin_rt_v2_sensor_demo:
-{log_text}"
+                "normal untrusted build must NOT compile or link bowfin_rt_v2_sensor_demo:\n{log_text}"
             );
 
             // 2c. Explicit --profile sensor-demo Cortex-M4F build compiles and links
@@ -3957,6 +4043,96 @@ fi
             let sensor_log = fs::read_to_string(&invocation_log).unwrap();
             assert!(sensor_log.contains("bowfin_rt_v2_sensor_demo.c"));
             assert!(sensor_log.contains("-DBOWFIN_RT_V2_ENABLE_SENSOR_DEMO"));
+
+            // 2d. [F-264-02] When module_obj is compliant while a compiled runtime or
+            //     startup object (such as bowfin_rt_v2.o) is soft-float or stripped,
+            //     the driver fails closed BEFORE invoking the linker.
+            use super::super::elf_arm_audit::tests::{
+                build_synthetic_arm_attributes, build_synthetic_arm_elf_object_custom,
+            };
+            let softfp_attrs = build_synthetic_arm_attributes(Some(6), None);
+            let bad_rt_obj = build_synthetic_arm_elf_object_custom(
+                EF_ARM_EABI_VER5,
+                0x2 | 0x4,
+                &[0x70, 0x47, 0x00, 0xBF],
+                &[("bowfin_rt_v2_charge_fuel", true)],
+                Some(&softfp_attrs),
+                true,
+            );
+            let bad_rt_fixture = scratch.dir.join("cm4f_bad_rt.o");
+            fs::write(&bad_rt_fixture, &bad_rt_obj).unwrap();
+            let rt_audit_log = scratch.dir.join("arm_gcc_bad_rt.log");
+            let mock_bad_rt = scratch.dir.join("mock-arm-gcc-bad-rt");
+            let mock_bad_rt_body = format!(
+                r#"#!/bin/sh
+echo "$*" >> '{}'
+if [ "$1" = "-v" ]; then
+  echo 'gcc version 13.2.1 20231009 (Arm GNU Toolchain)'
+  exit 0
+fi
+for arg in "$@"; do
+  if [ "$arg" = "-dM" ]; then
+    echo '#define __GNUC__ 13'
+    echo '#define __ARM_ARCH_7EM__ 1'
+    echo '#define __thumb2__ 1'
+    echo '#define __ARM_PCS_VFP 1'
+    exit 0
+  fi
+done
+is_c=0
+is_rt=0
+out=''
+prev=''
+for arg in "$@"; do
+  if [ "$arg" = "-c" ]; then is_c=1; fi
+  case "$arg" in *bowfin_rt_v2.c) is_rt=1 ;; esac
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  prev="$arg"
+done
+if [ "$is_c" = "1" ]; then
+  if [ "$is_rt" = "1" ]; then
+    cp '{}' "$out"
+  else
+    cp '{}' "$out"
+  fi
+else
+  echo "LINK_INVOKED" >> '{}'
+  cp '{}' "$out"
+fi
+"#,
+                rt_audit_log.display(),
+                bad_rt_fixture.display(),
+                good_obj_fixture.display(),
+                rt_audit_log.display(),
+                lean_elf_fixture.display()
+            );
+            fs::write(&mock_bad_rt, mock_bad_rt_body).unwrap();
+            fs::set_permissions(&mock_bad_rt, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let never_bad_rt_elf = scratch.dir.join("never_bad_rt.elf");
+            let bad_rt_err = compile_native_executable_with_host(
+                &ordinary_prep,
+                NativeBackend::C,
+                &NativeBuildRequest {
+                    mode: NativeOutputMode::Executable(NativeBackend::C),
+                    output_path: never_bad_rt_elf.clone(),
+                    llc_override: None,
+                    gcc_override: Some(mock_bad_rt),
+                },
+                None,
+            )
+            .expect_err("non-compliant bowfin_rt_v2.o must fail closed before linking");
+            assert!(!never_bad_rt_elf.exists());
+            assert!(
+                bad_rt_err.to_string().contains("Tag_ABI_VFP_args"),
+                "{bad_rt_err}"
+            );
+            assert!(!bad_rt_err.to_string().as_bytes().contains(&0x60));
+            let bad_rt_log_text = fs::read_to_string(&rt_audit_log).unwrap();
+            assert!(
+                !bad_rt_log_text.contains("LINK_INVOKED"),
+                "linker must never run when bowfin_rt_v2.o fails object audit"
+            );
         }
 
         // 3. When host GNU gcc is installed, verify live host executable builds evict
@@ -4082,6 +4258,20 @@ int main(void) {
     if (!bowfin_rt_v2_render_invocation_to_slice(&r_out, &meta, &ctx, st, &ret_word, &code)) return 21;
     if (code != 1 || strstr(r_out.data, "computed -18446744073709551615") == NULL) return 22;
 
+    /* [F-264-01] Verify limit < storage_cap invariant on bowfin_fixed_out_init and reset. */
+    if (bowfin_fixed_out_init(&r_out, render_buf, sizeof(render_buf), sizeof(render_buf)) != 0) return 30;
+    if (r_out.fail_kind != BOWFIN_RENDER_HOST) return 31;
+    if (bowfin_fixed_out_init(&r_out, render_buf, sizeof(render_buf), sizeof(render_buf) + 128u) != 0) return 32;
+    if (r_out.fail_kind != BOWFIN_RENDER_HOST) return 33;
+    if (bowfin_fixed_out_init(&r_out, render_buf, sizeof(render_buf), 0u) != 0) return 34;
+    if (r_out.fail_kind != BOWFIN_RENDER_LIMIT) return 35;
+    if (!bowfin_fixed_out_init(&r_out, render_buf, sizeof(render_buf), 128u)) return 36;
+    bowfin_fixed_out_reset(&r_out, sizeof(render_buf));
+    if (r_out.fail_kind != BOWFIN_RENDER_HOST) return 37;
+    if (!bowfin_fixed_out_init(&m_out, receipt_buf, sizeof(receipt_buf), sizeof(receipt_buf) - 1u)) return 38;
+    if (!bowfin_rt_v2_format_machine_receipt_header_to_slice(&m_out, &meta, &ctx, st, 1)) return 39;
+    if (strstr(m_out.data, "---RENDERED---\n") == NULL) return 40;
+
     return 0;
 }
 "#,
@@ -4111,8 +4301,7 @@ int main(void) {
                 .unwrap();
             assert!(
                 free_out.status.success(),
-                "freestanding bowfin_rt_v2.c compile failed:
-{}",
+                "freestanding bowfin_rt_v2.c compile failed:\n{}",
                 String::from_utf8_lossy(&free_out.stderr)
             );
 
@@ -4128,8 +4317,7 @@ int main(void) {
             let link_res = link_drv.output().unwrap();
             assert!(
                 link_res.status.success(),
-                "slice_drv link failed:
-{}",
+                "slice_drv link failed:\n{}",
                 String::from_utf8_lossy(&link_res.stderr)
             );
             let run_slice = std::process::Command::new(&slice_drv_exe).output().unwrap();
