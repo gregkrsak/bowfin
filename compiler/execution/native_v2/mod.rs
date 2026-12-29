@@ -28,6 +28,7 @@ pub(in crate::execution) mod abi;
 pub(in crate::execution) mod admit;
 pub(in crate::execution) mod custody_view;
 pub(in crate::execution) mod driver;
+pub(in crate::execution) mod elf_arm_audit;
 pub(in crate::execution) mod emit_c;
 pub(in crate::execution) mod emit_llvm;
 pub(in crate::execution) mod pe_audit;
@@ -51,9 +52,28 @@ use self::validate::{validate_plan, PlanValidationError, ValidatedNativePlanV2};
 /// native toolchain driver and 3-way differential verification harness.
 pub(in crate::execution) const BOWFIN_RT_V2_H: &str = include_str!("bowfin_rt_v2.h");
 
-/// Embedded bowfin_rt_v2.c replaceable host runtime adapter staged by the
-/// Stage N2B-2a native toolchain driver and 3-way differential verification harness.
+/// Embedded bowfin_rt_v2.c lean core runtime adapter staged by the native
+/// toolchain driver and 3-way differential verification harness across all targets.
 pub(in crate::execution) const BOWFIN_RT_V2_C: &str = include_str!("bowfin_rt_v2.c");
+
+/// Embedded bowfin_rt_v2_sensor_demo.c custody session and sensor-demo host
+/// bindings staged ONLY when --profile sensor-demo or shared-object session
+/// testing is explicitly selected.
+pub(in crate::execution) const BOWFIN_RT_V2_SENSOR_DEMO_C: &str =
+    include_str!("bowfin_rt_v2_sensor_demo.c");
+
+/// Embedded freestanding ARM Cortex-M4F linker script (512 KiB Flash at
+/// 0x00000000, 192 KiB SRAM at 0x20000000, strict W^X PHDRS).
+pub(in crate::execution) const BOWFIN_CM4F_LD: &str = include_str!("bowfin_cm4f.ld");
+
+/// Embedded freestanding ARM Cortex-M4F startup, 16-entry architectural vector
+/// table, SCB->CPACR VFPv4-SP-D16 reset enablement, and minimal RTABI helpers.
+pub(in crate::execution) const BOWFIN_CM4F_STARTUP_C: &str = include_str!("bowfin_cm4f_startup.c");
+
+/// Embedded test-only Layer-A QEMU ARM Cortex-M4F semihosting entrypoint shim
+/// overriding the weak production bowfin_cm4f_entry hook during QEMU CI parity.
+pub(in crate::execution) const BOWFIN_CM4F_QEMU_SEMIHOST_C: &str =
+    include_str!("bowfin_cm4f_qemu_semihost.c");
 
 #[derive(Debug)]
 pub(in crate::execution) enum NativePrepareErrorV2 {

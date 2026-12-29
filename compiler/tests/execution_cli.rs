@@ -1348,10 +1348,14 @@ fn issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap()
         assert!(c_text.contains(&format!("Target Triple  : {triple}")));
     }
 
-    // 2. Cross-OS and freestanding executable linking (--backend llvm or --backend c)
-    //    fails closed with exit code 2 and zero backticks across every non-host target.
+    // 2. Cross-OS hosted executable linking (--backend llvm or --backend c)
+    //    fails closed with exit code 2 and zero backticks across every non-host
+    //    HostedOs target (freestanding targets cross-link via arm-none-eabi-gcc).
     if let Some(host) = NativeTarget::host() {
-        for foreign in NativeTarget::ALL.into_iter().filter(|&t| t != host) {
+        for foreign in NativeTarget::ALL
+            .into_iter()
+            .filter(|&t| t != host && t.environment() == TargetEnvironment::HostedOs)
+        {
             for backend in ["llvm", "c"] {
                 let never_exe = scratch.0.join(format!(
                     "never_cross_{backend}{}",
@@ -1503,8 +1507,9 @@ fn issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap()
 // - offline --emit-llvm and --emit-c succeed with zero host tool dependencies,
 //   emitting 4-byte AAPCS pointer alignments, omitting .note.GNU-stack, and
 //   routing C17 128-bit range math through bowfin_i128_* helpers,
-// - executable linking (--backend llvm or --backend c) fails closed with exit
-//   code 2, zero backticks on stderr, and zero output file materialized.
+// - executable cross-linking (--backend llvm or --backend c) fails closed with
+//   exit code 2, zero backticks on stderr, and zero output file materialized
+//   when explicit --llc / --gcc toolchain overrides are missing.
 #[test]
 fn target_3_phase1_cli_cortex_m4f_offline_emit_default_elf_derivation_and_fail_closed_link() {
     use bowfin_compiler::execution::NativeTarget;
@@ -1611,8 +1616,9 @@ fn target_3_phase1_cli_cortex_m4f_offline_emit_default_elf_derivation_and_fail_c
     assert!(c_text.contains("bowfin_i128_add("));
     assert!(c_text.contains("bowfin_i128_sub("));
 
-    // 3. Executable linking without -o (defaulting to cm4f_sample.elf) fails closed
-    //    with exit code 2, zero backticks, and never creates cm4f_sample.elf.
+    // 3. Executable cross-linking without -o (defaulting to cm4f_sample.elf)
+    //    fails closed with exit code 2, zero backticks, and never creates
+    //    cm4f_sample.elf when explicit toolchain overrides are missing.
     let never_default_elf = scratch.0.join(format!(
         "cm4f_sample{}",
         NativeTarget::Thumbv7emNoneEabihf.executable_suffix()
@@ -1630,6 +1636,10 @@ fn target_3_phase1_cli_cortex_m4f_offline_emit_default_elf_derivation_and_fail_c
                 "thumbv7em-none-eabihf",
                 "--backend",
                 backend,
+                "--llc",
+                missing_llc.to_str().unwrap(),
+                "--gcc",
+                missing_gcc.to_str().unwrap(),
             ])
             .output()
             .unwrap();
@@ -1638,7 +1648,1389 @@ fn target_3_phase1_cli_cortex_m4f_offline_emit_default_elf_derivation_and_fail_c
         assert!(!never_default_elf.exists());
         assert!(!link_attempt.stderr.contains(&0x60));
         let err_str = String::from_utf8_lossy(&link_attempt.stderr);
-        assert!(err_str.contains("thumbv7em-none-eabihf"), "{err_str}");
-        assert!(err_str.contains("--emit-llvm or --emit-c"), "{err_str}");
+        assert!(err_str.contains("missing-arm-none-eabi-gcc"), "{err_str}");
     }
+}
+
+// ============================================================================
+// Target #3 Phase 2: Live ARM Cortex-M4F Cross-Linking, ELF32 Audit, 82 KB
+// sensor-demo Eviction & Layer-A qemu-system-arm 3-Way Parity Suite
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Cm4fQemuReceipt {
+    status: u32,
+    exit_code: i32,
+    fuel_remaining: u64,
+    fuel_spent: u64,
+    call_depth: u32,
+    n2b_zeroed: bool,
+    stop_site_id: u32,
+    trap_value_lo: u64,
+    trap_value_hi: i64,
+    trace_len: u32,
+    trace_truncated: bool,
+    trace_call_sites: Vec<u32>,
+    live_sensors: u32,
+    entries_high_water: u32,
+    audit_truncated: bool,
+    audit_events: Vec<(u32, u64, u32)>,
+    rendered: String,
+    plain_tag: String,
+    plain_body: String,
+}
+
+const CM4F_ELIGIBLE_EXAMPLE_SPECS: &[(&str, &[&str], &str, usize)] = &[
+    (
+        "borrow_values.bow",
+        &[],
+        "fn __n2a_driver() -> Ticket { let mut t = Ticket { value: 10 }; let a = inspect(&t); let b = exclusive(&mut t); if a && b { return borrow_values(t); } return borrow_values(t); }",
+        4,
+    ),
+    (
+        "conditional_value.bow",
+        &[],
+        "fn __n2a_driver() -> Ticket { let p = choose_copy(true, false, 10, 20); return choose(true, Ticket { value: p }, Ticket { value: 30 }); }",
+        3,
+    ),
+    (
+        "contextual_range_literals.bow",
+        &["full"],
+        "fn __n2a_driver() -> Battery { let mut p = identity(50); accept(p); let q = revise(&mut p); let b = full(); if q == b.charge { return b; } return b; }",
+        5,
+    ),
+    (
+        "copy_field_assignment.bow",
+        &[],
+        "fn __n2a_driver() -> Battery { return refresh(Battery { charge: 10, voltage: 3700, health: 80 }); }",
+        2,
+    ),
+    (
+        "deref_mutation.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { let mut p = recover(40, 50); let r1 = shared_read(&p); return update(&mut p, r1); }",
+        4,
+    ),
+    (
+        "early_return.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { return choose(true, 25); }",
+        2,
+    ),
+    (
+        "early_return_move.bow",
+        &[],
+        "fn __n2a_driver() -> Ticket { let t = take(Ticket { value: 15 }); return forward(false, t); }",
+        3,
+    ),
+    (
+        "explicit_effects.bow",
+        &["observe", "sample", "demo"],
+        "fn __n2a_driver() -> bool effects clock, io, unsafe { return demo(); }",
+        4,
+    ),
+    (
+        "if_control_flow.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { return update(true, 30, 60); }",
+        2,
+    ),
+    (
+        "local_reassignment.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { let p = next(10); return update(true, p, 20); }",
+        3,
+    ),
+    (
+        "move_values.bow",
+        &[],
+        "fn __n2a_driver() -> bool { let t1 = identity(Ticket { value: 1 }); let t2 = forward(t1); let t3 = through_call(t2); let t4 = direct(t3); let t5 = nested(t4); let p = repeat(10); let b = both(p == 10); return b && ignore(t5); }",
+        9,
+    ),
+    (
+        "multiple_field_records.bow",
+        &[],
+        "fn __n2a_driver() -> Battery { return forward(80, 4100); }",
+        2,
+    ),
+    (
+        "no_value_functions.bow",
+        &[],
+        "fn __n2a_driver() -> bool { let mut f = true; reset(&mut f); reset_if_needed(&mut f, false); process(true, false); return prepare(&mut f); }",
+        5,
+    ),
+    (
+        "ordinary_records.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { let b1 = make_battery(70); let b2 = inspect_and_forward(b1); inspect_percent(50); let p = observe_until(b2, 40); consume(make_battery(p)); prepare(true, p); return p; }",
+        7,
+    ),
+    (
+        "ordinary_run.bow",
+        &["demo", "loop_demo", "trap_demo"],
+        "fn __n2a_driver() -> Pair { let a = loop_demo(); let b = trap_demo(); if a <= b { return demo(); } return demo(); }",
+        6,
+    ),
+    (
+        "owned_replacement.bow",
+        &["demo"],
+        "fn __n2a_driver() -> Reading { let r = demo(); return rebuild(&r); }",
+        3,
+    ),
+    (
+        "path_sensitive_borrowing.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { return update(true, 20, 40); }",
+        2,
+    ),
+    (
+        "reference_field_assignment.bow",
+        &[],
+        "fn __n2a_driver() -> Battery { let mut b = repair(Battery { charge: 10, health: 90 }); set_charge(&mut b, 50); maintain(false, &mut b, 80); return b; }",
+        4,
+    ),
+    (
+        "reference_field_reads.bow",
+        &[],
+        "fn __n2a_driver() -> Battery { let mut b = Battery { charge: 55, health: 95 }; let a = inspect(&b); let c = inspect_exclusive(&mut b); if a == c { return refresh(b); } return refresh(b); }",
+        4,
+    ),
+    (
+        "result_handling.bow",
+        &["demo", "success_demo"],
+        "fn __n2a_driver() -> Reading { match demo() { Ok(v) => { return v; } Error(e) => { return success_demo(); } } }",
+        7,
+    ),
+    (
+        "result_propagation.bow",
+        &["demo", "failure_demo"],
+        "fn __n2a_driver() -> Result<success: Reading, failure: ReadError> { let ok_reading = demo() or return; return failure_demo(); }",
+        7,
+    ),
+    (
+        "sensor_finish.bow",
+        &["sample"],
+        "fn __n2a_driver() -> Result<success: Sample, failure: SensorError> effects io { return sample(); }",
+        2,
+    ),
+    (
+        "sentinel.bow",
+        &["monitor"],
+        "fn __n2a_driver() -> Result<success: Report, failure: Failure> effects io { return monitor(); }",
+        4,
+    ),
+    (
+        "trusted_sensor.bow",
+        &["sample"],
+        "fn __n2a_driver() -> Result<success: Reading, failure: SensorError> effects io { return sample(); }",
+        2,
+    ),
+    (
+        "value_flow.bow",
+        &["enabled"],
+        "fn __n2a_driver() -> bool { let a = remaining(90, 20); let b = wrapped(a, 10); let c = first(b); let d = second(c); return enabled() && can_use(d, 5); }",
+        7,
+    ),
+    (
+        "while_break.bow",
+        &[],
+        "fn __n2a_driver() -> bool { return update(true, true); }",
+        2,
+    ),
+    (
+        "while_break_nested.bow",
+        &[],
+        "fn __n2a_driver() -> bool { return update(true, true); }",
+        2,
+    ),
+    (
+        "while_carried_mutable.bow",
+        &[],
+        "fn __n2a_driver() -> bool { return update(false, true); }",
+        2,
+    ),
+    (
+        "while_carried_nested.bow",
+        &[],
+        "fn __n2a_driver() -> bool { return observe(false, true); }",
+        2,
+    ),
+    (
+        "while_carried_shared.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { return observe(false, 42); }",
+        2,
+    ),
+    (
+        "while_continue.bow",
+        &[],
+        "fn __n2a_driver() -> bool { return update(false, true); }",
+        2,
+    ),
+    (
+        "while_continue_nested.bow",
+        &[],
+        "fn __n2a_driver() -> bool { return nested(false, true); }",
+        2,
+    ),
+    (
+        "while_copy.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { return update(false, 10, 20); }",
+        2,
+    ),
+    (
+        "while_iteration_borrow.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { return observe(false, 33); }",
+        2,
+    ),
+    (
+        "while_iteration_move.bow",
+        &["make_ticket"],
+        "fn __n2a_driver() -> bool { let t = make_ticket(); return consume(t) && run(false); }",
+        4,
+    ),
+    (
+        "while_iteration_move_borrow.bow",
+        &["fresh_ticket"],
+        "fn __n2a_driver() -> bool { let t = fresh_ticket(); let flag = inspect(&t); return flag && consume(t) && run(false); }",
+        5,
+    ),
+    (
+        "while_iteration_mut_borrow.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { return update(false, 15, 25); }",
+        2,
+    ),
+    (
+        "while_nested.bow",
+        &[],
+        "fn __n2a_driver() -> Percent { return update(false, 10, 20); }",
+        2,
+    ),
+];
+
+fn invoke_qemu_semihosted_cm4f(
+    elf_path: &std::path::Path,
+    extra_args: &[String],
+    label: &str,
+) -> (String, String) {
+    let mut semihost_cfg = String::from("enable=on,target=native,arg=bowfin");
+    for arg in extra_args {
+        assert!(
+            !arg.contains(',') && !arg.contains(' ') && !arg.contains('\t'),
+            "{label}: semihost token must not contain commas or whitespace: {arg}"
+        );
+        semihost_cfg.push_str(",arg=");
+        semihost_cfg.push_str(arg);
+    }
+
+    let out = Command::new("qemu-system-arm")
+        .args([
+            "-machine",
+            "mps2-an386",
+            "-cpu",
+            "cortex-m4",
+            "-semihosting-config",
+            &semihost_cfg,
+            "-nographic",
+            "-monitor",
+            "none",
+            "-serial",
+            "none",
+            "-kernel",
+        ])
+        .arg(elf_path)
+        .output()
+        .unwrap_or_else(|e| panic!("{label}: failed to spawn qemu-system-arm: {e}"));
+    assert!(
+        out.status.success(),
+        "{label}: qemu-system-arm exited with {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .replace("\r\n", "\n");
+
+    let begin_marker = "---BOWFIN-SEMIHOST-BEGIN:";
+    let end_marker = "---BOWFIN-SEMIHOST-END---\n";
+    let start_idx = combined
+        .find(begin_marker)
+        .unwrap_or_else(|| panic!("{label}: missing semihost begin marker in:\n{combined}"));
+    let after_begin = &combined[start_idx + begin_marker.len()..];
+    let (tag, after_tag) = after_begin
+        .split_once("---\n")
+        .unwrap_or_else(|| panic!("{label}: malformed semihost tag header in:\n{combined}"));
+    let (payload, _) = after_tag
+        .split_once(end_marker)
+        .unwrap_or_else(|| panic!("{label}: missing semihost end marker in:\n{combined}"));
+
+    (tag.to_owned(), payload.to_owned())
+}
+
+fn run_cm4f_qemu_receipt_and_plain(
+    elf_path: &std::path::Path,
+    limits: bowfin_compiler::execution::ExecutionLimits,
+    extra_profile_args: &[&str],
+    label: &str,
+) -> Cm4fQemuReceipt {
+    let mut base_args = vec![
+        "--steps".to_owned(),
+        limits.steps.to_string(),
+        "--call-depth".to_owned(),
+        limits.call_depth.to_string(),
+        "--expr-depth".to_owned(),
+        limits.expression_depth.to_string(),
+        "--trace-depth".to_owned(),
+        limits.trace_depth.to_string(),
+        "--rendered-output".to_owned(),
+        limits.rendered_output.to_string(),
+    ];
+    for &extra in extra_profile_args {
+        base_args.push(extra.to_owned());
+    }
+
+    let mut receipt_args = vec!["--machine-receipt".to_owned()];
+    receipt_args.extend(base_args.iter().cloned());
+
+    let (receipt_tag, receipt_text) = invoke_qemu_semihosted_cm4f(elf_path, &receipt_args, label);
+    let (plain_tag, plain_body) = invoke_qemu_semihosted_cm4f(elf_path, &base_args, label);
+
+    let (header_part, rendered_with_nl) = receipt_text
+        .split_once("\n---RENDERED---\n")
+        .unwrap_or_else(|| panic!("{label}: malformed QEMU receipt:\n{receipt_text}"));
+    let rendered = rendered_with_nl
+        .strip_suffix('\n')
+        .unwrap_or(rendered_with_nl)
+        .to_owned();
+
+    let mut status = None;
+    let mut exit_code = None;
+    let mut fuel_remaining = None;
+    let mut fuel_spent = None;
+    let mut call_depth = None;
+    let mut n2b_zeroed = None;
+    let mut stop_site_id = None;
+    let mut trap_value_lo = None;
+    let mut trap_value_hi = None;
+    let mut trace_len = None;
+    let mut trace_truncated = None;
+    let mut trace_call_sites = Vec::new();
+    let mut live_sensors = None;
+    let mut entries_high_water = None;
+    let mut audit_truncated = None;
+    let mut audit_events = Vec::new();
+
+    for line in header_part.lines() {
+        let (k, v) = line.split_once('=').expect("k=v receipt line");
+        match k {
+            "status" => status = Some(v.parse::<u32>().unwrap()),
+            "exit_code" => exit_code = Some(v.parse::<i32>().unwrap()),
+            "fuel_remaining" => fuel_remaining = Some(v.parse::<u64>().unwrap()),
+            "fuel_spent" => fuel_spent = Some(v.parse::<u64>().unwrap()),
+            "call_depth" => call_depth = Some(v.parse::<u32>().unwrap()),
+            "n2b_zeroed" => n2b_zeroed = Some(v == "1"),
+            "stop_site_id" => stop_site_id = Some(v.parse::<u32>().unwrap()),
+            "trap_value_lo" => trap_value_lo = Some(v.parse::<u64>().unwrap()),
+            "trap_value_hi" => trap_value_hi = Some(v.parse::<i64>().unwrap()),
+            "trace_len" => trace_len = Some(v.parse::<u32>().unwrap()),
+            "trace_truncated" => trace_truncated = Some(v != "0"),
+            "trace_call_sites" => {
+                if !v.is_empty() {
+                    trace_call_sites = v
+                        .split(',')
+                        .map(|item| item.parse::<u32>().unwrap())
+                        .collect();
+                }
+            }
+            "live_sensors" => live_sensors = Some(v.parse::<u32>().unwrap()),
+            "entries_high_water" => entries_high_water = Some(v.parse::<u32>().unwrap()),
+            "audit_truncated" => audit_truncated = Some(v != "0"),
+            "audit_events" => {
+                if !v.is_empty() {
+                    audit_events = v
+                        .split(',')
+                        .map(|item| {
+                            let mut parts = item.split(':');
+                            let kind = parts.next().unwrap().parse::<u32>().unwrap();
+                            let subj = parts.next().unwrap().parse::<u64>().unwrap();
+                            let aux = parts.next().unwrap().parse::<u32>().unwrap();
+                            assert!(parts.next().is_none());
+                            (kind, subj, aux)
+                        })
+                        .collect();
+                }
+            }
+            other => panic!("{label}: unexpected receipt key {other}"),
+        }
+    }
+
+    let parsed_exit = exit_code.unwrap();
+    assert_eq!(
+        receipt_tag,
+        format!("RECEIPT:{parsed_exit}"),
+        "{label}: receipt stream tag mismatch"
+    );
+
+    Cm4fQemuReceipt {
+        status: status.unwrap(),
+        exit_code: parsed_exit,
+        fuel_remaining: fuel_remaining.unwrap(),
+        fuel_spent: fuel_spent.unwrap(),
+        call_depth: call_depth.unwrap(),
+        n2b_zeroed: n2b_zeroed.unwrap(),
+        stop_site_id: stop_site_id.unwrap(),
+        trap_value_lo: trap_value_lo.unwrap(),
+        trap_value_hi: trap_value_hi.unwrap(),
+        trace_len: trace_len.unwrap(),
+        trace_truncated: trace_truncated.unwrap(),
+        trace_call_sites,
+        live_sensors: live_sensors.unwrap(),
+        entries_high_water: entries_high_water.unwrap(),
+        audit_truncated: audit_truncated.unwrap(),
+        audit_events,
+        rendered,
+        plain_tag,
+        plain_body,
+    }
+}
+
+fn build_cm4f_qemu_pair(
+    executable: &bowfin_compiler::execution::CheckedExecutable,
+    entry_name: &str,
+    scratch: &std::path::Path,
+    stem: &str,
+    allow_sensor_demo_sram: bool,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    use bowfin_compiler::execution::{
+        admit_native_build_for_target, audit_arm_cortex_m4f_elf_bytes,
+        audit_arm_cortex_m4f_qemu_semihosting_elf_bytes, compile_cortex_m4f_qemu_semihosting_elf,
+        NativeBackend, NativeBuildRequest, NativeOutputMode, NativeTarget, CORTEX_M4F_SRAM_END,
+        EF_ARM_ABI_FLOAT_HARD, EF_ARM_EABIMASK, EF_ARM_EABI_VER5,
+    };
+
+    let llvm_elf = scratch.join(format!("{stem}_llvm.elf"));
+    let c17_elf = scratch.join(format!("{stem}_c17.elf"));
+
+    for (backend, out_path, b_label) in [
+        (NativeBackend::Llvm, &llvm_elf, "llvm"),
+        (NativeBackend::C, &c17_elf, "c17"),
+    ] {
+        let session = admit_native_build_for_target(
+            executable,
+            entry_name,
+            NativeTarget::Thumbv7emNoneEabihf,
+        )
+        .unwrap_or_else(|e| panic!("{stem}:{b_label}: admit failed: {e}"));
+        compile_cortex_m4f_qemu_semihosting_elf(
+            session,
+            backend,
+            &NativeBuildRequest {
+                mode: NativeOutputMode::Executable(backend),
+                output_path: out_path.clone(),
+                llc_override: None,
+                gcc_override: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{stem}:{b_label}: Cortex-M4F QEMU ELF build failed: {e}"));
+
+        let elf_bytes = fs::read(out_path).expect("read linked Cortex-M4F QEMU ELF");
+        // [F-264-02] Test-only QEMU semihosting ELFs must ALWAYS fail closed when
+        // passed to the production audit_arm_cortex_m4f_elf_bytes gate.
+        let prod_reject = audit_arm_cortex_m4f_elf_bytes(
+            &elf_bytes,
+            allow_sensor_demo_sram,
+            &format!("{stem}:{b_label}:prod_gate"),
+        );
+        assert!(
+            prod_reject.is_err(),
+            "{stem}:{b_label}: production audit_arm_cortex_m4f_elf_bytes must reject QEMU semihosting ELF"
+        );
+
+        let summary = audit_arm_cortex_m4f_qemu_semihosting_elf_bytes(
+            &elf_bytes,
+            allow_sensor_demo_sram,
+            &format!("{stem}:{b_label}"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(summary.e_flags & EF_ARM_EABIMASK, EF_ARM_EABI_VER5);
+        assert_ne!(summary.e_flags & EF_ARM_ABI_FLOAT_HARD, 0);
+        assert_eq!(summary.initial_sp, CORTEX_M4F_SRAM_END);
+        assert_eq!(summary.reset_vector & 1, 1);
+    }
+
+    (llvm_elf, c17_elf)
+}
+
+fn assert_cm4f_three_way_qemu_run(
+    executable: &bowfin_compiler::execution::CheckedExecutable,
+    entry_name: &str,
+    has_trusted_profile: bool,
+    (llvm_elf, c17_elf): (&std::path::Path, &std::path::Path),
+    limits: bowfin_compiler::execution::ExecutionLimits,
+    extra_profile_args: &[&str],
+    case_label: &str,
+) -> u64 {
+    use bowfin_compiler::execution::{
+        encode_trusted_audit_event, execute, ErrorKind, ExecutionSession,
+    };
+
+    let entry = executable.entry(entry_name).expect("entry FunctionId");
+    let (interp_res, expected_live_sensors, expected_events) = if has_trusted_profile {
+        let mut sess = ExecutionSession::new(executable, entry, limits).expect("ExecutionSession");
+        let res = match sess.advance() {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(e.clone()),
+        };
+        let live = sess.live_sensors() as u32;
+        let evs: Vec<(u32, u64, u32)> = sess
+            .events()
+            .iter()
+            .copied()
+            .map(|ev| {
+                encode_trusted_audit_event(executable, ev)
+                    .expect("approved trusted audit event tuple")
+            })
+            .collect();
+        (res, live, evs)
+    } else {
+        (execute(executable, entry, limits), 0u32, Vec::new())
+    };
+
+    let llvm_rec = run_cm4f_qemu_receipt_and_plain(
+        llvm_elf,
+        limits,
+        extra_profile_args,
+        &format!("{case_label} [Direct LLVM Cortex-M4F]"),
+    );
+    let c17_rec = run_cm4f_qemu_receipt_and_plain(
+        c17_elf,
+        limits,
+        extra_profile_args,
+        &format!("{case_label} [Restricted C17 Cortex-M4F]"),
+    );
+
+    assert_eq!(
+        llvm_rec, c17_rec,
+        "{case_label}: Direct LLVM Cortex-M4F and Restricted C17 Cortex-M4F diverged under QEMU"
+    );
+    assert_eq!(llvm_rec.call_depth, 0);
+    assert_eq!(llvm_rec.fuel_remaining + llvm_rec.fuel_spent, limits.steps);
+    assert_eq!(llvm_rec.trace_call_sites.len(), llvm_rec.trace_len as usize);
+
+    if !has_trusted_profile {
+        assert!(
+            llvm_rec.n2b_zeroed,
+            "{case_label}: untrusted n2b slots must remain zeroed"
+        );
+        assert_eq!(llvm_rec.live_sensors, 0);
+        assert_eq!(llvm_rec.entries_high_water, 0);
+        assert!(llvm_rec.audit_events.is_empty());
+    } else {
+        assert!(
+            !llvm_rec.n2b_zeroed,
+            "{case_label}: trusted profile binds custody session"
+        );
+        assert_eq!(llvm_rec.live_sensors, expected_live_sensors, "{case_label}");
+        assert!(!llvm_rec.audit_truncated);
+        assert_eq!(llvm_rec.audit_events, expected_events, "{case_label}");
+    }
+
+    match &interp_res {
+        Ok(val) => {
+            assert_eq!(
+                llvm_rec.status, 0,
+                "{case_label}: unexpected stop {}",
+                llvm_rec.rendered
+            );
+            assert_eq!(llvm_rec.stop_site_id, u32::MAX);
+            assert_eq!(llvm_rec.trace_len, 0);
+            assert!(!llvm_rec.trace_truncated);
+            match executable.render_result(val, limits.rendered_output) {
+                Ok(expected_text) => {
+                    assert_eq!(llvm_rec.exit_code, 0);
+                    assert_eq!(llvm_rec.rendered, expected_text, "{case_label}");
+                    assert_eq!(llvm_rec.plain_tag, "OUT:0");
+                    assert_eq!(llvm_rec.plain_body, format!("{expected_text}\n"));
+                }
+                Err(render_err) => {
+                    let expected_err = executable
+                        .render_error(&render_err, limits.rendered_output)
+                        .unwrap_or_else(|_| {
+                            "error: diagnostic rendering allowance exhausted [truncated]".to_owned()
+                        });
+                    assert_eq!(llvm_rec.exit_code, 1);
+                    assert_eq!(llvm_rec.rendered, expected_err, "{case_label}");
+                    assert_eq!(llvm_rec.plain_tag, "ERR:1");
+                    assert_eq!(llvm_rec.plain_body, format!("{expected_err}\n"));
+                }
+            }
+        }
+        Err(interp_err) => {
+            let expected_exit = if matches!(interp_err.kind, ErrorKind::Host(_)) {
+                2
+            } else {
+                1
+            };
+            assert_eq!(llvm_rec.exit_code, expected_exit, "{case_label}");
+            let expected_status: u32 = match &interp_err.kind {
+                ErrorKind::RangeTrap { computed, .. } => {
+                    let reconstructed = (((llvm_rec.trap_value_hi as u64 as u128) << 64)
+                        | u128::from(llvm_rec.trap_value_lo))
+                        as i128;
+                    assert_eq!(
+                        reconstructed, *computed,
+                        "{case_label}: 128-bit range-trap witness mismatch on 32-bit Thumb-2"
+                    );
+                    1
+                }
+                ErrorKind::ConfiguredLimit("steps") => 3,
+                ErrorKind::ConfiguredLimit("call depth") => 4,
+                ErrorKind::ConfiguredLimit("expression depth") => 5,
+                ErrorKind::ConfiguredLimit(_) => 6,
+                ErrorKind::Host(_) => 7,
+                ErrorKind::Integrity(_) => 8,
+                other => panic!("{case_label}: unexpected interpreter error kind {other:?}"),
+            };
+            assert_eq!(llvm_rec.status, expected_status, "{case_label}");
+            assert_eq!(
+                llvm_rec.trace_len,
+                interp_err.trace.len() as u32,
+                "{case_label}"
+            );
+            assert_eq!(
+                llvm_rec.trace_truncated, interp_err.trace_truncated,
+                "{case_label}"
+            );
+
+            let expected_err = executable
+                .render_error(interp_err, limits.rendered_output)
+                .unwrap_or_else(|_| {
+                    if matches!(interp_err.kind, ErrorKind::Host(_)) {
+                        "error: detected host/tool failure [diagnostic truncated: rendering allowance exhausted]"
+                            .to_owned()
+                    } else {
+                        "error: diagnostic rendering allowance exhausted [truncated]".to_owned()
+                    }
+                });
+            assert_eq!(llvm_rec.rendered, expected_err, "{case_label}");
+            assert_eq!(llvm_rec.plain_tag, format!("ERR:{expected_exit}"));
+            assert_eq!(llvm_rec.plain_body, format!("{expected_err}\n"));
+        }
+    }
+
+    llvm_rec.fuel_spent
+}
+
+// Verify Target #3 Phase 2 end-to-end freestanding Cortex-M4F cross-linking,
+// ELF32 auditing, 82 KB sensor-demo eviction, and live qemu-system-arm 3-way
+// Layer-A parity (Interpreter == Direct LLVM == Restricted C17 arm-none-eabi-gcc):
+// 1. CLI bowfin build --target thumbv7em-none-eabihf --backend llvm and
+//    --backend c produce compliant EABI5 hard-float Cortex-M4F .elf files with
+//    zero 82 KB custody bloat and zero semihosting symbols in production outputs.
+// 2. All 35 untrusted freestanding corpus examples + all 3 sensor-demo corpus
+//    examples (38/38 eligible examples), all 4 Stage N1 computational roots,
+//    and 32-bit two-limb 128-bit range-trap, call-depth, expression-depth, and
+//    output-truncation boundaries achieve exact 3-way parity on emulated
+//    Thumb-2 Cortex-M4F with hardware VFPv4-SP-D16 enabled.
+#[test]
+#[ignore = "requires pinned llc-18, arm-none-eabi-gcc, and qemu-system-arm; run in stage-n2-arm-cortex-m4-qemu-parity"]
+fn stage_n2_cm4f_qemu_three_way_corpus_and_trap_parity() {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use bowfin_compiler::execution::{
+        audit_arm_cortex_m4f_elf_bytes, prepare_execution, prepare_execution_with_profile,
+        AdmissionLimits, ExecutionLimits, CORTEX_M4F_SRAM_END, EF_ARM_ABI_FLOAT_HARD,
+        EF_ARM_EABIMASK, EF_ARM_EABI_VER5,
+    };
+    use bowfin_compiler::trusted::{Grants, Scenario, Selection};
+
+    let scratch = CliScratchDir::new("stage-n2-cm4f-qemu");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+    let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("examples");
+
+    // 1. Production CLI cross-linking verification (--target thumbv7em-none-eabihf
+    //    --backend llvm and --backend c, including default <stem>.elf derivation).
+    let cli_bow = scratch.0.join("prod_cm4f_smoke.bow");
+    fs::write(
+        &cli_bow,
+        "// Production CLI Cortex-M4F cross-link smoke test.\n\
+         type Percent = range 0..100;\n\
+         fn demo() -> Percent { return 42; }\n",
+    )
+    .unwrap();
+
+    for backend in ["llvm", "c"] {
+        let default_elf = scratch.0.join("prod_cm4f_smoke.elf");
+        let _ = fs::remove_file(&default_elf);
+        let cli_res = Command::new(bin)
+            .current_dir(&scratch.0)
+            .args([
+                "build",
+                cli_bow.to_str().unwrap(),
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                backend,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cli_res.status.success(),
+            "production CLI Cortex-M4F --backend {backend} failed:\n{}",
+            String::from_utf8_lossy(&cli_res.stderr)
+        );
+        assert!(cli_res.stdout.is_empty());
+        assert!(cli_res.stderr.is_empty());
+
+        let prod_bytes = fs::read(&default_elf).expect("derived prod_cm4f_smoke.elf");
+        let prod_sum = audit_arm_cortex_m4f_elf_bytes(
+            &prod_bytes,
+            false,
+            &format!("prod_cm4f_smoke.elf ({backend})"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(prod_sum.e_flags & EF_ARM_EABIMASK, EF_ARM_EABI_VER5);
+        assert_ne!(prod_sum.e_flags & EF_ARM_ABI_FLOAT_HARD, 0);
+        assert_eq!(prod_sum.initial_sp, CORTEX_M4F_SRAM_END);
+        assert_eq!(prod_sum.sram_static_bytes, 0);
+
+        let prod_ascii = String::from_utf8_lossy(&prod_bytes);
+        assert!(
+            !prod_ascii.contains("bowfin_host_custody_session"),
+            "production non-sensor-demo .elf must not contain bowfin_host_custody_session"
+        );
+        assert!(
+            !prod_ascii.contains("BOWFIN-SEMIHOST"),
+            "production .elf must not embed test-only QEMU semihosting framing"
+        );
+    }
+
+    // 2. Verify complete filesystem census of examples/*.bow (35 untrusted + 3 sensor-demo = 38).
+    assert_eq!(CM4F_ELIGIBLE_EXAMPLE_SPECS.len(), 38);
+    let known_skip: BTreeSet<&str> = ["battery.bow", "battery_ok.bow", "effects.bow"]
+        .into_iter()
+        .collect();
+    let mut disk_eligible = BTreeSet::new();
+    for entry in fs::read_dir(&examples_dir).expect("read examples/") {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) != Some("bow") {
+            continue;
+        }
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap().to_owned();
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap();
+        if stem.ends_with("_fail")
+            || stem.ends_with("_mismatch")
+            || known_skip.contains(fname.as_str())
+        {
+            continue;
+        }
+        disk_eligible.insert(fname);
+    }
+    let spec_names: BTreeSet<String> = CM4F_ELIGIBLE_EXAMPLE_SPECS
+        .iter()
+        .map(|(n, ..)| (*n).to_owned())
+        .collect();
+    assert_eq!(disk_eligible, spec_names);
+
+    // 3. Live 3-way QEMU Cortex-M4F parity across all 38 eligible corpus examples
+    //    (default limits, exact_fuel N, and N - 1 fuel exhaustion stop).
+    let mut untrusted_count = 0usize;
+    let mut trusted_count = 0usize;
+    for (idx, &(file_name, direct_roots, driver_suffix, _)) in
+        CM4F_ELIGIBLE_EXAMPLE_SPECS.iter().enumerate()
+    {
+        let source = fs::read_to_string(examples_dir.join(file_name)).unwrap();
+        let is_trusted = matches!(
+            file_name,
+            "sensor_finish.bow" | "sentinel.bow" | "trusted_sensor.bow"
+        );
+        if is_trusted {
+            trusted_count += 1;
+        } else {
+            untrusted_count += 1;
+        }
+
+        let adm_limits = if file_name == "sentinel.bow" {
+            AdmissionLimits {
+                tokens: 2048,
+                frontend_work: 10_000_000_000_000_000,
+                working_storage: 1_073_741_824,
+                diagnostic_storage: 4_194_304,
+                ..AdmissionLimits::default()
+            }
+        } else {
+            AdmissionLimits::default()
+        };
+
+        // Also run direct roots on ordinary_run.bow (including trap_demo) and sentinel.bow (Warning).
+        if file_name == "ordinary_run.bow" || file_name == "sentinel.bow" {
+            for &root in direct_roots {
+                let exec = if is_trusted {
+                    let sel = Selection::sensor_demo(Scenario::Warning, Grants::ALL, &[root])
+                        .unwrap()
+                        .with_sensor_limit(1)
+                        .unwrap();
+                    prepare_execution_with_profile(&source, adm_limits, &sel).unwrap()
+                } else {
+                    prepare_execution(&source, adm_limits).unwrap()
+                };
+                let (ll_elf, c_elf) = build_cm4f_qemu_pair(
+                    &exec,
+                    root,
+                    &scratch.0,
+                    &format!("direct_{idx}_{root}"),
+                    is_trusted,
+                );
+                let profile_args: &[&str] = if file_name == "sentinel.bow" {
+                    &["--scenario", "warning", "--sensor-limit", "1"]
+                } else {
+                    &[]
+                };
+                let spent = assert_cm4f_three_way_qemu_run(
+                    &exec,
+                    root,
+                    is_trusted,
+                    (&ll_elf, &c_elf),
+                    ExecutionLimits::default(),
+                    profile_args,
+                    &format!("{file_name}::{root} [default]"),
+                );
+                let _ = assert_cm4f_three_way_qemu_run(
+                    &exec,
+                    root,
+                    is_trusted,
+                    (&ll_elf, &c_elf),
+                    ExecutionLimits {
+                        steps: spent,
+                        ..ExecutionLimits::default()
+                    },
+                    profile_args,
+                    &format!("{file_name}::{root} [exact_fuel={spent}]"),
+                );
+                if spent > 1 {
+                    let _ = assert_cm4f_three_way_qemu_run(
+                        &exec,
+                        root,
+                        is_trusted,
+                        (&ll_elf, &c_elf),
+                        ExecutionLimits {
+                            steps: spent - 1,
+                            ..ExecutionLimits::default()
+                        },
+                        profile_args,
+                        &format!("{file_name}::{root} [fuel_minus_1]"),
+                    );
+                }
+            }
+        }
+
+        let wrapped = format!("{source}\n{driver_suffix}\n");
+        let exec = if is_trusted {
+            let mut sel =
+                Selection::sensor_demo(Scenario::Sample, Grants::ALL, &["__n2a_driver"]).unwrap();
+            if file_name == "sentinel.bow" {
+                sel = sel.with_sensor_limit(1).unwrap();
+            }
+            prepare_execution_with_profile(&wrapped, adm_limits, &sel).unwrap()
+        } else {
+            prepare_execution(&wrapped, adm_limits).unwrap()
+        };
+        let (ll_elf, c_elf) = build_cm4f_qemu_pair(
+            &exec,
+            "__n2a_driver",
+            &scratch.0,
+            &format!("corpus_{idx}"),
+            is_trusted,
+        );
+        let spent = assert_cm4f_three_way_qemu_run(
+            &exec,
+            "__n2a_driver",
+            is_trusted,
+            (&ll_elf, &c_elf),
+            ExecutionLimits::default(),
+            &[],
+            &format!("{file_name}::__n2a_driver [default]"),
+        );
+        let _ = assert_cm4f_three_way_qemu_run(
+            &exec,
+            "__n2a_driver",
+            is_trusted,
+            (&ll_elf, &c_elf),
+            ExecutionLimits {
+                steps: spent,
+                ..ExecutionLimits::default()
+            },
+            &[],
+            &format!("{file_name}::__n2a_driver [exact_fuel={spent}]"),
+        );
+        if spent > 1 {
+            let _ = assert_cm4f_three_way_qemu_run(
+                &exec,
+                "__n2a_driver",
+                is_trusted,
+                (&ll_elf, &c_elf),
+                ExecutionLimits {
+                    steps: spent - 1,
+                    ..ExecutionLimits::default()
+                },
+                &[],
+                &format!("{file_name}::__n2a_driver [fuel_minus_1]"),
+            );
+        }
+    }
+    assert_eq!(untrusted_count, 35);
+    assert_eq!(trusted_count, 3);
+
+    // 4. Stage N1 4-root computational fixture (compute, trap, short, wide_trap).
+    let stage_n1_src = include_str!("bed_038_n1_data/computational.bow");
+    let stage_n1_exec = prepare_execution(stage_n1_src, AdmissionLimits::default()).unwrap();
+    for root in ["compute", "trap", "short", "wide_trap"] {
+        let (ll_elf, c_elf) = build_cm4f_qemu_pair(
+            &stage_n1_exec,
+            root,
+            &scratch.0,
+            &format!("stage_n1_{root}"),
+            false,
+        );
+        let spent = assert_cm4f_three_way_qemu_run(
+            &stage_n1_exec,
+            root,
+            false,
+            (&ll_elf, &c_elf),
+            ExecutionLimits::default(),
+            &[],
+            &format!("stage_n1::{root} [default]"),
+        );
+        if spent > 1 {
+            let _ = assert_cm4f_three_way_qemu_run(
+                &stage_n1_exec,
+                root,
+                false,
+                (&ll_elf, &c_elf),
+                ExecutionLimits {
+                    steps: spent - 1,
+                    ..ExecutionLimits::default()
+                },
+                &[],
+                &format!("stage_n1::{root} [fuel_minus_1]"),
+            );
+        }
+    }
+
+    // 5. 32-bit ARM two-limb 128-bit range-trap extremes, call-depth + trace
+    //    truncation, expression-depth, and rendered-output truncation boundaries.
+    let extremes_src =
+        "// 32-bit Cortex-M4F 128-bit range-math, depth, and output-limit fixture.\n\
+        type Full64 = range -9223372036854775808..9223372036854775807;\n\
+        type Narrow = range -100..100;\n\
+        fn mk_narrow(v: Narrow) -> Narrow { return v; }\n\
+        fn mk_full(v: Full64) -> Full64 { return v; }\n\
+        fn max_i64() -> Full64 { return mk_full(9223372036854775807); }\n\
+        fn min_i64() -> Full64 { return mk_full(-9223372036854775807) - 1; }\n\
+        fn ok_extremes() -> Narrow {\n\
+            let hi = max_i64();\n\
+            let lo = min_i64();\n\
+            if (hi + lo) == -1 {\n\
+                return mk_narrow(42) - 2;\n\
+            }\n\
+            return mk_narrow(0);\n\
+        }\n\
+        fn trap_max_plus_max() -> Full64 { return max_i64() + max_i64(); }\n\
+        fn trap_min_plus_min() -> Full64 { return min_i64() + min_i64(); }\n\
+        fn trap_min_sub_max() -> Full64 { return min_i64() - max_i64(); }\n\
+        fn trap_max_sub_min() -> Full64 { return max_i64() - min_i64(); }\n\
+        fn deep_d(v: Narrow) -> Narrow { return v + 10; }\n\
+        fn deep_c(v: Narrow) -> Narrow { return deep_d(v); }\n\
+        fn deep_b(v: Narrow) -> Narrow { return deep_c(v); }\n\
+        fn deep_a() -> Narrow { return deep_b(mk_narrow(95)); }\n\
+        fn expr_nest() -> Narrow {\n\
+            let a = mk_narrow(1);\n\
+            let b = mk_narrow(2);\n\
+            return (((a + b) + (a + b)) + ((a + b) + (a + b)));\n\
+        }\n";
+    let extremes_exec = prepare_execution(extremes_src, AdmissionLimits::default()).unwrap();
+
+    for root in [
+        "ok_extremes",
+        "trap_max_plus_max",
+        "trap_min_plus_min",
+        "trap_min_sub_max",
+        "trap_max_sub_min",
+    ] {
+        let (ll_elf, c_elf) = build_cm4f_qemu_pair(
+            &extremes_exec,
+            root,
+            &scratch.0,
+            &format!("ext_{root}"),
+            false,
+        );
+        let _ = assert_cm4f_three_way_qemu_run(
+            &extremes_exec,
+            root,
+            false,
+            (&ll_elf, &c_elf),
+            ExecutionLimits::default(),
+            &[],
+            &format!("extremes::{root}"),
+        );
+    }
+
+    // Call-depth exhaustion, trace truncation, and rendered-output truncation on deep_a.
+    let (deep_ll, deep_c) =
+        build_cm4f_qemu_pair(&extremes_exec, "deep_a", &scratch.0, "ext_deep_a", false);
+    for custom_limits in [
+        ExecutionLimits {
+            trace_depth: 2,
+            ..ExecutionLimits::default()
+        },
+        ExecutionLimits {
+            call_depth: 3,
+            trace_depth: 2,
+            ..ExecutionLimits::default()
+        },
+        ExecutionLimits {
+            rendered_output: 40,
+            ..ExecutionLimits::default()
+        },
+        ExecutionLimits {
+            rendered_output: 10,
+            ..ExecutionLimits::default()
+        },
+    ] {
+        let _ = assert_cm4f_three_way_qemu_run(
+            &extremes_exec,
+            "deep_a",
+            false,
+            (&deep_ll, &deep_c),
+            custom_limits,
+            &[],
+            &format!("extremes::deep_a [{custom_limits:?}]"),
+        );
+    }
+
+    // Expression-depth exhaustion boundary on expr_nest.
+    let (expr_ll, expr_c) = build_cm4f_qemu_pair(
+        &extremes_exec,
+        "expr_nest",
+        &scratch.0,
+        "ext_expr_nest",
+        false,
+    );
+    for depth in [2usize, 4, 8] {
+        let _ = assert_cm4f_three_way_qemu_run(
+            &extremes_exec,
+            "expr_nest",
+            false,
+            (&expr_ll, &expr_c),
+            ExecutionLimits {
+                expression_depth: depth,
+                ..ExecutionLimits::default()
+            },
+            &[],
+            &format!("extremes::expr_nest [expr_depth={depth}]"),
+        );
+    }
+}
+
+// Verify PR #264 adversarial review repairs [F-264-01], [F-264-02], and [F-264-03]
+// end-to-end against live llc-18, arm-none-eabi-gcc, Host GNU gcc, and
+// qemu-system-arm:
+// 1. [F-264-01] A valid recursive Bowfin program within standard CLI admission
+//    and execution limits (--max-identifier-bytes 256, --max-call-depth 128,
+//    --max-trace-depth 64, default 65,536-byte rendered-output budget) that
+//    triggers a > 16,384-byte named-range trap diagnostic executes across
+//    Reference Interpreter (in-process and bowfin run CLI), Linux Hosted Native
+//    (Direct LLVM and Restricted C17), and Cortex-M4F QEMU (Direct LLVM and
+//    Restricted C17, plain stream and --machine-receipt), exiting with status 1
+//    and byte-identical diagnostic text across all engines.
+// 2. [F-264-01] Requesting --rendered-output 100000 on the freestanding QEMU
+//    harness (valid limit <= 1,048,576 exceeding the 65,540-byte static slice)
+//    fails closed with BOWFIN_RENDER_HOST (ERR:2 / RECEIPT:2) rather than ERR:1.
+// 3. [F-264-02] & [F-264-03] Authentic arm-none-eabi-gcc objects compiled with
+//    -mfloat-abi=soft or -mfloat-abi=softfp and authentic stripped ARM ELF
+//    objects/executables fail closed in audit_arm_elf_object_bytes and
+//    audit_arm_cortex_m4f_elf_bytes.
+#[test]
+#[ignore = "requires pinned llc-18, arm-none-eabi-gcc, and qemu-system-arm; run in stage-n2-arm-cortex-m4-qemu-parity"]
+fn stage_n2_cm4f_f264_over_16k_diagnostic_three_way_and_toolchain_audits() {
+    use bowfin_compiler::execution::{
+        audit_arm_cortex_m4f_elf_bytes, audit_arm_elf_object_bytes, prepare_execution,
+        AdmissionLimits, ExecutionLimits,
+    };
+
+    let scratch = CliScratchDir::new("stage-n2-cm4f-f264");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+
+    // 1. Construct a valid recursive Bowfin program with a 256-byte function
+    //    identifier whose 64-frame call trace produces a > 16,384-byte range-trap
+    //    diagnostic well within the default 65,536-byte rendered-output budget.
+    let long_fn = format!("deep_range_trap_trace_{}", "x".repeat(234));
+    assert_eq!(long_fn.len(), 256);
+    let bow_source = format!(
+        "// Recursive >16 KiB range-trap diagnostic parity fixture.\n\
+         type Step = range 0..100;\n\
+         fn {long_fn}(n: Step) -> Step {{\n\
+             if n == 0 {{\n\
+                 return n - 1;\n\
+             }}\n\
+             return {long_fn}(n - 1);\n\
+         }}\n\
+         fn trigger_large_diag() -> Step {{\n\
+             return {long_fn}(70);\n\
+         }}\n"
+    );
+    let bow_path = scratch.0.join("large_trap_diag.bow");
+    fs::write(&bow_path, &bow_source).unwrap();
+
+    let adm_limits = AdmissionLimits {
+        identifier_bytes: 256,
+        ..AdmissionLimits::default()
+    };
+    let exec_limits = ExecutionLimits {
+        call_depth: 128,
+        trace_depth: 64,
+        ..ExecutionLimits::default()
+    };
+    let checked_exec = prepare_execution(&bow_source, adm_limits).unwrap();
+
+    // 1a. Build Cortex-M4F QEMU Direct LLVM & Restricted C17 ELFs and assert 3-way
+    //     in-process interpreter vs QEMU parity (plain stream + --machine-receipt).
+    let (cm4f_llvm_elf, cm4f_c17_elf) = build_cm4f_qemu_pair(
+        &checked_exec,
+        "trigger_large_diag",
+        &scratch.0,
+        "f264_large_diag",
+        false,
+    );
+    let _ = assert_cm4f_three_way_qemu_run(
+        &checked_exec,
+        "trigger_large_diag",
+        false,
+        (&cm4f_llvm_elf, &cm4f_c17_elf),
+        exec_limits,
+        &[],
+        "f264_large_diag::trigger_large_diag",
+    );
+
+    // 1b. Run bowfin run CLI (Reference Interpreter), Linux Hosted Native
+    //     (--backend llvm and --backend c), and Cortex-M4F QEMU, asserting exit
+    //     code 1 and byte-identical > 16,384-byte stderr diagnostic text.
+    let interp_cli = Command::new(bin)
+        .args([
+            "run",
+            bow_path.to_str().unwrap(),
+            "--function",
+            "trigger_large_diag",
+            "--max-identifier-bytes",
+            "256",
+            "--max-call-depth",
+            "128",
+            "--max-trace-depth",
+            "64",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(interp_cli.status.code(), Some(1));
+    assert!(interp_cli.stdout.is_empty());
+    let expected_diag = String::from_utf8(interp_cli.stderr).expect("UTF-8 interpreter stderr");
+    assert!(
+        expected_diag.len() > 16_384 && expected_diag.len() < 65_536,
+        "expected diagnostic between 16,385 and 65,535 bytes, got {} bytes",
+        expected_diag.len()
+    );
+    assert!(expected_diag.contains("named-range trap: Step, inclusive 0..100, computed -1"));
+    assert!(expected_diag.contains("[call trace truncated]"));
+    assert!(!expected_diag.as_bytes().contains(&0x60));
+
+    let qemu_plain = run_cm4f_qemu_receipt_and_plain(
+        &cm4f_llvm_elf,
+        exec_limits,
+        &[],
+        "f264_large_diag [QEMU plain check]",
+    );
+    assert_eq!(qemu_plain.exit_code, 1);
+    assert_eq!(qemu_plain.plain_tag, "ERR:1");
+    assert_eq!(qemu_plain.plain_body, expected_diag);
+
+    for host_backend in ["llvm", "c"] {
+        let host_exe = scratch.0.join(format!("host_large_diag_{host_backend}"));
+        let build_host = Command::new(bin)
+            .args([
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "trigger_large_diag",
+                "--experimental-native",
+                "--backend",
+                host_backend,
+                "--max-identifier-bytes",
+                "256",
+                "-o",
+                host_exe.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            build_host.status.success(),
+            "Linux hosted build ({host_backend}) failed:
+{}",
+            String::from_utf8_lossy(&build_host.stderr)
+        );
+        let host_run = Command::new(&host_exe)
+            .args(["--call-depth", "128", "--trace-depth", "64"])
+            .output()
+            .unwrap();
+        assert_eq!(host_run.status.code(), Some(1));
+        assert!(host_run.stdout.is_empty());
+        let host_stderr = String::from_utf8(host_run.stderr).expect("UTF-8 host stderr");
+        assert_eq!(
+            host_stderr, expected_diag,
+            "Linux hosted native ({host_backend}) diagnostic diverged from Interpreter & Cortex-M4F QEMU"
+        );
+    }
+
+    // 2. [F-264-01] Verify --rendered-output 100000 (exceeding the 65,540-byte
+    //    static QEMU slice while within 1,048,576 max budget) reports ERR:2
+    //    (BOWFIN_RENDER_HOST) rather than misreporting ERR:1.
+    let (over_tag, over_body) = invoke_qemu_semihosted_cm4f(
+        &cm4f_c17_elf,
+        &["--rendered-output".to_owned(), "100000".to_owned()],
+        "over_cap_host",
+    );
+    assert_eq!(over_tag, "ERR:2");
+    assert_eq!(
+        over_body,
+        "error: detected host/tool failure: render allocation [diagnostic unavailable]
+"
+    );
+
+    // 3. [F-264-02] & [F-264-03] Compile authentic soft, softfp, and stripped ARM
+    //    artifacts with arm-none-eabi-gcc / arm-none-eabi-strip and verify they fail closed.
+    let probe_c = scratch.0.join("abi_probe.c");
+    fs::write(
+        &probe_c,
+        "float add_f32(float a, float b) { return a + b; }
+",
+    )
+    .unwrap();
+
+    let soft_o = scratch.0.join("probe_soft.o");
+    let soft_status = Command::new("arm-none-eabi-gcc")
+        .args([
+            "-c",
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-mfloat-abi=soft",
+            probe_c.to_str().unwrap(),
+            "-o",
+            soft_o.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(soft_status.success());
+    let soft_err = audit_arm_elf_object_bytes(&fs::read(&soft_o).unwrap(), "probe_soft.o")
+        .expect_err("authentic -mfloat-abi=soft object must fail closed");
+    assert!(soft_err.contains(".ARM.attributes"), "{soft_err}");
+
+    let softfp_o = scratch.0.join("probe_softfp.o");
+    let softfp_status = Command::new("arm-none-eabi-gcc")
+        .args([
+            "-c",
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-mfloat-abi=softfp",
+            "-mfpu=fpv4-sp-d16",
+            probe_c.to_str().unwrap(),
+            "-o",
+            softfp_o.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(softfp_status.success());
+    let softfp_err = audit_arm_elf_object_bytes(&fs::read(&softfp_o).unwrap(), "probe_softfp.o")
+        .expect_err("authentic -mfloat-abi=softfp object must fail closed");
+    assert!(softfp_err.contains("Tag_ABI_VFP_args"), "{softfp_err}");
+
+    let hard_o = scratch.0.join("probe_hard.o");
+    let hard_status = Command::new("arm-none-eabi-gcc")
+        .args([
+            "-c",
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-mfloat-abi=hard",
+            "-mfpu=fpv4-sp-d16",
+            probe_c.to_str().unwrap(),
+            "-o",
+            hard_o.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(hard_status.success());
+    audit_arm_elf_object_bytes(&fs::read(&hard_o).unwrap(), "probe_hard.o")
+        .expect("authentic -mfloat-abi=hard object must pass");
+
+    // Strip SHT_SYMTAB from probe_hard.o and a production Cortex-M4F .elf via
+    // arm-none-eabi-strip --strip-all and confirm both fail closed.
+    let stripped_o = scratch.0.join("probe_hard_stripped.o");
+    fs::copy(&hard_o, &stripped_o).unwrap();
+    let strip_o_st = Command::new("arm-none-eabi-strip")
+        .args(["--strip-all", stripped_o.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(strip_o_st.success());
+    assert!(
+        audit_arm_elf_object_bytes(&fs::read(&stripped_o).unwrap(), "stripped.o")
+            .unwrap_err()
+            .contains("SHT_SYMTAB")
+    );
+
+    let prod_elf = scratch.0.join("prod_for_strip.elf");
+    let prod_build = Command::new(bin)
+        .args([
+            "build",
+            bow_path.to_str().unwrap(),
+            "--function",
+            "trigger_large_diag",
+            "--experimental-native",
+            "--target",
+            "thumbv7em-none-eabihf",
+            "--backend",
+            "llvm",
+            "--max-identifier-bytes",
+            "256",
+            "-o",
+            prod_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(prod_build.status.success());
+    audit_arm_cortex_m4f_elf_bytes(&fs::read(&prod_elf).unwrap(), false, "prod_unstripped.elf")
+        .expect("unstripped production Cortex-M4F ELF must pass");
+    let strip_elf_st = Command::new("arm-none-eabi-strip")
+        .args(["--strip-all", prod_elf.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(strip_elf_st.success());
+    assert!(audit_arm_cortex_m4f_elf_bytes(
+        &fs::read(&prod_elf).unwrap(),
+        false,
+        "prod_stripped.elf"
+    )
+    .unwrap_err()
+    .contains("SHT_SYMTAB"));
 }

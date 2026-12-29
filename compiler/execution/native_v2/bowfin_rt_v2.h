@@ -1,9 +1,10 @@
 /*
- * BED-038 Stage N2 Private Native ABI & Minimal Host Adapter Header
+ * BED-038 Stage N2 Private Native ABI & Minimal Runtime Adapter Header
  * (bowfin_rt_v2.h, BowfinAbiV2 v4).
  *
  * Includes only ISO C17 freestanding headers (<stddef.h> and <stdint.h>) so
- * generated Restricted C17 translation units see zero raw libc declarations.
+ * generated Restricted C17 translation units and freestanding bare-metal
+ * runtime builds (BOWFIN_RT_V2_FREESTANDING) see zero raw libc declarations.
  */
 #ifndef BOWFIN_RT_V2_H
 #define BOWFIN_RT_V2_H
@@ -24,6 +25,43 @@ extern "C" {
 #define BOWFIN_V2_NO_SITE_ID UINT32_MAX
 #define BOWFIN_V2_NO_RANGE_ID UINT32_MAX
 #define BOWFIN_V2_RESOURCE_HANDLE_NULL UINT64_C(0)
+
+/*
+ * Default and maximum execution budget constants shared across hosted CLI
+ * wrappers and freestanding Layer-A verification harnesses.
+ */
+#define BOWFIN_V2_DEFAULT_STEPS UINT64_C(1000000)
+#define BOWFIN_V2_DEFAULT_CALL_DEPTH 64u
+#define BOWFIN_V2_DEFAULT_EXPR_DEPTH 64u
+#define BOWFIN_V2_DEFAULT_TRACE_DEPTH 16u
+#define BOWFIN_V2_DEFAULT_RENDERED_OUTPUT ((size_t)65536u)
+
+#define BOWFIN_V2_MAX_STEPS UINT64_C(100000000)
+#define BOWFIN_V2_MAX_CALL_DEPTH 256u
+#define BOWFIN_V2_MAX_EXPR_DEPTH 128u
+#define BOWFIN_V2_MAX_TRACE_DEPTH 64u
+#define BOWFIN_V2_MAX_RENDERED_OUTPUT ((size_t)1048576u)
+
+/*
+ * Per-module stack return storage sizing for standalone executables and
+ * freestanding entrypoints. The compiler driver passes
+ * -DBOWFIN_RT_V2_ROOT_RET_BYTES=<meta->root_ret_bytes> so normal functions do
+ * not reserve a fixed 4096-byte stack return buffer; standalone multi-module
+ * test harnesses that omit the macro default cleanly to the 4096-byte ceiling.
+ */
+#ifndef BOWFIN_RT_V2_ROOT_RET_BYTES
+#define BOWFIN_RT_V2_ROOT_RET_BYTES BOWFIN_V2_MAX_ROOT_RET_BYTES
+#endif
+
+_Static_assert(
+    (BOWFIN_RT_V2_ROOT_RET_BYTES) <= BOWFIN_V2_MAX_ROOT_RET_BYTES,
+    "BOWFIN_RT_V2_ROOT_RET_BYTES exceeds BowfinAbiV2 4096-byte ceiling"
+);
+
+#define BOWFIN_RT_V2_ROOT_RET_WORDS \
+    (((BOWFIN_RT_V2_ROOT_RET_BYTES) == 0u) \
+        ? 1u \
+        : (((BOWFIN_RT_V2_ROOT_RET_BYTES) + 7u) / 8u))
 
 /*
  * Portable 128-bit signed range-check integer abstraction (bowfin_i128).
@@ -253,6 +291,34 @@ enum BowfinHostPhaseV2 {
 };
 
 /*
+ * Rendering outcome classification shared between the zero-heap freestanding
+ * BowfinFixedSliceOut slice writer and the hosted growable CLI buffer.
+ */
+enum BowfinRenderFailKind {
+    BOWFIN_RENDER_OK = 0,
+    BOWFIN_RENDER_LIMIT = 1,
+    BOWFIN_RENDER_HOST = 2,
+    BOWFIN_RENDER_INTEGRITY = 3
+};
+
+/*
+ * Fixed-capacity, zero-allocation output slice writer used by freestanding
+ * targets (BOWFIN_RT_V2_FREESTANDING, such as bare-metal ARM Cortex-M4F) to
+ * format render.rs-identical values, bounded diagnostics, and structured
+ * --machine-receipt verification payloads without malloc, realloc, or stdio.
+ *
+ * Caller-supplied storage must hold at least cap >= 2 bytes so a trailing NUL
+ * terminator always fits alongside up to limit (limit < cap) payload bytes.
+ */
+typedef struct BowfinFixedSliceOut {
+    char *data;
+    size_t len;
+    size_t cap;
+    size_t limit;
+    int fail_kind;
+} BowfinFixedSliceOut;
+
+/*
  * Pinned Stage N2B-2 linear Resource ABI handle:
  * low 32 bits = physical custody slot index, high 32 bits = non-zero generation.
  * Zero (BOWFIN_V2_RESOURCE_HANDLE_NULL) represents a moved or vacant slot.
@@ -336,6 +402,11 @@ typedef struct BowfinHostOpsV2 {
  * length one-to-one. Explicit completion and acquisition receipt fields record
  * live sole-holder responsibility, protected completion outcomes, and committed
  * prefix units across every fuel-cut and physical-failure boundary.
+ *
+ * NOTE: The 82,016-byte static standalone instance lives exclusively in
+ * bowfin_rt_v2_sensor_demo.c and is linked ONLY when --profile sensor-demo is
+ * explicitly selected. Normal executables across Linux, Windows, and bare-metal
+ * ARM Cortex-M4F link only bowfin_rt_v2.c with zero custody-session SRAM/BSS.
  */
 typedef struct BowfinCustodySessionV2 {
     uint32_t scenario;
@@ -575,6 +646,7 @@ _Static_assert(offsetof(BowfinExecCtx, terminal_state_tag) == 344u, "offset term
 _Static_assert(offsetof(BowfinExecCtx, stop_subkind) == 348u, "offset stop_subkind");
 _Static_assert(sizeof(BowfinExecCtx) == 352u, "BowfinExecCtx 64-bit size");
 
+_Static_assert(sizeof(BowfinFixedSliceOut) == 40u, "BowfinFixedSliceOut 64-bit size");
 _Static_assert(sizeof(BowfinCleanupFrameV2) == 16u, "BowfinCleanupFrameV2 64-bit size");
 _Static_assert(sizeof(BowfinHostOpsV2) == 40u, "BowfinHostOpsV2 64-bit size");
 _Static_assert(sizeof(BowfinRangeMetaV2) == 32u, "BowfinRangeMetaV2 64-bit size");
@@ -598,6 +670,7 @@ _Static_assert(offsetof(BowfinExecCtx, terminal_state_tag) == 332u, "offset term
 _Static_assert(offsetof(BowfinExecCtx, stop_subkind) == 336u, "offset stop_subkind 32-bit");
 _Static_assert(sizeof(BowfinExecCtx) == 344u, "BowfinExecCtx 32-bit size");
 
+_Static_assert(sizeof(BowfinFixedSliceOut) == 20u, "BowfinFixedSliceOut 32-bit size");
 _Static_assert(sizeof(BowfinCleanupFrameV2) == 12u, "BowfinCleanupFrameV2 32-bit size");
 _Static_assert(_Alignof(BowfinCleanupFrameV2) == 4u, "BowfinCleanupFrameV2 32-bit align");
 _Static_assert(sizeof(BowfinHostOpsV2) == 20u, "BowfinHostOpsV2 32-bit size");
@@ -612,7 +685,7 @@ _Static_assert(sizeof(BowfinModuleMetaV2) == 112u, "BowfinModuleMetaV2 32-bit si
 _Static_assert(0, "BowfinAbiV2 supports only 32-bit and 64-bit pointer targets");
 #endif
 
-/* Versioned runtime primitive boundary invoked by Direct LLVM and Restricted C17. */
+/* Core runtime primitives invoked by Direct LLVM and Restricted C17 (bowfin_rt_v2.c). */
 BowfinStatus bowfin_rt_v2_charge_fuel(BowfinExecCtx *ctx, uint32_t units, uint32_t site_id);
 BowfinStatus bowfin_rt_v2_check_expr_depth(BowfinExecCtx *ctx, uint32_t depth, uint32_t site_id);
 BowfinStatus bowfin_rt_v2_check_call_depth(BowfinExecCtx *ctx, uint32_t site_id);
@@ -620,6 +693,7 @@ BowfinStatus bowfin_rt_v2_enter_frame(BowfinExecCtx *ctx);
 void bowfin_rt_v2_leave_frame_ok(BowfinExecCtx *ctx);
 void bowfin_rt_v2_leave_frame_err(BowfinExecCtx *ctx, uint32_t call_site_id);
 void bowfin_rt_v2_note_return_site(BowfinExecCtx *ctx, uint32_t site_id);
+void bowfin_rt_v2_prepare_stop_at(BowfinExecCtx *ctx, uint32_t site_id);
 BowfinStatus bowfin_rt_v2_trap_range(
     BowfinExecCtx *ctx,
     uint32_t site_id,
@@ -627,7 +701,11 @@ BowfinStatus bowfin_rt_v2_trap_range(
     int64_t trap_hi
 );
 
-/* Stage N2B-2 stack cleanup frame, lexical owner release, and trusted bindings. */
+/*
+ * Stage N2B-2 stack cleanup frame, lexical owner release, and sensor-demo
+ * trusted bindings (defined in bowfin_rt_v2_sensor_demo.c and linked ONLY when
+ * --profile sensor-demo or the shared-object conformance suite is selected).
+ */
 BowfinStatus bowfin_rt_v2_push_cleanup_frame(
     BowfinExecCtx *ctx,
     BowfinCleanupFrameV2 *frame,
@@ -679,8 +757,9 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
 
 /*
  * Explicit PE-COFF shared-library export attribute for the 8 in-process
- * session runtime symbols defined in bowfin_rt_v2.c when building a Windows
- * DLL (BOWFIN_RT_V2_SHARED_OBJECT under _WIN32). Because MinGW-w64 ld disables
+ * session runtime symbols defined across bowfin_rt_v2.c and
+ * bowfin_rt_v2_sensor_demo.c when building a Windows DLL
+ * (BOWFIN_RT_V2_SHARED_OBJECT under _WIN32). Because MinGW-w64 ld disables
  * automatic --export-all-symbols as soon as any linked object emits a
  * dllexport directive, these 8 runtime symbols and bowfin_v2_module_meta must
  * carry dllexport in lockstep so LoadLibraryW and GetProcAddress resolve the
@@ -692,7 +771,7 @@ BowfinStatus bowfin_rt_v2_trusted_finish(
 #define BOWFIN_RT_V2_SESSION_EXPORT
 #endif
 
-/* Host adapter entrypoints and static handshake exported by bowfin_rt_v2.c. */
+/* Core adapter entrypoints and static handshake exported by bowfin_rt_v2.c. */
 extern BOWFIN_RT_V2_SESSION_EXPORT const BowfinRuntimeHandshakeV2 bowfin_v2_runtime_handshake;
 
 BOWFIN_RT_V2_SESSION_EXPORT void bowfin_rt_v2_ctx_init(
@@ -702,6 +781,17 @@ BOWFIN_RT_V2_SESSION_EXPORT void bowfin_rt_v2_ctx_init(
     uint32_t expr_depth_limit,
     uint32_t trace_limit
 );
+BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx);
+BOWFIN_RT_V2_SESSION_EXPORT BowfinStatus bowfin_rt_v2_invoke_root(
+    BowfinExecCtx *ctx,
+    const BowfinModuleMetaV2 *meta,
+    void *out_ret
+);
+
+/*
+ * Custody-session entrypoints exported by bowfin_rt_v2_sensor_demo.c (linked
+ * only when --profile sensor-demo or SharedObject session builds are enabled).
+ */
 BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_custody_session_init(
     BowfinCustodySessionV2 *session,
     uint32_t scenario,
@@ -718,12 +808,73 @@ BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_ctx_bind_host_ops(
     const BowfinHostOpsV2 *host_ops
 );
 BOWFIN_RT_V2_SESSION_EXPORT const BowfinHostOpsV2 *bowfin_rt_v2_sensor_demo_host_ops(void);
-BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinExecCtx *ctx);
-BOWFIN_RT_V2_SESSION_EXPORT BowfinStatus bowfin_rt_v2_invoke_root(
+
+/*
+ * Bind the standalone 82,016-byte bowfin_host_custody_session owned by
+ * bowfin_rt_v2_sensor_demo.c for standalone --profile sensor-demo executables.
+ */
+int bowfin_rt_v2_bind_standalone_sensor_demo(
     BowfinExecCtx *ctx,
     const BowfinModuleMetaV2 *meta,
-    void *out_ret
+    int has_scenario_override,
+    uint32_t scenario_override,
+    int has_sensor_limit_override,
+    uint32_t sensor_limit_override
 );
+
+/*
+ * Zero-heap freestanding slice renderer, ASCII flag parsers, and structured
+ * --machine-receipt formatter defined in bowfin_rt_v2.c without libc headers.
+ */
+int bowfin_fixed_out_init(
+    BowfinFixedSliceOut *out,
+    char *storage,
+    size_t storage_cap,
+    size_t limit
+);
+void bowfin_fixed_out_reset(BowfinFixedSliceOut *out, size_t limit);
+int bowfin_fixed_out_push_bytes(BowfinFixedSliceOut *out, const char *s, size_t n);
+int bowfin_fixed_out_push_cstr(BowfinFixedSliceOut *out, const char *s);
+void bowfin_rt_v2_zero_bytes(void *dst, size_t n);
+int bowfin_rt_v2_cstr_eq(const char *a, const char *b);
+int bowfin_rt_v2_parse_u64_ascii(
+    const char *s,
+    uint64_t min_v,
+    uint64_t max_v,
+    uint64_t *out
+);
+int bowfin_rt_v2_parse_scenario_ascii(const char *s, uint32_t *out_scenario);
+int bowfin_rt_v2_render_invocation_to_slice(
+    BowfinFixedSliceOut *out,
+    const BowfinModuleMetaV2 *meta,
+    const BowfinExecCtx *ctx,
+    BowfinStatus status,
+    const void *ret_ptr,
+    int *out_exit_code
+);
+/*
+ * Format the structured --machine-receipt key-value header up through the
+ * trailing ---RENDERED---\n delimiter into a zero-heap BowfinFixedSliceOut
+ * slice so freestanding harnesses can stream the header followed directly by
+ * an already-rendered payload buffer without duplicating 64 KiB of SRAM.
+ */
+int bowfin_rt_v2_format_machine_receipt_header_to_slice(
+    BowfinFixedSliceOut *out,
+    const BowfinModuleMetaV2 *meta,
+    const BowfinExecCtx *ctx,
+    BowfinStatus status,
+    int exit_code
+);
+int bowfin_rt_v2_format_machine_receipt_to_slice(
+    BowfinFixedSliceOut *out,
+    const BowfinModuleMetaV2 *meta,
+    const BowfinExecCtx *ctx,
+    BowfinStatus status,
+    int exit_code,
+    const char *rendered_text
+);
+
+/* Hosted CLI main wrapper omitted under BOWFIN_RT_V2_FREESTANDING and BOWFIN_RT_V2_SHARED_OBJECT. */
 int bowfin_rt_v2_host_main(int argc, char **argv, const BowfinModuleMetaV2 *meta);
 
 /*
