@@ -12,8 +12,10 @@
  *    --expr-depth, --trace-depth, --rendered-output, --scenario, --sensor-limit)
  *    over ARM semihosting SYS_GET_CMDLINE (0x15).
  * 3. Invokes bowfin_rt_v2_invoke_root and formats rendered values, diagnostics,
- *    and --machine-receipt verification blocks into stack-allocated zero-heap
- *    BowfinFixedSliceOut buffers (adding zero .bss or .data SRAM footprint).
+ *    and --machine-receipt verification headers into file-scoped static BSS
+ *    BowfinFixedSliceOut buffers sized for the full 65,536-byte default output
+ *    budget (keeping large buffers off the stack while remaining absent from
+ *    production .elf images).
  * 4. Transmits the framed output over ARM semihosting SYS_WRITE0 (0x04) and
  *    terminates QEMU cleanly via SYS_EXIT (0x18) with ADP_Stopped_ApplicationExit
  *    (0x20026).
@@ -24,6 +26,21 @@
 #define BOWFIN_ARM_SEMIHOST_SYS_GET_CMDLINE UINT32_C(0x15)
 #define BOWFIN_ARM_SEMIHOST_SYS_EXIT UINT32_C(0x18)
 #define BOWFIN_ADP_STOPPED_APPLICATION_EXIT ((uintptr_t)0x20026u)
+
+/*
+ * Static zero-initialized BSS backing slices for the test-only Layer-A QEMU
+ * semihosting harness:
+ * - g_qemu_rendered_storage holds up to BOWFIN_V2_DEFAULT_RENDERED_OUTPUT
+ *   (65,536) payload bytes plus a trailing NUL byte while satisfying the
+ *   strict BowfinFixedSliceOut invariant limit < storage_cap (65,536 < 65,540).
+ * - g_qemu_receipt_header_storage holds the structured --machine-receipt
+ *   metadata block up through ---RENDERED---\n, allowing the rendered payload
+ *   to stream directly after the header over SYS_WRITE0 without duplicating a
+ *   second 64 KiB buffer in SRAM (leaving > 24 KiB of free stack headroom in
+ *   192 KiB SRAM even when --profile sensor-demo links its 82,016-byte table).
+ */
+static char g_qemu_rendered_storage[BOWFIN_V2_DEFAULT_RENDERED_OUTPUT + 4u];
+static char g_qemu_receipt_header_storage[24576u];
 
 typedef struct BowfinSemihostCmdlineBlock {
     char *buf;
@@ -108,6 +125,51 @@ static void bowfin_semihost_emit_framed(const char *stream_tag, const char *body
 }
 
 /*
+ * Emit a framed --machine-receipt block by streaming the serialized metadata
+ * header (ending in ---RENDERED---\n) followed directly by rendered_body and a
+ * trailing newline so no duplicate full-receipt copy buffer is required.
+ */
+static void bowfin_semihost_emit_framed_receipt(
+    const BowfinModuleMetaV2 *meta,
+    const BowfinExecCtx *ctx,
+    BowfinStatus status,
+    int exit_code,
+    const char *rendered_body
+) {
+    BowfinFixedSliceOut receipt_out;
+    const char *tag;
+
+    if (!bowfin_fixed_out_init(
+            &receipt_out,
+            g_qemu_receipt_header_storage,
+            sizeof(g_qemu_receipt_header_storage),
+            sizeof(g_qemu_receipt_header_storage) - 1u
+        ) ||
+        !bowfin_rt_v2_format_machine_receipt_header_to_slice(
+            &receipt_out,
+            meta,
+            ctx,
+            status,
+            exit_code
+        )) {
+        bowfin_semihost_emit_framed(
+            "ERR:2",
+            "error: detected host/tool failure: freestanding receipt slice capacity exhausted",
+            1
+        );
+        return;
+    }
+
+    tag = (exit_code == 0) ? "RECEIPT:0" : ((exit_code == 2) ? "RECEIPT:2" : "RECEIPT:1");
+    bowfin_semihost_write0("---BOWFIN-SEMIHOST-BEGIN:");
+    bowfin_semihost_write0(tag);
+    bowfin_semihost_write0("---\n");
+    bowfin_semihost_write0(receipt_out.data);
+    bowfin_semihost_write0(rendered_body);
+    bowfin_semihost_write0("\n---BOWFIN-SEMIHOST-END---\n");
+}
+
+/*
  * Strong Layer-A QEMU entrypoint overriding the weak production hook in
  * bowfin_cm4f_startup.c.
  */
@@ -133,10 +195,7 @@ void bowfin_cm4f_entry(const BowfinModuleMetaV2 *meta) {
     void *ret_ptr = NULL;
     BowfinExecCtx ctx;
     BowfinStatus status;
-    char rendered_storage[16384];
-    char receipt_storage[24576];
     BowfinFixedSliceOut rendered_out;
-    BowfinFixedSliceOut receipt_out;
     int exit_code = 1;
 
     if (!bowfin_cm4f_verify_vfp_enabled(2.5f, 3.0f)) {
@@ -265,17 +324,32 @@ void bowfin_cm4f_entry(const BowfinModuleMetaV2 *meta) {
 
     status = bowfin_rt_v2_invoke_root(&ctx, meta, ret_ptr);
 
+    /*
+     * Distinguish host storage capacity exhaustion (BOWFIN_RENDER_HOST, exit 2,
+     * when --rendered-output exceeds the freestanding static slice capacity)
+     * from an invalid rendered-output limit (BOWFIN_RENDER_LIMIT, exit 1).
+     */
     if (!bowfin_fixed_out_init(
             &rendered_out,
-            rendered_storage,
-            sizeof(rendered_storage),
+            g_qemu_rendered_storage,
+            sizeof(g_qemu_rendered_storage),
             rendered_output
         )) {
-        bowfin_semihost_emit_framed(
-            "ERR:1",
-            "error: configured tool limit exhausted: rendered output",
-            1
-        );
+        if (rendered_out.fail_kind == BOWFIN_RENDER_HOST) {
+            const char *host_err =
+                "error: detected host/tool failure: render allocation [diagnostic unavailable]";
+            if (machine_receipt) {
+                bowfin_semihost_emit_framed_receipt(meta, &ctx, status, 2, host_err);
+            } else {
+                bowfin_semihost_emit_framed("ERR:2", host_err, 1);
+            }
+        } else {
+            bowfin_semihost_emit_framed(
+                "ERR:1",
+                "error: configured tool limit exhausted: rendered output",
+                1
+            );
+        }
         bowfin_semihost_exit_clean();
     }
 
@@ -296,32 +370,7 @@ void bowfin_cm4f_entry(const BowfinModuleMetaV2 *meta) {
     }
 
     if (machine_receipt) {
-        if (!bowfin_fixed_out_init(
-                &receipt_out,
-                receipt_storage,
-                sizeof(receipt_storage),
-                sizeof(receipt_storage) - 1u
-            ) ||
-            !bowfin_rt_v2_format_machine_receipt_to_slice(
-                &receipt_out,
-                meta,
-                &ctx,
-                status,
-                exit_code,
-                rendered_out.data
-            )) {
-            bowfin_semihost_emit_framed(
-                "ERR:2",
-                "error: detected host/tool failure: freestanding receipt slice capacity exhausted",
-                1
-            );
-            bowfin_semihost_exit_clean();
-        }
-        bowfin_semihost_emit_framed(
-            exit_code == 0 ? "RECEIPT:0" : (exit_code == 2 ? "RECEIPT:2" : "RECEIPT:1"),
-            receipt_out.data,
-            0
-        );
+        bowfin_semihost_emit_framed_receipt(meta, &ctx, status, exit_code, rendered_out.data);
     } else if (exit_code == 0) {
         bowfin_semihost_emit_framed("OUT:0", rendered_out.data, 1);
     } else {

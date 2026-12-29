@@ -31,10 +31,16 @@ pub use native_v2::custody_view::{
     CustodyPrimaryState, CustodyProtectedOutcome, CustodySlotSnapshot, CustodyViewError,
 };
 pub use native_v2::driver::{
-    admit_native_build, admit_native_build_for_target, compile_cortex_m4f_qemu_semihosting_elf,
-    encode_trusted_audit_event, NativeBackend, NativeBuildError, NativeBuildRequest,
-    NativeBuildSession, NativeOutputMode, NativeRejectionDiagnostic, NativeRejectionSiteSummary,
+    admit_native_build, admit_native_build_for_target, encode_trusted_audit_event, NativeBackend,
+    NativeBuildError, NativeBuildRequest, NativeBuildSession, NativeOutputMode,
+    NativeRejectionDiagnostic, NativeRejectionSiteSummary,
 };
+// Keep test-only Layer-A QEMU semihosting helpers hidden from public cargo doc
+// API documentation while remaining accessible to workspace integration tests.
+#[doc(hidden)]
+pub use native_v2::driver::compile_cortex_m4f_qemu_semihosting_elf;
+#[doc(hidden)]
+pub use native_v2::elf_arm_audit::audit_arm_cortex_m4f_qemu_semihosting_elf_bytes;
 pub use native_v2::elf_arm_audit::{
     audit_arm_cortex_m4f_elf_bytes, audit_arm_elf_object_bytes,
     is_allowed_freestanding_arm_undefined_symbol, ArmCortexM4fElfSummary, ArmElfObjectSummary,

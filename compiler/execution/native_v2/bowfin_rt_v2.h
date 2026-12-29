@@ -852,6 +852,19 @@ int bowfin_rt_v2_render_invocation_to_slice(
     const void *ret_ptr,
     int *out_exit_code
 );
+/*
+ * Format the structured --machine-receipt key-value header up through the
+ * trailing ---RENDERED---\n delimiter into a zero-heap BowfinFixedSliceOut
+ * slice so freestanding harnesses can stream the header followed directly by
+ * an already-rendered payload buffer without duplicating 64 KiB of SRAM.
+ */
+int bowfin_rt_v2_format_machine_receipt_header_to_slice(
+    BowfinFixedSliceOut *out,
+    const BowfinModuleMetaV2 *meta,
+    const BowfinExecCtx *ctx,
+    BowfinStatus status,
+    int exit_code
+);
 int bowfin_rt_v2_format_machine_receipt_to_slice(
     BowfinFixedSliceOut *out,
     const BowfinModuleMetaV2 *meta,

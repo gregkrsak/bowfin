@@ -572,6 +572,13 @@ typedef struct BowfinRenderSink {
     int growable;
 } BowfinRenderSink;
 
+/*
+ * Initialize a fixed-capacity zero-heap output sink enforcing the strict
+ * BowfinFixedSliceOut invariant limit < storage_cap (with storage_cap >= 2)
+ * so every payload byte within the configured limit plus a trailing NUL
+ * terminator fits inside caller-supplied storage; valid limits that exceed
+ * caller storage fail closed as BOWFIN_RENDER_HOST rather than BOWFIN_RENDER_LIMIT.
+ */
 static int bowfin_sink_init_fixed(
     BowfinRenderSink *sink,
     char *storage,
@@ -588,7 +595,7 @@ static int bowfin_sink_init_fixed(
         sink->fail_kind = BOWFIN_RENDER_LIMIT;
         return 0;
     }
-    if (storage == NULL || storage_cap < 2u) {
+    if (storage == NULL || storage_cap < 2u || limit >= storage_cap) {
         sink->fail_kind = BOWFIN_RENDER_HOST;
         return 0;
     }
@@ -596,6 +603,10 @@ static int bowfin_sink_init_fixed(
     return 1;
 }
 
+/*
+ * Reset an existing sink in place for diagnostic or truncation fallback
+ * rendering while preserving the strict limit < cap invariant on fixed sinks.
+ */
 static void bowfin_sink_reset_in_place(BowfinRenderSink *sink, size_t limit) {
     sink->len = 0u;
     sink->limit = limit;
@@ -603,7 +614,8 @@ static void bowfin_sink_reset_in_place(BowfinRenderSink *sink, size_t limit) {
         sink->fail_kind = BOWFIN_RENDER_LIMIT;
         return;
     }
-    if (sink->growable == 0 && (sink->data == NULL || sink->cap < 2u)) {
+    if (sink->growable == 0 &&
+        (sink->data == NULL || sink->cap < 2u || limit >= sink->cap)) {
         sink->fail_kind = BOWFIN_RENDER_HOST;
         return;
     }
@@ -721,6 +733,11 @@ int bowfin_fixed_out_init(
     return ok;
 }
 
+/*
+ * Reset a public BowfinFixedSliceOut slice writer to length zero under a new
+ * payload byte limit, enforcing both the global rendered-output ceiling and
+ * the strict limit < cap NUL-termination invariant documented in bowfin_rt_v2.h.
+ */
 void bowfin_fixed_out_reset(BowfinFixedSliceOut *out, size_t limit) {
     if (out == NULL) {
         return;
@@ -731,7 +748,7 @@ void bowfin_fixed_out_reset(BowfinFixedSliceOut *out, size_t limit) {
         out->fail_kind = BOWFIN_RENDER_LIMIT;
         return;
     }
-    if (out->data == NULL || out->cap < 2u) {
+    if (out->data == NULL || out->cap < 2u || limit >= out->cap) {
         out->fail_kind = BOWFIN_RENDER_HOST;
         return;
     }
@@ -1195,8 +1212,15 @@ int bowfin_rt_v2_render_invocation_to_slice(
     const char *final_text;
     int exit_code = 1;
 
-    if (out == NULL || meta == NULL || ctx == NULL || out_exit_code == NULL ||
-        out->data == NULL || out->cap < 2u) {
+    if (out == NULL || meta == NULL || ctx == NULL || out_exit_code == NULL) {
+        return 0;
+    }
+    if (out->limit == 0u || out->limit > BOWFIN_V2_MAX_RENDERED_OUTPUT) {
+        out->fail_kind = BOWFIN_RENDER_LIMIT;
+        return 0;
+    }
+    if (out->data == NULL || out->cap < 2u || out->limit >= out->cap) {
+        out->fail_kind = BOWFIN_RENDER_HOST;
         return 0;
     }
     sink.data = out->data;
@@ -1240,13 +1264,17 @@ int bowfin_rt_v2_render_invocation_to_slice(
  * section into a zero-heap BowfinFixedSliceOut buffer so freestanding Layer-A
  * QEMU tests emit byte-for-byte identical receipts over ARM semihosting.
  */
-static int bowfin_format_machine_receipt_to_sink(
+/*
+ * Format the structured --machine-receipt key-value metadata header ending at
+ * ---RENDERED---\n into a BowfinRenderSink so both single-buffer and streaming
+ * freestanding callers share one authoritative receipt serializer.
+ */
+static int bowfin_format_machine_receipt_header_to_sink(
     BowfinRenderSink *out,
     const BowfinModuleMetaV2 *meta,
     const BowfinExecCtx *ctx,
     BowfinStatus status,
-    int exit_code,
-    const char *rendered_text
+    int exit_code
 ) {
     uint32_t t;
     if (!bowfin_sink_push_cstr(out, "status=") ||
@@ -1318,12 +1346,55 @@ static int bowfin_format_machine_receipt_to_sink(
             return 0;
         }
     }
-    if (!bowfin_sink_push_cstr(out, "---RENDERED---\n") ||
+    return bowfin_sink_push_cstr(out, "---RENDERED---\n");
+}
+
+static int bowfin_format_machine_receipt_to_sink(
+    BowfinRenderSink *out,
+    const BowfinModuleMetaV2 *meta,
+    const BowfinExecCtx *ctx,
+    BowfinStatus status,
+    int exit_code,
+    const char *rendered_text
+) {
+    if (!bowfin_format_machine_receipt_header_to_sink(out, meta, ctx, status, exit_code) ||
         !bowfin_sink_push_cstr(out, rendered_text) ||
         !bowfin_sink_push_cstr(out, "\n")) {
         return 0;
     }
     return 1;
+}
+
+int bowfin_rt_v2_format_machine_receipt_header_to_slice(
+    BowfinFixedSliceOut *out,
+    const BowfinModuleMetaV2 *meta,
+    const BowfinExecCtx *ctx,
+    BowfinStatus status,
+    int exit_code
+) {
+    BowfinRenderSink sink;
+    int ok;
+    if (out == NULL || meta == NULL || ctx == NULL ||
+        out->data == NULL || out->cap < 2u ||
+        out->limit == 0u || out->limit > BOWFIN_V2_MAX_RENDERED_OUTPUT ||
+        out->limit >= out->cap) {
+        if (out != NULL) {
+            out->fail_kind = (out->limit == 0u || out->limit > BOWFIN_V2_MAX_RENDERED_OUTPUT)
+                ? BOWFIN_RENDER_LIMIT
+                : BOWFIN_RENDER_HOST;
+        }
+        return 0;
+    }
+    sink.data = out->data;
+    sink.len = out->len;
+    sink.cap = out->cap;
+    sink.limit = out->limit;
+    sink.fail_kind = out->fail_kind;
+    sink.growable = 0;
+    ok = bowfin_format_machine_receipt_header_to_sink(&sink, meta, ctx, status, exit_code);
+    out->len = sink.len;
+    out->fail_kind = sink.fail_kind;
+    return ok;
 }
 
 int bowfin_rt_v2_format_machine_receipt_to_slice(
@@ -1336,7 +1407,15 @@ int bowfin_rt_v2_format_machine_receipt_to_slice(
 ) {
     BowfinRenderSink sink;
     int ok;
-    if (out == NULL || meta == NULL || ctx == NULL || rendered_text == NULL) {
+    if (out == NULL || meta == NULL || ctx == NULL || rendered_text == NULL ||
+        out->data == NULL || out->cap < 2u ||
+        out->limit == 0u || out->limit > BOWFIN_V2_MAX_RENDERED_OUTPUT ||
+        out->limit >= out->cap) {
+        if (out != NULL) {
+            out->fail_kind = (out->limit == 0u || out->limit > BOWFIN_V2_MAX_RENDERED_OUTPUT)
+                ? BOWFIN_RENDER_LIMIT
+                : BOWFIN_RENDER_HOST;
+        }
         return 0;
     }
     sink.data = out->data;

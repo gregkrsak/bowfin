@@ -136,10 +136,16 @@ void bowfin_cm4f_reset_c(void) {
     uint32_t *dst = &_sdata;
     uint32_t *bss = &_sbss;
 
-    while (dst < &_edata) {
+    /*
+     * Compare linker-script section boundary addresses as uintptr_t integers
+     * rather than applying relational < directly to pointers derived from
+     * distinct extern linker symbols, avoiding ISO C17 section 6.5.8 paragraph
+     * 5 pointer-comparison undefined behavior across optimization levels.
+     */
+    while ((uintptr_t)dst < (uintptr_t)&_edata) {
         *dst++ = *src++;
     }
-    while (bss < &_ebss) {
+    while ((uintptr_t)bss < (uintptr_t)&_ebss) {
         *bss++ = 0u;
     }
 
@@ -201,7 +207,8 @@ void *memmove(void *dst, const void *src, size_t n) {
     if (d == s || n == 0u) {
         return dst;
     }
-    if (d < s) {
+    /* Compare raw addresses via uintptr_t to avoid ISO C17 6.5.8p5 pointer UB. */
+    if ((uintptr_t)d < (uintptr_t)s) {
         for (i = 0u; i < n; ++i) {
             d[i] = s[i];
         }
