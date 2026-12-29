@@ -33,7 +33,7 @@ use super::tests::{prepare_example_executable, ELIGIBLE_EXAMPLE_SPECS, STAGE_N1_
 use super::validate::ValidatedNativePlanV2;
 use super::{
     prepare_named_native_module_v2, prepare_named_native_module_v2_for_target, NativeEmitErrorV2,
-    PreparedNativeModuleV2, BOWFIN_RT_V2_C, BOWFIN_RT_V2_H,
+    PreparedNativeModuleV2, BOWFIN_RT_V2_C, BOWFIN_RT_V2_H, BOWFIN_RT_V2_SENSOR_DEMO_C,
 };
 
 static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -571,7 +571,9 @@ struct AuthenticToolchain {
     llc: PathBuf,
     gcc: PathBuf,
     scratch: ScratchDir,
-    rt_obj: PathBuf,
+    rt_lean_obj: PathBuf,
+    rt_sensor_main_obj: PathBuf,
+    rt_sensor_demo_obj: PathBuf,
 }
 
 impl AuthenticToolchain {
@@ -584,36 +586,56 @@ impl AuthenticToolchain {
 
         let rt_h = scratch.path.join("bowfin_rt_v2.h");
         let rt_c = scratch.path.join("bowfin_rt_v2.c");
-        let rt_obj = scratch.path.join("bowfin_rt_v2.o");
+        let rt_sd_c = scratch.path.join("bowfin_rt_v2_sensor_demo.c");
+        let rt_lean_obj = scratch.path.join("bowfin_rt_v2_lean.o");
+        let rt_sensor_main_obj = scratch.path.join("bowfin_rt_v2_sensor_main.o");
+        let rt_sensor_demo_obj = scratch.path.join("bowfin_rt_v2_sensor_demo.o");
         fs::write(&rt_h, BOWFIN_RT_V2_H).expect("stage bowfin_rt_v2.h");
         fs::write(&rt_c, BOWFIN_RT_V2_C).expect("stage bowfin_rt_v2.c");
+        fs::write(&rt_sd_c, BOWFIN_RT_V2_SENSOR_DEMO_C).expect("stage bowfin_rt_v2_sensor_demo.c");
 
-        let mut rt_cmd = Command::new(&gcc);
-        rt_cmd.args(["-std=c17", "-O0", "-m64"]);
-        if (target.object_format(), target.environment())
-            == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
-        {
-            rt_cmd.arg("-fPIC");
-        }
-        let out = rt_cmd
-            .args(["-fno-strict-aliasing", "-Wall", "-Wextra", "-Werror", "-c"])
-            .arg(&rt_c)
-            .arg("-o")
-            .arg(&rt_obj)
-            .output()
-            .expect("compile bowfin_rt_v2.c with authentic gcc");
-        assert!(
-            out.status.success(),
-            "bowfin_rt_v2.c failed strict GCC C17 compile:\n{}",
-            String::from_utf8_lossy(&out.stderr)
+        let compile_rt_unit = |src: &Path, dst: &Path, extra: &[&str]| {
+            let mut rt_cmd = Command::new(&gcc);
+            rt_cmd.args(["-std=c17", "-O0", "-m64"]);
+            if (target.object_format(), target.environment())
+                == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+            {
+                rt_cmd.arg("-fPIC");
+            }
+            let out = rt_cmd
+                .args(["-fno-strict-aliasing", "-I"])
+                .arg(&scratch.path)
+                .args(extra)
+                .args(["-Wall", "-Wextra", "-Werror", "-c"])
+                .arg(src)
+                .arg("-o")
+                .arg(dst)
+                .output()
+                .expect("compile runtime unit with authentic gcc");
+            assert!(
+                out.status.success(),
+                "{} failed strict GCC C17 compile:\n{}",
+                src.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        compile_rt_unit(&rt_c, &rt_lean_obj, &[]);
+        compile_rt_unit(
+            &rt_c,
+            &rt_sensor_main_obj,
+            &["-DBOWFIN_RT_V2_ENABLE_SENSOR_DEMO"],
         );
+        compile_rt_unit(&rt_sd_c, &rt_sensor_demo_obj, &[]);
 
         Self {
             target,
             llc,
             gcc,
             scratch,
-            rt_obj,
+            rt_lean_obj,
+            rt_sensor_main_obj,
+            rt_sensor_demo_obj,
         }
     }
 
@@ -724,10 +746,16 @@ impl AuthenticToolchain {
             (&llvm_obj, &llvm_bin, "llvm-link"),
             (&c_obj, &c_bin, "c17-link"),
         ] {
-            let link_out = Command::new(&self.gcc)
-                .args(link_flags)
-                .arg(obj)
-                .arg(&self.rt_obj)
+            let mut link_cmd = Command::new(&self.gcc);
+            link_cmd.args(link_flags).arg(obj);
+            if prepared.plan().trusted_profile.is_some() {
+                link_cmd
+                    .arg(&self.rt_sensor_main_obj)
+                    .arg(&self.rt_sensor_demo_obj);
+            } else {
+                link_cmd.arg(&self.rt_lean_obj);
+            }
+            let link_out = link_cmd
                 .arg("-o")
                 .arg(bin)
                 .output()
