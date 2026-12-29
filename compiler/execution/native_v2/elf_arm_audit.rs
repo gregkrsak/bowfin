@@ -1,9 +1,9 @@
 // Pure-Rust freestanding ARM Cortex-M4F (thumbv7em-none-eabihf) ELF32 object
 // and executable auditor (elf_arm_audit.rs).
 //
-// Enforces Target #3 Phase 2 binary-hygiene, ABI, vector-table, W^X,
-// zero-semihosting, and SRAM footprint invariants using 100% Rust std with
-// zero third-party crates:
+// Enforces Target #3 Phases 2-3 binary-hygiene, ABI, parameterized memory-map,
+// bootloader-protection, vector-table, W^X, zero-semihosting, and SRAM
+// footprint invariants using 100% Rust std with zero third-party crates:
 // 1. Relocatable ARM ELF32 objects (.o) emitted by llc-18 or arm-none-eabi-gcc:
 //    - 32-bit little-endian ELFCLASS32 (1), ELFDATA2LSB (1), ET_REL (1),
 //      EM_ARM (40), and ARM EABI Version 5 flags (0x0500_0000).
@@ -17,29 +17,34 @@
 //      both defined and undefined entries.
 //    - Strict section-level W^X and zero Thumb semihosting bkpt 0xab (0xbeab)
 //      trap instructions or semihosting symbols on production objects.
-// 2. Linked freestanding Cortex-M4F executables (.elf):
+// 2. Linked freestanding Cortex-M4F executables (.elf) audited against an
+//    explicit board-agnostic CortexM4fMemoryMap (flash_origin, flash_size,
+//    sram_origin, sram_size):
 //    - ELFCLASS32 (1), ELFDATA2LSB (1), ET_EXEC (2), EM_ARM (40), ARM EABI
 //      Version 5 (0x0500_0000), and hard-float VFP ABI flag
 //      EF_ARM_ABI_FLOAT_HARD (0x0000_0400) with zero soft-float bit.
-//    - Static bare-metal image hygiene (zero PT_INTERP / PT_DYNAMIC segments)
-//      and strict W^X across all PT_LOAD program headers and SHF_ALLOC sections.
-//    - Architectural Cortex-M4 vector table (.isr_vector at 0x0000_0000, >= 64
-//      bytes, multiple of 4): Word 0 initial Main Stack Pointer 8-byte AAPCS
-//      aligned inside Cortex-M4F SRAM (0x2000_0000..=0x2003_0000), Word 1 Reset
-//      vector matching e_entry, all active architectural fault/system exception
-//      vectors (Words 2..=6, 11, 12, 14, 15) non-zero with Thumb bit 0 set and
-//      resolving inside executable Flash .text, reserved ARMv7-M slots
-//      (Words 7..=10 and 13) equal to 0, and any optional IRQ vectors (>= 16)
-//      either 0 or valid Thumb Flash .text addresses.
+//    - Static bare-metal image hygiene (zero PT_INTERP / PT_DYNAMIC segments),
+//      strict W^X across all PT_LOAD program headers and SHF_ALLOC sections,
+//      non-overlapping physical Flash LMA segments strictly confined to
+//      [flash_origin .. flash_origin + flash_size) (rejecting any overlap with
+//      reserved lower bootloader regions such as 0x0000_0000..0x0000_4000), and
+//      writable segments/sections strictly confined to
+//      [sram_origin .. sram_origin + sram_size).
+//    - Architectural Cortex-M4 vector table (.isr_vector at map.flash_origin,
+//      >= 64 bytes, multiple of 4): Word 0 initial Main Stack Pointer 8-byte
+//      AAPCS aligned inside [sram_origin + sram_static_bytes + 8192 ..=
+//      sram_origin + sram_size], Word 1 Reset vector matching e_entry, all
+//      active architectural fault/system exception vectors (Words 2..=6, 11,
+//      12, 14, 15) non-zero with Thumb bit 0 set and resolving inside
+//      executable Flash .text, reserved ARMv7-M slots (Words 7..=10 and 13)
+//      equal to 0, and any optional IRQ vectors (>= 16) either 0 or valid Thumb
+//      Flash .text addresses.
 //    - Mandatory SHT_SYMTAB symbol table containing Reset_Handler and
 //      bowfin_v2_module_meta, zero unresolved symbols, zero forbidden hosted
 //      libc or software-division symbols, and (on production .elf images) zero
 //      semihosting symbols and zero Thumb bkpt 0xab (0xbeab) instructions.
 //    - Bounded .data + .bss static SRAM footprint confirming the 82,016-byte
-//      bowfin_host_custody_session bloat is evicted from normal builds
-//      (<= 4,096 bytes on normal production builds; <= 98,304 bytes when
-//      --profile sensor-demo is explicitly selected) with >= 8,192 bytes of
-//      stack margin.
+//      bowfin_host_custody_session bloat is evicted from normal builds.
 //
 // Per TC-001 (scripts/verify-rustc-164250.py), all structs and enums in this
 // module are concrete types with zero generic bounds. Zero Markdown backticks
@@ -69,10 +74,10 @@ const ET_EXEC: u16 = 2;
 const EM_ARM: u16 = 40;
 
 /// Standard 32-bit ELF file header size in bytes (sizeof(Elf32_Ehdr)).
-const ELF32_EHDR_SIZE: usize = 52;
+pub(in crate::execution::native_v2) const ELF32_EHDR_SIZE: usize = 52;
 
 /// Standard 32-bit ELF program header entry size in bytes (sizeof(Elf32_Phdr)).
-const ELF32_PHDR_SIZE: usize = 32;
+pub(in crate::execution::native_v2) const ELF32_PHDR_SIZE: usize = 32;
 
 /// Standard 32-bit ELF section header entry size in bytes (sizeof(Elf32_Shdr)).
 const ELF32_SHDR_SIZE: usize = 40;
@@ -93,7 +98,7 @@ pub const EF_ARM_ABI_FLOAT_HARD: u32 = 0x0000_0400;
 const EF_ARM_ABI_FLOAT_SOFT: u32 = 0x0000_0200;
 
 /// Loadable program segment type (PT_LOAD).
-const PT_LOAD: u32 = 1;
+pub(in crate::execution::native_v2) const PT_LOAD: u32 = 1;
 
 /// Dynamic linking metadata program segment type (PT_DYNAMIC, forbidden).
 const PT_DYNAMIC: u32 = 2;
@@ -162,23 +167,36 @@ const STT_NOTYPE: u8 = 0;
 /// Executable function symbol kind (STT_FUNC == 2).
 const STT_FUNC: u8 = 2;
 
-/// Base physical/virtual address of freestanding Cortex-M4F Flash (0x0000_0000).
+/// Default base physical/virtual address of freestanding Cortex-M4F Flash (0x0000_0000).
 pub const CORTEX_M4F_FLASH_ORIGIN: u32 = 0x0000_0000;
 
-/// Freestanding Cortex-M4F Flash capacity ceiling (512 KiB = 524,288 bytes).
+/// Default freestanding Cortex-M4F Flash capacity ceiling (512 KiB = 524,288 bytes).
 pub const CORTEX_M4F_FLASH_LIMIT_BYTES: u32 = 512 * 1024;
 
-/// Base address of Cortex-M4F on-chip SRAM (0x2000_0000).
+/// Default base address of Cortex-M4F on-chip SRAM (0x2000_0000).
 pub const CORTEX_M4F_SRAM_ORIGIN: u32 = 0x2000_0000;
 
-/// Freestanding Cortex-M4F SRAM capacity ceiling (192 KiB = 196,608 bytes).
+/// Default freestanding Cortex-M4F SRAM capacity ceiling (192 KiB = 196,608 bytes).
 pub const CORTEX_M4F_SRAM_SIZE_BYTES: u32 = 192 * 1024;
 
-/// Exclusive/top boundary of the 192 KiB Cortex-M4F SRAM region (0x2003_0000).
+/// Default exclusive/top boundary of the 192 KiB Cortex-M4F SRAM region (0x2003_0000).
 pub const CORTEX_M4F_SRAM_END: u32 = CORTEX_M4F_SRAM_ORIGIN + CORTEX_M4F_SRAM_SIZE_BYTES;
+
+/// Architectural ARMv7-M SCB->VTOR (0xE000_ED08) vector-table alignment floor
+/// (bits 6..=0 are reserved zero, requiring at least 128-byte alignment).
+pub const CORTEX_M4F_VECTOR_TABLE_ALIGN_BYTES: u32 = 128;
+
+/// Base address of the ARMv7-M architectural Execute-Never Private Peripheral
+/// Bus and System control space (0xE000_0000); Flash and SRAM regions must
+/// reside strictly below this boundary.
+pub const CORTEX_M4F_SYSTEM_SPACE_BASE: u32 = 0xE000_0000;
 
 /// Minimum 16-entry architectural ARMv7-M vector table size in bytes (16 * 4 = 64).
 const MIN_VECTOR_TABLE_BYTES: u32 = 64;
+
+/// Minimum Flash capacity required to hold a 16-entry vector table plus at
+/// least 4 bytes of Thumb-2 reset code (68 bytes).
+const MIN_FLASH_REGION_BYTES: u32 = MIN_VECTOR_TABLE_BYTES + 4;
 
 /// Maximum static SRAM (.data + .bss) permitted on normal non-sensor-demo
 /// production Cortex-M4F builds (4,096 bytes), proving the 82,016-byte
@@ -199,12 +217,6 @@ pub const MIN_CORTEX_M4F_STACK_RESERVE_BYTES: u32 = 8192;
 /// header buffer while still rejecting any accidental 82,016-byte sensor-demo
 /// leak).
 const MAX_CORTEX_M4F_QEMU_SEMIHOST_NORMAL_SRAM_BYTES: u32 = 96 * 1024;
-
-/// Maximum static SRAM (.data + .bss) permitted on test-only Layer-A QEMU
-/// semihosting builds with --profile sensor-demo enabled (188,416 bytes,
-/// preserving the full 8,192-byte stack reserve inside 192 KiB SRAM).
-const MAX_CORTEX_M4F_QEMU_SEMIHOST_SENSOR_DEMO_SRAM_BYTES: u32 =
-    CORTEX_M4F_SRAM_SIZE_BYTES - MIN_CORTEX_M4F_STACK_RESERVE_BYTES;
 
 /// Closed allowlist of minimal freestanding ARM EABI compiler-support symbols
 /// that arm-none-eabi-gcc -O0 or llc-18 -O0 may emit for aggregate copies and
@@ -312,6 +324,112 @@ const FORBIDDEN_FREESTANDING_ARM_SYMBOLS: &[&str] = &[
     "__aeabi_ddiv",
 ];
 
+/// Board-agnostic physical Flash and SRAM memory-map parameters for linking and
+/// auditing freestanding ARM Cortex-M4F (thumbv7em-none-eabihf) firmware images.
+///
+/// The default layout places 512 KiB Flash at 0x0000_0000 and 192 KiB SRAM at
+/// 0x2000_0000 (matching architectural reset fetch at 0x0000_0000 and QEMU
+/// mps2-an386). Bootloader-equipped parts supply a non-zero 128-byte-aligned
+/// flash_origin (such as 0x0000_4000 above a 16 KiB UF2 bootloader with 496 KiB
+/// remaining Flash) without embedding board names inside the compiler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CortexM4fMemoryMap {
+    pub flash_origin: u32,
+    pub flash_size: u32,
+    pub sram_origin: u32,
+    pub sram_size: u32,
+}
+
+impl Default for CortexM4fMemoryMap {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl CortexM4fMemoryMap {
+    /// Canonical unoffset freestanding Cortex-M4F layout (512 KiB Flash at
+    /// 0x0000_0000, 192 KiB SRAM at 0x2000_0000).
+    pub const DEFAULT: Self = Self {
+        flash_origin: CORTEX_M4F_FLASH_ORIGIN,
+        flash_size: CORTEX_M4F_FLASH_LIMIT_BYTES,
+        sram_origin: CORTEX_M4F_SRAM_ORIGIN,
+        sram_size: CORTEX_M4F_SRAM_SIZE_BYTES,
+    };
+
+    /// Exclusive upper address of the configured Flash region (flash_origin + flash_size).
+    pub const fn flash_end(&self) -> Option<u32> {
+        self.flash_origin.checked_add(self.flash_size)
+    }
+
+    /// Exclusive upper address of the configured SRAM region (sram_origin + sram_size).
+    pub const fn sram_end(&self) -> Option<u32> {
+        self.sram_origin.checked_add(self.sram_size)
+    }
+
+    /// Validate architectural ARMv7-M alignment, stack reserve capacity, System
+    /// space exclusion (< 0xE000_0000), 32-bit overflow safety, and Flash/SRAM
+    /// region disjointness.
+    pub fn validate(&self) -> Result<(), String> {
+        if (self.flash_origin & (CORTEX_M4F_VECTOR_TABLE_ALIGN_BYTES - 1)) != 0 {
+            return Err(format!(
+                "Cortex-M4F Flash origin 0x{:08x} must be {CORTEX_M4F_VECTOR_TABLE_ALIGN_BYTES}-byte aligned for ARMv7-M VTOR vector table placement",
+                self.flash_origin
+            ));
+        }
+        if self.flash_size < MIN_FLASH_REGION_BYTES || (self.flash_size & 3) != 0 {
+            return Err(format!(
+                "Cortex-M4F Flash size ({} bytes) must be a 4-byte-aligned region of at least {MIN_FLASH_REGION_BYTES} bytes",
+                self.flash_size
+            ));
+        }
+        let Some(flash_end) = self.flash_end() else {
+            return Err(format!(
+                "Cortex-M4F Flash region [0x{:08x} + {} bytes] overflows 32-bit address space",
+                self.flash_origin, self.flash_size
+            ));
+        };
+        if flash_end > CORTEX_M4F_SYSTEM_SPACE_BASE {
+            return Err(format!(
+                "Cortex-M4F Flash region [0x{:08x}..0x{flash_end:08x}) intrudes into ARMv7-M System space (>= 0x{CORTEX_M4F_SYSTEM_SPACE_BASE:08x})",
+                self.flash_origin
+            ));
+        }
+
+        if (self.sram_origin & 7) != 0 {
+            return Err(format!(
+                "Cortex-M4F SRAM origin 0x{:08x} must be 8-byte AAPCS aligned",
+                self.sram_origin
+            ));
+        }
+        if self.sram_size < MIN_CORTEX_M4F_STACK_RESERVE_BYTES || (self.sram_size & 7) != 0 {
+            return Err(format!(
+                "Cortex-M4F SRAM size ({} bytes) must be an 8-byte-aligned region of at least {MIN_CORTEX_M4F_STACK_RESERVE_BYTES} bytes",
+                self.sram_size
+            ));
+        }
+        let Some(sram_end) = self.sram_end() else {
+            return Err(format!(
+                "Cortex-M4F SRAM region [0x{:08x} + {} bytes] overflows 32-bit address space",
+                self.sram_origin, self.sram_size
+            ));
+        };
+        if sram_end > CORTEX_M4F_SYSTEM_SPACE_BASE {
+            return Err(format!(
+                "Cortex-M4F SRAM region [0x{:08x}..0x{sram_end:08x}) intrudes into ARMv7-M System space (>= 0x{CORTEX_M4F_SYSTEM_SPACE_BASE:08x})",
+                self.sram_origin
+            ));
+        }
+
+        if !(flash_end <= self.sram_origin || sram_end <= self.flash_origin) {
+            return Err(format!(
+                "Cortex-M4F Flash [0x{:08x}..0x{flash_end:08x}) and SRAM [0x{:08x}..0x{sram_end:08x}) regions must not overlap",
+                self.flash_origin, self.sram_origin
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Concrete audit receipt produced by [audit_arm_elf_object_bytes] for a
 /// verified relocatable 32-bit ARM EABI5 object (.o).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,8 +440,9 @@ pub struct ArmElfObjectSummary {
     pub undefined_symbols: BTreeSet<String>,
 }
 
-/// Concrete audit receipt produced by [audit_arm_cortex_m4f_elf_bytes] for a
-/// verified freestanding Cortex-M4F executable (.elf).
+/// Concrete audit receipt produced by [audit_arm_cortex_m4f_elf_bytes] and
+/// [audit_arm_cortex_m4f_elf_bytes_with_map] for a verified freestanding
+/// Cortex-M4F executable (.elf).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArmCortexM4fElfSummary {
     pub e_flags: u32,
@@ -339,31 +458,31 @@ pub struct ArmCortexM4fElfSummary {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Elf32Header {
-    e_type: u16,
-    e_machine: u16,
-    e_version: u32,
-    e_entry: u32,
-    e_phoff: u32,
-    e_shoff: u32,
-    e_flags: u32,
-    e_ehsize: u16,
-    e_phentsize: u16,
-    e_phnum: u16,
-    e_shentsize: u16,
-    e_shnum: u16,
-    e_shstrndx: u16,
+pub(in crate::execution::native_v2) struct Elf32Header {
+    pub(in crate::execution::native_v2) e_type: u16,
+    pub(in crate::execution::native_v2) e_machine: u16,
+    pub(in crate::execution::native_v2) e_version: u32,
+    pub(in crate::execution::native_v2) e_entry: u32,
+    pub(in crate::execution::native_v2) e_phoff: u32,
+    pub(in crate::execution::native_v2) e_shoff: u32,
+    pub(in crate::execution::native_v2) e_flags: u32,
+    pub(in crate::execution::native_v2) e_ehsize: u16,
+    pub(in crate::execution::native_v2) e_phentsize: u16,
+    pub(in crate::execution::native_v2) e_phnum: u16,
+    pub(in crate::execution::native_v2) e_shentsize: u16,
+    pub(in crate::execution::native_v2) e_shnum: u16,
+    pub(in crate::execution::native_v2) e_shstrndx: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Elf32Phdr {
-    p_type: u32,
-    p_offset: u32,
-    p_vaddr: u32,
-    p_paddr: u32,
-    p_filesz: u32,
-    p_memsz: u32,
-    p_flags: u32,
+pub(in crate::execution::native_v2) struct Elf32Phdr {
+    pub(in crate::execution::native_v2) p_type: u32,
+    pub(in crate::execution::native_v2) p_offset: u32,
+    pub(in crate::execution::native_v2) p_vaddr: u32,
+    pub(in crate::execution::native_v2) p_paddr: u32,
+    pub(in crate::execution::native_v2) p_filesz: u32,
+    pub(in crate::execution::native_v2) p_memsz: u32,
+    pub(in crate::execution::native_v2) p_flags: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -404,7 +523,12 @@ fn read_u16_le(bytes: &[u8], offset: usize, label: &str, field: &str) -> Result<
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-fn read_u32_le(bytes: &[u8], offset: usize, label: &str, field: &str) -> Result<u32, String> {
+pub(in crate::execution::native_v2) fn read_u32_le(
+    bytes: &[u8],
+    offset: usize,
+    label: &str,
+    field: &str,
+) -> Result<u32, String> {
     let end = offset
         .checked_add(4)
         .ok_or_else(|| format!("{label}: integer overflow reading {field}"))?;
@@ -412,6 +536,13 @@ fn read_u32_le(bytes: &[u8], offset: usize, label: &str, field: &str) -> Result<
         .get(offset..end)
         .ok_or_else(|| format!("{label}: truncated ELF32 bytes reading {field} at {offset}"))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+pub(in crate::execution::native_v2) fn parse_elf32_exec_header(
+    bytes: &[u8],
+    label: &str,
+) -> Result<Elf32Header, String> {
+    parse_elf32_header(bytes, ET_EXEC, label)
 }
 
 fn parse_elf32_header(
@@ -581,7 +712,7 @@ fn parse_elf32_shdrs(
     Ok(out)
 }
 
-fn parse_elf32_phdrs(
+pub(in crate::execution::native_v2) fn parse_elf32_phdrs(
     bytes: &[u8],
     hdr: &Elf32Header,
     label: &str,
@@ -1268,10 +1399,16 @@ fn is_covered_by_exec_flash_load(phdrs: &[Elf32Phdr], code_addr: u32) -> bool {
 
 fn audit_arm_cortex_m4f_elf_bytes_with_policy(
     bytes: &[u8],
+    map: &CortexM4fMemoryMap,
     allow_sensor_demo_sram: bool,
     allow_qemu_semihosting: bool,
     label: &str,
 ) -> Result<ArmCortexM4fElfSummary, String> {
+    map.validate()
+        .map_err(|reason| format!("{label}: {reason}"))?;
+    let flash_end = map.flash_end().expect("validated flash_end");
+    let sram_end = map.sram_end().expect("validated sram_end");
+
     let hdr = parse_elf32_header(bytes, ET_EXEC, label)?;
     if (hdr.e_flags & EF_ARM_ABI_FLOAT_HARD) == 0 {
         return Err(format!(
@@ -1296,6 +1433,7 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
     let mut load_segment_count = 0usize;
     let mut has_exec_load = false;
     let mut flash_load_bytes = 0u32;
+    let mut flash_lma_spans: Vec<(u32, u32, usize)> = Vec::new();
 
     for (idx, ph) in phdrs.iter().enumerate() {
         if ph.p_type == PT_INTERP || ph.p_type == PT_DYNAMIC {
@@ -1338,16 +1476,16 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
                 format!("{label}: PT_LOAD segment {idx} virtual VMA range overflow")
             })?;
             if (ph.p_flags & PF_W) != 0 {
-                if ph.p_vaddr < CORTEX_M4F_SRAM_ORIGIN || vma_end > CORTEX_M4F_SRAM_END {
+                if ph.p_vaddr < map.sram_origin || vma_end > sram_end {
                     return Err(format!(
-                        "{label}: writable PT_LOAD segment {idx} VMA [0x{:08x}..0x{vma_end:08x}] lies outside Cortex-M4F SRAM",
-                        ph.p_vaddr
+                        "{label}: writable PT_LOAD segment {idx} VMA [0x{:08x}..0x{vma_end:08x}] lies outside Cortex-M4F SRAM [0x{:08x}..0x{sram_end:08x}]",
+                        ph.p_vaddr, map.sram_origin
                     ));
                 }
-            } else if vma_end > CORTEX_M4F_FLASH_ORIGIN + CORTEX_M4F_FLASH_LIMIT_BYTES {
+            } else if ph.p_vaddr < map.flash_origin || vma_end > flash_end {
                 return Err(format!(
-                    "{label}: read-only/executable PT_LOAD segment {idx} VMA [0x{:08x}..0x{vma_end:08x}] exceeds 512 KiB Flash ceiling",
-                    ph.p_vaddr
+                    "{label}: read-only/executable PT_LOAD segment {idx} VMA [0x{:08x}..0x{vma_end:08x}] lies outside configured Cortex-M4F Flash [0x{:08x}..0x{flash_end:08x}]",
+                    ph.p_vaddr, map.flash_origin
                 ));
             }
         }
@@ -1358,12 +1496,13 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
             let lma_end = ph.p_paddr.checked_add(ph.p_filesz).ok_or_else(|| {
                 format!("{label}: PT_LOAD segment {idx} physical LMA range overflow")
             })?;
-            if lma_end > CORTEX_M4F_FLASH_ORIGIN + CORTEX_M4F_FLASH_LIMIT_BYTES {
+            if ph.p_paddr < map.flash_origin || lma_end > flash_end {
                 return Err(format!(
-                    "{label}: PT_LOAD segment {idx} Flash LMA [0x{:08x}..0x{lma_end:08x}] exceeds 512 KiB Flash ceiling",
-                    ph.p_paddr
+                    "{label}: PT_LOAD segment {idx} Flash LMA [0x{:08x}..0x{lma_end:08x}] lies outside configured Cortex-M4F Flash [0x{:08x}..0x{flash_end:08x}]",
+                    ph.p_paddr, map.flash_origin
                 ));
             }
+            flash_lma_spans.push((ph.p_paddr, lma_end, idx));
             flash_load_bytes = flash_load_bytes
                 .checked_add(ph.p_filesz)
                 .ok_or_else(|| format!("{label}: Flash load byte count overflow"))?;
@@ -1375,9 +1514,20 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
             "{label}: missing executable PT_LOAD segment in Cortex-M4F ELF"
         ));
     }
-    if flash_load_bytes > CORTEX_M4F_FLASH_LIMIT_BYTES {
+    flash_lma_spans.sort_by_key(|&(start, end, _)| (start, end));
+    for pair in flash_lma_spans.windows(2) {
+        let (prev_start, prev_end, prev_idx) = pair[0];
+        let (next_start, next_end, next_idx) = pair[1];
+        if prev_end > next_start {
+            return Err(format!(
+                "{label}: PT_LOAD segments {prev_idx} [0x{prev_start:08x}..0x{prev_end:08x}) and {next_idx} [0x{next_start:08x}..0x{next_end:08x}) overlap in physical Flash LMA"
+            ));
+        }
+    }
+    if flash_load_bytes > map.flash_size {
         return Err(format!(
-            "{label}: Flash load footprint ({flash_load_bytes} bytes) exceeds 512 KiB ceiling ({CORTEX_M4F_FLASH_LIMIT_BYTES} bytes)"
+            "{label}: Flash load footprint ({flash_load_bytes} bytes) exceeds configured Cortex-M4F Flash ceiling ({} bytes)",
+            map.flash_size
         ));
     }
 
@@ -1418,10 +1568,10 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
             let vma_end = sh.sh_addr.checked_add(sh.sh_size).ok_or_else(|| {
                 format!("{label}: writable section '{sec_name}' VMA range overflow")
             })?;
-            if sh.sh_addr < CORTEX_M4F_SRAM_ORIGIN || vma_end > CORTEX_M4F_SRAM_END {
+            if sh.sh_addr < map.sram_origin || vma_end > sram_end {
                 return Err(format!(
-                    "{label}: writable allocated section '{sec_name}' [0x{:08x}..0x{vma_end:08x}] lies outside Cortex-M4F SRAM [0x{CORTEX_M4F_SRAM_ORIGIN:08x}..0x{CORTEX_M4F_SRAM_END:08x}]",
-                    sh.sh_addr
+                    "{label}: writable allocated section '{sec_name}' [0x{:08x}..0x{vma_end:08x}] lies outside Cortex-M4F SRAM [0x{:08x}..0x{sram_end:08x}]",
+                    sh.sh_addr, map.sram_origin
                 ));
             }
             sram_static_bytes = sram_static_bytes
@@ -1436,6 +1586,16 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
                     .checked_add(sh.sh_size)
                     .ok_or_else(|| format!("{label}: .data byte count overflow"))?;
             }
+        } else {
+            let vma_end = sh.sh_addr.checked_add(sh.sh_size).ok_or_else(|| {
+                format!("{label}: read-only allocated section '{sec_name}' VMA range overflow")
+            })?;
+            if sh.sh_addr < map.flash_origin || vma_end > flash_end {
+                return Err(format!(
+                    "{label}: read-only allocated section '{sec_name}' [0x{:08x}..0x{vma_end:08x}] lies outside configured Cortex-M4F Flash [0x{:08x}..0x{flash_end:08x}]",
+                    sh.sh_addr, map.flash_origin
+                ));
+            }
         }
     }
 
@@ -1447,10 +1607,10 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
             isr.sh_type, isr.sh_flags
         ));
     }
-    if isr.sh_addr != CORTEX_M4F_FLASH_ORIGIN {
+    if isr.sh_addr != map.flash_origin {
         return Err(format!(
-            "{label}: .isr_vector must reside at Flash origin 0x{CORTEX_M4F_FLASH_ORIGIN:08x}, found 0x{:08x}",
-            isr.sh_addr
+            "{label}: .isr_vector must reside at configured Flash origin 0x{:08x}, found 0x{:08x}",
+            map.flash_origin, isr.sh_addr
         ));
     }
     if isr.sh_size < MIN_VECTOR_TABLE_BYTES || isr.sh_size % 4 != 0 {
@@ -1475,9 +1635,10 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
         .sh_addr
         .checked_add(text.sh_size)
         .ok_or_else(|| format!("{label}: .text address range overflow"))?;
-    if text_end > CORTEX_M4F_FLASH_ORIGIN + CORTEX_M4F_FLASH_LIMIT_BYTES {
+    if text.sh_addr < map.flash_origin || text_end > flash_end {
         return Err(format!(
-            "{label}: .text end 0x{text_end:08x} exceeds 512 KiB Flash ceiling"
+            "{label}: .text [0x{:08x}..0x{text_end:08x}] lies outside configured Cortex-M4F Flash [0x{:08x}..0x{flash_end:08x}]",
+            text.sh_addr, map.flash_origin
         ));
     }
 
@@ -1491,9 +1652,10 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
             "{label}: Cortex-M4 vector Word 0 initial SP (0x{initial_sp:08x}) is not 8-byte AAPCS aligned"
         ));
     }
-    if initial_sp <= CORTEX_M4F_SRAM_ORIGIN || initial_sp > CORTEX_M4F_SRAM_END {
+    if initial_sp <= map.sram_origin || initial_sp > sram_end {
         return Err(format!(
-            "{label}: Cortex-M4 vector Word 0 initial SP (0x{initial_sp:08x}) lies outside SRAM (0x{CORTEX_M4F_SRAM_ORIGIN:08x}..=0x{CORTEX_M4F_SRAM_END:08x}]"
+            "{label}: Cortex-M4 vector Word 0 initial SP (0x{initial_sp:08x}) lies outside SRAM (0x{:08x}..=0x{sram_end:08x}]",
+            map.sram_origin
         ));
     }
 
@@ -1604,19 +1766,22 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
         verified_code_addrs.push(handler_addr);
     }
 
-    let max_sram_allowed = match (allow_qemu_semihosting, allow_sensor_demo_sram) {
+    let available_static_sram = map.sram_size - MIN_CORTEX_M4F_STACK_RESERVE_BYTES;
+    let policy_sram_ceiling = match (allow_qemu_semihosting, allow_sensor_demo_sram) {
         (false, false) => MAX_CORTEX_M4F_NORMAL_SRAM_BYTES,
         (false, true) => MAX_CORTEX_M4F_SENSOR_DEMO_SRAM_BYTES,
         (true, false) => MAX_CORTEX_M4F_QEMU_SEMIHOST_NORMAL_SRAM_BYTES,
-        (true, true) => MAX_CORTEX_M4F_QEMU_SEMIHOST_SENSOR_DEMO_SRAM_BYTES,
+        (true, true) => available_static_sram,
     };
+    let max_sram_allowed = policy_sram_ceiling.min(available_static_sram);
     if sram_static_bytes > max_sram_allowed {
         return Err(format!(
             "{label}: static SRAM footprint (.data + .bss = {sram_static_bytes} bytes) exceeds Cortex-M4F ceiling ({max_sram_allowed} bytes)"
         ));
     }
 
-    let min_sp_floor = CORTEX_M4F_SRAM_ORIGIN
+    let min_sp_floor = map
+        .sram_origin
         .checked_add(sram_static_bytes)
         .and_then(|v| v.checked_add(MIN_CORTEX_M4F_STACK_RESERVE_BYTES))
         .ok_or_else(|| format!("{label}: SRAM stack-floor calculation overflow"))?;
@@ -1690,45 +1855,79 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
 }
 
 /// Audit a linked production freestanding ARM Cortex-M4F executable (.elf)
-/// against ELF32, EABI5 hard-float ABI, strict W^X, all 16 architectural
-/// Cortex-M4 vector-table entries, mandatory SHT_SYMTAB hygiene, zero
-/// semihosting symbols or bkpt 0xab traps, and bounded SRAM footprint
-/// invariants before materializing the output artifact.
+/// against the default unoffset Cortex-M4F memory map (512 KiB Flash at
+/// 0x0000_0000, 192 KiB SRAM at 0x2000_0000).
 pub fn audit_arm_cortex_m4f_elf_bytes(
     bytes: &[u8],
     allow_sensor_demo_sram: bool,
     label: &str,
 ) -> Result<ArmCortexM4fElfSummary, String> {
-    audit_arm_cortex_m4f_elf_bytes_with_policy(bytes, allow_sensor_demo_sram, false, label)
+    audit_arm_cortex_m4f_elf_bytes_with_map(
+        bytes,
+        &CortexM4fMemoryMap::DEFAULT,
+        allow_sensor_demo_sram,
+        label,
+    )
+}
+
+/// Audit a linked production freestanding ARM Cortex-M4F executable (.elf)
+/// against an explicit board-agnostic [CortexM4fMemoryMap], enforcing exact
+/// .isr_vector placement at map.flash_origin, bootloader region exclusion below
+/// map.flash_origin, Flash/SRAM bounds, strict W^X, all 16 architectural
+/// Cortex-M4 vector-table entries, mandatory SHT_SYMTAB hygiene, zero
+/// semihosting symbols or bkpt 0xab traps, and bounded SRAM footprint
+/// invariants before materializing any output artifact.
+pub fn audit_arm_cortex_m4f_elf_bytes_with_map(
+    bytes: &[u8],
+    map: &CortexM4fMemoryMap,
+    allow_sensor_demo_sram: bool,
+    label: &str,
+) -> Result<ArmCortexM4fElfSummary, String> {
+    audit_arm_cortex_m4f_elf_bytes_with_policy(bytes, map, allow_sensor_demo_sram, false, label)
 }
 
 /// Internal and Layer-A integration-test audit entrypoint for Cortex-M4F ELF32
 /// images linked with the test-only QEMU semihosting shim
-/// (bowfin_cm4f_qemu_semihost.c). Enforces all ELF32, hard-float, W^X, 16-entry
-/// vector-table, SHT_SYMTAB, and forbidden-libc/software-division invariants
-/// while permitting the QEMU semihosting shim's bkpt 0xab transport and static
-/// output slices.
+/// (bowfin_cm4f_qemu_semihost.c) under the default Cortex-M4F memory map.
 #[doc(hidden)]
 pub fn audit_arm_cortex_m4f_qemu_semihosting_elf_bytes(
     bytes: &[u8],
     allow_sensor_demo_sram: bool,
     label: &str,
 ) -> Result<ArmCortexM4fElfSummary, String> {
-    audit_arm_cortex_m4f_elf_bytes_with_policy(bytes, allow_sensor_demo_sram, true, label)
+    audit_arm_cortex_m4f_qemu_semihosting_elf_bytes_with_map(
+        bytes,
+        &CortexM4fMemoryMap::DEFAULT,
+        allow_sensor_demo_sram,
+        label,
+    )
+}
+
+/// Internal and Layer-A integration-test audit entrypoint for Cortex-M4F ELF32
+/// images linked with the test-only QEMU semihosting shim against an explicit
+/// [CortexM4fMemoryMap].
+#[doc(hidden)]
+pub fn audit_arm_cortex_m4f_qemu_semihosting_elf_bytes_with_map(
+    bytes: &[u8],
+    map: &CortexM4fMemoryMap,
+    allow_sensor_demo_sram: bool,
+    label: &str,
+) -> Result<ArmCortexM4fElfSummary, String> {
+    audit_arm_cortex_m4f_elf_bytes_with_policy(bytes, map, allow_sensor_demo_sram, true, label)
 }
 
 #[cfg(test)]
 pub(in crate::execution) mod tests {
     use super::{
-        audit_arm_cortex_m4f_elf_bytes, audit_arm_cortex_m4f_qemu_semihosting_elf_bytes,
-        audit_arm_elf_object_bytes, audit_arm_elf_runtime_object_bytes, ARM_ATTR_FORMAT_VERSION_A,
-        ARM_ATTR_TAG_ABI_VFP_ARGS, ARM_ATTR_TAG_FILE, ARM_ATTR_TAG_FP_ARCH,
-        CORTEX_M4F_FLASH_ORIGIN, CORTEX_M4F_SRAM_END, CORTEX_M4F_SRAM_ORIGIN,
-        EF_ARM_ABI_FLOAT_HARD, EF_ARM_ABI_FLOAT_SOFT, EF_ARM_EABI_VER5, ELF32_EHDR_SIZE,
-        ELF32_PHDR_SIZE, ELF32_SHDR_SIZE, ELF32_SYM_SIZE, ELFCLASS32, ELFDATA2LSB, EM_ARM, ET_EXEC,
-        ET_REL, EV_CURRENT, MAX_CORTEX_M4F_NORMAL_SRAM_BYTES, PF_W, PF_X, PT_INTERP, PT_LOAD,
-        SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHN_UNDEF, SHT_ARM_ATTRIBUTES, SHT_NOBITS,
-        SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB,
+        audit_arm_cortex_m4f_elf_bytes, audit_arm_cortex_m4f_elf_bytes_with_map,
+        audit_arm_cortex_m4f_qemu_semihosting_elf_bytes, audit_arm_elf_object_bytes,
+        audit_arm_elf_runtime_object_bytes, CortexM4fMemoryMap, ARM_ATTR_FORMAT_VERSION_A,
+        ARM_ATTR_TAG_ABI_VFP_ARGS, ARM_ATTR_TAG_FILE, ARM_ATTR_TAG_FP_ARCH, CORTEX_M4F_SRAM_END,
+        CORTEX_M4F_SRAM_ORIGIN, CORTEX_M4F_SRAM_SIZE_BYTES, EF_ARM_ABI_FLOAT_HARD,
+        EF_ARM_ABI_FLOAT_SOFT, EF_ARM_EABI_VER5, ELF32_EHDR_SIZE, ELF32_PHDR_SIZE, ELF32_SHDR_SIZE,
+        ELF32_SYM_SIZE, ELFCLASS32, ELFDATA2LSB, EM_ARM, ET_EXEC, ET_REL, EV_CURRENT,
+        MAX_CORTEX_M4F_NORMAL_SRAM_BYTES, PF_W, PF_X, PT_INTERP, PT_LOAD, SHF_ALLOC, SHF_EXECINSTR,
+        SHF_WRITE, SHN_UNDEF, SHT_ARM_ATTRIBUTES, SHT_NOBITS, SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB,
     };
 
     const PF_R: u32 = 0x4;
@@ -2001,29 +2200,40 @@ pub(in crate::execution) mod tests {
         )
     }
 
-    /// Default compliant ARMv7-M architectural exception vector words [2..=15]:
-    /// active slots (2..=6, 11, 12, 14, 15) resolve to Thumb handler 0x0000_0045
-    /// inside .text and reserved slots (7..=10, 13) equal 0.
-    pub(in crate::execution) const DEFAULT_COMPLIANT_EXCEPTION_VECTORS: [u32; 14] = [
-        0x0000_0045, //  2: NMI
-        0x0000_0045, //  3: HardFault
-        0x0000_0045, //  4: MemManage
-        0x0000_0045, //  5: BusFault
-        0x0000_0045, //  6: UsageFault
-        0x0000_0000, //  7: Reserved
-        0x0000_0000, //  8: Reserved
-        0x0000_0000, //  9: Reserved
-        0x0000_0000, // 10: Reserved
-        0x0000_0045, // 11: SVCall
-        0x0000_0045, // 12: DebugMon
-        0x0000_0000, // 13: Reserved
-        0x0000_0045, // 14: PendSV
-        0x0000_0045, // 15: SysTick
-    ];
+    /// Build compliant ARMv7-M architectural exception vector words [2..=15]
+    /// anchored relative to flash_base: active slots (2..=6, 11, 12, 14, 15)
+    /// resolve to Thumb handler flash_base + 0x45 inside .text and reserved
+    /// slots (7..=10, 13) equal 0.
+    pub(in crate::execution) const fn compliant_exception_vectors_at(flash_base: u32) -> [u32; 14] {
+        let handler = flash_base + 0x0000_0045;
+        [
+            handler, //  2: NMI
+            handler, //  3: HardFault
+            handler, //  4: MemManage
+            handler, //  5: BusFault
+            handler, //  6: UsageFault
+            0,       //  7: Reserved
+            0,       //  8: Reserved
+            0,       //  9: Reserved
+            0,       // 10: Reserved
+            handler, // 11: SVCall
+            handler, // 12: DebugMon
+            0,       // 13: Reserved
+            handler, // 14: PendSV
+            handler, // 15: SysTick
+        ]
+    }
+
+    /// Default compliant ARMv7-M architectural exception vector words [2..=15]
+    /// at unoffset Flash base 0x0000_0000.
+    pub(in crate::execution) const DEFAULT_COMPLIANT_EXCEPTION_VECTORS: [u32; 14] =
+        compliant_exception_vectors_at(0x0000_0000);
 
     /// Configuration parameters for synthesizing a linked Cortex-M4F ELF32
     /// executable in unit and driver tests (concrete struct per TC-001).
     pub(in crate::execution) struct SyntheticCortexM4fElfSpec<'a> {
+        pub flash_base: u32,
+        pub sram_base: u32,
         pub e_flags: u32,
         pub e_entry: u32,
         pub initial_sp: u32,
@@ -2033,6 +2243,8 @@ pub(in crate::execution) mod tests {
         pub sram_p_flags: u32,
         pub include_pt_interp: bool,
         pub include_symtab: bool,
+        pub data_bytes: &'a [u8],
+        pub data_lma_override: Option<u32>,
         pub bss_size: u32,
         pub text_bytes: &'a [u8],
         pub defined_symbols: &'a [&'a str],
@@ -2040,16 +2252,26 @@ pub(in crate::execution) mod tests {
 
     impl<'a> SyntheticCortexM4fElfSpec<'a> {
         pub(in crate::execution) fn compliant_default() -> Self {
+            Self::compliant_at_map(&CortexM4fMemoryMap::DEFAULT)
+        }
+
+        pub(in crate::execution) fn compliant_at_map(map: &CortexM4fMemoryMap) -> Self {
+            let reset = map.flash_origin + 0x0000_0041;
+            let sp = map.sram_end().expect("valid sram_end");
             Self {
+                flash_base: map.flash_origin,
+                sram_base: map.sram_origin,
                 e_flags: EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
-                e_entry: 0x0000_0041,
-                initial_sp: CORTEX_M4F_SRAM_END,
-                reset_vector: 0x0000_0041,
-                exception_vectors: DEFAULT_COMPLIANT_EXCEPTION_VECTORS,
+                e_entry: reset,
+                initial_sp: sp,
+                reset_vector: reset,
+                exception_vectors: compliant_exception_vectors_at(map.flash_origin),
                 flash_p_flags: PF_R | PF_X,
                 sram_p_flags: PF_R | PF_W,
                 include_pt_interp: false,
                 include_symtab: true,
+                data_bytes: &[],
+                data_lma_override: None,
                 bss_size: 16,
                 text_bytes: &[0x70, 0x47, 0x00, 0xBF, 0x30, 0xBF, 0xFE, 0xE7],
                 defined_symbols: &["Reset_Handler", "bowfin_v2_module_meta"],
@@ -2061,7 +2283,12 @@ pub(in crate::execution) mod tests {
     pub(in crate::execution) fn build_synthetic_cortex_m4f_elf(
         spec: &SyntheticCortexM4fElfSpec<'_>,
     ) -> Vec<u8> {
-        let mut sec_names = vec![".isr_vector", ".text", ".bss"];
+        let has_data = !spec.data_bytes.is_empty();
+        let mut sec_names = vec![".isr_vector", ".text"];
+        if has_data {
+            sec_names.push(".data");
+        }
+        sec_names.push(".bss");
         if spec.include_symtab {
             sec_names.push(".symtab");
             sec_names.push(".strtab");
@@ -2074,19 +2301,28 @@ pub(in crate::execution) mod tests {
         let mut symtab = vec![0u8; ELF32_SYM_SIZE];
         for &name_off in &sym_name_offs {
             push_u32(&mut symtab, name_off);
-            push_u32(&mut symtab, 0x0000_0041);
+            push_u32(&mut symtab, spec.flash_base + 0x0000_0041);
             push_u32(&mut symtab, 4);
             symtab.push(0x12);
             symtab.push(0);
             push_u16(&mut symtab, 2); // defined in .text
         }
 
-        let phnum: u16 = if spec.include_pt_interp { 3 } else { 2 };
+        let mut phnum: u16 = 2;
+        if has_data {
+            phnum += 1;
+        }
+        if spec.include_pt_interp {
+            phnum += 1;
+        }
         let phoff = ELF32_EHDR_SIZE;
         let isr_off = phoff + usize::from(phnum) * ELF32_PHDR_SIZE;
         let isr_size = 64usize;
         let text_off = isr_off + isr_size;
         let mut cursor = text_off + spec.text_bytes.len();
+        let data_off = cursor;
+        cursor += spec.data_bytes.len();
+
         let (symtab_off, strtab_off) = if spec.include_symtab {
             let s_off = cursor;
             cursor += symtab.len();
@@ -2100,6 +2336,11 @@ pub(in crate::execution) mod tests {
         let shoff = shstrtab_off + shstrtab.len();
 
         let flash_filesz = u32::try_from(isr_size + spec.text_bytes.len()).unwrap();
+        let default_data_lma = (spec.flash_base + flash_filesz + 7) & !7;
+        let data_lma = spec.data_lma_override.unwrap_or(default_data_lma);
+        let data_filesz = u32::try_from(spec.data_bytes.len()).unwrap();
+        let bss_vma = (spec.sram_base + data_filesz + 7) & !7;
+
         let total_shdrs = u16::try_from(1 + sec_names.len()).unwrap();
         let shstrndx = total_shdrs - 1;
 
@@ -2144,19 +2385,32 @@ pub(in crate::execution) mod tests {
             &mut out,
             PT_LOAD,
             isr_off,
-            CORTEX_M4F_FLASH_ORIGIN,
-            CORTEX_M4F_FLASH_ORIGIN,
+            spec.flash_base,
+            spec.flash_base,
             flash_filesz,
             flash_filesz,
             spec.flash_p_flags,
         );
-        // Program header 1: SRAM (.bss NOLOAD)
+        // Optional program header: initialized SRAM .data with Flash LMA (_sidata)
+        if has_data {
+            push_phdr(
+                &mut out,
+                PT_LOAD,
+                data_off,
+                spec.sram_base,
+                data_lma,
+                data_filesz,
+                data_filesz,
+                spec.sram_p_flags,
+            );
+        }
+        // Program header: SRAM (.bss NOLOAD)
         push_phdr(
             &mut out,
             PT_LOAD,
-            text_off + spec.text_bytes.len(),
-            CORTEX_M4F_SRAM_ORIGIN,
-            CORTEX_M4F_SRAM_ORIGIN,
+            data_off + spec.data_bytes.len(),
+            bss_vma,
+            bss_vma,
             0,
             spec.bss_size,
             spec.sram_p_flags,
@@ -2176,6 +2430,9 @@ pub(in crate::execution) mod tests {
         assert_eq!(isr.len(), isr_size);
         out.extend_from_slice(&isr);
         out.extend_from_slice(spec.text_bytes);
+        if has_data {
+            out.extend_from_slice(spec.data_bytes);
+        }
         if spec.include_symtab {
             out.extend_from_slice(&symtab);
             out.extend_from_slice(&strtab);
@@ -2205,45 +2462,61 @@ pub(in crate::execution) mod tests {
         };
 
         out.extend_from_slice(&[0u8; ELF32_SHDR_SIZE]);
-        // 1: .isr_vector at 0x0000_0000 (64 bytes)
+        // 1: .isr_vector at flash_base (64 bytes)
         push_shdr(
             &mut out,
             sh_name_offs[0],
             SHT_PROGBITS,
             SHF_ALLOC,
-            0x0000_0000,
+            spec.flash_base,
             isr_off,
             64,
             0,
             0,
         );
-        // 2: .text at 0x0000_0040
+        // 2: .text at flash_base + 0x40
         push_shdr(
             &mut out,
             sh_name_offs[1],
             SHT_PROGBITS,
             SHF_ALLOC | SHF_EXECINSTR,
-            0x0000_0040,
+            spec.flash_base + 0x0000_0040,
             text_off,
             u32::try_from(spec.text_bytes.len()).unwrap(),
             0,
             0,
         );
-        // 3: .bss at 0x2000_0000
+        let mut next_name = 2usize;
+        if has_data {
+            push_shdr(
+                &mut out,
+                sh_name_offs[next_name],
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_WRITE,
+                spec.sram_base,
+                data_off,
+                data_filesz,
+                0,
+                0,
+            );
+            next_name += 1;
+        }
+        // .bss in SRAM
         push_shdr(
             &mut out,
-            sh_name_offs[2],
+            sh_name_offs[next_name],
             SHT_NOBITS,
             SHF_ALLOC | SHF_WRITE,
-            CORTEX_M4F_SRAM_ORIGIN,
+            bss_vma,
             symtab_off,
             spec.bss_size,
             0,
             0,
         );
-        let mut next_name = 3usize;
+        next_name += 1;
+
         if spec.include_symtab {
-            // 4: .symtab (links to 5: .strtab)
+            let strtab_sec_idx = u32::try_from(next_name + 2).unwrap();
             push_shdr(
                 &mut out,
                 sh_name_offs[next_name],
@@ -2252,11 +2525,10 @@ pub(in crate::execution) mod tests {
                 0,
                 symtab_off,
                 u32::try_from(symtab.len()).unwrap(),
-                5,
+                strtab_sec_idx,
                 u32::try_from(ELF32_SYM_SIZE).unwrap(),
             );
             next_name += 1;
-            // 5: .strtab
             push_shdr(
                 &mut out,
                 sh_name_offs[next_name],
@@ -2693,5 +2965,163 @@ pub(in crate::execution) mod tests {
                 .unwrap_err()
                 .contains("bowfin_host_custody_session")
         );
+    }
+
+    /// Verify Phase 3 parameterized CortexM4fMemoryMap validation, bootloader-safe
+    /// 0x0000_4000 / 496 KiB Flash auditing, rejection of 0x0000_0000..0x0000_4000
+    /// bootloader overlap, Flash ceiling overflow rejection, and physical Flash
+    /// LMA collision rejection.
+    #[test]
+    fn cortex_m4f_memory_map_auditor_protects_bootloader_offset_and_rejects_invalid_maps() {
+        // 1. Validate CortexM4fMemoryMap architectural alignment, overflow,
+        //    System space (< 0xE000_0000), and Flash/SRAM non-overlap checks.
+        assert!(CortexM4fMemoryMap::DEFAULT.validate().is_ok());
+        let uf2_map = CortexM4fMemoryMap {
+            flash_origin: 0x0000_4000,
+            flash_size: 496 * 1024,
+            sram_origin: CORTEX_M4F_SRAM_ORIGIN,
+            sram_size: CORTEX_M4F_SRAM_SIZE_BYTES,
+        };
+        assert!(uf2_map.validate().is_ok());
+
+        for bad_map in [
+            // Unaligned Flash origin (violates 128-byte ARMv7-M VTOR alignment)
+            CortexM4fMemoryMap {
+                flash_origin: 0x0000_4004,
+                ..uf2_map
+            },
+            // Too-small Flash (< 68 bytes)
+            CortexM4fMemoryMap {
+                flash_size: 64,
+                ..uf2_map
+            },
+            // 32-bit Flash overflow
+            CortexM4fMemoryMap {
+                flash_origin: 0xFFFF_F000,
+                flash_size: 0x0000_2000,
+                ..uf2_map
+            },
+            // Flash intruding into ARMv7-M System space (>= 0xE000_0000)
+            CortexM4fMemoryMap {
+                flash_origin: 0xE000_0000,
+                flash_size: 0x0001_0000,
+                ..uf2_map
+            },
+            // Unaligned SRAM origin (violates 8-byte AAPCS alignment)
+            CortexM4fMemoryMap {
+                sram_origin: 0x2000_0004,
+                ..uf2_map
+            },
+            // SRAM smaller than 8,192-byte stack reserve
+            CortexM4fMemoryMap {
+                sram_size: 4096,
+                ..uf2_map
+            },
+            // Overlapping Flash and SRAM regions
+            CortexM4fMemoryMap {
+                flash_origin: 0x2000_0000,
+                flash_size: 64 * 1024,
+                sram_origin: 0x2000_8000,
+                sram_size: 64 * 1024,
+            },
+        ] {
+            let err = bad_map
+                .validate()
+                .expect_err("invalid CortexM4fMemoryMap must fail closed");
+            assert!(!err.as_bytes().contains(&0x60), "backtick in error: {err}");
+        }
+
+        // 2. Compliant ELF linked at 0x0000_4000 (with non-zero .data Flash LMA)
+        //    passes under uf2_map and fails closed under DEFAULT (0x0000_0000).
+        let uf2_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            data_bytes: &[0x78, 0x56, 0x34, 0x12, 0xEF, 0xBE, 0xAD, 0xDE],
+            ..SyntheticCortexM4fElfSpec::compliant_at_map(&uf2_map)
+        });
+        let uf2_sum = audit_arm_cortex_m4f_elf_bytes_with_map(&uf2_elf, &uf2_map, false, "uf2.elf")
+            .expect("0x00004000 bootloader-safe ELF must pass with matching map");
+        assert_eq!(uf2_sum.reset_vector, 0x0000_4041);
+        assert_eq!(uf2_sum.entry_point, 0x0000_4041);
+        assert_eq!(uf2_sum.data_bytes, 8);
+        assert_eq!(uf2_sum.bss_bytes, 16);
+        assert_eq!(uf2_sum.sram_static_bytes, 24);
+
+        let mismatch_default =
+            audit_arm_cortex_m4f_elf_bytes(&uf2_elf, false, "uf2_as_default.elf")
+                .expect_err("0x00004000 ELF audited against 0x00000000 map must fail");
+        assert!(
+            mismatch_default.contains(".isr_vector must reside at configured Flash origin"),
+            "{mismatch_default}"
+        );
+
+        // 3. Unoffset 0x0000_0000 ELF audited against 0x0000_4000 uf2_map fails
+        //    closed immediately because PT_LOAD overlaps the protected 16 KiB
+        //    bootloader region 0x0000_0000..0x0000_4000.
+        let unoffset_elf =
+            build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec::compliant_default());
+        let boot_overlap_err = audit_arm_cortex_m4f_elf_bytes_with_map(
+            &unoffset_elf,
+            &uf2_map,
+            false,
+            "bootloader_clobber.elf",
+        )
+        .expect_err("ELF overlapping 0x00000000..0x00004000 bootloader must fail closed");
+        assert!(
+            boot_overlap_err.contains("outside configured Cortex-M4F Flash"),
+            "{boot_overlap_err}"
+        );
+        assert!(!boot_overlap_err.as_bytes().contains(&0x60));
+
+        // 4. .data physical Flash LMA placed inside 0x0000_0000..0x0000_4000
+        //    bootloader region or colliding with .text physical Flash LMA fails closed.
+        let data_in_bootloader_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            data_bytes: &[1, 2, 3, 4, 5, 6, 7, 8],
+            data_lma_override: Some(0x0000_2000),
+            ..SyntheticCortexM4fElfSpec::compliant_at_map(&uf2_map)
+        });
+        let data_boot_err = audit_arm_cortex_m4f_elf_bytes_with_map(
+            &data_in_bootloader_elf,
+            &uf2_map,
+            false,
+            "data_in_boot.elf",
+        )
+        .expect_err(".data LMA inside bootloader space must fail closed");
+        assert!(data_boot_err.contains("Flash LMA"), "{data_boot_err}");
+
+        let data_colliding_text_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            data_bytes: &[1, 2, 3, 4, 5, 6, 7, 8],
+            data_lma_override: Some(0x0000_4040),
+            ..SyntheticCortexM4fElfSpec::compliant_at_map(&uf2_map)
+        });
+        let lma_overlap_err = audit_arm_cortex_m4f_elf_bytes_with_map(
+            &data_colliding_text_elf,
+            &uf2_map,
+            false,
+            "lma_overlap.elf",
+        )
+        .expect_err("overlapping physical Flash LMA segments must fail closed");
+        assert!(
+            lma_overlap_err.contains("overlap in physical Flash LMA"),
+            "{lma_overlap_err}"
+        );
+
+        // 5. Image exceeding configured Flash capacity fails closed.
+        let tiny_flash_map = CortexM4fMemoryMap {
+            flash_origin: 0x0000_4000,
+            flash_size: 68, // 64-byte .isr_vector + 4 bytes < 72-byte image
+            sram_origin: CORTEX_M4F_SRAM_ORIGIN,
+            sram_size: CORTEX_M4F_SRAM_SIZE_BYTES,
+        };
+        let flash_overflow_err = audit_arm_cortex_m4f_elf_bytes_with_map(
+            &uf2_elf,
+            &tiny_flash_map,
+            false,
+            "flash_overflow.elf",
+        )
+        .expect_err("ELF exceeding configured Flash ceiling must fail closed");
+        assert!(
+            flash_overflow_err.contains("outside configured Cortex-M4F Flash"),
+            "{flash_overflow_err}"
+        );
+        assert!(!flash_overflow_err.as_bytes().contains(&0x60));
     }
 }
