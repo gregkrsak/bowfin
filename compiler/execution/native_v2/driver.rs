@@ -24,21 +24,27 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::execution::{CheckedExecutable, ExecutionError};
+use crate::hash::{sha3_256, SHA3_256_DIGEST_BYTES};
 
 use super::abi::{NativeTarget, ObjectFormat, TargetEnvironment};
 use super::admit::{NativeAdmitError, NativeRejectionReport, RejectionReason};
 use super::elf_arm_audit::{
-    audit_arm_cortex_m4f_elf_bytes, audit_arm_cortex_m4f_qemu_semihosting_elf_bytes,
-    audit_arm_elf_object_bytes, audit_arm_elf_runtime_object_bytes,
+    audit_arm_cortex_m4f_elf_bytes_with_map,
+    audit_arm_cortex_m4f_qemu_semihosting_elf_bytes_with_map, audit_arm_elf_object_bytes,
+    audit_arm_elf_runtime_object_bytes, CortexM4fMemoryMap,
 };
 use super::emit_llvm::root_return_metadata;
+use super::firmware::{
+    audit_uf2_image_bytes, encode_uf2_image, extract_cortex_m4f_flat_binary,
+    render_cortex_m4f_linker_script,
+};
 use super::pe_audit::{
     audit_coff_object_bytes, audit_pe_coff_dll_bytes, audit_pe_coff_executable_bytes,
 };
 use super::{
     prepare_named_native_module_v2_for_target, NativePrepareErrorV2, PreparedNativeModuleV2,
-    BOWFIN_CM4F_LD, BOWFIN_CM4F_QEMU_SEMIHOST_C, BOWFIN_CM4F_STARTUP_C, BOWFIN_RT_V2_C,
-    BOWFIN_RT_V2_H, BOWFIN_RT_V2_SENSOR_DEMO_C,
+    BOWFIN_CM4F_QEMU_SEMIHOST_C, BOWFIN_CM4F_STARTUP_C, BOWFIN_RT_V2_C, BOWFIN_RT_V2_H,
+    BOWFIN_RT_V2_SENSOR_DEMO_C,
 };
 
 static DRIVER_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -82,6 +88,41 @@ pub struct NativeBuildRequest {
     pub output_path: PathBuf,
     pub llc_override: Option<PathBuf>,
     pub gcc_override: Option<PathBuf>,
+}
+
+/// Optional freestanding ARM Cortex-M4F memory-map and firmware packaging
+/// parameters supplied alongside [NativeBuildRequest] via
+/// [NativeBuildSession::finish_with_firmware].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CortexM4fFirmwareOptions {
+    pub memory_map: CortexM4fMemoryMap,
+    pub bin_output_path: Option<PathBuf>,
+    pub uf2_output_path: Option<PathBuf>,
+    pub uf2_family_id: Option<u32>,
+}
+
+impl CortexM4fFirmwareOptions {
+    /// Return true when any non-default Cortex-M4F memory-map setting or
+    /// firmware output (.bin, .uf2, or UF2 family ID) is requested.
+    pub fn has_custom_settings(&self) -> bool {
+        self.memory_map != CortexM4fMemoryMap::DEFAULT
+            || self.bin_output_path.is_some()
+            || self.uf2_output_path.is_some()
+            || self.uf2_family_id.is_some()
+    }
+}
+
+/// Concrete receipt of materialized build artifacts and their verified 32-byte
+/// NIST FIPS 202 SHA3-256 digests returned by
+/// [NativeBuildSession::finish_with_firmware].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeBuildArtifactsSummary {
+    pub primary_output_path: PathBuf,
+    pub primary_sha3_256: [u8; SHA3_256_DIGEST_BYTES],
+    pub bin_output_path: Option<PathBuf>,
+    pub bin_sha3_256: Option<[u8; SHA3_256_DIGEST_BYTES]>,
+    pub uf2_output_path: Option<PathBuf>,
+    pub uf2_sha3_256: Option<[u8; SHA3_256_DIGEST_BYTES]>,
 }
 
 /// One source rejection coordinate inside [`NativeRejectionDiagnostic`].
@@ -152,33 +193,82 @@ impl<'a> NativeBuildSession<'a> {
         self.prepared.target()
     }
 
-    /// Consume the admitted session and materialize the requested artifact.
+    /// Consume the admitted session and materialize the requested artifact with
+    /// default target settings.
     pub fn finish(self, request: &NativeBuildRequest) -> Result<(), NativeBuildError> {
+        self.finish_with_firmware(request, &CortexM4fFirmwareOptions::default())
+            .map(|_| ())
+    }
+
+    /// Consume the admitted session, validate target and firmware packaging
+    /// parameters fail-closed, audit all produced artifacts in memory before
+    /// writing to disk, and return each materialized path with its verified
+    /// NIST FIPS 202 SHA3-256 digest.
+    pub fn finish_with_firmware(
+        self,
+        request: &NativeBuildRequest,
+        firmware: &CortexM4fFirmwareOptions,
+    ) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
+        validate_firmware_options(self.target(), request, firmware)?;
         match request.mode {
             NativeOutputMode::EmitLlvmIr => {
                 let ir = self
                     .prepared
                     .emit_llvm_ir()
                     .map_err(|e| NativeBuildError::Internal(e.to_string()))?;
-                write_file_atomically(&request.output_path, ir.as_bytes(), false)
+                let digest = sha3_256(ir.as_bytes());
+                write_file_atomically(&request.output_path, ir.as_bytes(), false)?;
+                Ok(NativeBuildArtifactsSummary {
+                    primary_output_path: request.output_path.clone(),
+                    primary_sha3_256: digest,
+                    bin_output_path: None,
+                    bin_sha3_256: None,
+                    uf2_output_path: None,
+                    uf2_sha3_256: None,
+                })
             }
             NativeOutputMode::EmitC17 => {
                 let c_src = self
                     .prepared
                     .emit_c17()
                     .map_err(|e| NativeBuildError::Internal(e.to_string()))?;
-                write_file_atomically(&request.output_path, c_src.as_bytes(), false)
+                let digest = sha3_256(c_src.as_bytes());
+                write_file_atomically(&request.output_path, c_src.as_bytes(), false)?;
+                Ok(NativeBuildArtifactsSummary {
+                    primary_output_path: request.output_path.clone(),
+                    primary_sha3_256: digest,
+                    bin_output_path: None,
+                    bin_sha3_256: None,
+                    uf2_output_path: None,
+                    uf2_sha3_256: None,
+                })
             }
             NativeOutputMode::Executable(backend) => {
-                compile_native_executable(&self.prepared, backend, request)
+                compile_native_executable_with_firmware(&self.prepared, backend, request, firmware)
             }
-            NativeOutputMode::SharedObject(backend) => compile_prepared_shared_object(
-                &self.prepared,
-                backend,
-                &request.output_path,
-                request.llc_override.as_deref(),
-                request.gcc_override.as_deref(),
-            ),
+            NativeOutputMode::SharedObject(backend) => {
+                compile_prepared_shared_object(
+                    &self.prepared,
+                    backend,
+                    &request.output_path,
+                    request.llc_override.as_deref(),
+                    request.gcc_override.as_deref(),
+                )?;
+                let so_bytes = fs::read(&request.output_path).map_err(|e| {
+                    NativeBuildError::Toolchain(format!(
+                        "failed to hash materialized shared object '{}': {e}",
+                        request.output_path.display()
+                    ))
+                })?;
+                Ok(NativeBuildArtifactsSummary {
+                    primary_output_path: request.output_path.clone(),
+                    primary_sha3_256: sha3_256(&so_bytes),
+                    bin_output_path: None,
+                    bin_sha3_256: None,
+                    uf2_output_path: None,
+                    uf2_sha3_256: None,
+                })
+            }
         }
     }
 }
@@ -388,6 +478,96 @@ fn audit_compiled_runtime_object(
 // on production builds, and bounded SRAM footprint on freestanding ARM
 // Cortex-M4F), writing output_path atomically only on success so non-compliant
 // binaries never materialize at the requested destination.
+fn driver_paths_collide(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
+fn validate_firmware_options(
+    target: NativeTarget,
+    request: &NativeBuildRequest,
+    firmware: &CortexM4fFirmwareOptions,
+) -> Result<(), NativeBuildError> {
+    if firmware.has_custom_settings() {
+        if target != NativeTarget::Thumbv7emNoneEabihf {
+            return Err(NativeBuildError::Toolchain(format!(
+                "freestanding Cortex-M4F memory-map and .bin/.uf2 firmware options require target thumbv7em-none-eabihf (found {})",
+                target.triple()
+            )));
+        }
+        if !matches!(request.mode, NativeOutputMode::Executable(_)) {
+            return Err(NativeBuildError::Toolchain(
+                "freestanding Cortex-M4F memory-map and .bin/.uf2 firmware options require native executable linking via --backend <llvm|c>"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    if target == NativeTarget::Thumbv7emNoneEabihf
+        && matches!(request.mode, NativeOutputMode::Executable(_))
+    {
+        firmware
+            .memory_map
+            .validate()
+            .map_err(NativeBuildError::Toolchain)?;
+        if firmware.uf2_family_id.is_some() && firmware.uf2_output_path.is_none() {
+            return Err(NativeBuildError::Toolchain(
+                "UF2 family ID (--uf2-family) requires a UF2 output path (--uf2-out <path>)"
+                    .to_owned(),
+            ));
+        }
+        if firmware.uf2_family_id == Some(0) {
+            return Err(NativeBuildError::Toolchain(
+                "UF2 family ID (--uf2-family) must be non-zero".to_owned(),
+            ));
+        }
+        if firmware.uf2_output_path.is_some() && (firmware.memory_map.flash_origin & 0xFF) != 0 {
+            return Err(NativeBuildError::Toolchain(format!(
+                "UF2 firmware output requires a 256-byte-aligned Flash origin, found 0x{:08x}",
+                firmware.memory_map.flash_origin
+            )));
+        }
+        if let Some(bin_p) = &firmware.bin_output_path {
+            if bin_p.as_os_str().is_empty() {
+                return Err(NativeBuildError::Toolchain(
+                    "empty .bin firmware output path".to_owned(),
+                ));
+            }
+            if driver_paths_collide(&request.output_path, bin_p) {
+                return Err(NativeBuildError::Toolchain(
+                    ".bin output path collides with primary .elf output path".to_owned(),
+                ));
+            }
+        }
+        if let Some(uf2_p) = &firmware.uf2_output_path {
+            if uf2_p.as_os_str().is_empty() {
+                return Err(NativeBuildError::Toolchain(
+                    "empty .uf2 firmware output path".to_owned(),
+                ));
+            }
+            if driver_paths_collide(&request.output_path, uf2_p) {
+                return Err(NativeBuildError::Toolchain(
+                    ".uf2 output path collides with primary .elf output path".to_owned(),
+                ));
+            }
+        }
+        if let (Some(bin_p), Some(uf2_p)) = (&firmware.bin_output_path, &firmware.uf2_output_path) {
+            if driver_paths_collide(bin_p, uf2_p) {
+                return Err(NativeBuildError::Toolchain(
+                    ".bin output path collides with .uf2 output path".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn audit_and_write_linked_executable(
     target: NativeTarget,
     allow_sensor_demo_sram: bool,
@@ -395,6 +575,28 @@ fn audit_and_write_linked_executable(
     exe_bytes: &[u8],
     output_path: &Path,
 ) -> Result<(), NativeBuildError> {
+    audit_and_write_linked_executable_with_firmware(
+        target,
+        allow_sensor_demo_sram,
+        allow_qemu_semihosting,
+        exe_bytes,
+        output_path,
+        &CortexM4fFirmwareOptions::default(),
+    )
+    .map(|_| ())
+}
+
+fn audit_and_write_linked_executable_with_firmware(
+    target: NativeTarget,
+    allow_sensor_demo_sram: bool,
+    allow_qemu_semihosting: bool,
+    exe_bytes: &[u8],
+    output_path: &Path,
+    firmware: &CortexM4fFirmwareOptions,
+) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
+    let mut staged_bin: Option<(PathBuf, Vec<u8>, [u8; SHA3_256_DIGEST_BYTES])> = None;
+    let mut staged_uf2: Option<(PathBuf, Vec<u8>, [u8; SHA3_256_DIGEST_BYTES])> = None;
+
     match (target.object_format(), target.environment()) {
         (ObjectFormat::PeCoff, _) => {
             audit_pe_coff_executable_bytes(exe_bytes, "linked Windows executable").map_err(
@@ -407,14 +609,16 @@ fn audit_and_write_linked_executable(
         }
         (ObjectFormat::Elf, TargetEnvironment::Freestanding) => {
             let audit_res = if allow_qemu_semihosting {
-                audit_arm_cortex_m4f_qemu_semihosting_elf_bytes(
+                audit_arm_cortex_m4f_qemu_semihosting_elf_bytes_with_map(
                     exe_bytes,
+                    &firmware.memory_map,
                     allow_sensor_demo_sram,
                     "linked Cortex-M4F QEMU semihosting executable",
                 )
             } else {
-                audit_arm_cortex_m4f_elf_bytes(
+                audit_arm_cortex_m4f_elf_bytes_with_map(
                     exe_bytes,
+                    &firmware.memory_map,
                     allow_sensor_demo_sram,
                     "linked Cortex-M4F executable",
                 )
@@ -424,10 +628,88 @@ fn audit_and_write_linked_executable(
                     "ARM Cortex-M4F ELF verification failed ({reason})"
                 ))
             })?;
+
+            // Extract and round-trip audit optional .bin and .uf2 images in
+            // memory BEFORE writing any output artifact so a packaging or UF2
+            // audit failure leaves zero partial files on disk.
+            if firmware.bin_output_path.is_some() || firmware.uf2_output_path.is_some() {
+                if allow_qemu_semihosting {
+                    return Err(NativeBuildError::Toolchain(
+                        "production Cortex-M4F .bin/.uf2 packaging forbids QEMU semihosting shims"
+                            .to_owned(),
+                    ));
+                }
+                let bin_img = extract_cortex_m4f_flat_binary(
+                    exe_bytes,
+                    &firmware.memory_map,
+                    allow_sensor_demo_sram,
+                    "linked Cortex-M4F executable",
+                )
+                .map_err(|reason| {
+                    NativeBuildError::Toolchain(format!(
+                        "ARM Cortex-M4F flat binary extraction failed ({reason})"
+                    ))
+                })?;
+
+                if let Some(uf2_path) = &firmware.uf2_output_path {
+                    let uf2_bytes = encode_uf2_image(
+                        bin_img.base_address,
+                        &bin_img.bytes,
+                        firmware.uf2_family_id,
+                    )
+                    .map_err(|reason| {
+                        NativeBuildError::Toolchain(format!(
+                            "ARM Cortex-M4F UF2 packaging failed ({reason})"
+                        ))
+                    })?;
+                    let uf2_summary = audit_uf2_image_bytes(
+                        &uf2_bytes,
+                        &firmware.memory_map,
+                        firmware.uf2_family_id,
+                        &bin_img.bytes,
+                        "emitted Cortex-M4F UF2 image",
+                    )
+                    .map_err(|reason| {
+                        NativeBuildError::Toolchain(format!(
+                            "ARM Cortex-M4F UF2 verification failed ({reason})"
+                        ))
+                    })?;
+                    staged_uf2 = Some((uf2_path.clone(), uf2_bytes, uf2_summary.sha3_256));
+                }
+
+                if let Some(bin_path) = &firmware.bin_output_path {
+                    staged_bin = Some((bin_path.clone(), bin_img.bytes, bin_img.sha3_256));
+                }
+            }
         }
         (ObjectFormat::Elf, TargetEnvironment::HostedOs) => {}
     }
-    write_file_atomically(output_path, exe_bytes, true)
+
+    let primary_sha3 = sha3_256(exe_bytes);
+    write_file_atomically(output_path, exe_bytes, true)?;
+
+    let (bin_output_path, bin_sha3_256) = if let Some((path, bytes, digest)) = staged_bin {
+        write_file_atomically(&path, &bytes, false)?;
+        (Some(path), Some(digest))
+    } else {
+        (None, None)
+    };
+
+    let (uf2_output_path, uf2_sha3_256) = if let Some((path, bytes, digest)) = staged_uf2 {
+        write_file_atomically(&path, &bytes, false)?;
+        (Some(path), Some(digest))
+    } else {
+        (None, None)
+    };
+
+    Ok(NativeBuildArtifactsSummary {
+        primary_output_path: output_path.to_path_buf(),
+        primary_sha3_256: primary_sha3,
+        bin_output_path,
+        bin_sha3_256,
+        uf2_output_path,
+        uf2_sha3_256,
+    })
 }
 
 // Audit linked shared-object bytes against PE32+ DLL characteristics, exploit
@@ -452,15 +734,30 @@ fn audit_and_write_linked_shared_object(
 
 // Compile, cross-link, and ELF32-audit an admitted freestanding ARM Cortex-M4F
 // (thumbv7em-none-eabihf) executable with the test-only Layer-A QEMU
-// semihosting entrypoint shim linked to override the weak production
-// bowfin_cm4f_entry hook. Shares the exact production llc-18,
-// arm-none-eabi-gcc, linker-script, runtime-split, and ARM ELF32 audit
-// pipeline with NativeBuildSession::finish.
+// semihosting entrypoint shim under the default Cortex-M4F memory map.
 #[doc(hidden)]
 pub fn compile_cortex_m4f_qemu_semihosting_elf(
     session: NativeBuildSession<'_>,
     backend: NativeBackend,
     request: &NativeBuildRequest,
+) -> Result<(), NativeBuildError> {
+    compile_cortex_m4f_qemu_semihosting_elf_with_map(
+        session,
+        backend,
+        request,
+        &CortexM4fMemoryMap::DEFAULT,
+    )
+}
+
+// Compile, cross-link, and ELF32-audit an admitted freestanding ARM Cortex-M4F
+// executable with the test-only Layer-A QEMU semihosting entrypoint shim under
+// an explicit CortexM4fMemoryMap.
+#[doc(hidden)]
+pub fn compile_cortex_m4f_qemu_semihosting_elf_with_map(
+    session: NativeBuildSession<'_>,
+    backend: NativeBackend,
+    request: &NativeBuildRequest,
+    memory_map: &CortexM4fMemoryMap,
 ) -> Result<(), NativeBuildError> {
     if session.target() != NativeTarget::Thumbv7emNoneEabihf {
         return Err(NativeBuildError::Toolchain(format!(
@@ -468,13 +765,19 @@ pub fn compile_cortex_m4f_qemu_semihosting_elf(
             session.target().triple()
         )));
     }
+    let firmware = CortexM4fFirmwareOptions {
+        memory_map: *memory_map,
+        ..CortexM4fFirmwareOptions::default()
+    };
     compile_native_executable_internal(
         &session.prepared,
         backend,
         request,
+        &firmware,
         NativeTarget::host(),
         true,
     )
+    .map(|_| ())
 }
 
 // Encode a reference interpreter TrustedEvent into the canonical
@@ -521,36 +824,51 @@ pub fn encode_trusted_audit_event(
     }
 }
 
-// Compile, link, audit, and atomically materialize a standalone native
-// executable, delegating to compile_native_executable_with_host with
-// NativeTarget::host().
-fn compile_native_executable(
+fn compile_native_executable_with_firmware(
     prepared: &PreparedNativeModuleV2<'_>,
     backend: NativeBackend,
     request: &NativeBuildRequest,
-) -> Result<(), NativeBuildError> {
-    compile_native_executable_with_host(prepared, backend, request, NativeTarget::host())
+    firmware: &CortexM4fFirmwareOptions,
+) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
+    compile_native_executable_internal(
+        prepared,
+        backend,
+        request,
+        firmware,
+        NativeTarget::host(),
+        false,
+    )
 }
 
 // Compile and link a standalone native executable against an explicit
 // host_target descriptor so cross-platform regression tests can exercise the
 // production PE-COFF and freestanding ARM Cortex-M4F ELF32 hardening gates.
+#[cfg(test)]
 fn compile_native_executable_with_host(
     prepared: &PreparedNativeModuleV2<'_>,
     backend: NativeBackend,
     request: &NativeBuildRequest,
     host_target: Option<NativeTarget>,
 ) -> Result<(), NativeBuildError> {
-    compile_native_executable_internal(prepared, backend, request, host_target, false)
+    compile_native_executable_internal(
+        prepared,
+        backend,
+        request,
+        &CortexM4fFirmwareOptions::default(),
+        host_target,
+        false,
+    )
+    .map(|_| ())
 }
 
 fn compile_native_executable_internal(
     prepared: &PreparedNativeModuleV2<'_>,
     backend: NativeBackend,
     request: &NativeBuildRequest,
+    firmware: &CortexM4fFirmwareOptions,
     host_target: Option<NativeTarget>,
     link_qemu_semihost: bool,
-) -> Result<(), NativeBuildError> {
+) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
     let target = prepared.target();
     // Hosted OS targets require a matching host platform, whereas freestanding
     // bare-metal targets (such as thumbv7em-none-eabihf) cross-compile and
@@ -745,7 +1063,9 @@ fn compile_native_executable_internal(
             let ld_path = scratch.dir.join("bowfin_cm4f.ld");
             let startup_c = scratch.dir.join("bowfin_cm4f_startup.c");
             let startup_obj = scratch.dir.join("bowfin_cm4f_startup.o");
-            fs::write(&ld_path, BOWFIN_CM4F_LD).map_err(|e| {
+            let rendered_ld = render_cortex_m4f_linker_script(&firmware.memory_map)
+                .map_err(NativeBuildError::Toolchain)?;
+            fs::write(&ld_path, rendered_ld.as_bytes()).map_err(|e| {
                 NativeBuildError::Toolchain(format!("failed to stage bowfin_cm4f.ld: {e}"))
             })?;
             fs::write(&startup_c, BOWFIN_CM4F_STARTUP_C).map_err(|e| {
@@ -835,12 +1155,14 @@ fn compile_native_executable_internal(
     let exe_bytes = fs::read(&staged_exe).map_err(|e| {
         NativeBuildError::Toolchain(format!("failed to read linked native executable: {e}"))
     })?;
-    audit_and_write_linked_executable(
+    validate_firmware_options(target, request, firmware)?;
+    audit_and_write_linked_executable_with_firmware(
         target,
         needs_sensor_demo,
         link_qemu_semihost,
         &exe_bytes,
         &request.output_path,
+        firmware,
     )
 }
 
@@ -4326,6 +4648,279 @@ int main(void) {
                 "slice_drv failed with status {:?}",
                 run_slice.status.code()
             );
+        }
+    }
+
+    // Verify Target #3 Phase 3 driver firmware packaging, memory-map enforcement,
+    // SHA3-256 artifact receipts, and fail-closed non-freestanding / collision
+    // rejections across finish_with_firmware and mock arm-none-eabi-gcc linking.
+    #[test]
+    fn cortex_m4f_phase3_driver_packages_bootloader_safe_bin_and_uf2_with_sha3_receipts() {
+        use super::super::abi::NativeTarget;
+        use super::super::elf_arm_audit::tests::{
+            build_synthetic_arm_elf_object, build_synthetic_cortex_m4f_elf,
+            SyntheticCortexM4fElfSpec,
+        };
+        use super::super::elf_arm_audit::{
+            CortexM4fMemoryMap, CORTEX_M4F_SRAM_ORIGIN, CORTEX_M4F_SRAM_SIZE_BYTES,
+            EF_ARM_EABI_VER5,
+        };
+        use super::super::firmware::audit_uf2_image_bytes;
+        use super::{
+            admit_native_build_for_target, compile_native_executable_internal,
+            CortexM4fFirmwareOptions,
+        };
+        use crate::hash::sha3_256;
+
+        let scratch = ScratchWorkspace::new("cm4f-phase3-driver").expect("scratch");
+        let ordinary_src = include_str!("../../../examples/ordinary_run.bow");
+        let ordinary_exec = prepare_execution(ordinary_src, AdmissionLimits::default()).unwrap();
+
+        let uf2_map = CortexM4fMemoryMap {
+            flash_origin: 0x0000_4000,
+            flash_size: 496 * 1024,
+            sram_origin: CORTEX_M4F_SRAM_ORIGIN,
+            sram_size: CORTEX_M4F_SRAM_SIZE_BYTES,
+        };
+
+        // 1. Passing Cortex-M4F firmware options on a hosted OS target or with
+        //    offline --emit-llvm / --emit-c fails closed before materializing files.
+        for non_cm4f_target in [
+            NativeTarget::X86_64UnknownLinuxGnu,
+            NativeTarget::X86_64PcWindowsGnu,
+        ] {
+            let session =
+                admit_native_build_for_target(&ordinary_exec, "loop_demo", non_cm4f_target)
+                    .unwrap();
+            let never_exe = scratch.dir.join("never_hosted_fw");
+            let err = session
+                .finish_with_firmware(
+                    &NativeBuildRequest {
+                        mode: NativeOutputMode::Executable(NativeBackend::C),
+                        output_path: never_exe.clone(),
+                        llc_override: None,
+                        gcc_override: None,
+                    },
+                    &CortexM4fFirmwareOptions {
+                        memory_map: uf2_map,
+                        bin_output_path: Some(scratch.dir.join("never.bin")),
+                        uf2_output_path: None,
+                        uf2_family_id: None,
+                    },
+                )
+                .expect_err("hosted targets must reject Cortex-M4F firmware options");
+            assert!(!never_exe.exists());
+            assert!(!err.to_string().as_bytes().contains(&0x60));
+        }
+
+        let emit_session = admit_native_build_for_target(
+            &ordinary_exec,
+            "loop_demo",
+            NativeTarget::Thumbv7emNoneEabihf,
+        )
+        .unwrap();
+        let never_ll = scratch.dir.join("never_fw.ll");
+        let emit_fw_err = emit_session
+            .finish_with_firmware(
+                &NativeBuildRequest {
+                    mode: NativeOutputMode::EmitLlvmIr,
+                    output_path: never_ll.clone(),
+                    llc_override: None,
+                    gcc_override: None,
+                },
+                &CortexM4fFirmwareOptions {
+                    memory_map: uf2_map,
+                    ..CortexM4fFirmwareOptions::default()
+                },
+            )
+            .expect_err("--emit-llvm must reject bare-metal linker memory-map flags");
+        assert!(!never_ll.exists());
+        assert!(!emit_fw_err.to_string().as_bytes().contains(&0x60));
+
+        // 2. Offline --emit-llvm with default firmware options returns exact SHA3-256.
+        let ok_ll_path = scratch.dir.join("ok_cm4f.ll");
+        let ok_emit_session = admit_native_build_for_target(
+            &ordinary_exec,
+            "loop_demo",
+            NativeTarget::Thumbv7emNoneEabihf,
+        )
+        .unwrap();
+        let ll_receipt = ok_emit_session
+            .finish_with_firmware(
+                &NativeBuildRequest {
+                    mode: NativeOutputMode::EmitLlvmIr,
+                    output_path: ok_ll_path.clone(),
+                    llc_override: None,
+                    gcc_override: None,
+                },
+                &CortexM4fFirmwareOptions::default(),
+            )
+            .expect("offline LLVM IR emission with SHA3 receipt");
+        assert_eq!(ll_receipt.primary_output_path, ok_ll_path);
+        assert_eq!(
+            ll_receipt.primary_sha3_256,
+            sha3_256(&fs::read(&ok_ll_path).unwrap())
+        );
+        assert!(ll_receipt.bin_output_path.is_none());
+        assert!(ll_receipt.uf2_output_path.is_none());
+
+        // 3. End-to-end mock arm-none-eabi-gcc link with 0x0000_4000 / 496 KiB map:
+        //    - Stages custom MEMORY block in bowfin_cm4f.ld
+        //    - Rejects an ELF accidentally linked at 0x0000_0000 (protecting bootloader)
+        //      without writing .elf, .bin, or .uf2
+        //    - Packages .elf, .bin, and .uf2 (family 0x5511_4460) atomically with
+        //      exact SHA3-256 receipts when the ELF matches 0x0000_4000.
+        #[cfg(unix)]
+        {
+            use super::super::prepare_named_native_module_v2_for_target;
+            use std::os::unix::fs::PermissionsExt;
+
+            let good_arm_obj = build_synthetic_arm_elf_object(
+                EF_ARM_EABI_VER5,
+                0x2 | 0x4,
+                &[("bowfin_fn_0", true), ("bowfin_rt_v2_charge_fuel", false)],
+            );
+            let unoffset_elf =
+                build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec::compliant_default());
+            let offset_4k_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+                data_bytes: &[0x42, 0x00, 0x00, 0x00, 0x99, 0x00, 0x00, 0x00],
+                ..SyntheticCortexM4fElfSpec::compliant_at_map(&uf2_map)
+            });
+
+            let obj_file = scratch.dir.join("p3_good.o");
+            let unoffset_file = scratch.dir.join("p3_unoffset.elf");
+            let offset_file = scratch.dir.join("p3_offset_4k.elf");
+            let captured_ld = scratch.dir.join("captured_cm4f.ld");
+            fs::write(&obj_file, &good_arm_obj).unwrap();
+            fs::write(&unoffset_file, &unoffset_elf).unwrap();
+            fs::write(&offset_file, &offset_4k_elf).unwrap();
+
+            let make_mock = |name: &str, elf_src: &std::path::Path| {
+                let script = scratch.dir.join(name);
+                let body = format!(
+                    r#"#!/bin/sh
+if [ "$1" = "-v" ]; then
+  echo 'gcc version 13.2.1 20231009 (Arm GNU Toolchain)'
+  exit 0
+fi
+for arg in "$@"; do
+  if [ "$arg" = "-dM" ]; then
+    echo '#define __GNUC__ 13'
+    echo '#define __ARM_ARCH_7EM__ 1'
+    echo '#define __thumb2__ 1'
+    echo '#define __ARM_PCS_VFP 1'
+    exit 0
+  fi
+done
+is_c=0
+out=''
+ld_script=''
+prev=''
+for arg in "$@"; do
+  if [ "$arg" = "-c" ]; then is_c=1; fi
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  if [ "$prev" = "-T" ]; then ld_script="$arg"; fi
+  prev="$arg"
+done
+if [ "$is_c" = "1" ]; then
+  cp '{}' "$out"
+else
+  cp "$ld_script" '{}'
+  cp '{}' "$out"
+fi
+"#,
+                    obj_file.display(),
+                    captured_ld.display(),
+                    elf_src.display()
+                );
+                fs::write(&script, body).unwrap();
+                fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+                script
+            };
+
+            let prep = prepare_named_native_module_v2_for_target(
+                &ordinary_exec,
+                "loop_demo",
+                NativeTarget::Thumbv7emNoneEabihf,
+            )
+            .unwrap();
+
+            // 3a. Mock linker returning 0x0000_0000 ELF under 0x0000_4000 map fails
+            //     closed without creating .elf, .bin, or .uf2.
+            let mock_unoffset = make_mock("mock-arm-gcc-unoffset", &unoffset_file);
+            let bad_elf_out = scratch.dir.join("never_clobber.elf");
+            let bad_bin_out = scratch.dir.join("never_clobber.bin");
+            let bad_uf2_out = scratch.dir.join("never_clobber.uf2");
+            let clobber_err = compile_native_executable_internal(
+                &prep,
+                NativeBackend::C,
+                &NativeBuildRequest {
+                    mode: NativeOutputMode::Executable(NativeBackend::C),
+                    output_path: bad_elf_out.clone(),
+                    llc_override: None,
+                    gcc_override: Some(mock_unoffset),
+                },
+                &CortexM4fFirmwareOptions {
+                    memory_map: uf2_map,
+                    bin_output_path: Some(bad_bin_out.clone()),
+                    uf2_output_path: Some(bad_uf2_out.clone()),
+                    uf2_family_id: Some(0x5511_4460),
+                },
+                None,
+                false,
+            )
+            .expect_err("bootloader-clobbering 0x00000000 ELF must fail closed");
+            assert!(!bad_elf_out.exists());
+            assert!(!bad_bin_out.exists());
+            assert!(!bad_uf2_out.exists());
+            assert!(!clobber_err.to_string().as_bytes().contains(&0x60));
+
+            // 3b. Compliant 0x0000_4000 ELF stages custom linker script and emits
+            //     verified .elf, .bin, and .uf2 with matching SHA3-256 receipts.
+            let mock_4k = make_mock("mock-arm-gcc-4k", &offset_file);
+            let ok_elf_out = scratch.dir.join("firmware.elf");
+            let ok_bin_out = scratch.dir.join("firmware.bin");
+            let ok_uf2_out = scratch.dir.join("firmware.uf2");
+            let summary = compile_native_executable_internal(
+                &prep,
+                NativeBackend::C,
+                &NativeBuildRequest {
+                    mode: NativeOutputMode::Executable(NativeBackend::C),
+                    output_path: ok_elf_out.clone(),
+                    llc_override: None,
+                    gcc_override: Some(mock_4k),
+                },
+                &CortexM4fFirmwareOptions {
+                    memory_map: uf2_map,
+                    bin_output_path: Some(ok_bin_out.clone()),
+                    uf2_output_path: Some(ok_uf2_out.clone()),
+                    uf2_family_id: Some(0x5511_4460),
+                },
+                None,
+                false,
+            )
+            .expect("bootloader-safe 0x00004000 .elf + .bin + .uf2 packaging must succeed");
+
+            let staged_ld_text = fs::read_to_string(&captured_ld).unwrap();
+            assert!(staged_ld_text.contains("ORIGIN = 0x00004000, LENGTH = 507904"));
+
+            let elf_disk = fs::read(&ok_elf_out).unwrap();
+            let bin_disk = fs::read(&ok_bin_out).unwrap();
+            let uf2_disk = fs::read(&ok_uf2_out).unwrap();
+            assert_eq!(summary.primary_sha3_256, sha3_256(&elf_disk));
+            assert_eq!(summary.bin_sha3_256, Some(sha3_256(&bin_disk)));
+            assert_eq!(summary.uf2_sha3_256, Some(sha3_256(&uf2_disk)));
+
+            let uf2_audit = audit_uf2_image_bytes(
+                &uf2_disk,
+                &uf2_map,
+                Some(0x5511_4460),
+                &bin_disk,
+                "disk_firmware.uf2",
+            )
+            .expect("materialized UF2 image must pass round-trip audit");
+            assert_eq!(uf2_audit.base_address, 0x0000_4000);
+            assert_eq!(uf2_audit.family_id, Some(0x5511_4460));
         }
     }
 }
