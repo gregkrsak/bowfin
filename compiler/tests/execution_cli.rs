@@ -3034,3 +3034,560 @@ fn stage_n2_cm4f_f264_over_16k_diagnostic_three_way_and_toolchain_audits() {
     .unwrap_err()
     .contains("SHT_SYMTAB"));
 }
+
+// Verify Target #3 Phase 3 CLI flags (--flash-origin, --flash-size,
+// --sram-origin, --sram-size, --bin-out, --uf2-out, --uf2-family, and
+// --print-sha3), offline SHA3-256 checksum reporting, default empty stdout
+// preservation, and fail-closed exit-code-2 validation across non-freestanding
+// targets, offline emission modes, invalid alignments, and path collisions.
+#[test]
+fn target_3_phase3_cli_firmware_flags_sha3_receipts_and_fail_closed_validation() {
+    use bowfin_compiler::hash::sha3_256_hex;
+
+    let scratch = CliScratchDir::new("target-3-phase3-cli");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+    let bow_path = scratch.0.join("phase3_cli_demo.bow");
+    fs::write(
+        &bow_path,
+        "// Target #3 Phase 3 CLI validation fixture.\n\
+         type Percent = range 0..100;\n\
+         fn entry_demo() -> Percent { return 73; }\n",
+    )
+    .unwrap();
+
+    // 1. Offline --emit-llvm and --emit-c with --print-sha3 print exact 64-char
+    //    lowercase SHA3-256 checksum lines, while omitting --print-sha3 keeps
+    //    stdout completely empty.
+    let ll_out = scratch.0.join("phase3_demo.ll");
+    let emit_ll = Command::new(bin)
+        .args([
+            "build",
+            bow_path.to_str().unwrap(),
+            "--function",
+            "entry_demo",
+            "--experimental-native",
+            "--target",
+            "thumbv7em-none-eabihf",
+            "--emit-llvm",
+            ll_out.to_str().unwrap(),
+            "--print-sha3",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        emit_ll.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&emit_ll.stderr)
+    );
+    assert!(emit_ll.stderr.is_empty());
+    let expected_ll_sha3 = sha3_256_hex(&fs::read(&ll_out).unwrap());
+    assert_eq!(
+        String::from_utf8_lossy(&emit_ll.stdout),
+        format!("{expected_ll_sha3}  {}\n", ll_out.display())
+    );
+
+    let c_out = scratch.0.join("phase3_demo.c");
+    let emit_c_quiet = Command::new(bin)
+        .args([
+            "build",
+            bow_path.to_str().unwrap(),
+            "--function",
+            "entry_demo",
+            "--experimental-native",
+            "--target",
+            "thumbv7em-none-eabihf",
+            "--emit-c",
+            c_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(emit_c_quiet.status.success());
+    assert!(emit_c_quiet.stdout.is_empty());
+    assert!(emit_c_quiet.stderr.is_empty());
+
+    // 2. Fail-closed CLI rejections (exit code 2, zero backticks, zero output files).
+    let never_out = scratch.0.join("never_materialized.out");
+    let never_bin = scratch.0.join("never_materialized.bin");
+    let never_uf2 = scratch.0.join("never_materialized.uf2");
+
+    let invalid_invocations: &[(&str, &[&str])] = &[
+        (
+            "firmware flags on Linux hosted target",
+            &[
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--backend",
+                "c",
+                "--flash-origin",
+                "0x00004000",
+                "-o",
+                never_out.to_str().unwrap(),
+            ],
+        ),
+        (
+            "bin-out on Windows hosted target",
+            &[
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "x86_64-pc-windows-gnu",
+                "--backend",
+                "llvm",
+                "--bin-out",
+                never_bin.to_str().unwrap(),
+                "-o",
+                never_out.to_str().unwrap(),
+            ],
+        ),
+        (
+            "memory-map flag with --emit-llvm",
+            &[
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--emit-llvm",
+                never_out.to_str().unwrap(),
+                "--flash-origin",
+                "0x00004000",
+            ],
+        ),
+        (
+            "uf2-out with --emit-c",
+            &[
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--emit-c",
+                never_out.to_str().unwrap(),
+                "--uf2-out",
+                never_uf2.to_str().unwrap(),
+            ],
+        ),
+        (
+            "uf2-family without uf2-out",
+            &[
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--uf2-family",
+                "0x55114460",
+                "-o",
+                never_out.to_str().unwrap(),
+            ],
+        ),
+        (
+            "zero uf2-family ID",
+            &[
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--uf2-out",
+                never_uf2.to_str().unwrap(),
+                "--uf2-family",
+                "0x0",
+                "-o",
+                never_out.to_str().unwrap(),
+            ],
+        ),
+        (
+            "non-128-byte-aligned VTOR flash-origin",
+            &[
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--flash-origin",
+                "0x00004004",
+                "-o",
+                never_out.to_str().unwrap(),
+            ],
+        ),
+        (
+            "non-256-byte-aligned flash-origin with uf2-out",
+            &[
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--flash-origin",
+                "0x00004080",
+                "--uf2-out",
+                never_uf2.to_str().unwrap(),
+                "-o",
+                never_out.to_str().unwrap(),
+            ],
+        ),
+        (
+            "sram-size below 8 KiB stack reserve",
+            &[
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--sram-size",
+                "4096",
+                "-o",
+                never_out.to_str().unwrap(),
+            ],
+        ),
+        (
+            "colliding bin-out and uf2-out paths",
+            &[
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "-o",
+                never_out.to_str().unwrap(),
+                "--bin-out",
+                never_bin.to_str().unwrap(),
+                "--uf2-out",
+                never_bin.to_str().unwrap(),
+            ],
+        ),
+    ];
+
+    for &(case_name, argv) in invalid_invocations {
+        let out = Command::new(bin).args(argv).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{case_name} must exit with code 2, got {:?} (stderr: {})",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{case_name} unexpected stdout");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("error: "),
+            "{case_name} missing error prefix: {stderr}"
+        );
+        assert!(
+            !stderr.as_bytes().contains(&0x60),
+            "{case_name} emitted Markdown backtick: {stderr}"
+        );
+        assert!(!never_out.exists(), "{case_name} leaked primary output");
+        assert!(!never_bin.exists(), "{case_name} leaked .bin output");
+        assert!(!never_uf2.exists(), "{case_name} leaked .uf2 output");
+    }
+}
+
+// Verify Target #3 Phase 3 end-to-end bootloader-safe Cortex-M4F firmware
+// compilation, pure-Rust .bin extraction (cross-checked byte-for-byte against
+// arm-none-eabi-objcopy -O binary), Microsoft .uf2 512-byte packaging and
+// structural round-trip auditing, and NIST FIPS 202 SHA3-256 CLI receipts
+// across both Direct LLVM 18 (--backend llvm) and Restricted C17 (--backend c).
+#[test]
+#[ignore = "requires pinned llc-18, arm-none-eabi-gcc, and qemu-system-arm; run in stage-n2-arm-cortex-m4-qemu-parity"]
+fn stage_n2_cm4f_phase3_bootloader_safe_llvm_and_c17_elf_bin_uf2_and_objcopy_parity() {
+    use std::path::Path;
+
+    use bowfin_compiler::execution::{
+        audit_arm_cortex_m4f_elf_bytes_with_map, audit_uf2_image_bytes,
+        extract_cortex_m4f_flat_binary, render_cortex_m4f_linker_script, CortexM4fMemoryMap,
+        CORTEX_M4F_SRAM_END, CORTEX_M4F_SRAM_ORIGIN, CORTEX_M4F_SRAM_SIZE_BYTES, UF2_BLOCK_BYTES,
+        UF2_PAYLOAD_BYTES,
+    };
+    use bowfin_compiler::hash::sha3_256_hex;
+
+    let scratch = CliScratchDir::new("stage-n2-cm4f-phase3");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let ordinary_bow = workspace_root.join("examples").join("ordinary_run.bow");
+    let sentinel_bow = workspace_root.join("examples").join("sentinel.bow");
+
+    // 16 KiB bootloader-reserved Cortex-M4F memory map (0x0000_4000 / 496 KiB
+    // Flash, 0x2000_0000 / 192 KiB SRAM, 32-bit UF2 family ID 0x5511_4460).
+    let uf2_map = CortexM4fMemoryMap {
+        flash_origin: 0x0000_4000,
+        flash_size: 496 * 1024,
+        sram_origin: CORTEX_M4F_SRAM_ORIGIN,
+        sram_size: CORTEX_M4F_SRAM_SIZE_BYTES,
+    };
+    let family_id = 0x5511_4460u32;
+
+    // 1. Build both lean untrusted ordinary_run.bow and sensor-demo sentinel.bow
+    //    across Direct LLVM (--backend llvm) and Restricted C17 (--backend c).
+    for backend in ["llvm", "c"] {
+        for (tag, bow_file, entry_fn, is_sensor_demo, extra_args) in [
+            ("ordinary", &ordinary_bow, "loop_demo", false, &[][..]),
+            (
+                "sentinel",
+                &sentinel_bow,
+                "monitor",
+                true,
+                &[
+                    "--profile",
+                    "sensor-demo",
+                    "--scenario",
+                    "warning",
+                    "--sensor-limit",
+                    "1",
+                    "--max-tokens",
+                    "2048",
+                    "--max-frontend-work",
+                    "10000000000000000",
+                    "--max-admission-storage",
+                    "1073741824",
+                    "--max-diagnostic-storage",
+                    "4194304",
+                ][..],
+            ),
+        ] {
+            let elf_out = scratch.0.join(format!("{tag}_{backend}.elf"));
+            let bin_out = scratch.0.join(format!("{tag}_{backend}.bin"));
+            let uf2_out = scratch.0.join(format!("{tag}_{backend}.uf2"));
+
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                "build",
+                bow_file.to_str().unwrap(),
+                "--function",
+                entry_fn,
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                backend,
+                "--flash-origin",
+                "0x00004000",
+                "--flash-size",
+                "507904",
+                "--sram-origin",
+                "0x20000000",
+                "--sram-size",
+                "196608",
+                "-o",
+                elf_out.to_str().unwrap(),
+                "--bin-out",
+                bin_out.to_str().unwrap(),
+                "--uf2-out",
+                uf2_out.to_str().unwrap(),
+                "--uf2-family",
+                "0x55114460",
+                "--print-sha3",
+            ]);
+            cmd.args(extra_args);
+            let res = cmd.output().unwrap();
+            assert!(
+                res.status.success(),
+                "{tag} ({backend}) Cortex-M4F firmware build failed:\n{}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert!(res.stderr.is_empty());
+
+            let elf_bytes = fs::read(&elf_out).unwrap();
+            let bin_bytes = fs::read(&bin_out).unwrap();
+            let uf2_bytes = fs::read(&uf2_out).unwrap();
+
+            // Verify 3-line --print-sha3 output matches exact on-disk SHA3-256 digests.
+            let expected_stdout = format!(
+                "{}  {}\n{}  {}\n{}  {}\n",
+                sha3_256_hex(&elf_bytes),
+                elf_out.display(),
+                sha3_256_hex(&bin_bytes),
+                bin_out.display(),
+                sha3_256_hex(&uf2_bytes),
+                uf2_out.display()
+            );
+            assert_eq!(String::from_utf8_lossy(&res.stdout), expected_stdout);
+
+            // Verify ELF32 adheres strictly to 0x0000_4000..0x0008_0000 Flash bounds.
+            let elf_sum = audit_arm_cortex_m4f_elf_bytes_with_map(
+                &elf_bytes,
+                &uf2_map,
+                is_sensor_demo,
+                &format!("{tag}_{backend}.elf"),
+            )
+            .expect("0x00004000 ELF must pass parameterized ARM ELF32 audit");
+            assert_eq!(elf_sum.initial_sp, CORTEX_M4F_SRAM_END);
+            assert!(
+                elf_sum.reset_vector >= 0x0000_4041 && (elf_sum.reset_vector & 1) == 1,
+                "unexpected relocated Reset vector 0x{:08x}",
+                elf_sum.reset_vector
+            );
+            if !is_sensor_demo {
+                assert_eq!(elf_sum.sram_static_bytes, 0);
+            }
+
+            // Cross-check our pure-Rust .bin extractor byte-for-byte against
+            // GNU binutils arm-none-eabi-objcopy -O binary.
+            let objcopy_bin = scratch.0.join(format!("{tag}_{backend}_objcopy.bin"));
+            let objcopy_st = Command::new("arm-none-eabi-objcopy")
+                .args([
+                    "-O",
+                    "binary",
+                    elf_out.to_str().unwrap(),
+                    objcopy_bin.to_str().unwrap(),
+                ])
+                .status()
+                .expect("run arm-none-eabi-objcopy -O binary");
+            assert!(objcopy_st.success());
+            let gnu_bin_bytes = fs::read(&objcopy_bin).unwrap();
+            assert_eq!(
+                bin_bytes, gnu_bin_bytes,
+                "{tag} ({backend}): pure-Rust .bin output diverged from arm-none-eabi-objcopy -O binary"
+            );
+
+            // Verify Word 0 and Word 1 at the start of .bin match initial_sp and reset_vector.
+            assert_eq!(
+                u32::from_le_bytes(bin_bytes[0..4].try_into().unwrap()),
+                elf_sum.initial_sp
+            );
+            assert_eq!(
+                u32::from_le_bytes(bin_bytes[4..8].try_into().unwrap()),
+                elf_sum.reset_vector
+            );
+
+            // Verify UF2 structural and round-trip audit against .bin and 0x0000_4000 map.
+            let uf2_sum = audit_uf2_image_bytes(
+                &uf2_bytes,
+                &uf2_map,
+                Some(family_id),
+                &bin_bytes,
+                &format!("{tag}_{backend}.uf2"),
+            )
+            .expect("emitted UF2 must pass structural round-trip audit");
+            let expected_blocks =
+                u32::try_from((bin_bytes.len() + (UF2_PAYLOAD_BYTES - 1)) / UF2_PAYLOAD_BYTES)
+                    .unwrap();
+            assert_eq!(uf2_sum.block_count, expected_blocks);
+            assert_eq!(
+                uf2_bytes.len(),
+                usize::try_from(expected_blocks).unwrap() * UF2_BLOCK_BYTES
+            );
+            assert_eq!(uf2_sum.base_address, 0x0000_4000);
+            assert_eq!(uf2_sum.family_id, Some(family_id));
+        }
+    }
+
+    // 2. Also link a freestanding C17 Cortex-M4F ELF with non-zero initialized
+    //    SRAM .data (_sidata LMA in Flash) at 0x0000_4000 and prove pure-Rust
+    //    extract_cortex_m4f_flat_binary matches arm-none-eabi-objcopy -O binary
+    //    across multiple PT_LOAD segments.
+    let ld_4k_path = scratch.0.join("data_4k.ld");
+    fs::write(
+        &ld_4k_path,
+        render_cortex_m4f_linker_script(&uf2_map).unwrap(),
+    )
+    .unwrap();
+    let probe_data_c = scratch.0.join("probe_nonzero_data.c");
+    fs::write(
+        &probe_data_c,
+        r#"#include <stdint.h>
+extern uint32_t _estack;
+extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss;
+void Reset_Handler(void);
+void Default_H(void) { for (;;) { __asm__ volatile ("wfi"); } }
+__attribute__((section(".isr_vector"), used))
+const uintptr_t vecs[16] = {
+    (uintptr_t)&_estack, (uintptr_t)Reset_Handler,
+    (uintptr_t)Default_H, (uintptr_t)Default_H, (uintptr_t)Default_H,
+    (uintptr_t)Default_H, (uintptr_t)Default_H, 0u, 0u, 0u, 0u,
+    (uintptr_t)Default_H, (uintptr_t)Default_H, 0u,
+    (uintptr_t)Default_H, (uintptr_t)Default_H
+};
+const uint32_t bowfin_v2_module_meta = 0xCAFEBABEu;
+volatile uint32_t g_nonzero_data = 0x13572468u;
+volatile uint32_t g_bss_counter;
+void Reset_Handler(void) {
+    const uint32_t *s = &_sidata;
+    uint32_t *d = &_sdata;
+    while ((uintptr_t)d < (uintptr_t)&_edata) { *d++ = *s++; }
+    g_bss_counter = bowfin_v2_module_meta ^ g_nonzero_data;
+    for (;;) { __asm__ volatile ("wfi"); }
+}
+"#,
+    )
+    .unwrap();
+    let data_elf = scratch.0.join("probe_nonzero_data.elf");
+    let data_objcopy_bin = scratch.0.join("probe_nonzero_data_objcopy.bin");
+    let gcc_st = Command::new("arm-none-eabi-gcc")
+        .args([
+            "-std=c17",
+            "-O0",
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-mfloat-abi=hard",
+            "-mfpu=fpv4-sp-d16",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-nostdlib",
+            "-T",
+            ld_4k_path.to_str().unwrap(),
+            probe_data_c.to_str().unwrap(),
+            "-o",
+            data_elf.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(gcc_st.success());
+    let obj_st = Command::new("arm-none-eabi-objcopy")
+        .args([
+            "-O",
+            "binary",
+            data_elf.to_str().unwrap(),
+            data_objcopy_bin.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(obj_st.success());
+    let data_elf_bytes = fs::read(&data_elf).unwrap();
+    let extracted_data_bin =
+        extract_cortex_m4f_flat_binary(&data_elf_bytes, &uf2_map, false, "probe_nonzero_data.elf")
+            .expect("extract multi-segment .data Cortex-M4F flat binary");
+    assert_eq!(
+        extracted_data_bin.bytes,
+        fs::read(&data_objcopy_bin).unwrap()
+    );
+}
