@@ -1,18 +1,22 @@
 // Pure-Rust freestanding ARM Cortex-M4F (thumbv7em-none-eabihf) ELF32 object
 // and executable auditor (elf_arm_audit.rs).
 //
-// Enforces Target #3 Phase 2 binary-hygiene, ABI, vector-table, W^X, and SRAM
-// footprint invariants using 100% Rust std with zero third-party crates:
-// 1. Relocatable ARM ELF32 module objects (.o) emitted by llc-18 or
-//    arm-none-eabi-gcc:
+// Enforces Target #3 Phase 2 binary-hygiene, ABI, vector-table, W^X,
+// zero-semihosting, and SRAM footprint invariants using 100% Rust std with
+// zero third-party crates:
+// 1. Relocatable ARM ELF32 objects (.o) emitted by llc-18 or arm-none-eabi-gcc:
 //    - 32-bit little-endian ELFCLASS32 (1), ELFDATA2LSB (1), ET_REL (1),
 //      EM_ARM (40), and ARM EABI Version 5 flags (0x0500_0000).
-//    - Strict section-level W^X (zero SHF_ALLOC sections with both SHF_WRITE
-//      and SHF_EXECINSTR).
-//    - Strict undefined external symbol allowlist restricting unresolved
-//      imports to bowfin_rt_v2_* runtime hooks plus minimal freestanding ARM
-//      EABI memory/shift helpers (rejecting printf, malloc, abort, and
-//      64/128-bit software division libcalls such as __aeabi_uldivmod).
+//    - Mandatory .ARM.attributes (SHT_ARM_ATTRIBUTES == 0x7000_0003) section
+//      confirming hardware VFP (Tag_FP_arch != 0), hard-float VFP register
+//      argument passing (Tag_ABI_VFP_args == 1, rejecting -mfloat-abi=soft and
+//      -mfloat-abi=softfp objects), and zero 32-bit ARM ISA usage.
+//    - Mandatory SHT_SYMTAB symbol table (rejecting stripped objects) with a
+//      closed undefined external symbol allowlist and a ban on hosted libc,
+//      soft-float, and 32/64/128-bit software integer division symbols across
+//      both defined and undefined entries.
+//    - Strict section-level W^X and zero Thumb semihosting bkpt 0xab (0xbeab)
+//      trap instructions or semihosting symbols on production objects.
 // 2. Linked freestanding Cortex-M4F executables (.elf):
 //    - ELFCLASS32 (1), ELFDATA2LSB (1), ET_EXEC (2), EM_ARM (40), ARM EABI
 //      Version 5 (0x0500_0000), and hard-float VFP ABI flag
@@ -20,13 +24,22 @@
 //    - Static bare-metal image hygiene (zero PT_INTERP / PT_DYNAMIC segments)
 //      and strict W^X across all PT_LOAD program headers and SHF_ALLOC sections.
 //    - Architectural Cortex-M4 vector table (.isr_vector at 0x0000_0000, >= 64
-//      bytes): Word 0 initial Main Stack Pointer 8-byte AAPCS aligned inside
-//      Cortex-M4F SRAM (0x2000_0000..=0x2003_0000), Word 1 Reset vector with
-//      Thumb bit 0 set (| 1) pointing inside .text and matching e_entry.
+//      bytes, multiple of 4): Word 0 initial Main Stack Pointer 8-byte AAPCS
+//      aligned inside Cortex-M4F SRAM (0x2000_0000..=0x2003_0000), Word 1 Reset
+//      vector matching e_entry, all active architectural fault/system exception
+//      vectors (Words 2..=6, 11, 12, 14, 15) non-zero with Thumb bit 0 set and
+//      resolving inside executable Flash .text, reserved ARMv7-M slots
+//      (Words 7..=10 and 13) equal to 0, and any optional IRQ vectors (>= 16)
+//      either 0 or valid Thumb Flash .text addresses.
+//    - Mandatory SHT_SYMTAB symbol table containing Reset_Handler and
+//      bowfin_v2_module_meta, zero unresolved symbols, zero forbidden hosted
+//      libc or software-division symbols, and (on production .elf images) zero
+//      semihosting symbols and zero Thumb bkpt 0xab (0xbeab) instructions.
 //    - Bounded .data + .bss static SRAM footprint confirming the 82,016-byte
 //      bowfin_host_custody_session bloat is evicted from normal builds
-//      (<= 4,096 bytes on normal builds; <= 98,304 bytes when --profile
-//      sensor-demo is explicitly selected) with >= 8,192 bytes of stack margin.
+//      (<= 4,096 bytes on normal production builds; <= 98,304 bytes when
+//      --profile sensor-demo is explicitly selected) with >= 8,192 bytes of
+//      stack margin.
 //
 // Per TC-001 (scripts/verify-rustc-164250.py), all structs and enums in this
 // module are concrete types with zero generic bounds. Zero Markdown backticks
@@ -106,6 +119,28 @@ const SHT_STRTAB: u32 = 3;
 /// Zero-initialized runtime storage section type occupying zero file bytes (SHT_NOBITS).
 const SHT_NOBITS: u32 = 8;
 
+/// ARM EABI build attributes section type (SHT_ARM_ATTRIBUTES).
+const SHT_ARM_ATTRIBUTES: u32 = 0x7000_0003;
+
+/// Format version byte 'A' (0x41) leading an ARM EABI .ARM.attributes section.
+const ARM_ATTR_FORMAT_VERSION_A: u8 = 0x41;
+
+/// File-scope sub-subsection tag inside an "aeabi" attributes block (Tag_File).
+const ARM_ATTR_TAG_FILE: u32 = 1;
+
+/// ARM AEABI attribute tag specifying 32-bit ARM ISA usage (Tag_ARM_ISA_use == 8).
+const ARM_ATTR_TAG_ARM_ISA_USE: u32 = 8;
+
+/// ARM AEABI attribute tag specifying VFP hardware architecture (Tag_FP_arch == 10).
+const ARM_ATTR_TAG_FP_ARCH: u32 = 10;
+
+/// ARM AEABI attribute tag specifying floating-point parameter passing
+/// convention (Tag_ABI_VFP_args == 28; value 1 == VFP registers / hard-float).
+const ARM_ATTR_TAG_ABI_VFP_ARGS: u32 = 28;
+
+/// Thumb-2 16-bit ARM semihosting breakpoint instruction encoding (bkpt #0xab).
+const THUMB_BKPT_SEMIHOST_AB: u16 = 0xBEAB;
+
 /// Writable section attribute flag (SHF_WRITE).
 const SHF_WRITE: u32 = 0x1;
 
@@ -117,6 +152,15 @@ const SHF_EXECINSTR: u32 = 0x4;
 
 /// Special undefined section index (SHN_UNDEF).
 const SHN_UNDEF: u16 = 0;
+
+/// Local symbol binding (STB_LOCAL == 0).
+const STB_LOCAL: u8 = 0;
+
+/// Untyped symbol kind (STT_NOTYPE == 0).
+const STT_NOTYPE: u8 = 0;
+
+/// Executable function symbol kind (STT_FUNC == 2).
+const STT_FUNC: u8 = 2;
 
 /// Base physical/virtual address of freestanding Cortex-M4F Flash (0x0000_0000).
 pub const CORTEX_M4F_FLASH_ORIGIN: u32 = 0x0000_0000;
@@ -137,17 +181,30 @@ pub const CORTEX_M4F_SRAM_END: u32 = CORTEX_M4F_SRAM_ORIGIN + CORTEX_M4F_SRAM_SI
 const MIN_VECTOR_TABLE_BYTES: u32 = 64;
 
 /// Maximum static SRAM (.data + .bss) permitted on normal non-sensor-demo
-/// Cortex-M4F builds (4,096 bytes), proving the 82,016-byte sensor-demo custody
-/// buffer is completely absent from normal executables.
+/// production Cortex-M4F builds (4,096 bytes), proving the 82,016-byte
+/// sensor-demo custody buffer is completely absent from normal executables.
 pub const MAX_CORTEX_M4F_NORMAL_SRAM_BYTES: u32 = 4096;
 
-/// Maximum static SRAM (.data + .bss) permitted when --profile sensor-demo is
-/// explicitly selected (96 KiB = 98,304 bytes, reserving half of 192 KiB SRAM).
+/// Maximum static SRAM (.data + .bss) permitted on production Cortex-M4F builds
+/// when --profile sensor-demo is explicitly selected (96 KiB = 98,304 bytes).
 pub const MAX_CORTEX_M4F_SENSOR_DEMO_SRAM_BYTES: u32 = 96 * 1024;
 
 /// Minimum stack headroom above static SRAM (.data + .bss) required up to
 /// initial_sp in Word 0 of the Cortex-M4 vector table (8 KiB = 8,192 bytes).
 pub const MIN_CORTEX_M4F_STACK_RESERVE_BYTES: u32 = 8192;
+
+/// Maximum static SRAM (.data + .bss) permitted on test-only Layer-A QEMU
+/// semihosting builds without --profile sensor-demo (96 KiB = 98,304 bytes,
+/// covering the 65,540-byte rendered output buffer and 24,576-byte receipt
+/// header buffer while still rejecting any accidental 82,016-byte sensor-demo
+/// leak).
+const MAX_CORTEX_M4F_QEMU_SEMIHOST_NORMAL_SRAM_BYTES: u32 = 96 * 1024;
+
+/// Maximum static SRAM (.data + .bss) permitted on test-only Layer-A QEMU
+/// semihosting builds with --profile sensor-demo enabled (188,416 bytes,
+/// preserving the full 8,192-byte stack reserve inside 192 KiB SRAM).
+const MAX_CORTEX_M4F_QEMU_SEMIHOST_SENSOR_DEMO_SRAM_BYTES: u32 =
+    CORTEX_M4F_SRAM_SIZE_BYTES - MIN_CORTEX_M4F_STACK_RESERVE_BYTES;
 
 /// Closed allowlist of minimal freestanding ARM EABI compiler-support symbols
 /// that arm-none-eabi-gcc -O0 or llc-18 -O0 may emit for aggregate copies and
@@ -174,6 +231,85 @@ pub const ALLOWED_FREESTANDING_ARM_COMPILER_SYMBOLS: &[&str] = &[
     "__aeabi_llsl",
     "__aeabi_llsr",
     "__aeabi_lasr",
+];
+
+/// Linker-script boundary symbols referenced exclusively by freestanding
+/// Cortex-M4F startup code (bowfin_cm4f_startup.c) and defined by bowfin_cm4f.ld.
+const ALLOWED_CORTEX_M4F_LINKER_SCRIPT_SYMBOLS: &[&str] =
+    &["_estack", "_sidata", "_sdata", "_edata", "_sbss", "_ebss"];
+
+/// Explicit denylist of hosted libc allocator, stdio, process, syscall,
+/// soft-float, and software integer division symbols banned across both defined
+/// and undefined symbol table entries in freestanding Cortex-M4F objects and
+/// linked executables.
+const FORBIDDEN_FREESTANDING_ARM_SYMBOLS: &[&str] = &[
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "aligned_alloc",
+    "posix_memalign",
+    "printf",
+    "fprintf",
+    "sprintf",
+    "snprintf",
+    "vprintf",
+    "vfprintf",
+    "vsprintf",
+    "vsnprintf",
+    "puts",
+    "fputs",
+    "putchar",
+    "putc",
+    "fputc",
+    "fwrite",
+    "fread",
+    "fopen",
+    "fclose",
+    "fflush",
+    "abort",
+    "exit",
+    "_exit",
+    "_Exit",
+    "getenv",
+    "system",
+    "__errno",
+    "_sbrk",
+    "_write",
+    "_read",
+    "_close",
+    "_lseek",
+    "_fstat",
+    "_isatty",
+    "_kill",
+    "_getpid",
+    "initialise_monitor_handles",
+    "__aeabi_idiv",
+    "__aeabi_uidiv",
+    "__aeabi_idivmod",
+    "__aeabi_uidivmod",
+    "__aeabi_ldivmod",
+    "__aeabi_uldivmod",
+    "__divdi3",
+    "__udivdi3",
+    "__moddi3",
+    "__umoddi3",
+    "__divmoddi4",
+    "__udivmoddi4",
+    "__divti3",
+    "__udivti3",
+    "__modti3",
+    "__umodti3",
+    "__divmodti4",
+    "__udivmodti4",
+    "__aeabi_fadd",
+    "__aeabi_fsub",
+    "__aeabi_fmul",
+    "__aeabi_fdiv",
+    "__aeabi_dadd",
+    "__aeabi_dsub",
+    "__aeabi_dmul",
+    "__aeabi_ddiv",
 ];
 
 /// Concrete audit receipt produced by [audit_arm_elf_object_bytes] for a
@@ -240,6 +376,22 @@ struct Elf32Shdr {
     sh_size: u32,
     sh_link: u32,
     sh_entsize: u32,
+}
+
+/// ARM ELF mapping-symbol classification per ARM IHI 0044 section 4.5.5,
+/// distinguishing Thumb-2 instruction spans ($t) from inline literal-pool data
+/// spans ($d) inside executable sections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArmMappingKind {
+    Thumb,
+    Data,
+}
+
+struct CollectedSymtabInfo {
+    defined: BTreeSet<String>,
+    undefined: BTreeSet<String>,
+    func_entries: Vec<(usize, u32)>,
+    mapping_symbols: Vec<(usize, u32, ArmMappingKind)>,
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize, label: &str, field: &str) -> Result<u16, String> {
@@ -517,18 +669,25 @@ fn read_strtab_entry<'a>(
         .map_err(|_| format!("{label}: non-UTF-8 identifier in SHT_STRTAB at offset {rel}"))
 }
 
-fn collect_symtab_symbols(
+/// Parse all SHT_SYMTAB sections in an ARM ELF32 object or executable, failing
+/// closed if the image was stripped (zero SHT_SYMTAB sections) or contains an
+/// invalid 32-bit ARM-mode ($a) mapping symbol.
+fn collect_symtab_info(
     bytes: &[u8],
     shdrs: &[Elf32Shdr],
     label: &str,
-) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+) -> Result<CollectedSymtabInfo, String> {
     let mut defined = BTreeSet::new();
     let mut undefined = BTreeSet::new();
+    let mut func_entries = Vec::new();
+    let mut mapping_symbols = Vec::new();
+    let mut symtab_section_count = 0usize;
 
     for (sec_idx, sh) in shdrs.iter().enumerate() {
         if sh.sh_type != SHT_SYMTAB {
             continue;
         }
+        symtab_section_count += 1;
         if usize::try_from(sh.sh_entsize).ok() != Some(ELF32_SYM_SIZE) {
             return Err(format!(
                 "{label}: SHT_SYMTAB section {sec_idx} has sh_entsize {}, expected {ELF32_SYM_SIZE}",
@@ -537,9 +696,9 @@ fn collect_symtab_symbols(
         }
         let sz =
             usize::try_from(sh.sh_size).map_err(|_| format!("{label}: symtab size overflow"))?;
-        if sz % ELF32_SYM_SIZE != 0 {
+        if sz < ELF32_SYM_SIZE || sz % ELF32_SYM_SIZE != 0 {
             return Err(format!(
-                "{label}: SHT_SYMTAB section {sec_idx} size {sz} is not a multiple of {ELF32_SYM_SIZE}"
+                "{label}: SHT_SYMTAB section {sec_idx} size {sz} must be a non-zero multiple of {ELF32_SYM_SIZE}"
             ));
         }
         let link =
@@ -555,8 +714,41 @@ fn collect_symtab_symbols(
         for sym_idx in 1..count {
             let entry_off = off + sym_idx * ELF32_SYM_SIZE;
             let st_name = read_u32_le(bytes, entry_off, label, "st_name")?;
+            let st_value = read_u32_le(bytes, entry_off + 4, label, "st_value")?;
+            let st_size = read_u32_le(bytes, entry_off + 8, label, "st_size")?;
+            let st_info = *bytes
+                .get(entry_off + 12)
+                .ok_or_else(|| format!("{label}: truncated Elf32_Sym st_info"))?;
             let st_shndx = read_u16_le(bytes, entry_off + 14, label, "st_shndx")?;
             let name = read_strtab_entry(bytes, strtab_sh, st_name, label)?;
+
+            let bind = st_info >> 4;
+            let sym_type = st_info & 0x0F;
+            let target_sec = usize::from(st_shndx);
+
+            if st_shndx != SHN_UNDEF {
+                if name == "$a" || name.starts_with("$a.") {
+                    return Err(format!(
+                        "{label}: forbidden 32-bit ARM-state mapping symbol '{name}' on Thumb-only Cortex-M4F target"
+                    ));
+                }
+                if bind == STB_LOCAL
+                    && sym_type == STT_NOTYPE
+                    && st_size == 0
+                    && (st_value & 1) == 0
+                    && target_sec < shdrs.len()
+                {
+                    if name == "$t" || name.starts_with("$t.") {
+                        mapping_symbols.push((target_sec, st_value, ArmMappingKind::Thumb));
+                    } else if name == "$d" || name.starts_with("$d.") {
+                        mapping_symbols.push((target_sec, st_value, ArmMappingKind::Data));
+                    }
+                }
+                if sym_type == STT_FUNC && target_sec < shdrs.len() {
+                    func_entries.push((target_sec, st_value & !1));
+                }
+            }
+
             if name.is_empty() {
                 continue;
             }
@@ -568,7 +760,398 @@ fn collect_symtab_symbols(
         }
     }
 
-    Ok((defined, undefined))
+    if symtab_section_count == 0 {
+        return Err(format!(
+            "{label}: missing required SHT_SYMTAB symbol table section (stripped ARM ELF images cannot be audited)"
+        ));
+    }
+
+    Ok(CollectedSymtabInfo {
+        defined,
+        undefined,
+        func_entries,
+        mapping_symbols,
+    })
+}
+
+/// Decode a single unsigned LEB128 integer from slice[pos..limit] with 32-bit
+/// overflow protection.
+fn read_uleb128_u32(
+    slice: &[u8],
+    pos: &mut usize,
+    limit: usize,
+    label: &str,
+    field: &str,
+) -> Result<u32, String> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= limit || *pos >= slice.len() {
+            return Err(format!(
+                "{label}: truncated ULEB128 while reading {field} in .ARM.attributes"
+            ));
+        }
+        let byte = slice[*pos];
+        *pos += 1;
+        let low = u32::from(byte & 0x7F);
+        if shift >= 32 || (shift == 28 && low > 0x0F) {
+            return Err(format!(
+                "{label}: overflowing ULEB128 while reading {field} in .ARM.attributes"
+            ));
+        }
+        result |= low << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+}
+
+/// Consume a NUL-terminated UTF-8/ASCII attribute string from slice[pos..limit].
+fn read_ntbs_str<'a>(
+    slice: &'a [u8],
+    pos: &mut usize,
+    limit: usize,
+    label: &str,
+    field: &str,
+) -> Result<&'a str, String> {
+    let window = slice
+        .get(*pos..limit)
+        .ok_or_else(|| format!("{label}: out-of-bounds NTBS {field} in .ARM.attributes"))?;
+    let nul_rel = window
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| format!("{label}: unterminated NTBS {field} in .ARM.attributes"))?;
+    let raw = &window[..nul_rel];
+    *pos += nul_rel + 1;
+    std::str::from_utf8(raw)
+        .map_err(|_| format!("{label}: non-UTF-8 NTBS {field} in .ARM.attributes"))
+}
+
+/// Parse and enforce ARM EABI .ARM.attributes (SHT_ARM_ATTRIBUTES == 0x7000_0003)
+/// on a relocatable Cortex-M4F object (.o).
+///
+/// Relocatable ARM EABI5 objects carry e_flags == 0x0500_0000 without setting
+/// EF_ARM_ABI_FLOAT_HARD in Elf32_Ehdr::e_flags; floating-point calling
+/// convention is recorded inside .ARM.attributes (ARM IHI 0045E). We fail closed
+/// unless at least one SHT_ARM_ATTRIBUTES section proves Tag_ABI_VFP_args == 1
+/// (VFP hard-float register argument passing) and Tag_FP_arch != 0 (hardware VFP
+/// enabled), and zero Tag_ARM_ISA_use != 0 attributes exist.
+fn audit_arm_attributes_hard_float(
+    bytes: &[u8],
+    shdrs: &[Elf32Shdr],
+    label: &str,
+) -> Result<(), String> {
+    let mut attr_sections = 0usize;
+    let mut vfp_args_tag: Option<u32> = None;
+    let mut fp_arch_tag: Option<u32> = None;
+
+    for (sec_idx, sh) in shdrs.iter().enumerate() {
+        if sh.sh_type != SHT_ARM_ATTRIBUTES {
+            continue;
+        }
+        attr_sections += 1;
+        let off = usize::try_from(sh.sh_offset)
+            .map_err(|_| format!("{label}: .ARM.attributes section {sec_idx} offset overflow"))?;
+        let sz = usize::try_from(sh.sh_size)
+            .map_err(|_| format!("{label}: .ARM.attributes section {sec_idx} size overflow"))?;
+        let end = off
+            .checked_add(sz)
+            .ok_or_else(|| format!("{label}: .ARM.attributes section {sec_idx} range overflow"))?;
+        let sec = bytes
+            .get(off..end)
+            .ok_or_else(|| format!("{label}: truncated .ARM.attributes section {sec_idx}"))?;
+
+        if sec.len() < 6 || sec[0] != ARM_ATTR_FORMAT_VERSION_A {
+            return Err(format!(
+                "{label}: .ARM.attributes section {sec_idx} must begin with format version 'A' (0x41)"
+            ));
+        }
+
+        let mut pos = 1usize;
+        while pos < sec.len() {
+            let vendor_len = usize::try_from(read_u32_le(
+                sec,
+                pos,
+                label,
+                ".ARM.attributes vendor length",
+            )?)
+            .map_err(|_| format!("{label}: vendor length overflow"))?;
+            if vendor_len < 5 {
+                return Err(format!(
+                    "{label}: .ARM.attributes vendor subsection length {vendor_len} is smaller than 5 bytes"
+                ));
+            }
+            let vendor_end = pos
+                .checked_add(vendor_len)
+                .ok_or_else(|| format!("{label}: .ARM.attributes vendor end overflow"))?;
+            if vendor_end > sec.len() {
+                return Err(format!(
+                    "{label}: .ARM.attributes vendor subsection [0x{pos:x}..0x{vendor_end:x}] exceeds section size {}",
+                    sec.len()
+                ));
+            }
+            pos += 4;
+            let vendor_name =
+                read_ntbs_str(sec, &mut pos, vendor_end, label, "vendor subsection name")?;
+            if vendor_name != "aeabi" {
+                pos = vendor_end;
+                continue;
+            }
+
+            while pos < vendor_end {
+                let sub_start = pos;
+                let sub_tag =
+                    read_uleb128_u32(sec, &mut pos, vendor_end, label, "sub-subsection tag")?;
+                if pos.checked_add(4).map_or(true, |after| after > vendor_end) {
+                    return Err(format!(
+                        "{label}: truncated .ARM.attributes sub-subsection size header"
+                    ));
+                }
+                let sub_size = usize::try_from(read_u32_le(
+                    sec,
+                    pos,
+                    label,
+                    ".ARM.attributes sub-subsection size",
+                )?)
+                .map_err(|_| format!("{label}: sub-subsection size overflow"))?;
+                pos += 4;
+                let sub_end = sub_start
+                    .checked_add(sub_size)
+                    .ok_or_else(|| format!("{label}: sub-subsection end overflow"))?;
+                if sub_end < pos || sub_end > vendor_end {
+                    return Err(format!(
+                        "{label}: invalid .ARM.attributes sub-subsection bounds [0x{sub_start:x}..0x{sub_end:x}]"
+                    ));
+                }
+
+                if sub_tag != ARM_ATTR_TAG_FILE {
+                    pos = sub_end;
+                    continue;
+                }
+
+                while pos < sub_end {
+                    let attr_tag = read_uleb128_u32(
+                        sec,
+                        &mut pos,
+                        sub_end,
+                        label,
+                        "aeabi file attribute tag",
+                    )?;
+                    // ARM IHI 0045E section 2.2.5 attribute value encoding rules:
+                    // - Tags 4, 5, 65, 67 carry a single NTBS string.
+                    // - Tag 32 (Tag_compatibility) carries ULEB128 + NTBS.
+                    // - Unknown/higher tags > 32 with odd tag numbers carry NTBS;
+                    //   all remaining tags carry a single ULEB128 integer.
+                    if matches!(attr_tag, 4 | 5 | 65 | 67) || (attr_tag > 32 && (attr_tag & 1) == 1)
+                    {
+                        let _ =
+                            read_ntbs_str(sec, &mut pos, sub_end, label, "aeabi string attribute")?;
+                    } else if attr_tag == 32 {
+                        let _ = read_uleb128_u32(
+                            sec,
+                            &mut pos,
+                            sub_end,
+                            label,
+                            "Tag_compatibility flag",
+                        )?;
+                        let _ = read_ntbs_str(
+                            sec,
+                            &mut pos,
+                            sub_end,
+                            label,
+                            "Tag_compatibility vendor",
+                        )?;
+                    } else {
+                        let val = read_uleb128_u32(
+                            sec,
+                            &mut pos,
+                            sub_end,
+                            label,
+                            "aeabi integer attribute",
+                        )?;
+                        if attr_tag == ARM_ATTR_TAG_ARM_ISA_USE && val != 0 {
+                            return Err(format!(
+                                "{label}: Cortex-M4F object enables 32-bit ARM ISA (Tag_ARM_ISA_use == {val}) in .ARM.attributes"
+                            ));
+                        }
+                        if attr_tag == ARM_ATTR_TAG_FP_ARCH {
+                            fp_arch_tag = Some(val);
+                        } else if attr_tag == ARM_ATTR_TAG_ABI_VFP_ARGS {
+                            vfp_args_tag = Some(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if attr_sections == 0 {
+        return Err(format!(
+            "{label}: missing required SHT_ARM_ATTRIBUTES (.ARM.attributes) section for hard-float VFP ABI verification"
+        ));
+    }
+    if fp_arch_tag.unwrap_or(0) == 0 {
+        return Err(format!(
+            "{label}: missing hardware VFP architecture tag (Tag_FP_arch != 0) in .ARM.attributes (soft-float objects are forbidden on thumbv7em-none-eabihf)"
+        ));
+    }
+    if vfp_args_tag != Some(1) {
+        return Err(format!(
+            "{label}: missing hard-float VFP register argument tag (Tag_ABI_VFP_args == 1) in .ARM.attributes (found {:?}; -mfloat-abi=soft and -mfloat-abi=softfp objects are forbidden on thumbv7em-none-eabihf)",
+            vfp_args_tag
+        ));
+    }
+
+    Ok(())
+}
+
+fn is_forbidden_freestanding_arm_symbol(name: &str) -> bool {
+    FORBIDDEN_FREESTANDING_ARM_SYMBOLS.contains(&name)
+}
+
+fn is_semihosting_symbol_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("semihost") || lower.starts_with("bowfin_cm4f_qemu")
+}
+
+/// Scan every SHF_EXECINSTR SHT_PROGBITS section in an ARM ELF32 object or
+/// linked executable to ensure zero Thumb semihosting traps (bkpt 0xab == 0xbeab)
+/// appear in production builds, respecting genuine ARM IHI 0044 local $t / $d
+/// mapping symbols while forbidding code entrypoints from overlapping $d pools.
+fn audit_no_thumb_semihosting_bkpt(
+    bytes: &[u8],
+    shdrs: &[Elf32Shdr],
+    shstr_sh: &Elf32Shdr,
+    sym_info: &CollectedSymtabInfo,
+    extra_code_addrs: &[u32],
+    is_exec: bool,
+    label: &str,
+) -> Result<(), String> {
+    for (sec_idx, sh) in shdrs.iter().enumerate() {
+        if (sh.sh_flags & SHF_EXECINSTR) == 0 || sh.sh_type != SHT_PROGBITS || sh.sh_size == 0 {
+            continue;
+        }
+        let sec_name = read_strtab_entry(bytes, shstr_sh, sh.sh_name, label)?;
+        if sh.sh_size % 2 != 0 {
+            return Err(format!(
+                "{label}: executable Thumb section '{sec_name}' has odd byte length {}",
+                sh.sh_size
+            ));
+        }
+        let off = usize::try_from(sh.sh_offset)
+            .map_err(|_| format!("{label}: executable section '{sec_name}' offset overflow"))?;
+        let sz = usize::try_from(sh.sh_size)
+            .map_err(|_| format!("{label}: executable section '{sec_name}' size overflow"))?;
+        let sec_bytes = bytes
+            .get(off..off + sz)
+            .ok_or_else(|| format!("{label}: truncated executable section '{sec_name}'"))?;
+
+        let base_addr = if is_exec { sh.sh_addr } else { 0 };
+        let mut spans: Vec<(usize, ArmMappingKind)> = Vec::new();
+        for &(m_sec, m_addr, kind) in &sym_info.mapping_symbols {
+            if m_sec != sec_idx {
+                continue;
+            }
+            if m_addr < base_addr {
+                return Err(format!(
+                    "{label}: mapping symbol address 0x{m_addr:08x} precedes section '{sec_name}' base 0x{base_addr:08x}"
+                ));
+            }
+            let rel = usize::try_from(m_addr - base_addr)
+                .map_err(|_| format!("{label}: mapping symbol relative offset overflow"))?;
+            if rel <= sz {
+                spans.push((rel, kind));
+            }
+        }
+        spans.sort_by_key(|&(rel, _)| rel);
+
+        let ranges: Vec<(usize, usize, ArmMappingKind)> = if spans.is_empty() {
+            vec![(0, sz, ArmMappingKind::Thumb)]
+        } else {
+            let mut out = Vec::with_capacity(spans.len() + 1);
+            if spans[0].0 > 0 {
+                out.push((0, spans[0].0, ArmMappingKind::Thumb));
+            }
+            for i in 0..spans.len() {
+                let start = spans[i].0;
+                let end = if i + 1 < spans.len() {
+                    spans[i + 1].0
+                } else {
+                    sz
+                };
+                if start < end {
+                    out.push((start, end, spans[i].1));
+                }
+            }
+            out
+        };
+
+        // Ensure no STT_FUNC symbol, ELF entry point, or exception vector lands
+        // inside a $d literal-pool data range (preventing $d spoofing of code).
+        for &(r_start, r_end, r_kind) in &ranges {
+            if r_kind != ArmMappingKind::Data {
+                continue;
+            }
+            for &(f_sec, f_addr) in &sym_info.func_entries {
+                if f_sec == sec_idx && f_addr >= base_addr {
+                    if let Ok(rel) = usize::try_from(f_addr - base_addr) {
+                        if rel >= r_start && rel < r_end {
+                            return Err(format!(
+                                "{label}: STT_FUNC entrypoint 0x{f_addr:08x} overlaps $d data pool in section '{sec_name}'"
+                            ));
+                        }
+                    }
+                }
+            }
+            if is_exec {
+                for &code_addr in extra_code_addrs {
+                    if code_addr >= base_addr {
+                        if let Ok(rel) = usize::try_from(code_addr - base_addr) {
+                            if rel >= r_start && rel < r_end {
+                                return Err(format!(
+                                    "{label}: vector/entry code address 0x{code_addr:08x} overlaps $d data pool in section '{sec_name}'"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Decode Thumb-16 (2-byte) vs Thumb-32 (4-byte, leading halfword top 5
+        // bits 11101, 11110, or 11111) instructions in every Thumb code span.
+        for (r_start, r_end, r_kind) in ranges {
+            if r_kind != ArmMappingKind::Thumb {
+                continue;
+            }
+            if (r_start % 2 != 0) || (r_end % 2 != 0) {
+                return Err(format!(
+                    "{label}: unaligned Thumb instruction range [0x{r_start:x}..0x{r_end:x}] in section '{sec_name}'"
+                ));
+            }
+            let mut cursor = r_start;
+            while cursor < r_end {
+                let hw = u16::from_le_bytes([sec_bytes[cursor], sec_bytes[cursor + 1]]);
+                if matches!(hw & 0xF800, 0xE800 | 0xF000 | 0xF800) {
+                    if cursor + 4 > r_end {
+                        return Err(format!(
+                            "{label}: truncated 32-bit Thumb-2 instruction at offset 0x{cursor:x} in section '{sec_name}'"
+                        ));
+                    }
+                    cursor += 4;
+                } else {
+                    if hw == THUMB_BKPT_SEMIHOST_AB {
+                        return Err(format!(
+                            "{label}: forbidden ARM semihosting trap instruction bkpt 0xab (0xbeab) in executable section '{sec_name}' at offset 0x{cursor:x}"
+                        ));
+                    }
+                    cursor += 2;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check whether an undefined external symbol in a compiled freestanding ARM
@@ -579,10 +1162,17 @@ pub fn is_allowed_freestanding_arm_undefined_symbol(name: &str) -> bool {
     name.starts_with("bowfin_rt_v2_") || ALLOWED_FREESTANDING_ARM_COMPILER_SYMBOLS.contains(&name)
 }
 
-/// Audit a compiled relocatable 32-bit ARM EABI5 ELF object (.o) before
-/// invoking the freestanding Cortex-M4F linker.
-pub fn audit_arm_elf_object_bytes(
+fn is_allowed_freestanding_arm_runtime_undefined_symbol(name: &str) -> bool {
+    is_allowed_freestanding_arm_undefined_symbol(name)
+        || name.starts_with("bowfin_fixed_out_")
+        || name == "bowfin_v2_module_meta"
+        || ALLOWED_CORTEX_M4F_LINKER_SCRIPT_SYMBOLS.contains(&name)
+}
+
+fn audit_arm_elf_object_bytes_with_policy(
     bytes: &[u8],
+    allow_runtime_internal_undefs: bool,
+    allow_qemu_semihosting: bool,
     label: &str,
 ) -> Result<ArmElfObjectSummary, String> {
     let hdr = parse_elf32_header(bytes, ET_REL, label)?;
@@ -602,29 +1192,84 @@ pub fn audit_arm_elf_object_bytes(
         }
     }
 
-    let (defined_symbols, undefined_symbols) = collect_symtab_symbols(bytes, &shdrs, label)?;
-    for sym in &undefined_symbols {
-        if !is_allowed_freestanding_arm_undefined_symbol(sym) {
+    audit_arm_attributes_hard_float(bytes, &shdrs, label)?;
+
+    let sym_info = collect_symtab_info(bytes, &shdrs, label)?;
+    for sym in sym_info.defined.iter().chain(sym_info.undefined.iter()) {
+        if is_forbidden_freestanding_arm_symbol(sym) {
+            return Err(format!(
+                "{label}: forbidden hosted or software-division ARM ELF symbol '{sym}'"
+            ));
+        }
+        if !allow_qemu_semihosting && is_semihosting_symbol_name(sym) {
+            return Err(format!(
+                "{label}: forbidden QEMU semihosting symbol '{sym}' in production ARM ELF object"
+            ));
+        }
+    }
+
+    for sym in &sym_info.undefined {
+        let ok = if allow_runtime_internal_undefs {
+            is_allowed_freestanding_arm_runtime_undefined_symbol(sym)
+        } else {
+            is_allowed_freestanding_arm_undefined_symbol(sym)
+        };
+        if !ok {
             return Err(format!(
                 "{label}: unauthorized undefined external ARM ELF symbol '{sym}' (only bowfin_rt_v2_* and freestanding ARM EABI memory/shift helpers are permitted)"
             ));
         }
     }
 
+    if !allow_qemu_semihosting {
+        audit_no_thumb_semihosting_bkpt(bytes, &shdrs, shstr_sh, &sym_info, &[], false, label)?;
+    }
+
     Ok(ArmElfObjectSummary {
         e_flags: hdr.e_flags,
         section_count: shdrs.len(),
-        defined_symbols,
-        undefined_symbols,
+        defined_symbols: sym_info.defined,
+        undefined_symbols: sym_info.undefined,
     })
 }
 
-/// Audit a linked freestanding ARM Cortex-M4F executable (.elf) against ELF32,
-/// EABI5 hard-float ABI, strict W^X, architectural Cortex-M4 vector-table, and
-/// bounded SRAM footprint invariants before materializing the output artifact.
-pub fn audit_arm_cortex_m4f_elf_bytes(
+/// Audit a compiled relocatable 32-bit ARM EABI5 ELF module object (.o) before
+/// invoking the freestanding Cortex-M4F linker.
+pub fn audit_arm_elf_object_bytes(
+    bytes: &[u8],
+    label: &str,
+) -> Result<ArmElfObjectSummary, String> {
+    audit_arm_elf_object_bytes_with_policy(bytes, false, false, label)
+}
+
+/// Audit a compiled freestanding Cortex-M4F C runtime, sensor-demo, startup, or
+/// test-only QEMU semihosting object (.o) prior to linker invocation so every
+/// object file entering the link satisfies ELF32, EABI5, .ARM.attributes
+/// hard-float VFP, SHT_SYMTAB, W^X, and zero-libc/zero-libgcc invariants.
+pub(in crate::execution::native_v2) fn audit_arm_elf_runtime_object_bytes(
+    bytes: &[u8],
+    allow_qemu_semihosting: bool,
+    label: &str,
+) -> Result<ArmElfObjectSummary, String> {
+    audit_arm_elf_object_bytes_with_policy(bytes, true, allow_qemu_semihosting, label)
+}
+
+fn is_covered_by_exec_flash_load(phdrs: &[Elf32Phdr], code_addr: u32) -> bool {
+    phdrs.iter().any(|ph| {
+        if ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0 || (ph.p_flags & PF_W) != 0 {
+            return false;
+        }
+        let Some(seg_end) = ph.p_vaddr.checked_add(ph.p_filesz) else {
+            return false;
+        };
+        code_addr >= ph.p_vaddr && code_addr.saturating_add(2) <= seg_end
+    })
+}
+
+fn audit_arm_cortex_m4f_elf_bytes_with_policy(
     bytes: &[u8],
     allow_sensor_demo_sram: bool,
+    allow_qemu_semihosting: bool,
     label: &str,
 ) -> Result<ArmCortexM4fElfSummary, String> {
     let hdr = parse_elf32_header(bytes, ET_EXEC, label)?;
@@ -808,9 +1453,9 @@ pub fn audit_arm_cortex_m4f_elf_bytes(
             isr.sh_addr
         ));
     }
-    if isr.sh_size < MIN_VECTOR_TABLE_BYTES {
+    if isr.sh_size < MIN_VECTOR_TABLE_BYTES || isr.sh_size % 4 != 0 {
         return Err(format!(
-            "{label}: .isr_vector size ({} bytes) is smaller than 16 architectural vectors ({MIN_VECTOR_TABLE_BYTES} bytes)",
+            "{label}: .isr_vector size ({} bytes) must be a 4-byte-aligned table of at least 16 architectural vectors ({MIN_VECTOR_TABLE_BYTES} bytes)",
             isr.sh_size
         ));
     }
@@ -871,8 +1516,8 @@ pub fn audit_arm_cortex_m4f_elf_bytes(
         ));
     }
 
-    // Verify segment-to-section correspondence so neither .isr_vector nor
-    // Reset_Handler can reside in unmapped file bytes outside PT_LOAD segments.
+    // Verify segment-to-section correspondence so neither .isr_vector nor any
+    // architectural fault/exception vector can reside outside Flash PT_LOAD segments.
     let isr_end_vma = isr
         .sh_addr
         .checked_add(isr.sh_size)
@@ -883,7 +1528,8 @@ pub fn audit_arm_cortex_m4f_elf_bytes(
         }
         let Some(seg_end) = ph.p_vaddr.checked_add(ph.p_filesz) else {
             return false;
-        };
+        }
+        ;
         if ph.p_vaddr > isr.sh_addr || isr_end_vma > seg_end {
             return false;
         }
@@ -897,25 +1543,73 @@ pub fn audit_arm_cortex_m4f_elf_bytes(
         ));
     }
 
-    let reset_covered_by_exec_load = phdrs.iter().any(|ph| {
-        if ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0 || (ph.p_flags & PF_W) != 0 {
-            return false;
-        }
-        let Some(seg_end) = ph.p_vaddr.checked_add(ph.p_filesz) else {
-            return false;
-        };
-        reset_addr >= ph.p_vaddr && reset_addr.saturating_add(2) <= seg_end
-    });
-    if !reset_covered_by_exec_load {
+    if !is_covered_by_exec_flash_load(&phdrs, reset_addr) {
         return Err(format!(
             "{label}: Reset handler address 0x{reset_addr:08x} is not covered by an executable Flash PT_LOAD segment"
         ));
     }
 
-    let max_sram_allowed = if allow_sensor_demo_sram {
-        MAX_CORTEX_M4F_SENSOR_DEMO_SRAM_BYTES
-    } else {
-        MAX_CORTEX_M4F_NORMAL_SRAM_BYTES
+    // Validate all remaining architectural ARMv7-M core exception vectors
+    // [2..=15] plus any optional peripheral IRQ vectors [16..total_vectors):
+    // - Reserved ARMv7-M core words 7..=10 and 13 must equal 0.
+    // - Active architectural fault/system slots (2: NMI, 3: HardFault,
+    //   4: MemManage, 5: BusFault, 6: UsageFault, 11: SVCall, 12: DebugMon,
+    //   14: PendSV, 15: SysTick) must be non-zero, carry Thumb bit 0 == 1, and
+    //   resolve within executable Flash .text and an executable PT_LOAD segment.
+    // - Optional peripheral IRQ entries (>= 16) must either equal 0 or satisfy
+    //   the same Thumb bit 0 + executable Flash .text bounds.
+    let total_vectors =
+        usize::try_from(isr.sh_size / 4).map_err(|_| format!("{label}: vector count overflow"))?;
+    let mut verified_code_addrs = vec![reset_addr];
+    for word_idx in 2..total_vectors {
+        let vec_val = read_u32_le(
+            bytes,
+            isr_off + word_idx * 4,
+            label,
+            ".isr_vector exception entry",
+        )?;
+        let is_reserved_core_slot = matches!(word_idx, 7..=10 | 13);
+        if is_reserved_core_slot {
+            if vec_val != 0 {
+                return Err(format!(
+                    "{label}: reserved Cortex-M4 .isr_vector Word {word_idx} must be 0, found 0x{vec_val:08x}"
+                ));
+            }
+            continue;
+        }
+        if vec_val == 0 {
+            if word_idx <= 15 {
+                return Err(format!(
+                    "{label}: active architectural Cortex-M4 exception vector Word {word_idx} must not be null (0)"
+                ));
+            }
+            continue;
+        }
+        if (vec_val & 1) == 0 {
+            return Err(format!(
+                "{label}: Cortex-M4 exception vector Word {word_idx} (0x{vec_val:08x}) is missing Thumb bit 0"
+            ));
+        }
+        let handler_addr = vec_val & !1;
+        if handler_addr < text.sh_addr || handler_addr.saturating_add(2) > text_end {
+            return Err(format!(
+                "{label}: Cortex-M4 exception vector Word {word_idx} target 0x{handler_addr:08x} lies outside .text [0x{:08x}..0x{text_end:08x})",
+                text.sh_addr
+            ));
+        }
+        if !is_covered_by_exec_flash_load(&phdrs, handler_addr) {
+            return Err(format!(
+                "{label}: Cortex-M4 exception vector Word {word_idx} target 0x{handler_addr:08x} is not covered by an executable Flash PT_LOAD segment"
+            ));
+        }
+        verified_code_addrs.push(handler_addr);
+    }
+
+    let max_sram_allowed = match (allow_qemu_semihosting, allow_sensor_demo_sram) {
+        (false, false) => MAX_CORTEX_M4F_NORMAL_SRAM_BYTES,
+        (false, true) => MAX_CORTEX_M4F_SENSOR_DEMO_SRAM_BYTES,
+        (true, false) => MAX_CORTEX_M4F_QEMU_SEMIHOST_NORMAL_SRAM_BYTES,
+        (true, true) => MAX_CORTEX_M4F_QEMU_SEMIHOST_SENSOR_DEMO_SRAM_BYTES,
     };
     if sram_static_bytes > max_sram_allowed {
         return Err(format!(
@@ -933,17 +1627,53 @@ pub fn audit_arm_cortex_m4f_elf_bytes(
         ));
     }
 
-    let (defined_symbols, undefined_symbols) = collect_symtab_symbols(bytes, &shdrs, label)?;
-    if !undefined_symbols.is_empty() {
-        let first_undef = undefined_symbols.iter().next().cloned().unwrap_or_default();
+    let sym_info = collect_symtab_info(bytes, &shdrs, label)?;
+    if !sym_info.undefined.is_empty() {
+        let first_undef = sym_info
+            .undefined
+            .iter()
+            .next()
+            .cloned()
+            .unwrap_or_default();
         return Err(format!(
             "{label}: linked freestanding Cortex-M4F executable contains unresolved symbol '{first_undef}'"
         ));
     }
-    if !allow_sensor_demo_sram && defined_symbols.contains("bowfin_host_custody_session") {
+    for required_sym in ["Reset_Handler", "bowfin_v2_module_meta"] {
+        if !sym_info.defined.contains(required_sym) {
+            return Err(format!(
+                "{label}: linked Cortex-M4F executable SHT_SYMTAB is missing required symbol '{required_sym}'"
+            ));
+        }
+    }
+    for sym in &sym_info.defined {
+        if is_forbidden_freestanding_arm_symbol(sym) {
+            return Err(format!(
+                "{label}: linked freestanding Cortex-M4F executable defines forbidden hosted or software-division symbol '{sym}'"
+            ));
+        }
+        if !allow_qemu_semihosting && is_semihosting_symbol_name(sym) {
+            return Err(format!(
+                "{label}: production freestanding Cortex-M4F executable must not contain QEMU semihosting symbol '{sym}'"
+            ));
+        }
+    }
+    if !allow_sensor_demo_sram && sym_info.defined.contains("bowfin_host_custody_session") {
         return Err(format!(
             "{label}: normal non-sensor-demo Cortex-M4F executable must not link bowfin_host_custody_session"
         ));
+    }
+
+    if !allow_qemu_semihosting {
+        audit_no_thumb_semihosting_bkpt(
+            bytes,
+            &shdrs,
+            shstr_sh,
+            &sym_info,
+            &verified_code_addrs,
+            true,
+            label,
+        )?;
     }
 
     Ok(ArmCortexM4fElfSummary {
@@ -960,15 +1690,46 @@ pub fn audit_arm_cortex_m4f_elf_bytes(
     })
 }
 
+/// Audit a linked production freestanding ARM Cortex-M4F executable (.elf)
+/// against ELF32, EABI5 hard-float ABI, strict W^X, all 16 architectural
+/// Cortex-M4 vector-table entries, mandatory SHT_SYMTAB hygiene, zero
+/// semihosting symbols or bkpt 0xab traps, and bounded SRAM footprint
+/// invariants before materializing the output artifact.
+pub fn audit_arm_cortex_m4f_elf_bytes(
+    bytes: &[u8],
+    allow_sensor_demo_sram: bool,
+    label: &str,
+) -> Result<ArmCortexM4fElfSummary, String> {
+    audit_arm_cortex_m4f_elf_bytes_with_policy(bytes, allow_sensor_demo_sram, false, label)
+}
+
+/// Internal and Layer-A integration-test audit entrypoint for Cortex-M4F ELF32
+/// images linked with the test-only QEMU semihosting shim
+/// (bowfin_cm4f_qemu_semihost.c). Enforces all ELF32, hard-float, W^X, 16-entry
+/// vector-table, SHT_SYMTAB, and forbidden-libc/software-division invariants
+/// while permitting the QEMU semihosting shim's bkpt 0xab transport and static
+/// output slices.
+#[doc(hidden)]
+pub fn audit_arm_cortex_m4f_qemu_semihosting_elf_bytes(
+    bytes: &[u8],
+    allow_sensor_demo_sram: bool,
+    label: &str,
+) -> Result<ArmCortexM4fElfSummary, String> {
+    audit_arm_cortex_m4f_elf_bytes_with_policy(bytes, allow_sensor_demo_sram, true, label)
+}
+
 #[cfg(test)]
 pub(in crate::execution) mod tests {
     use super::{
-        audit_arm_cortex_m4f_elf_bytes, audit_arm_elf_object_bytes, CORTEX_M4F_FLASH_ORIGIN,
-        CORTEX_M4F_SRAM_END, CORTEX_M4F_SRAM_ORIGIN, EF_ARM_ABI_FLOAT_HARD, EF_ARM_ABI_FLOAT_SOFT,
-        EF_ARM_EABI_VER5, ELF32_EHDR_SIZE, ELF32_PHDR_SIZE, ELF32_SHDR_SIZE, ELF32_SYM_SIZE,
-        ELFCLASS32, ELFDATA2LSB, EM_ARM, ET_EXEC, ET_REL, EV_CURRENT,
-        MAX_CORTEX_M4F_NORMAL_SRAM_BYTES, PF_W, PF_X, PT_INTERP, PT_LOAD, SHF_ALLOC, SHF_EXECINSTR,
-        SHF_WRITE, SHN_UNDEF, SHT_NOBITS, SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB,
+        audit_arm_cortex_m4f_elf_bytes, audit_arm_cortex_m4f_qemu_semihosting_elf_bytes,
+        audit_arm_elf_object_bytes, audit_arm_elf_runtime_object_bytes, ARM_ATTR_FORMAT_VERSION_A,
+        ARM_ATTR_TAG_ABI_VFP_ARGS, ARM_ATTR_TAG_FILE, ARM_ATTR_TAG_FP_ARCH,
+        CORTEX_M4F_FLASH_ORIGIN, CORTEX_M4F_SRAM_END, CORTEX_M4F_SRAM_ORIGIN,
+        EF_ARM_ABI_FLOAT_HARD, EF_ARM_ABI_FLOAT_SOFT, EF_ARM_EABI_VER5, ELF32_EHDR_SIZE,
+        ELF32_PHDR_SIZE, ELF32_SHDR_SIZE, ELF32_SYM_SIZE, ELFCLASS32, ELFDATA2LSB, EM_ARM, ET_EXEC,
+        ET_REL, EV_CURRENT, MAX_CORTEX_M4F_NORMAL_SRAM_BYTES, PF_W, PF_X, PT_INTERP, PT_LOAD,
+        SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHN_UNDEF, SHT_ARM_ATTRIBUTES, SHT_NOBITS,
+        SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB,
     };
 
     const PF_R: u32 = 0x4;
@@ -993,34 +1754,107 @@ pub(in crate::execution) mod tests {
         (tab, offsets)
     }
 
-    /// Build a synthetic 32-bit ARM EABI5 relocatable ELF object (.o) for unit
-    /// and driver fail-closed tests. Each symbol tuple is (name, defined).
-    pub(in crate::execution) fn build_synthetic_arm_elf_object(
+    /// Encode a synthetic ARM EABI .ARM.attributes section payload carrying
+    /// vendor "aeabi", Tag_File (1), Tag_CPU_arch = 13 (v7E-M),
+    /// Tag_CPU_arch_profile = 'M' (0x4D), Tag_THUMB_ISA_use = 2 (Thumb-2), and
+    /// configurable Tag_FP_arch and optional Tag_ABI_VFP_args values.
+    pub(in crate::execution) fn build_synthetic_arm_attributes(
+        fp_arch: Option<u8>,
+        vfp_args: Option<u8>,
+    ) -> Vec<u8> {
+        let mut file_attrs = vec![
+            0x05, b'7', b'E', b'-', b'M', 0x00, // Tag_CPU_name: "7E-M"
+            0x06, 0x0D, // Tag_CPU_arch: v7E-M (13)
+            0x07, 0x4D, // Tag_CPU_arch_profile: 'M'
+            0x09, 0x02, // Tag_THUMB_ISA_use: Thumb-2
+        ];
+        if let Some(fp) = fp_arch {
+            file_attrs.push(u8::try_from(ARM_ATTR_TAG_FP_ARCH).unwrap());
+            file_attrs.push(fp);
+        }
+        if let Some(vfp) = vfp_args {
+            file_attrs.push(u8::try_from(ARM_ATTR_TAG_ABI_VFP_ARGS).unwrap());
+            file_attrs.push(vfp);
+        }
+
+        let sub_len = u32::try_from(1 + 4 + file_attrs.len()).unwrap();
+        let vendor_name = b"aeabi\0";
+        let vendor_len =
+            u32::try_from(4 + vendor_name.len() + usize::try_from(sub_len).unwrap()).unwrap();
+
+        let mut sec = Vec::new();
+        sec.push(ARM_ATTR_FORMAT_VERSION_A);
+        push_u32(&mut sec, vendor_len);
+        sec.extend_from_slice(vendor_name);
+        sec.push(u8::try_from(ARM_ATTR_TAG_FILE).unwrap());
+        push_u32(&mut sec, sub_len);
+        sec.extend_from_slice(&file_attrs);
+        sec
+    }
+
+    /// Build a synthetic 32-bit ARM EABI5 relocatable ELF object (.o) with
+    /// customizable .text machine bytes, optional .ARM.attributes payload, and
+    /// optional SHT_SYMTAB inclusion for positive and fail-closed tests.
+    pub(in crate::execution) fn build_synthetic_arm_elf_object_custom(
         e_flags: u32,
         text_sh_flags: u32,
+        text_payload: &[u8],
         symbols: &[(&str, bool)],
+        arm_attributes: Option<&[u8]>,
+        include_symtab: bool,
     ) -> Vec<u8> {
-        let (shstrtab, sh_name_offs) = append_strtab(&[".text", ".symtab", ".strtab", ".shstrtab"]);
+        let mut sec_names = vec![".text"];
+        if include_symtab {
+            sec_names.push(".symtab");
+            sec_names.push(".strtab");
+        }
+        if arm_attributes.is_some() {
+            sec_names.push(".ARM.attributes");
+        }
+        sec_names.push(".shstrtab");
+
+        let (shstrtab, sh_name_offs) = append_strtab(&sec_names);
         let sym_names: Vec<&str> = symbols.iter().map(|(n, _)| *n).collect();
         let (strtab, sym_name_offs) = append_strtab(&sym_names);
 
-        let text_payload: [u8; 4] = [0x70, 0x47, 0x00, 0xBF]; // bx lr; nop (Thumb)
-
-        let mut symtab = vec![0u8; ELF32_SYM_SIZE]; // index 0 STN_UNDEF
+        let mut symtab = vec![0u8; ELF32_SYM_SIZE];
         for ((_, is_defined), &name_off) in symbols.iter().zip(sym_name_offs.iter()) {
             push_u32(&mut symtab, name_off);
-            push_u32(&mut symtab, if *is_defined { 1 } else { 0 }); // st_value
-            push_u32(&mut symtab, 4); // st_size
+            push_u32(&mut symtab, if *is_defined { 1 } else { 0 });
+            push_u32(&mut symtab, 4);
             symtab.push(0x12); // STB_GLOBAL << 4 | STT_FUNC
-            symtab.push(0); // st_other
+            symtab.push(0);
             push_u16(&mut symtab, if *is_defined { 1 } else { SHN_UNDEF });
         }
 
-        let text_off = ELF32_EHDR_SIZE;
-        let symtab_off = text_off + text_payload.len();
-        let strtab_off = symtab_off + symtab.len();
-        let shstrtab_off = strtab_off + strtab.len();
-        let shoff = shstrtab_off + shstrtab.len();
+        let mut cursor = ELF32_EHDR_SIZE;
+        let text_off = cursor;
+        cursor += text_payload.len();
+
+        let (symtab_off, strtab_off) = if include_symtab {
+            let s_off = cursor;
+            cursor += symtab.len();
+            let st_off = cursor;
+            cursor += strtab.len();
+            (s_off, st_off)
+        } else {
+            (0, 0)
+        };
+
+        let attr_off = if let Some(attr) = arm_attributes {
+            let a_off = cursor;
+            cursor += attr.len();
+            a_off
+        } else {
+            0
+        };
+
+        let shstrtab_off = cursor;
+        cursor += shstrtab.len();
+        let shoff = cursor;
+
+        let total_shdrs = u16::try_from(1 + sec_names.len()).unwrap();
+        let shstrndx = total_shdrs - 1;
 
         let mut out = Vec::new();
         out.extend_from_slice(&[0x7F, b'E', b'L', b'F', ELFCLASS32, ELFDATA2LSB, EV_CURRENT]);
@@ -1028,21 +1862,26 @@ pub(in crate::execution) mod tests {
         push_u16(&mut out, ET_REL);
         push_u16(&mut out, EM_ARM);
         push_u32(&mut out, u32::from(EV_CURRENT));
-        push_u32(&mut out, 0); // e_entry
-        push_u32(&mut out, 0); // e_phoff
+        push_u32(&mut out, 0);
+        push_u32(&mut out, 0);
         push_u32(&mut out, u32::try_from(shoff).unwrap());
         push_u32(&mut out, e_flags);
         push_u16(&mut out, u16::try_from(ELF32_EHDR_SIZE).unwrap());
-        push_u16(&mut out, 0); // e_phentsize
-        push_u16(&mut out, 0); // e_phnum
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
         push_u16(&mut out, u16::try_from(ELF32_SHDR_SIZE).unwrap());
-        push_u16(&mut out, 5); // null + .text + .symtab + .strtab + .shstrtab
-        push_u16(&mut out, 4); // .shstrtab index
+        push_u16(&mut out, total_shdrs);
+        push_u16(&mut out, shstrndx);
         assert_eq!(out.len(), ELF32_EHDR_SIZE);
 
-        out.extend_from_slice(&text_payload);
-        out.extend_from_slice(&symtab);
-        out.extend_from_slice(&strtab);
+        out.extend_from_slice(text_payload);
+        if include_symtab {
+            out.extend_from_slice(&symtab);
+            out.extend_from_slice(&strtab);
+        }
+        if let Some(attr) = arm_attributes {
+            out.extend_from_slice(attr);
+        }
         out.extend_from_slice(&shstrtab);
         assert_eq!(out.len(), shoff);
 
@@ -1062,17 +1901,17 @@ pub(in crate::execution) mod tests {
             push_u32(buf, u32::try_from(off).unwrap());
             push_u32(buf, u32::try_from(sz).unwrap());
             push_u32(buf, link);
-            push_u32(buf, 0); // sh_info
-            push_u32(buf, 4); // sh_addralign
+            push_u32(buf, 0);
+            push_u32(buf, 4);
             push_u32(buf, entsize);
         };
 
-        // 0: SHT_NULL
         out.extend_from_slice(&[0u8; ELF32_SHDR_SIZE]);
+        let mut name_idx = 0usize;
         // 1: .text
         push_shdr(
             &mut out,
-            sh_name_offs[0],
+            sh_name_offs[name_idx],
             SHT_PROGBITS,
             text_sh_flags,
             0,
@@ -1081,34 +1920,56 @@ pub(in crate::execution) mod tests {
             0,
             0,
         );
-        // 2: .symtab (links to 3: .strtab)
+        name_idx += 1;
+
+        if include_symtab {
+            // 2: .symtab (links to 3: .strtab)
+            push_shdr(
+                &mut out,
+                sh_name_offs[name_idx],
+                SHT_SYMTAB,
+                0,
+                0,
+                symtab_off,
+                symtab.len(),
+                3,
+                u32::try_from(ELF32_SYM_SIZE).unwrap(),
+            );
+            name_idx += 1;
+            // 3: .strtab
+            push_shdr(
+                &mut out,
+                sh_name_offs[name_idx],
+                SHT_STRTAB,
+                0,
+                0,
+                strtab_off,
+                strtab.len(),
+                0,
+                0,
+            );
+            name_idx += 1;
+        }
+
+        if let Some(attr) = arm_attributes {
+            push_shdr(
+                &mut out,
+                sh_name_offs[name_idx],
+                SHT_ARM_ATTRIBUTES,
+                0,
+                0,
+                attr_off,
+                attr.len(),
+                0,
+                0,
+            );
+            name_idx += 1;
+        }
+
+        // Final section: .shstrtab
         push_shdr(
             &mut out,
-            sh_name_offs[1],
-            SHT_SYMTAB,
-            0,
-            0,
-            symtab_off,
-            symtab.len(),
-            3,
-            u32::try_from(ELF32_SYM_SIZE).unwrap(),
-        );
-        // 3: .strtab
-        push_shdr(
-            &mut out,
-            sh_name_offs[2],
-            SHT_STRTAB,
-            0,
-            0,
-            strtab_off,
-            strtab.len(),
-            0,
-            0,
-        );
-        // 4: .shstrtab
-        push_shdr(
-            &mut out,
-            sh_name_offs[3],
+            sh_name_offs[name_idx],
             SHT_STRTAB,
             0,
             0,
@@ -1121,6 +1982,46 @@ pub(in crate::execution) mod tests {
         out
     }
 
+    /// Build a compliant hard-float (VFPv4-SP-D16, Tag_ABI_VFP_args == 1)
+    /// synthetic 32-bit ARM EABI5 relocatable ELF object (.o) for unit and
+    /// driver tests. Each symbol tuple is (name, defined).
+    pub(in crate::execution) fn build_synthetic_arm_elf_object(
+        e_flags: u32,
+        text_sh_flags: u32,
+        symbols: &[(&str, bool)],
+    ) -> Vec<u8> {
+        let hard_attrs = build_synthetic_arm_attributes(Some(6), Some(1));
+        let text_payload: [u8; 4] = [0x70, 0x47, 0x00, 0xBF]; // bx lr; nop (Thumb)
+        build_synthetic_arm_elf_object_custom(
+            e_flags,
+            text_sh_flags,
+            &text_payload,
+            symbols,
+            Some(&hard_attrs),
+            true,
+        )
+    }
+
+    /// Default compliant ARMv7-M architectural exception vector words [2..=15]:
+    /// active slots (2..=6, 11, 12, 14, 15) resolve to Thumb handler 0x0000_0045
+    /// inside .text and reserved slots (7..=10, 13) equal 0.
+    pub(in crate::execution) const DEFAULT_COMPLIANT_EXCEPTION_VECTORS: [u32; 14] = [
+        0x0000_0045, //  2: NMI
+        0x0000_0045, //  3: HardFault
+        0x0000_0045, //  4: MemManage
+        0x0000_0045, //  5: BusFault
+        0x0000_0045, //  6: UsageFault
+        0x0000_0000, //  7: Reserved
+        0x0000_0000, //  8: Reserved
+        0x0000_0000, //  9: Reserved
+        0x0000_0000, // 10: Reserved
+        0x0000_0045, // 11: SVCall
+        0x0000_0045, // 12: DebugMon
+        0x0000_0000, // 13: Reserved
+        0x0000_0045, // 14: PendSV
+        0x0000_0045, // 15: SysTick
+    ];
+
     /// Configuration parameters for synthesizing a linked Cortex-M4F ELF32
     /// executable in unit and driver tests (concrete struct per TC-001).
     pub(in crate::execution) struct SyntheticCortexM4fElfSpec<'a> {
@@ -1128,10 +2029,13 @@ pub(in crate::execution) mod tests {
         pub e_entry: u32,
         pub initial_sp: u32,
         pub reset_vector: u32,
+        pub exception_vectors: [u32; 14],
         pub flash_p_flags: u32,
         pub sram_p_flags: u32,
         pub include_pt_interp: bool,
+        pub include_symtab: bool,
         pub bss_size: u32,
+        pub text_bytes: &'a [u8],
         pub defined_symbols: &'a [&'a str],
     }
 
@@ -1142,10 +2046,13 @@ pub(in crate::execution) mod tests {
                 e_entry: 0x0000_0041,
                 initial_sp: CORTEX_M4F_SRAM_END,
                 reset_vector: 0x0000_0041,
+                exception_vectors: DEFAULT_COMPLIANT_EXCEPTION_VECTORS,
                 flash_p_flags: PF_R | PF_X,
                 sram_p_flags: PF_R | PF_W,
                 include_pt_interp: false,
+                include_symtab: true,
                 bss_size: 16,
+                text_bytes: &[0x70, 0x47, 0x00, 0xBF, 0x30, 0xBF, 0xFE, 0xE7],
                 defined_symbols: &["Reset_Handler", "bowfin_v2_module_meta"],
             }
         }
@@ -1155,14 +2062,14 @@ pub(in crate::execution) mod tests {
     pub(in crate::execution) fn build_synthetic_cortex_m4f_elf(
         spec: &SyntheticCortexM4fElfSpec<'_>,
     ) -> Vec<u8> {
-        let (shstrtab, sh_name_offs) = append_strtab(&[
-            ".isr_vector",
-            ".text",
-            ".bss",
-            ".symtab",
-            ".strtab",
-            ".shstrtab",
-        ]);
+        let mut sec_names = vec![".isr_vector", ".text", ".bss"];
+        if spec.include_symtab {
+            sec_names.push(".symtab");
+            sec_names.push(".strtab");
+        }
+        sec_names.push(".shstrtab");
+
+        let (shstrtab, sh_name_offs) = append_strtab(&sec_names);
         let (strtab, sym_name_offs) = append_strtab(spec.defined_symbols);
 
         let mut symtab = vec![0u8; ELF32_SYM_SIZE];
@@ -1180,13 +2087,22 @@ pub(in crate::execution) mod tests {
         let isr_off = phoff + usize::from(phnum) * ELF32_PHDR_SIZE;
         let isr_size = 64usize;
         let text_off = isr_off + isr_size;
-        let text_bytes = [0x70u8, 0x47, 0x00, 0xBF, 0x30, 0xBF, 0xFE, 0xE7]; // 8 bytes
-        let symtab_off = text_off + text_bytes.len();
-        let strtab_off = symtab_off + symtab.len();
-        let shstrtab_off = strtab_off + strtab.len();
+        let mut cursor = text_off + spec.text_bytes.len();
+        let (symtab_off, strtab_off) = if spec.include_symtab {
+            let s_off = cursor;
+            cursor += symtab.len();
+            let st_off = cursor;
+            cursor += strtab.len();
+            (s_off, st_off)
+        } else {
+            (cursor, cursor)
+        };
+        let shstrtab_off = cursor;
         let shoff = shstrtab_off + shstrtab.len();
 
-        let flash_filesz = u32::try_from(isr_size + text_bytes.len()).unwrap();
+        let flash_filesz = u32::try_from(isr_size + spec.text_bytes.len()).unwrap();
+        let total_shdrs = u16::try_from(1 + sec_names.len()).unwrap();
+        let shstrndx = total_shdrs - 1;
 
         let mut out = Vec::new();
         out.extend_from_slice(&[0x7F, b'E', b'L', b'F', ELFCLASS32, ELFDATA2LSB, EV_CURRENT]);
@@ -1202,8 +2118,8 @@ pub(in crate::execution) mod tests {
         push_u16(&mut out, u16::try_from(ELF32_PHDR_SIZE).unwrap());
         push_u16(&mut out, phnum);
         push_u16(&mut out, u16::try_from(ELF32_SHDR_SIZE).unwrap());
-        push_u16(&mut out, 7); // null + 6 named sections
-        push_u16(&mut out, 6); // .shstrtab
+        push_u16(&mut out, total_shdrs);
+        push_u16(&mut out, shstrndx);
         assert_eq!(out.len(), phoff);
 
         let push_phdr = |buf: &mut Vec<u8>,
@@ -1221,7 +2137,7 @@ pub(in crate::execution) mod tests {
             push_u32(buf, filesz);
             push_u32(buf, memsz);
             push_u32(buf, flags);
-            push_u32(buf, 0x1000); // p_align
+            push_u32(buf, 0x1000);
         };
 
         // Program header 0: Flash (.isr_vector + .text)
@@ -1239,7 +2155,7 @@ pub(in crate::execution) mod tests {
         push_phdr(
             &mut out,
             PT_LOAD,
-            text_off + text_bytes.len(),
+            text_off + spec.text_bytes.len(),
             CORTEX_M4F_SRAM_ORIGIN,
             CORTEX_M4F_SRAM_ORIGIN,
             0,
@@ -1251,17 +2167,20 @@ pub(in crate::execution) mod tests {
         }
         assert_eq!(out.len(), isr_off);
 
-        // .isr_vector payload (64 bytes = 16 words)
+        // .isr_vector payload (64 bytes = 16 architectural 32-bit words)
         let mut isr = Vec::with_capacity(isr_size);
         push_u32(&mut isr, spec.initial_sp);
         push_u32(&mut isr, spec.reset_vector);
-        for _ in 2..16 {
-            push_u32(&mut isr, 0x0000_0045);
+        for &vec_word in &spec.exception_vectors {
+            push_u32(&mut isr, vec_word);
         }
+        assert_eq!(isr.len(), isr_size);
         out.extend_from_slice(&isr);
-        out.extend_from_slice(&text_bytes);
-        out.extend_from_slice(&symtab);
-        out.extend_from_slice(&strtab);
+        out.extend_from_slice(spec.text_bytes);
+        if spec.include_symtab {
+            out.extend_from_slice(&symtab);
+            out.extend_from_slice(&strtab);
+        }
         out.extend_from_slice(&shstrtab);
         assert_eq!(out.len(), shoff);
 
@@ -1299,7 +2218,7 @@ pub(in crate::execution) mod tests {
             0,
             0,
         );
-        // 2: .text at 0x0000_0040 (8 bytes)
+        // 2: .text at 0x0000_0040
         push_shdr(
             &mut out,
             sh_name_offs[1],
@@ -1307,11 +2226,11 @@ pub(in crate::execution) mod tests {
             SHF_ALLOC | SHF_EXECINSTR,
             0x0000_0040,
             text_off,
-            u32::try_from(text_bytes.len()).unwrap(),
+            u32::try_from(spec.text_bytes.len()).unwrap(),
             0,
             0,
         );
-        // 3: .bss at 0x2000_0000 (spec.bss_size bytes)
+        // 3: .bss at 0x2000_0000
         push_shdr(
             &mut out,
             sh_name_offs[2],
@@ -1323,34 +2242,39 @@ pub(in crate::execution) mod tests {
             0,
             0,
         );
-        // 4: .symtab (links to 5: .strtab)
+        let mut next_name = 3usize;
+        if spec.include_symtab {
+            // 4: .symtab (links to 5: .strtab)
+            push_shdr(
+                &mut out,
+                sh_name_offs[next_name],
+                SHT_SYMTAB,
+                0,
+                0,
+                symtab_off,
+                u32::try_from(symtab.len()).unwrap(),
+                5,
+                u32::try_from(ELF32_SYM_SIZE).unwrap(),
+            );
+            next_name += 1;
+            // 5: .strtab
+            push_shdr(
+                &mut out,
+                sh_name_offs[next_name],
+                SHT_STRTAB,
+                0,
+                0,
+                strtab_off,
+                u32::try_from(strtab.len()).unwrap(),
+                0,
+                0,
+            );
+            next_name += 1;
+        }
+        // Final: .shstrtab
         push_shdr(
             &mut out,
-            sh_name_offs[3],
-            SHT_SYMTAB,
-            0,
-            0,
-            symtab_off,
-            u32::try_from(symtab.len()).unwrap(),
-            5,
-            u32::try_from(ELF32_SYM_SIZE).unwrap(),
-        );
-        // 5: .strtab
-        push_shdr(
-            &mut out,
-            sh_name_offs[4],
-            SHT_STRTAB,
-            0,
-            0,
-            strtab_off,
-            u32::try_from(strtab.len()).unwrap(),
-            0,
-            0,
-        );
-        // 6: .shstrtab
-        push_shdr(
-            &mut out,
-            sh_name_offs[5],
+            sh_name_offs[next_name],
             SHT_STRTAB,
             0,
             0,
@@ -1365,7 +2289,7 @@ pub(in crate::execution) mod tests {
 
     #[test]
     fn arm_elf_auditor_enforces_headers_hard_float_wx_vectors_and_sram_bloat_guards() {
-        // 1. Valid relocatable ARM EABI5 object passes with bowfin_rt_v2_* and __aeabi_memcpy4.
+        // 1. Valid relocatable ARM EABI5 hard-float object passes with bowfin_rt_v2_* and __aeabi_memcpy4.
         let valid_obj = build_synthetic_arm_elf_object(
             EF_ARM_EABI_VER5,
             SHF_ALLOC | SHF_EXECINSTR,
@@ -1383,17 +2307,34 @@ pub(in crate::execution) mod tests {
             .undefined_symbols
             .contains("bowfin_rt_v2_charge_fuel"));
 
-        // 1b. Unauthorized raw libc or 64-bit software division libcalls fail closed.
-        for banned_sym in ["printf", "malloc", "__aeabi_uldivmod", "__udivmodti4"] {
-            let bad_sym_obj = build_synthetic_arm_elf_object(
+        // 1b. Unauthorized raw libc or 64/128-bit software division libcalls fail closed
+        //     whether undefined or defined inside the object.
+        for banned_sym in [
+            "printf",
+            "malloc",
+            "__aeabi_uldivmod",
+            "__udivmodti4",
+            "__aeabi_fadd",
+        ] {
+            let bad_undef_obj = build_synthetic_arm_elf_object(
                 EF_ARM_EABI_VER5,
                 SHF_ALLOC | SHF_EXECINSTR,
                 &[("bowfin_rt_v2_charge_fuel", false), (banned_sym, false)],
             );
-            let err = audit_arm_elf_object_bytes(&bad_sym_obj, "bad_sym.o")
+            let err = audit_arm_elf_object_bytes(&bad_undef_obj, "bad_undef.o")
                 .expect_err("banned undefined ARM symbol must fail closed");
             assert!(err.contains(banned_sym), "{err}");
             assert!(!err.as_bytes().contains(&0x60));
+
+            let bad_def_obj = build_synthetic_arm_elf_object(
+                EF_ARM_EABI_VER5,
+                SHF_ALLOC | SHF_EXECINSTR,
+                &[(banned_sym, true)],
+            );
+            let def_err = audit_arm_elf_object_bytes(&bad_def_obj, "bad_def.o")
+                .expect_err("banned defined ARM symbol must fail closed");
+            assert!(def_err.contains(banned_sym), "{def_err}");
+            assert!(!def_err.as_bytes().contains(&0x60));
         }
 
         // 1c. Writable + executable section on relocatable object fails W^X.
@@ -1406,6 +2347,87 @@ pub(in crate::execution) mod tests {
         assert!(wx_obj_err.contains("W^X violation"), "{wx_obj_err}");
         assert!(!wx_obj_err.as_bytes().contains(&0x60));
 
+        // 1d. [F-264-02(a)] Stripped relocatable object without SHT_SYMTAB fails closed.
+        let hard_attrs = build_synthetic_arm_attributes(Some(6), Some(1));
+        let stripped_obj = build_synthetic_arm_elf_object_custom(
+            EF_ARM_EABI_VER5,
+            SHF_ALLOC | SHF_EXECINSTR,
+            &[0x70, 0x47, 0x00, 0xBF],
+            &[],
+            Some(&hard_attrs),
+            false,
+        );
+        let stripped_obj_err = audit_arm_elf_object_bytes(&stripped_obj, "stripped.o")
+            .expect_err("stripped .o without SHT_SYMTAB must fail closed");
+        assert!(
+            stripped_obj_err.contains("SHT_SYMTAB"),
+            "{stripped_obj_err}"
+        );
+        assert!(!stripped_obj_err.as_bytes().contains(&0x60));
+
+        // 1e. [F-264-03] Missing .ARM.attributes, -mfloat-abi=soft (no Tag_FP_arch and no
+        //     Tag_ABI_VFP_args), and -mfloat-abi=softfp (Tag_FP_arch == 6, Tag_ABI_VFP_args
+        //     omitted or 0) all fail closed on relocatable objects.
+        let missing_attr_obj = build_synthetic_arm_elf_object_custom(
+            EF_ARM_EABI_VER5,
+            SHF_ALLOC | SHF_EXECINSTR,
+            &[0x70, 0x47, 0x00, 0xBF],
+            &[("bowfin_fn_0", true)],
+            None,
+            true,
+        );
+        let missing_attr_err = audit_arm_elf_object_bytes(&missing_attr_obj, "no_attrs.o")
+            .expect_err("missing .ARM.attributes must fail closed");
+        assert!(
+            missing_attr_err.contains("SHT_ARM_ATTRIBUTES"),
+            "{missing_attr_err}"
+        );
+        assert!(!missing_attr_err.as_bytes().contains(&0x60));
+
+        let soft_attrs = build_synthetic_arm_attributes(None, None);
+        let soft_obj = build_synthetic_arm_elf_object_custom(
+            EF_ARM_EABI_VER5,
+            SHF_ALLOC | SHF_EXECINSTR,
+            &[0x70, 0x47, 0x00, 0xBF],
+            &[("bowfin_fn_0", true)],
+            Some(&soft_attrs),
+            true,
+        );
+        let soft_err = audit_arm_elf_object_bytes(&soft_obj, "soft_abi.o")
+            .expect_err("-mfloat-abi=soft object must fail closed");
+        assert!(soft_err.contains("Tag_FP_arch"), "{soft_err}");
+        assert!(!soft_err.as_bytes().contains(&0x60));
+
+        for softfp_vfp_args in [None, Some(0)] {
+            let softfp_attrs = build_synthetic_arm_attributes(Some(6), softfp_vfp_args);
+            let softfp_obj = build_synthetic_arm_elf_object_custom(
+                EF_ARM_EABI_VER5,
+                SHF_ALLOC | SHF_EXECINSTR,
+                &[0x70, 0x47, 0x00, 0xBF],
+                &[("bowfin_fn_0", true)],
+                Some(&softfp_attrs),
+                true,
+            );
+            let softfp_err = audit_arm_elf_object_bytes(&softfp_obj, "softfp_abi.o")
+                .expect_err("-mfloat-abi=softfp object must fail closed");
+            assert!(softfp_err.contains("Tag_ABI_VFP_args"), "{softfp_err}");
+            assert!(!softfp_err.as_bytes().contains(&0x60));
+        }
+
+        // 1f. [F-264-02(c)] Relocatable object containing bkpt 0xab (0xAB, 0xBE) is
+        //     rejected on production object audits and permitted only on QEMU semihost shim.
+        let bkpt_obj = build_synthetic_arm_elf_object_custom(
+            EF_ARM_EABI_VER5,
+            SHF_ALLOC | SHF_EXECINSTR,
+            &[0xAB, 0xBE, 0x70, 0x47], // bkpt #0xab; bx lr
+            &[("bowfin_semihost_call", true)],
+            Some(&hard_attrs),
+            true,
+        );
+        assert!(audit_arm_elf_object_bytes(&bkpt_obj, "semi_as_prod.o").is_err());
+        assert!(audit_arm_elf_runtime_object_bytes(&bkpt_obj, false, "semi_as_rt.o").is_err());
+        assert!(audit_arm_elf_runtime_object_bytes(&bkpt_obj, true, "qemu_semi.o").is_ok());
+
         // 2. Compliant linked Cortex-M4F executable passes with zero backticks.
         let ok_spec = SyntheticCortexM4fElfSpec::compliant_default();
         let ok_elf = build_synthetic_cortex_m4f_elf(&ok_spec);
@@ -1416,7 +2438,7 @@ pub(in crate::execution) mod tests {
         assert_eq!(elf_sum.bss_bytes, 16);
         assert_eq!(elf_sum.sram_static_bytes, 16);
 
-        // 2b. ELFCLASS64 (2), big-endian (2), wrong machine, missing hard-float, and soft-float fail closed.
+        // 2b. ELFCLASS64 (2), big-endian (2), missing hard-float, and soft-float fail closed.
         let mut bad_class = ok_elf.clone();
         bad_class[4] = 2; // ELFCLASS64
         assert!(
@@ -1470,7 +2492,8 @@ pub(in crate::execution) mod tests {
                 .contains("PT_INTERP")
         );
 
-        // 2d. Vector table rejections: unaligned SP, SP outside SRAM, missing Thumb bit, Reset outside .text.
+        // 2d. Vector table rejections: unaligned SP, SP outside SRAM, missing Thumb bit,
+        //     Reset outside .text, AND [F-264-02(b)] fault/system vectors [2..=15] checks.
         let unaligned_sp = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
             initial_sp: CORTEX_M4F_SRAM_END - 4,
             ..SyntheticCortexM4fElfSpec::compliant_default()
@@ -1511,7 +2534,135 @@ pub(in crate::execution) mod tests {
                 .contains("outside .text")
         );
 
-        // 2e. 82,016-byte sensor-demo SRAM bloat is rejected on normal builds and
+        // [F-264-02(b)] Word 3 (HardFault_Handler, index 1 in exception_vectors[0..14])
+        // missing Thumb bit 0 (0x0000_0044), pointing into SRAM (0x2000_0001), or null (0),
+        // and reserved Word 7 (index 5) non-zero all fail closed.
+        let mut hf_no_thumb_vecs = DEFAULT_COMPLIANT_EXCEPTION_VECTORS;
+        hf_no_thumb_vecs[1] = 0x0000_0044; // Word 3 HardFault without Thumb bit
+        let hf_no_thumb_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            exception_vectors: hf_no_thumb_vecs,
+            ..SyntheticCortexM4fElfSpec::compliant_default()
+        });
+        let hf_thumb_err =
+            audit_arm_cortex_m4f_elf_bytes(&hf_no_thumb_elf, false, "hf_arm_mode.elf")
+                .expect_err("HardFault vector missing Thumb bit 0 must fail closed");
+        assert!(
+            hf_thumb_err.contains("Word 3") && hf_thumb_err.contains("Thumb bit 0"),
+            "{hf_thumb_err}"
+        );
+        assert!(!hf_thumb_err.as_bytes().contains(&0x60));
+
+        let mut hf_sram_vecs = DEFAULT_COMPLIANT_EXCEPTION_VECTORS;
+        hf_sram_vecs[1] = CORTEX_M4F_SRAM_ORIGIN | 1; // Word 3 HardFault pointing into SRAM
+        let hf_sram_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            exception_vectors: hf_sram_vecs,
+            ..SyntheticCortexM4fElfSpec::compliant_default()
+        });
+        let hf_sram_err = audit_arm_cortex_m4f_elf_bytes(&hf_sram_elf, false, "hf_sram.elf")
+            .expect_err("HardFault vector pointing into SRAM must fail closed");
+        assert!(
+            hf_sram_err.contains("Word 3") && hf_sram_err.contains("outside .text"),
+            "{hf_sram_err}"
+        );
+        assert!(!hf_sram_err.as_bytes().contains(&0x60));
+
+        let mut hf_null_vecs = DEFAULT_COMPLIANT_EXCEPTION_VECTORS;
+        hf_null_vecs[1] = 0; // Word 3 HardFault null
+        let hf_null_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            exception_vectors: hf_null_vecs,
+            ..SyntheticCortexM4fElfSpec::compliant_default()
+        });
+        assert!(
+            audit_arm_cortex_m4f_elf_bytes(&hf_null_elf, false, "hf_null.elf")
+                .unwrap_err()
+                .contains("Word 3")
+        );
+
+        let mut reserved_nonzero_vecs = DEFAULT_COMPLIANT_EXCEPTION_VECTORS;
+        reserved_nonzero_vecs[5] = 0x0000_0045; // Word 7 reserved non-zero
+        let reserved_bad_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            exception_vectors: reserved_nonzero_vecs,
+            ..SyntheticCortexM4fElfSpec::compliant_default()
+        });
+        assert!(
+            audit_arm_cortex_m4f_elf_bytes(&reserved_bad_elf, false, "res_word7.elf")
+                .unwrap_err()
+                .contains("Word 7")
+        );
+
+        // 2e. [F-264-02(a)] Stripped linked executable without SHT_SYMTAB fails closed,
+        //     and linked executable defining malloc or __aeabi_uldivmod fails closed.
+        let stripped_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            include_symtab: false,
+            ..SyntheticCortexM4fElfSpec::compliant_default()
+        });
+        let stripped_elf_err = audit_arm_cortex_m4f_elf_bytes(&stripped_elf, false, "stripped.elf")
+            .expect_err("stripped Cortex-M4F .elf without SHT_SYMTAB must fail closed");
+        assert!(
+            stripped_elf_err.contains("SHT_SYMTAB"),
+            "{stripped_elf_err}"
+        );
+        assert!(!stripped_elf_err.as_bytes().contains(&0x60));
+
+        for forbidden_linked_sym in ["malloc", "printf", "__aeabi_uldivmod", "__udivmodti4"] {
+            let forbidden_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+                defined_symbols: &[
+                    "Reset_Handler",
+                    "bowfin_v2_module_meta",
+                    forbidden_linked_sym,
+                ],
+                ..SyntheticCortexM4fElfSpec::compliant_default()
+            });
+            let ferr = audit_arm_cortex_m4f_elf_bytes(&forbidden_elf, false, "forbidden.elf")
+                .expect_err("linked ELF defining forbidden symbol must fail closed");
+            assert!(ferr.contains(forbidden_linked_sym), "{ferr}");
+            assert!(!ferr.as_bytes().contains(&0x60));
+        }
+
+        // 2f. [F-264-02(c)] Linked ELF containing semihosting symbol or Thumb bkpt 0xab
+        //     (0xAB, 0xBE) fails closed under production audit_arm_cortex_m4f_elf_bytes
+        //     and passes only under audit_arm_cortex_m4f_qemu_semihosting_elf_bytes.
+        let semihost_sym_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            defined_symbols: &[
+                "Reset_Handler",
+                "bowfin_v2_module_meta",
+                "bowfin_semihost_call",
+            ],
+            ..SyntheticCortexM4fElfSpec::compliant_default()
+        });
+        let semi_sym_err = audit_arm_cortex_m4f_elf_bytes(&semihost_sym_elf, false, "semi_sym.elf")
+            .expect_err("semihosting symbol in production ELF must fail closed");
+        assert!(
+            semi_sym_err.contains("semihosting symbol"),
+            "{semi_sym_err}"
+        );
+        assert!(!semi_sym_err.as_bytes().contains(&0x60));
+
+        let bkpt_text_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            text_bytes: &[0x70, 0x47, 0x00, 0xBF, 0xAB, 0xBE, 0xFE, 0xE7],
+            ..SyntheticCortexM4fElfSpec::compliant_default()
+        });
+        let bkpt_err = audit_arm_cortex_m4f_elf_bytes(&bkpt_text_elf, false, "bkpt.elf")
+            .expect_err("Thumb bkpt 0xab in production ELF .text must fail closed");
+        assert!(bkpt_err.contains("bkpt 0xab"), "{bkpt_err}");
+        assert!(!bkpt_err.as_bytes().contains(&0x60));
+        assert!(audit_arm_cortex_m4f_qemu_semihosting_elf_bytes(
+            &bkpt_text_elf,
+            false,
+            "qemu_ok.elf"
+        )
+        .is_ok());
+
+        // Verify a 32-bit Thumb-2 instruction whose second halfword happens to be
+        // 0xBEAB (for example 0xF240 0xBEAB) is decoded as a 4-byte instruction and
+        // NOT misidentified as a standalone 16-bit bkpt 0xab instruction.
+        let thumb32_imm_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            text_bytes: &[0x70, 0x47, 0x40, 0xF2, 0xAB, 0xBE, 0xFE, 0xE7],
+            ..SyntheticCortexM4fElfSpec::compliant_default()
+        });
+        assert!(audit_arm_cortex_m4f_elf_bytes(&thumb32_imm_elf, false, "thumb32_ok.elf").is_ok());
+
+        // 2g. 82,016-byte sensor-demo SRAM bloat is rejected on normal builds and
         //     accepted only when allow_sensor_demo_sram == true.
         let bloated_82k = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
             bss_size: 82_016,
@@ -1528,10 +2679,14 @@ pub(in crate::execution) mod tests {
             audit_arm_cortex_m4f_elf_bytes(&bloated_82k, true, "explicit_sensor_demo.elf").is_ok()
         );
 
-        // 2f. Even under small .bss, linking bowfin_host_custody_session symbol in a
+        // 2h. Even under small .bss, linking bowfin_host_custody_session symbol in a
         //     normal non-sensor-demo build fails closed.
         let leaked_sym = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
-            defined_symbols: &["Reset_Handler", "bowfin_host_custody_session"],
+            defined_symbols: &[
+                "Reset_Handler",
+                "bowfin_v2_module_meta",
+                "bowfin_host_custody_session",
+            ],
             ..SyntheticCortexM4fElfSpec::compliant_default()
         });
         assert!(
@@ -1539,6 +2694,5 @@ pub(in crate::execution) mod tests {
                 .unwrap_err()
                 .contains("bowfin_host_custody_session")
         );
-        let _ = CORTEX_M4F_SRAM_ORIGIN;
     }
 }
