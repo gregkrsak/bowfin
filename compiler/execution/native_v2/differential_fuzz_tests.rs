@@ -56,7 +56,7 @@ use super::driver::{resolve_authentic_gcc_for_target, resolve_pinned_llc};
 use super::pe_audit::{audit_coff_object_bytes, audit_pe_coff_dll_bytes};
 use super::{
     prepare_named_native_module_v2, prepare_named_native_module_v2_for_target,
-    PreparedNativeModuleV2, BOWFIN_RT_V2_C, BOWFIN_RT_V2_H,
+    PreparedNativeModuleV2, BOWFIN_RT_V2_C, BOWFIN_RT_V2_H, BOWFIN_RT_V2_SENSOR_DEMO_C,
 };
 
 // Monotonic counter ensuring concurrent or repeated scratch workspaces never collide.
@@ -1132,11 +1132,13 @@ struct PrecompiledSharedObjectToolchain {
     gcc: PathBuf,
     scratch: FuzzScratchDir,
     rt_shared_obj: PathBuf,
+    rt_shared_sensor_demo_obj: PathBuf,
 }
 
 impl PrecompiledSharedObjectToolchain {
-    // Resolve pinned llc and target-authentic GNU gcc, stage bowfin_rt_v2.{h,c},
-    // and precompile the shared-object runtime adapter object once.
+    // Resolve pinned llc and target-authentic GNU gcc, stage bowfin_rt_v2.{h,c}
+    // and bowfin_rt_v2_sensor_demo.c, and precompile the shared-object runtime
+    // adapter objects once.
     fn resolve_and_precompile_runtime(tag: &str, target: NativeTarget) -> Self {
         let llc = resolve_pinned_llc(None)
             .unwrap_or_else(|e| panic!("Tier 2 fuzzer failed to resolve pinned llc: {e}"));
@@ -1146,39 +1148,49 @@ impl PrecompiledSharedObjectToolchain {
 
         let rt_h = scratch.dir.join("bowfin_rt_v2.h");
         let rt_c = scratch.dir.join("bowfin_rt_v2.c");
+        let rt_sd_c = scratch.dir.join("bowfin_rt_v2_sensor_demo.c");
         let rt_shared_obj = scratch.dir.join("bowfin_rt_v2_shared.o");
+        let rt_shared_sensor_demo_obj = scratch.dir.join("bowfin_rt_v2_sensor_demo_shared.o");
 
         fs::write(&rt_h, BOWFIN_RT_V2_H).expect("stage bowfin_rt_v2.h");
         fs::write(&rt_c, BOWFIN_RT_V2_C).expect("stage bowfin_rt_v2.c");
+        fs::write(&rt_sd_c, BOWFIN_RT_V2_SENSOR_DEMO_C).expect("stage bowfin_rt_v2_sensor_demo.c");
 
-        let mut rt_cmd = Command::new(&gcc);
-        rt_cmd.args(["-std=c17", "-O0", "-m64"]);
-        if (target.object_format(), target.environment())
-            == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
-        {
-            rt_cmd.arg("-fPIC");
+        for (src, dst) in [
+            (&rt_c, &rt_shared_obj),
+            (&rt_sd_c, &rt_shared_sensor_demo_obj),
+        ] {
+            let mut rt_cmd = Command::new(&gcc);
+            rt_cmd.args(["-std=c17", "-O0", "-m64"]);
+            if (target.object_format(), target.environment())
+                == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+            {
+                rt_cmd.arg("-fPIC");
+            }
+            let out = rt_cmd
+                .args(["-fno-strict-aliasing", "-I"])
+                .arg(&scratch.dir)
+                .args([
+                    "-DBOWFIN_RT_V2_SHARED_OBJECT",
+                    "-DBOWFIN_RT_V2_NO_MAIN",
+                    "-DBOWFIN_RT_V2_ENABLE_SENSOR_DEMO",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-c",
+                ])
+                .arg(src)
+                .arg("-o")
+                .arg(dst)
+                .output()
+                .expect("invoke authentic gcc to precompile shared-object runtime");
+            assert!(
+                out.status.success(),
+                "precompiling shared-object {} failed:\n{}",
+                src.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
-        let out = rt_cmd
-            .args(["-fno-strict-aliasing", "-I"])
-            .arg(&scratch.dir)
-            .args([
-                "-DBOWFIN_RT_V2_SHARED_OBJECT",
-                "-DBOWFIN_RT_V2_NO_MAIN",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-c",
-            ])
-            .arg(&rt_c)
-            .arg("-o")
-            .arg(&rt_shared_obj)
-            .output()
-            .expect("invoke authentic gcc to precompile shared-object bowfin_rt_v2.c");
-        assert!(
-            out.status.success(),
-            "precompiling shared-object bowfin_rt_v2.c failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
 
         Self {
             target,
@@ -1186,6 +1198,7 @@ impl PrecompiledSharedObjectToolchain {
             gcc,
             scratch,
             rt_shared_obj,
+            rt_shared_sensor_demo_obj,
         }
     }
 
@@ -1343,6 +1356,7 @@ impl PrecompiledSharedObjectToolchain {
                 .args(link_flags)
                 .arg(obj)
                 .arg(&self.rt_shared_obj)
+                .arg(&self.rt_shared_sensor_demo_obj)
                 .arg("-o")
                 .arg(so_path)
                 .output()
