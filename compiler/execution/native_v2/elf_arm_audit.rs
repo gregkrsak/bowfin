@@ -1528,8 +1528,7 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
         }
         let Some(seg_end) = ph.p_vaddr.checked_add(ph.p_filesz) else {
             return false;
-        }
-        ;
+        };
         if ph.p_vaddr > isr.sh_addr || isr_end_vma > seg_end {
             return false;
         }
