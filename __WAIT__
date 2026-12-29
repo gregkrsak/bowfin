@@ -1,0 +1,549 @@
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process,
+};
+
+#[cfg(test)]
+use bowfin_compiler::{ast, hir, lexer, parse_source_with_facts};
+// Import RELEASE_CODENAME from the compiler library crate root so CLI identity,
+// tests, and GitHub Actions workflows share one canonical codename definition.
+use bowfin_compiler::{
+    compile_source_with_facts, diagnostics::Diagnostic, execution, hash::format_sha3_256_hex,
+    source_facts, verify, FrontendError, RELEASE_CODENAME,
+};
+mod lint_reporting;
+mod run_reporting;
+
+// Compile-time target identity; argv[0] cannot select a different implementation.
+const COMMAND: &str = env!("CARGO_BIN_NAME");
+
+// Compile-time Cargo package version rendered dynamically alongside
+// bowfin_compiler::RELEASE_CODENAME in --version, welcome, and --help headers
+// so CLI identity never drifts from compiler/Cargo.toml or compiler/lib.rs.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn main() {
+    if let Err(code) = run() {
+        process::exit(code);
+    }
+}
+
+fn run() -> Result<(), i32> {
+    let mut args = env::args().skip(1).peekable();
+
+    // Running bowfin with zero arguments prints the friendly welcome overview to
+    // stdout and exits 0 so first-time users receive immediate orientation.
+    let Some(command) = args.next() else {
+        return print_welcome();
+    };
+
+    // Handle global version flags cleanly on stdout while rejecting any
+    // unexpected trailing arguments fail-closed on stderr with exit code 2.
+    if command == "--version" || command == "-V" {
+        if args.next().is_some() {
+            eprintln!("error: too many arguments");
+            return Err(2);
+        }
+        return write_stdout(&format!("Bowfin v{VERSION} ({RELEASE_CODENAME})\n"));
+    }
+
+    // Handle top-level help invocations (--help, -h, help) on stdout while
+    // rejecting unexpected trailing arguments fail-closed with exit code 2.
+    if command == "--help" || command == "-h" || command == "help" {
+        if args.next().is_some() {
+            eprintln!("error: too many arguments");
+            return Err(2);
+        }
+        return print_full_help();
+    }
+
+    // Handle top-level trusted execution profile and sensor-demo fixture help
+    // on stdout with exit code 0 while rejecting any unexpected trailing
+    // arguments fail-closed on stderr with exit code 2.
+    if command == "--help-profiles" {
+        if args.next().is_some() {
+            eprintln!("error: too many arguments");
+            return Err(2);
+        }
+        return print_profiles_help();
+    }
+
+    // Support bowfin <command> --help and bowfin <command> -h across every
+    // shipped subcommand, printing the complete CLI reference on stdout with
+    // exit code 0 and rejecting extra trailing arguments with exit code 2.
+    if matches!(
+        command.as_str(),
+        "check" | "verify" | "run" | "build" | "audit"
+    ) && matches!(args.peek().map(String::as_str), Some("--help" | "-h"))
+    {
+        let _ = args.next();
+        if args.next().is_some() {
+            eprintln!("error: too many arguments");
+            return Err(2);
+        }
+        return print_full_help();
+    }
+
+    // Reject --help-profiles when mixed after a subcommand rather than
+    // misinterpreting it as a subcommand flag or positional source path.
+    if matches!(
+        command.as_str(),
+        "check" | "verify" | "run" | "build" | "audit"
+    ) && args.peek().map(String::as_str) == Some("--help-profiles")
+    {
+        eprintln!("error: unexpected arguments alongside --help-profiles");
+        return Err(2);
+    }
+
+    if command == "run" || command == "audit" {
+        return run_execution(args, command == "audit");
+    }
+
+    if command == "build" {
+        return run_build(args);
+    }
+
+    // Unknown top-level commands fail closed on stderr with exit code 2 and a
+    // direct pointer to bowfin --help without printing the welcome banner.
+    if command != "check" && command != "verify" {
+        eprintln!("error: unknown command '{command}'");
+        eprintln!("run '{COMMAND} --help' for usage");
+        return Err(2);
+    }
+
+    // Parse positional input path and CLI flags for check and verify in any
+    // order so callers and CI scripts can pass strict proof enforcement either
+    // before or after the source file path alongside commentless-source lint
+    // controls. Duplicate strict-proof flags, strict-proof flags passed to
+    // check, help flags mixed with other arguments, unknown flags, and extra
+    // input paths fail closed with exit code 2.
+    let mut path: Option<String> = None;
+    let mut require_proof = false;
+    let mut lint = lint_reporting::Settings::default();
+    let mut level_seen = false;
+    let mut capacity_seen = false;
+    while let Some(arg) = args.next() {
+        if arg == "--help" || arg == "-h" || arg == "--help-profiles" {
+            eprintln!("error: unexpected arguments alongside {arg}");
+            return Err(2);
+        }
+        if arg == "--require-proof" {
+            if command != "verify" {
+                eprintln!("error: --require-proof is supported only with '{COMMAND} verify'");
+                return Err(2);
+            }
+            if require_proof {
+                eprintln!("error: duplicate --require-proof option");
+                return Err(2);
+            }
+            require_proof = true;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--allow" | "--warn" | "--deny" | "--max-lint-report-bytes"
+        ) {
+            let value = args.next().ok_or_else(|| {
+                eprintln!("error: missing lint option value");
+                2
+            })?;
+            lint_option(&arg, &value, &mut lint, &mut level_seen, &mut capacity_seen)?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            eprintln!("error: unknown check/verify option");
+            return Err(2);
+        }
+        if path.is_some() {
+            eprintln!("error: unexpected extra input path '{arg}'");
+            print_usage();
+            return Err(2);
+        }
+        path = Some(arg);
+    }
+
+    let Some(path) = path else {
+        eprintln!("error: missing .bow input path");
+        print_usage();
+        return Err(2);
+    };
+    require_bow_source_path(&path)?;
+
+    let source = match fs::read_to_string(&path) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("error: could not read '{path}': {error}");
+            return Err(2);
+        }
+    };
+
+    let (program, facts) = match compile_source_with_facts(&source) {
+        Ok(prepared) => prepared.into_parts(),
+        Err(error) => {
+            let (span, message) = match error {
+                FrontendError::Lex(error) => (error.span, error.message),
+                FrontendError::Parse(error) => (error.span, error.message),
+                FrontendError::Resolve(diagnostics)
+                | FrontendError::Type(diagnostics)
+                | FrontendError::Ownership(diagnostics)
+                | FrontendError::Effects(diagnostics) => {
+                    for diagnostic in diagnostics {
+                        eprint!("{}", diagnostic.render(&path, &source));
+                    }
+                    return Err(1);
+                }
+            };
+            eprint!(
+                "{}",
+                Diagnostic::semantic(
+                    span,
+                    message,
+                    "use the supported grammar documented in compiler/REFERENCE.md"
+                )
+                .render(&path, &source)
+            );
+            return Err(1);
+        }
+    };
+
+    let mir = bowfin_compiler::mir::lower(&program);
+    let report = verify::verify_report(&program);
+
+    if report.diagnostics.is_empty() {
+        // When strict proof enforcement is requested on verify, fail closed
+        // before secondary lint reporting or stdout summary output whenever
+        // zero verified function bodies were statically proven. Primary
+        // verifier diagnostics continue to take precedence via the non-empty
+        // diagnostics branch below.
+        if require_proof && report.functions_proven == 0 {
+            eprintln!(
+                "error: --require-proof failed for '{path}': no verified function bodies were proven (function bodies proven: 0; ordinary functions are type-checked only, not statically proven)"
+            );
+            return Err(1);
+        }
+        lint_gate(&facts, &path, lint).map_err(lint_status)?;
+        let ordinary = program
+            .functions()
+            .iter()
+            .filter(|f| f.as_ordinary().is_some())
+            .count();
+        let no_value = program
+            .functions()
+            .iter()
+            .filter_map(|f| f.as_ordinary())
+            .filter(|f| f.return_type.is_none())
+            .count();
+        let status = if report.functions_proven == 0 && ordinary > 0 {
+            if no_value == 0 {
+                "checked ordinary value functions; no verified function contracts"
+            } else {
+                "checked ordinary functions; no verified function contracts"
+            }
+        } else if report.functions_proven == 0 {
+            "checked declarations; no function contracts to verify"
+        } else if command == "verify" {
+            "verified supported integer contracts"
+        } else {
+            "checked supported integer contracts"
+        };
+        println!("{status}: {path}");
+        if ordinary > 0 {
+            println!("  ordinary MIR control-flow lowering passed: {} functions (not executed or verified)", mir.functions().len());
+            let value_functions = ordinary - no_value;
+            if no_value > 0 {
+                println!("  ordinary no-value functions type-checked: {no_value} (not executed or verified)");
+            }
+            println!("  ordinary value functions type-checked: {value_functions} (not executed or verified; constrained results are not proven)");
+            println!("  ordinary ownership: core Copy/move checking passed; whole-value loans checked; Copy-safe borrowed access checked; destruction is not implemented");
+            println!("  ordinary effects: explicit upper bounds and complete callee contracts checked (not effects-aware verification)");
+        }
+        println!(
+            "  function bodies proven: {} (subtraction safety, field ranges, postconditions)",
+            report.functions_proven
+        );
+        println!(
+            "  calls checked: {} (argument ranges, mutable access, preconditions)",
+            report.calls_checked
+        );
+        println!("  scope: ordinary control flow with loop-stable Copy state and iteration-local Move/borrowing plus stable carried references and specialized signed i64 contract prototype; general ownership, effects, and code generation are not implemented");
+        return Ok(());
+    }
+
+    for (index, diagnostic) in report.diagnostics.iter().enumerate() {
+        if index > 0 {
+            eprintln!();
+        }
+        eprint!("{}", diagnostic.render(&path, &source));
+    }
+
+    Err(1)
+}
+
+// Write a complete UTF-8 payload to locked stdout and flush the stream,
+// converting broken-pipe or host output failures into exit code 2 rather than
+// panicking with Rust's default exit status 101.
+fn write_stdout(text: &str) -> Result<(), i32> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|_| 2)
+}
+
+// Render and write the concise no-arguments welcome banner to stdout, using the
+// package version from Cargo metadata dynamically alongside the active release
+// codename and a summary of all primary CLI commands.
+fn print_welcome() -> Result<(), i32> {
+    let banner = format!(
+        "\
+Bowfin v{VERSION} ({RELEASE_CODENAME})
+Copyright (c) 2026 Greg M. Krsak
+Licensed under Apache-2.0 WITH LLVM-exception
+https://bowfin-lang.com/
+
+Welcome! Systems programming you can reason about.
+
+Usage: {COMMAND} <command> [arguments]
+
+Commands:
+  check    Type-check, ownership-check, and effect-check a .bow file
+  verify   Verify contracts (use --require-proof to require >= 1 proof)
+  run      Execute a .bow program in the reference interpreter
+  build    Compile a .bow program (--experimental-native)
+  audit    Inspect execution trace and custody audit output
+
+Run '{COMMAND} --help' for all commands, options, and exit codes.\n"
+    );
+    write_stdout(&banner)
+}
+
+// Render and write the primary Bowfin CLI reference to stdout, covering every
+// supported subcommand (normalized to lead with <file.bow>), global flag, lint
+// control, native compilation switch, freestanding Cortex-M4F firmware option,
+// bounded admission and execution budget override (sourced directly from live
+// compiler defaults and maximums), exit code, and a concise pointer to
+// --help-profiles for trusted execution profiles.
+fn print_full_help() -> Result<(), i32> {
+    use execution::{AdmissionLimits, CortexM4fMemoryMap, ExecutionLimits};
+
+    let adm_def = AdmissionLimits::default();
+    let adm_max = AdmissionLimits::MAX;
+    let exec_def = ExecutionLimits::default();
+    let exec_max = ExecutionLimits::MAX;
+    let lint_def = lint_reporting::DEFAULT_REPORT_BYTES;
+    let lint_max = lint_reporting::MAX_REPORT_BYTES;
+    let cm4f_def = CortexM4fMemoryMap::DEFAULT;
+
+    let reference = format!(
+        "\
+Bowfin v{VERSION} ({RELEASE_CODENAME})
+Copyright (c) 2026 Greg M. Krsak
+Licensed under Apache-2.0 WITH LLVM-exception
+https://bowfin-lang.com/
+
+Systems programming you can reason about.
+
+Usage:
+  {COMMAND}
+  {COMMAND} check <file.bow> [options]
+  {COMMAND} verify <file.bow> [--require-proof] [options]
+  {COMMAND} run <file.bow> --function <name> [options]
+  {COMMAND} audit <file.bow> --function <name> --profile sensor-demo [options]
+  {COMMAND} build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm [<path>] | --emit-c [<path>]) [options]
+  {COMMAND} --help | -h | help
+  {COMMAND} <command> --help | -h
+  {COMMAND} --help-profiles
+  {COMMAND} --version | -V
+
+Commands:
+  check    Type-check, ownership-check, and effect-check a .bow file
+  verify   Verify contracts (use --require-proof to require >= 1 proof)
+  run      Execute a .bow program in the reference interpreter
+  build    Compile a .bow program (--experimental-native)
+  audit    Inspect execution trace and custody audit output
+  help     Print this complete CLI reference
+
+Global Options:
+  -h, --help                         Print this complete CLI reference and exit 0
+  --help-profiles                    Print trusted execution profile and sensor-demo fixture options and exit 0
+  -V, --version                      Print the Bowfin version and release codename and exit 0
+
+check & verify Options:
+  --require-proof                    (verify only) Require >= 1 proven verified function body
+  --allow commentless-source         Suppress warnings for nonempty .bow files with no // comments
+  --warn commentless-source          Warn on nonempty .bow files with no // comments (default)
+  --deny commentless-source          Reject nonempty .bow files with no // comments (exit code 1)
+  --max-lint-report-bytes <bytes>    Byte ceiling for commentless-source reports
+                                     (default: {lint_def}, max: {lint_max})
+
+run & audit Options:
+  --function <name>                  Entry function identifier to execute or audit (required)
+  (Run '{COMMAND} --help-profiles' for trusted execution profile and sensor-demo fixture options.)
+  --max-steps <steps>                Interpreter execution step fuel
+                                     (default: {}, max: {})
+  --max-call-depth <frames>          Interpreter call-stack frame ceiling
+                                     (default: {}, max: {})
+  --max-expression-depth <depth>     Interpreter expression evaluation depth ceiling
+                                     (default: {}, max: {})
+  --max-working-storage <bytes>      Interpreter working-storage byte ceiling
+                                     (default: {}, max: {})
+  --max-trace-depth <frames>         Diagnostic execution trace frame ceiling
+                                     (default: {}, max: {})
+  --max-output-bytes <bytes>         Rendered result and diagnostic output byte ceiling
+                                     (default: {}, max: {})
+  --max-source-bytes <bytes>         Source input byte ceiling
+                                     (default: {}, max: {})
+  --max-tokens <count>               Lexer token count ceiling
+                                     (default: {}, max: {})
+  --max-identifier-bytes <bytes>     Identifier byte-length ceiling
+                                     (default: {}, max: {})
+  --max-frontend-work <units>        Frontend semantic work-unit ceiling
+                                     (default: {}, max: {})
+  --max-traversal-depth <depth>      AST and HIR traversal depth ceiling
+                                     (default: {}, max: {})
+  --max-alias-depth <depth>          Type and domain alias expansion depth ceiling
+                                     (default: {}, max: {})
+  --max-alias-work <units>           Alias expansion work-unit ceiling
+                                     (default: {}, max: {})
+  --max-admission-storage <bytes>    Frontend admission working-storage byte ceiling
+                                     (default: {}, max: {})
+  --max-diagnostic-storage <bytes>   Frontend diagnostic storage byte ceiling
+                                     (default: {}, max: {})
+  (Also accepts --allow, --warn, --deny commentless-source and --max-lint-report-bytes.)
+
+build Options:
+  --function <name>                  Entry function identifier to compile (required)
+  --experimental-native              Enable experimental Stage N2B-2 native compilation (required)
+  --target <triple>                  Select native target triple (x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu, or thumbv7em-none-eabihf)
+  --backend <llvm|c>                 Compile a native executable via llvm or c
+  --emit-llvm [<path>]               Emit textual LLVM IR (.ll) without running host native tools
+  --emit-c [<path>]                  Emit Restricted C17 source (.c) without running host tools
+  -o, --output <path>                Output path (defaults to <stem>, <stem>.exe, <stem>.elf, <stem>.ll, or <stem>.c)
+  --llc <path>                       Override LLVM llc-18 binary path (or set BOWFIN_LLC)
+  --gcc <path>                       Override authentic GNU gcc binary path (or set BOWFIN_GCC)
+  --flash-origin <addr>              Freestanding Cortex-M4F Flash base address in decimal or 0x hex
+                                     (default: 0x{:08x})
+  --flash-size <bytes>               Freestanding Cortex-M4F Flash capacity in bytes in decimal or 0x hex
+                                     (default: {})
+  --sram-origin <addr>               Freestanding Cortex-M4F SRAM base address in decimal or 0x hex
+                                     (default: 0x{:08x})
+  --sram-size <bytes>                Freestanding Cortex-M4F SRAM capacity in bytes in decimal or 0x hex
+                                     (default: {})
+  --bin-out <path>                   Emit audited freestanding Cortex-M4F flat binary (.bin)
+  --uf2-out <path>                   Emit audited freestanding Cortex-M4F Microsoft UF2 image (.uf2)
+  --uf2-family <id>                  Set non-zero 32-bit UF2 family ID in decimal or 0x hex (requires --uf2-out)
+  --print-sha3                       Print NIST FIPS 202 SHA3-256 digests (<hex>  <path>) on stdout
+  (Also accepts trusted profile options from '{COMMAND} --help-profiles', --max-source-bytes,
+   --max-tokens, --max-identifier-bytes, --max-frontend-work, --max-traversal-depth,
+   --max-alias-depth, --max-alias-work, --max-admission-storage, --max-diagnostic-storage,
+   --max-output-bytes, --allow, --warn, --deny, and --max-lint-report-bytes.)
+
+Exit Codes:
+  0    Success (checks/proofs passed, program completed, or welcome/help/version printed)
+  1    Compile, verification, admission/execution budget, native admission, trap, or lint failure
+  2    CLI usage error, invalid option or limit, non-.bow path, I/O failure, or host tool error\n",
+        exec_def.steps,
+        exec_max.steps,
+        exec_def.call_depth,
+        exec_max.call_depth,
+        exec_def.expression_depth,
+        exec_max.expression_depth,
+        exec_def.working_storage,
+        exec_max.working_storage,
+        exec_def.trace_depth,
+        exec_max.trace_depth,
+        exec_def.rendered_output,
+        exec_max.rendered_output,
+        adm_def.source_bytes,
+        adm_max.source_bytes,
+        adm_def.tokens,
+        adm_max.tokens,
+        adm_def.identifier_bytes,
+        adm_max.identifier_bytes,
+        adm_def.frontend_work,
+        adm_max.frontend_work,
+        adm_def.traversal_depth,
+        adm_max.traversal_depth,
+        adm_def.alias_depth,
+        adm_max.alias_depth,
+        adm_def.alias_work,
+        adm_max.alias_work,
+        adm_def.working_storage,
+        adm_max.working_storage,
+        adm_def.diagnostic_storage,
+        adm_max.diagnostic_storage,
+        cm4f_def.flash_origin,
+        cm4f_def.flash_size,
+        cm4f_def.sram_origin,
+        cm4f_def.sram_size,
+    );
+    write_stdout(&reference)
+}
+
+// Render and write the dedicated trusted execution profile and sensor-demo
+// fixture CLI reference to stdout. Keeping fixture fault-injection scenarios,
+// capability grant sets, and Sensor handle ceilings under --help-profiles
+// avoids cluttering the general-purpose top-level --help output while keeping
+// every profile option documented in plain text with zero Markdown formatting.
+fn print_profiles_help() -> Result<(), i32> {
+    let reference = format!(
+        "\
+Bowfin v{VERSION} ({RELEASE_CODENAME})
+Copyright (c) 2026 Greg M. Krsak
+Licensed under Apache-2.0 WITH LLVM-exception
+https://bowfin-lang.com/
+
+Trusted execution profiles and sensor-demo fixture options.
+
+Usage:
+  {COMMAND} run <file.bow> --function <name> --profile sensor-demo [profile options]
+  {COMMAND} audit <file.bow> --function <name> --profile sensor-demo [profile options]
+  {COMMAND} build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm [<path>] | --emit-c [<path>]) --profile sensor-demo [profile options]
+
+Trusted Profile & sensor-demo Fixture Options:
+  --profile <name>                   Trusted execution profile (sensor-demo; required for audit
+                                     and whenever --scenario, --grants, or --sensor-limit is used)
+  --scenario <name>                  sensor-demo fixture scenario (default: sample):
+                                     sample, no-sensor, open-io-failure, no-sample,
+                                     read-io-failure, finish-io-failure,
+                                     finish-partial-io-failure, warning, critical
+  --grants <set>                     sensor-demo capability grant set (default: all):
+                                     all, none, finish-release, open-finish-release,
+                                     open-release, read-release, release
+  --sensor-limit <count>             sensor-demo Sensor handle ceiling
+                                     (default: 16, max: 1024)
+
+Run '{COMMAND} --help' for general commands, options, budget ceilings, and exit codes.\n"
+    );
+    write_stdout(&reference)
+}
+
+// Print the check/verify usage synopsis on stderr when a check or verify
+// invocation omits its .bow path or supplies unexpected positional paths.
+fn print_usage() {
+    eprintln!("usage: {COMMAND} <check|verify [--require-proof]> <file.bow>");
+}
+
+// Enforce that every CLI source input path carries an exact lowercase .bow
+// extension with a non-empty filename stem and no trailing directory separator
+// before touching the filesystem. Legacy .klx paths, uppercase .BOW suffixes,
+// compound extensions such as .bow.txt, bare .bow dotfiles, and extensionless
+// paths fail closed with exit code 2 and a plain-English diagnostic on stderr.
+fn require_bow_source_path(path: &str) -> Result<(), i32> {
+    let candidate = Path::new(path);
+    let has_trailing_separator = path.ends_with('/') || path.ends_with(std::path::MAIN_SEPARATOR);
+    let has_bow_extension = candidate.extension().and_then(|ext| ext.to_str()) == Some("bow");
+    let has_nonempty_stem = candidate
+        .file_stem()
+        .and_then(|stem| s_nonempty(stem))
+        .is_some();
+    if has_trailing_separator || !has_bow_extension || !has_nonempty_stem {
+        eprintln!(
+            "error: unsupported source file extension for '{path}'; Bowfin source files must use the .bow extension"
+        );
+        return Err(2);
+    }
+    Ok(())
+}
