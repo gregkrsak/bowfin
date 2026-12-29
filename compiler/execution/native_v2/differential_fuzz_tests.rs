@@ -51,7 +51,7 @@ use crate::execution::{
 use crate::hir::FieldId;
 use crate::{compile_source, compile_source_with_facts, FrontendError};
 
-use super::abi::{NativeTarget, ObjectFormat, BOWFIN_ABI_V2_VERSION};
+use super::abi::{NativeTarget, ObjectFormat, TargetEnvironment, BOWFIN_ABI_V2_VERSION};
 use super::driver::{resolve_authentic_gcc_for_target, resolve_pinned_llc};
 use super::pe_audit::{audit_coff_object_bytes, audit_pe_coff_dll_bytes};
 use super::{
@@ -1153,7 +1153,9 @@ impl PrecompiledSharedObjectToolchain {
 
         let mut rt_cmd = Command::new(&gcc);
         rt_cmd.args(["-std=c17", "-O0", "-m64"]);
-        if target.object_format() == ObjectFormat::Elf {
+        if (target.object_format(), target.environment())
+            == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+        {
             rt_cmd.arg("-fPIC");
         }
         let out = rt_cmd
@@ -1282,7 +1284,9 @@ impl PrecompiledSharedObjectToolchain {
 
         let mut gcc_c_cmd = Command::new(&self.gcc);
         gcc_c_cmd.args(["-std=c17", "-O0", "-m64"]);
-        if self.target.object_format() == ObjectFormat::Elf {
+        if (self.target.object_format(), self.target.environment())
+            == (ObjectFormat::Elf, TargetEnvironment::HostedOs)
+        {
             gcc_c_cmd.arg("-fPIC");
         }
         let gcc_c_out = gcc_c_cmd
@@ -1313,19 +1317,23 @@ impl PrecompiledSharedObjectToolchain {
             }
         }
 
-        let link_flags: &[&str] = match self.target.object_format() {
-            ObjectFormat::Elf => &[
+        let link_flags: &[&str] = match (self.target.object_format(), self.target.environment()) {
+            (ObjectFormat::Elf, TargetEnvironment::HostedOs) => &[
                 "-m64",
                 "-shared",
                 "-fPIC",
                 "-Wl,-Bsymbolic,-z,relro,-z,now,-z,noexecstack",
             ],
-            ObjectFormat::PeCoff => &[
+            (ObjectFormat::PeCoff, TargetEnvironment::HostedOs) => &[
                 "-m64",
                 "-shared",
                 "-static",
                 "-Wl,--nxcompat,--dynamicbase,--high-entropy-va",
             ],
+            (ObjectFormat::Elf, TargetEnvironment::Freestanding)
+            | (ObjectFormat::PeCoff, TargetEnvironment::Freestanding) => {
+                panic!("shared-object differential fuzzer runs only on HostedOs targets")
+            }
         };
         for (obj, so_path, label) in [
             (&llvm_obj, &llvm_so, "Direct LLVM shared-object link"),

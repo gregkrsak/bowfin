@@ -37,7 +37,7 @@ use crate::trusted::Binding;
 use super::abi::{
     reconstruct_trap_value, BowfinCustodySessionV2, BowfinExecCtx, BowfinHostOpsV2,
     BowfinModuleMetaV2, BowfinResourceHandleV2, BowfinRuntimeHandshakeV2, BowfinStatus,
-    NativeTarget, ObjectFormat, AUDIT_KIND_ATTEMPT, AUDIT_KIND_FINISH_PREFIX,
+    NativeTarget, ObjectFormat, TargetEnvironment, AUDIT_KIND_ATTEMPT, AUDIT_KIND_FINISH_PREFIX,
     AUDIT_KIND_FINISH_PROTECTED, AUDIT_KIND_PUBLISHED, AUDIT_KIND_RECEIVED,
     AUDIT_KIND_RELEASE_ATTEMPT, AUDIT_KIND_RELEASE_COMPLETE, AUDIT_KIND_RELEASE_FAILURE,
     BOWFIN_ABI_V2_VERSION, FINISH_PHASE_ATTEMPTED, FINISH_PHASE_CONSUMED, FINISH_PHASE_DELIVERED,
@@ -567,10 +567,16 @@ fn validate_host_session_platform() -> Result<NativeTarget, NativeSessionError> 
 }
 
 // Validate that target supports in-process dynamic shared-library loading and
-// matches the running host platform, failing closed on cross-OS or unsupported hosts.
+// matches the running host platform, failing closed on freestanding bare-metal
+// targets, cross-OS targets, or unsupported hosts.
 pub(in crate::execution) fn validate_session_target(
     target: NativeTarget,
 ) -> Result<(), NativeSessionError> {
+    if target.environment() == TargetEnvironment::Freestanding {
+        return Err(NativeSessionError::UnsupportedPlatform(
+            "in-process dynamic shared-library sessions are not supported on freestanding bare-metal targets",
+        ));
+    }
     if NativeTarget::host() != Some(target) {
         return Err(NativeSessionError::UnsupportedPlatform(match target {
             NativeTarget::X86_64UnknownLinuxGnu => {
@@ -579,21 +585,26 @@ pub(in crate::execution) fn validate_session_target(
             NativeTarget::X86_64PcWindowsGnu => {
                 "in-process Windows PE-COFF DLL sessions require an x86_64-pc-windows-gnu host"
             }
+            NativeTarget::Thumbv7emNoneEabihf => {
+                "in-process dynamic shared-library sessions are not supported on freestanding target thumbv7em-none-eabihf"
+            }
         }));
     }
     Ok(())
 }
 
 // Verify container integrity of shared-object bytes in memory before mapping
-// them into the host process, enforcing 0x7fELF header presence on Linux ELF
-// targets and full PE32+ DLL hardening, OS-only import allowlist, and 9-symbol
+// them into the host process, pairing ObjectFormat with TargetEnvironment so
+// bare-metal ARM EABI ELF is rejected fail-closed rather than conflated with
+// hosted Linux ELF, while enforcing 0x7fELF header presence on hosted Linux ELF
+// and full PE32+ DLL hardening, OS-only import allowlist, and 9-symbol
 // BowfinAbiV2 Export Directory auditing before LoadLibraryW runs on Windows.
 fn validate_shared_object_container_bytes(
-    object_format: ObjectFormat,
+    target: NativeTarget,
     so_bytes: &[u8],
 ) -> Result<(), NativeSessionError> {
-    match object_format {
-        ObjectFormat::Elf => {
+    match (target.object_format(), target.environment()) {
+        (ObjectFormat::Elf, TargetEnvironment::HostedOs) => {
             if so_bytes.len() < 4 || &so_bytes[..4] != b"\x7fELF" {
                 return Err(NativeSessionError::DlopenFailed(
                     "shared-object image lacks valid 0x7fELF magic header".to_owned(),
@@ -601,7 +612,7 @@ fn validate_shared_object_container_bytes(
             }
             Ok(())
         }
-        ObjectFormat::PeCoff => {
+        (ObjectFormat::PeCoff, TargetEnvironment::HostedOs) => {
             match audit_pe_coff_dll_bytes_classified(so_bytes, "staged Windows session DLL") {
                 Ok(_) => Ok(()),
                 Err(PeDllAuditError::ContainerOrHardening(reason)) => {
@@ -613,6 +624,12 @@ fn validate_shared_object_container_bytes(
                     Err(NativeSessionError::MissingSymbol { symbol, detail })
                 }
             }
+        }
+        (ObjectFormat::Elf, TargetEnvironment::Freestanding)
+        | (ObjectFormat::PeCoff, TargetEnvironment::Freestanding) => {
+            Err(NativeSessionError::UnsupportedPlatform(
+                "freestanding bare-metal targets do not support dynamic shared-object containers",
+            ))
         }
     }
 }
@@ -853,6 +870,11 @@ impl SessionScratchDir {
         target: NativeTarget,
     ) -> Result<PathBuf, NativeSessionError> {
         use std::io::Write as _;
+        if target.environment() == TargetEnvironment::Freestanding {
+            return Err(NativeSessionError::UnsupportedPlatform(
+                "freestanding bare-metal targets do not support dynamic shared-object staging",
+            ));
+        }
         let staged_path = self.dir.join(format!(
             "{}bowfin_staged_v2{}",
             target.shared_library_prefix(),
@@ -1104,7 +1126,7 @@ impl<'a> NativeExecutionSessionV2<'a> {
                 shared_object_path.display()
             ))
         })?;
-        validate_shared_object_container_bytes(target.object_format(), &so_bytes)?;
+        validate_shared_object_container_bytes(target, &so_bytes)?;
         let artifact_sha256 = sha256_digest(&so_bytes);
         let byte_len = so_bytes.len();
 
@@ -1777,15 +1799,15 @@ impl<'a> NativeExecutionSessionV2<'a> {
             BowfinStatus::LimitCallDepth => ErrorKind::ConfiguredLimit("call depth"),
             BowfinStatus::LimitExprDepth => ErrorKind::ConfiguredLimit("expression depth"),
             BowfinStatus::LimitStorage => {
-                if self.ctx.reserved_flags == STOP_SUBKIND_LIVE_SENSOR_COUNT {
+                if self.ctx.stop_subkind == STOP_SUBKIND_LIVE_SENSOR_COUNT {
                     ErrorKind::ConfiguredLimit("live Sensor count")
                 } else {
                     ErrorKind::ConfiguredLimit("working storage")
                 }
             }
             BowfinStatus::HostFailure => {
-                if self.ctx.reserved_flags == STOP_SUBKIND_HOST_RELEASE_FAILURE
-                    || self.ctx.reserved_flags == STOP_SUBKIND_HOST_BOUNDARY_FAILURE
+                if self.ctx.stop_subkind == STOP_SUBKIND_HOST_RELEASE_FAILURE
+                    || self.ctx.stop_subkind == STOP_SUBKIND_HOST_BOUNDARY_FAILURE
                 {
                     ErrorKind::Host("modeled abstract Host")
                 } else {
@@ -2614,11 +2636,29 @@ mod tests {
         };
 
         // 1. Elf container gate requires 0x7fELF header.
-        assert!(validate_shared_object_container_bytes(ObjectFormat::Elf, b"\x7fELFvalid").is_ok());
-        let elf_err =
-            validate_shared_object_container_bytes(ObjectFormat::Elf, b"MZnot_elf").unwrap_err();
+        assert!(validate_shared_object_container_bytes(
+            NativeTarget::X86_64UnknownLinuxGnu,
+            b"\x7fELFvalid"
+        )
+        .is_ok());
+        let elf_err = validate_shared_object_container_bytes(
+            NativeTarget::X86_64UnknownLinuxGnu,
+            b"MZnot_elf",
+        )
+        .unwrap_err();
         assert!(matches!(elf_err, NativeSessionError::DlopenFailed(_)));
         assert!(!elf_err.to_string().as_bytes().contains(&0x60));
+        // Freestanding ARM ELF targets fail closed rather than passing the hosted Linux ELF container check.
+        let freestanding_err = validate_shared_object_container_bytes(
+            NativeTarget::Thumbv7emNoneEabihf,
+            b"\x7fELFvalid",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            freestanding_err,
+            NativeSessionError::UnsupportedPlatform(_)
+        ));
+        assert!(!freestanding_err.to_string().as_bytes().contains(&0x60));
 
         // 2. PeCoff container gate runs full PE32+ DLL hardening, OS-import, and
         //    9-export verification before LoadLibraryW, mapping structural/hardening
@@ -2630,7 +2670,11 @@ mod tests {
             &["KERNEL32.dll", "msvcrt.dll"],
             &req_exports,
         );
-        assert!(validate_shared_object_container_bytes(ObjectFormat::PeCoff, &valid_dll).is_ok());
+        assert!(validate_shared_object_container_bytes(
+            NativeTarget::X86_64PcWindowsGnu,
+            &valid_dll
+        )
+        .is_ok());
 
         let unhardened_dll = build_synthetic_pe32_plus_dll(
             0x0002 | 0x2000,
@@ -2638,9 +2682,11 @@ mod tests {
             &["KERNEL32.dll"],
             &req_exports,
         );
-        let unhardened_err =
-            validate_shared_object_container_bytes(ObjectFormat::PeCoff, &unhardened_dll)
-                .unwrap_err();
+        let unhardened_err = validate_shared_object_container_bytes(
+            NativeTarget::X86_64PcWindowsGnu,
+            &unhardened_dll,
+        )
+        .unwrap_err();
         assert!(matches!(
             unhardened_err,
             NativeSessionError::DlopenFailed(_)
@@ -2659,9 +2705,11 @@ mod tests {
             &["KERNEL32.dll"],
             &no_handshake,
         );
-        let missing_hs_err =
-            validate_shared_object_container_bytes(ObjectFormat::PeCoff, &no_handshake_dll)
-                .unwrap_err();
+        let missing_hs_err = validate_shared_object_container_bytes(
+            NativeTarget::X86_64PcWindowsGnu,
+            &no_handshake_dll,
+        )
+        .unwrap_err();
         assert!(matches!(
             missing_hs_err,
             NativeSessionError::MissingSymbol {

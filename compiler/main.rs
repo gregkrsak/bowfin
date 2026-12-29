@@ -414,11 +414,11 @@ run & audit Options:
 build Options:
   --function <name>                  Entry function identifier to compile (required)
   --experimental-native              Enable experimental Stage N2B-2 native compilation (required)
-  --target <triple>                  Select native target triple (x86_64-unknown-linux-gnu or x86_64-pc-windows-gnu)
-  --backend <llvm|c>                 Compile a native x86-64 executable via llvm or c
+  --target <triple>                  Select native target triple (x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu, or thumbv7em-none-eabihf)
+  --backend <llvm|c>                 Compile a native executable via llvm or c
   --emit-llvm [<path>]               Emit textual LLVM IR (.ll) without running host native tools
   --emit-c [<path>]                  Emit Restricted C17 source (.c) without running host tools
-  -o, --output <path>                Output path (defaults to <stem> or <stem>.exe, <stem>.ll, or <stem>.c)
+  -o, --output <path>                Output path (defaults to <stem>, <stem>.exe, <stem>.elf, <stem>.ll, or <stem>.c)
   --llc <path>                       Override LLVM llc-18 binary path (or set BOWFIN_LLC)
   --gcc <path>                       Override authentic GNU gcc binary path (or set BOWFIN_GCC)
   (Also accepts trusted profile options from '{COMMAND} --help-profiles', --max-source-bytes,
@@ -848,6 +848,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     use execution::{
         admit_native_build_for_target, AdmissionLimits, NativeBackend, NativeBuildError,
         NativeBuildRequest, NativeOutputMode, NativeRejectionDiagnostic, NativeTarget,
+        TargetEnvironment,
     };
 
     let mut args = args.peekable();
@@ -967,7 +968,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             "--target" => {
                 let Some(parsed_target) = NativeTarget::from_triple(&value) else {
                     eprintln!(
-                        "error: unsupported native target (expected x86_64-unknown-linux-gnu or x86_64-pc-windows-gnu)"
+                        "error: unsupported native target (expected x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu, or thumbv7em-none-eabihf)"
                     );
                     return Err(2);
                 };
@@ -1090,29 +1091,50 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         Some(target) => target,
         None => {
             eprintln!(
-                "error: current host platform has no default native target; pass --target <x86_64-unknown-linux-gnu|x86_64-pc-windows-gnu> with --emit-llvm or --emit-c"
+                "error: current host platform has no default native target; pass --target <x86_64-unknown-linux-gnu|x86_64-pc-windows-gnu|thumbv7em-none-eabihf> with --emit-llvm or --emit-c"
             );
             return Err(2);
         }
     };
+    // Reject freestanding bare-metal linking and cross-OS hosted linking
+    // fail-closed before running frontend preparation or host toolchains.
     if matches!(
         mode,
         NativeOutputMode::Executable(_) | NativeOutputMode::SharedObject(_)
-    ) && host_target != Some(selected_target)
-    {
-        match host_target {
-            Some(host) => eprintln!(
-                "error: cross-target native executable linking from host {} to target {} is not supported in Stage N2B-2; pass --emit-llvm or --emit-c for offline cross-target emission",
-                host.triple(),
-                selected_target.triple()
-            ),
-            None => eprintln!(
-                "error: native executable linking for target {} requires a matching {} host; pass --emit-llvm or --emit-c for offline cross-target emission",
-                selected_target.triple(),
-                selected_target.triple()
-            ),
+    ) {
+        if selected_target.environment() == TargetEnvironment::Freestanding {
+            let kind = match mode {
+                NativeOutputMode::SharedObject(_) => "shared-object linking",
+                _ => "freestanding native executable linking",
+            };
+            match host_target {
+                Some(host) => eprintln!(
+                    "error: {kind} from host {} to target {} is not yet supported; pass --emit-llvm or --emit-c for offline cross-target emission",
+                    host.triple(),
+                    selected_target.triple()
+                ),
+                None => eprintln!(
+                    "error: {kind} for freestanding target {} is not yet supported; pass --emit-llvm or --emit-c for offline cross-target emission",
+                    selected_target.triple()
+                ),
+            }
+            return Err(2);
         }
-        return Err(2);
+        if host_target != Some(selected_target) {
+            match host_target {
+                Some(host) => eprintln!(
+                    "error: cross-target native executable linking from host {} to target {} is not supported in Stage N2B-2; pass --emit-llvm or --emit-c for offline cross-target emission",
+                    host.triple(),
+                    selected_target.triple()
+                ),
+                None => eprintln!(
+                    "error: native executable linking for target {} requires a matching {} host; pass --emit-llvm or --emit-c for offline cross-target emission",
+                    selected_target.triple(),
+                    selected_target.triple()
+                ),
+            }
+            return Err(2);
+        }
     }
     if admission.validate().is_err() {
         eprintln!("error: configured build limit is zero or exceeds supported maximum");
@@ -1298,12 +1320,22 @@ fn derive_default_build_output(
         execution::NativeOutputMode::Executable(_) => {
             PathBuf::from(format!("{stem}{}", target.executable_suffix()))
         }
-        // Derive a target-conventional shared-library filename when shared-object mode is selected.
-        execution::NativeOutputMode::SharedObject(_) => PathBuf::from(format!(
-            "{}{stem}{}",
-            target.shared_library_prefix(),
-            target.shared_library_suffix()
-        )),
+        // Derive a target-conventional shared-library filename on hosted targets,
+        // and fail closed on freestanding bare-metal targets with no dynamic loader.
+        execution::NativeOutputMode::SharedObject(_) => {
+            if target.environment() == execution::TargetEnvironment::Freestanding {
+                eprintln!(
+                    "error: shared-object output is not supported on freestanding target {}",
+                    target.triple()
+                );
+                return Err(2);
+            }
+            PathBuf::from(format!(
+                "{}{stem}{}",
+                target.shared_library_prefix(),
+                target.shared_library_suffix()
+            ))
+        }
     })
 }
 
@@ -1448,6 +1480,35 @@ mod tests {
                 win64
             ),
             Ok(PathBuf::from("sentinel.dll"))
+        );
+        let cm4f = NativeTarget::Thumbv7emNoneEabihf;
+        assert_eq!(
+            derive_default_build_output(
+                "examples/sentinel.bow",
+                NativeOutputMode::EmitLlvmIr,
+                cm4f
+            ),
+            Ok(PathBuf::from("sentinel.ll"))
+        );
+        assert_eq!(
+            derive_default_build_output("examples/sentinel.bow", NativeOutputMode::EmitC17, cm4f),
+            Ok(PathBuf::from("sentinel.c"))
+        );
+        assert_eq!(
+            derive_default_build_output(
+                "examples/sentinel.bow",
+                NativeOutputMode::Executable(NativeBackend::Llvm),
+                cm4f
+            ),
+            Ok(PathBuf::from("sentinel.elf"))
+        );
+        assert_eq!(
+            derive_default_build_output(
+                "examples/sentinel.bow",
+                NativeOutputMode::SharedObject(NativeBackend::Llvm),
+                cm4f
+            ),
+            Err(2)
         );
         assert_eq!(
             derive_default_build_output("", NativeOutputMode::EmitC17, win64),

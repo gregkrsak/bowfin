@@ -275,7 +275,7 @@ mod tests {
             assert_eq!(offset_of!(BowfinExecCtx, custody_table), 328);
             assert_eq!(offset_of!(BowfinExecCtx, host_ops), 336);
             assert_eq!(offset_of!(BowfinExecCtx, terminal_state_tag), 344);
-            assert_eq!(offset_of!(BowfinExecCtx, reserved_flags), 348);
+            assert_eq!(offset_of!(BowfinExecCtx, stop_subkind), 348);
             assert_eq!(size_of::<BowfinExecCtx>(), 352);
         }
 
@@ -2187,5 +2187,322 @@ fn demo() -> Result<success: Reading, failure: SensorError> effects io {
             .unwrap_err()
             .to_string()
             .contains("unsupported target triple"));
+    }
+
+    // Audit every line of an emitted Direct LLVM IR module to verify that
+    // pointer allocas, pointer loads, pointer stores, stack cleanup-frame
+    // allocas, and pointer-only metadata global tables use the target's exact
+    // pointer alignment (4 on 32-bit ARM AAPCS, 8 on 64-bit x86_64) while
+    // 64-bit integer operations and BowfinRangeMetaV2 tables stay align 8.
+    fn assert_llvm_ir_pointer_alignment(ir: &str, expected_ptr_align: u32, label: &str) {
+        let forbidden_ptr_align = if expected_ptr_align == 4 { 8 } else { 4 };
+        let mut saw_ptr_mem_op = false;
+        for (line_no, raw_line) in ir.lines().enumerate() {
+            let line = raw_line.trim();
+            let is_ptr_mem_op = line.contains("= alloca ptr,")
+                || line.contains("= load ptr,")
+                || line.starts_with("store ptr ")
+                || line.contains("= alloca %BowfinCleanupFrameV2,");
+            let is_ptr_meta_global = line.starts_with("@bowfin_v2_rec_fields_")
+                || line.starts_with("@bowfin_v2_records =")
+                || line.starts_with("@bowfin_v2_functions =")
+                || line.starts_with("@bowfin_v2_module_meta =");
+
+            if is_ptr_mem_op || is_ptr_meta_global {
+                if is_ptr_mem_op {
+                    saw_ptr_mem_op = true;
+                }
+                let want_suffix = format!(", align {expected_ptr_align}");
+                let bad_suffix = format!(", align {forbidden_ptr_align}");
+                assert!(
+                    line.ends_with(&want_suffix),
+                    "{label} line {}: expected pointer alignment {expected_ptr_align}, got: {line}",
+                    line_no + 1
+                );
+                assert!(
+                    !line.ends_with(&bad_suffix),
+                    "{label} line {}: forbidden pointer alignment {forbidden_ptr_align} in: {line}",
+                    line_no + 1
+                );
+            }
+
+            if line.starts_with("@bowfin_v2_ranges =")
+                || line.contains("= alloca i64,")
+                || line.contains("= load i64,")
+                || line.starts_with("store i64 ")
+            {
+                assert!(
+                    line.ends_with(", align 8"),
+                    "{label} line {}: 64-bit integer storage must keep align 8 on AAPCS and x86_64: {line}",
+                    line_no + 1
+                );
+            }
+        }
+        assert!(
+            saw_ptr_mem_op || !ir.contains("alloca ptr"),
+            "{label}: pointer operation scan invariant check"
+        );
+    }
+
+    // Verify Target #3 Phase 1 offline Direct LLVM IR and Restricted C17
+    // emission for NativeTarget::Thumbv7emNoneEabihf across all 38 eligible
+    // corpus examples, a multi-reference parameter fixture, and sentinel.bow,
+    // enforcing 4-byte AAPCS pointer alignment, freestanding .note.GNU-stack
+    // omission, cross-wired triple/datalayout rejection, and x86_64 parity.
+    #[test]
+    fn cortex_m4f_target_emits_all_38_examples_enforces_4_byte_ptr_alignment_and_preserves_x86_64_parity(
+    ) {
+        use super::abi::{
+            NativeTarget, LLVM_DATALAYOUT_THUMBV7EM_NONE_EABIHF, LLVM_DATALAYOUT_X86_64_LINUX_GNU,
+            LLVM_DATALAYOUT_X86_64_WINDOWS_GNU, TARGET_TRIPLE_THUMBV7EM_NONE_EABIHF,
+        };
+        use super::driver::{admit_native_build_for_target, NativeBuildRequest, NativeOutputMode};
+        use super::emit_c::emit_c17;
+        use super::emit_llvm::emit_llvm_ir;
+        use super::plan::lower_plan_for_target;
+        use super::prepare_named_native_module_v2_for_target;
+        use super::validate::ValidatedNativePlanV2;
+
+        let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("examples");
+        assert_eq!(ELIGIBLE_EXAMPLE_SPECS.len(), 38);
+
+        let scratch_dir = std::env::temp_dir().join(format!(
+            "bowfin-cm4f-corpus-{}-{}",
+            std::process::id(),
+            ELIGIBLE_EXAMPLE_SPECS.len()
+        ));
+        let _ = fs::create_dir_all(&scratch_dir);
+        let missing_llc = scratch_dir.join("missing-llc-18");
+        let missing_gcc = scratch_dir.join("missing-arm-none-eabi-gcc");
+
+        // 1. Emit offline --target thumbv7em-none-eabihf LLVM IR and C17 across
+        //    all 38 eligible corpus examples (direct roots + full ordinary closures).
+        let mut emitted_example_count = 0usize;
+        for &(file_name, direct_roots, driver_suffix, expected_closure_fns) in
+            ELIGIBLE_EXAMPLE_SPECS
+        {
+            let source = fs::read_to_string(examples_dir.join(file_name))
+                .unwrap_or_else(|e| panic!("read {file_name}: {e}"));
+
+            if !direct_roots.is_empty() {
+                let direct_exec = prepare_example_executable(file_name, &source, direct_roots);
+                for &root_name in direct_roots {
+                    let prep = prepare_named_native_module_v2_for_target(
+                        &direct_exec,
+                        root_name,
+                        NativeTarget::Thumbv7emNoneEabihf,
+                    )
+                    .unwrap_or_else(|e| panic!("{file_name}::{root_name} arm prepare: {e}"));
+                    let ir = prep
+                        .emit_llvm_ir()
+                        .unwrap_or_else(|e| panic!("{file_name}::{root_name} arm llvm: {e}"));
+                    let c17 = prep
+                        .emit_c17()
+                        .unwrap_or_else(|e| panic!("{file_name}::{root_name} arm c17: {e}"));
+                    assert!(!ir.as_bytes().contains(&0x60));
+                    assert!(!c17.as_bytes().contains(&0x60));
+                    assert!(!c17.contains("__int128"));
+                    assert!(!ir.contains(".note.GNU-stack"));
+                    assert!(!ir.contains(".previous"));
+                    assert_llvm_ir_pointer_alignment(
+                        &ir,
+                        4,
+                        &format!("{file_name}::{root_name} (thumbv7em)"),
+                    );
+                }
+            }
+
+            let wrapped = format!("{source}\n{driver_suffix}\n");
+            let executable = prepare_example_executable(file_name, &wrapped, &["__n2a_driver"]);
+            let ll_out = scratch_dir.join(format!("{file_name}.ll"));
+            let c_out = scratch_dir.join(format!("{file_name}.c"));
+
+            let s_ll = admit_native_build_for_target(
+                &executable,
+                "__n2a_driver",
+                NativeTarget::Thumbv7emNoneEabihf,
+            )
+            .unwrap_or_else(|e| panic!("admit {file_name} arm llvm: {e}"));
+            assert_eq!(s_ll.target(), NativeTarget::Thumbv7emNoneEabihf);
+            s_ll.finish(&NativeBuildRequest {
+                mode: NativeOutputMode::EmitLlvmIr,
+                output_path: ll_out.clone(),
+                llc_override: Some(missing_llc.clone()),
+                gcc_override: Some(missing_gcc.clone()),
+            })
+            .unwrap_or_else(|e| panic!("emit-llvm {file_name} arm: {e}"));
+
+            let s_c = admit_native_build_for_target(
+                &executable,
+                "__n2a_driver",
+                NativeTarget::Thumbv7emNoneEabihf,
+            )
+            .unwrap_or_else(|e| panic!("admit {file_name} arm c17: {e}"));
+            s_c.finish(&NativeBuildRequest {
+                mode: NativeOutputMode::EmitC17,
+                output_path: c_out.clone(),
+                llc_override: Some(missing_llc.clone()),
+                gcc_override: Some(missing_gcc.clone()),
+            })
+            .unwrap_or_else(|e| panic!("emit-c {file_name} arm: {e}"));
+
+            let ir_text = fs::read_to_string(&ll_out).expect("read arm .ll");
+            let c_text = fs::read_to_string(&c_out).expect("read arm .c");
+            assert!(!ir_text.as_bytes().contains(&0x60));
+            assert!(!c_text.as_bytes().contains(&0x60));
+            assert!(!c_text.contains("__int128"));
+            assert!(ir_text.contains(&format!(
+                "target datalayout = \"{LLVM_DATALAYOUT_THUMBV7EM_NONE_EABIHF}\""
+            )));
+            assert!(ir_text.contains(&format!(
+                "target triple = \"{TARGET_TRIPLE_THUMBV7EM_NONE_EABIHF}\""
+            )));
+            assert!(!ir_text.contains(".note.GNU-stack"));
+            assert!(!ir_text.contains(".previous"));
+            assert!(!ir_text.contains("module asm"));
+            assert!(!ir_text.contains("dllexport"));
+            assert!(c_text.contains("Target Triple  : thumbv7em-none-eabihf"));
+            assert_llvm_ir_pointer_alignment(&ir_text, 4, file_name);
+
+            let prep_check = prepare_named_native_module_v2_for_target(
+                &executable,
+                "__n2a_driver",
+                NativeTarget::Thumbv7emNoneEabihf,
+            )
+            .expect("prepare check");
+            assert_eq!(prep_check.plan().functions.len(), expected_closure_fns);
+            emitted_example_count += 1;
+        }
+        let _ = fs::remove_dir_all(&scratch_dir);
+        assert_eq!(emitted_example_count, 38);
+
+        // 2. Multi-reference parameter fixture exercising consecutive 4-byte ptr
+        //    slots inside BowfinArgs_N (offsets 0, 4, 8 on 32-bit AAPCS vs 0, 8, 16
+        //    on 64-bit x86_64) plus DerefRead, DerefWrite, ReadRefField, WriteRefField,
+        //    and CheckedAdd/CheckedSub range math.
+        let multi_ref_src = "// Multi-reference alignment and range math regression fixture.\n            type Small = range -50..150;\n            record Pair { left: Small, right: Small }\n            fn mk_small(v: Small) -> Small { return v; }\n            fn combine_refs(a: &Small, b: &mut Small, p: &mut Pair, flag: &mut bool) -> Small {\n                *flag = !(*flag);\n                p.right = p.left + *a;\n                *b = p.right - 5;\n                return *b;\n            }\n            fn demo() -> Small {\n                let a = mk_small(20);\n                let mut b = mk_small(10);\n                let mut p = Pair { left: 30, right: 0 };\n                let mut flag = false;\n                let out = combine_refs(&a, &mut b, &mut p, &mut flag);\n                if flag { return out; }\n                return b;\n            }\n";
+        let multi_exec = prepare_execution(multi_ref_src, AdmissionLimits::default())
+            .expect("prepare multi_ref");
+
+        let linux_multi = prepare_named_native_module_v2_for_target(
+            &multi_exec,
+            "demo",
+            NativeTarget::X86_64UnknownLinuxGnu,
+        )
+        .expect("linux multi_ref");
+        let win_multi = prepare_named_native_module_v2_for_target(
+            &multi_exec,
+            "demo",
+            NativeTarget::X86_64PcWindowsGnu,
+        )
+        .expect("win64 multi_ref");
+        let arm_multi = prepare_named_native_module_v2_for_target(
+            &multi_exec,
+            "demo",
+            NativeTarget::Thumbv7emNoneEabihf,
+        )
+        .expect("arm multi_ref");
+
+        let linux_ir = linux_multi.emit_llvm_ir().expect("linux ir");
+        let win_ir = win_multi.emit_llvm_ir().expect("win64 ir");
+        let arm_ir = arm_multi.emit_llvm_ir().expect("arm ir");
+
+        // Confirm x86_64 Linux and Win64 keep align 8 on every pointer op and
+        // pointer metadata table, while 32-bit Cortex-M4F uses align 4 throughout.
+        assert_llvm_ir_pointer_alignment(&linux_ir, 8, "multi_ref linux x86_64");
+        assert_llvm_ir_pointer_alignment(&win_ir, 8, "multi_ref win64 x86_64");
+        assert_llvm_ir_pointer_alignment(&arm_ir, 4, "multi_ref thumbv7em");
+        assert!(arm_ir.contains("alloca ptr, align 4"));
+        assert!(arm_ir.contains("load ptr, ptr"));
+        assert!(!arm_ir.contains("alloca ptr, align 8"));
+        assert!(linux_ir.contains("alloca ptr, align 8"));
+        assert!(win_ir.contains("alloca ptr, align 8"));
+
+        // Confirm x86_64 Linux and Win64 LLVM IR remain byte-identical outside
+        // target header, hosted ELF .note.GNU-stack lines, and PE-COFF dllexport.
+        let normalized_win_to_linux = win_ir
+            .replacen(
+                &format!("target datalayout = \"{LLVM_DATALAYOUT_X86_64_WINDOWS_GNU}\""),
+                &format!("target datalayout = \"{LLVM_DATALAYOUT_X86_64_LINUX_GNU}\""),
+                1,
+            )
+            .replacen(
+                "target triple = \"x86_64-pc-windows-gnu\"\n\n",
+                "target triple = \"x86_64-unknown-linux-gnu\"\n\nmodule asm \".section \\22.note.GNU-stack\\22,\\22\\22,@progbits\"\nmodule asm \".previous\"\n\n",
+                1,
+            )
+            .replacen(
+                "@bowfin_v2_module_meta = dllexport constant %BowfinModuleMetaV2",
+                "@bowfin_v2_module_meta = constant %BowfinModuleMetaV2",
+                1,
+            );
+        assert_eq!(normalized_win_to_linux, linux_ir);
+
+        // Confirm C17 emission routes range ops through portable bowfin_i128_*
+        // helpers and keeps Linux ELF and ARM freestanding ELF C17 identical
+        // outside the Target Triple header banner line.
+        let linux_c = linux_multi.emit_c17().expect("linux c17");
+        let win_c = win_multi.emit_c17().expect("win64 c17");
+        let arm_c = arm_multi.emit_c17().expect("arm c17");
+        for (lbl, c_src) in [("linux", &linux_c), ("win64", &win_c), ("arm", &arm_c)] {
+            assert!(!c_src.as_bytes().contains(&0x60), "{lbl} backtick check");
+            assert!(!c_src.contains("__int128"), "{lbl} raw __int128 check");
+            assert!(c_src.contains("bowfin_i128_from_i64("), "{lbl} from_i64");
+            assert!(c_src.contains("bowfin_i128_add("), "{lbl} add");
+            assert!(c_src.contains("bowfin_i128_sub("), "{lbl} sub");
+            assert!(c_src.contains("bowfin_i128_cmp("), "{lbl} cmp");
+            assert!(c_src.contains("bowfin_i128_lo("), "{lbl} lo");
+            assert!(c_src.contains("bowfin_i128_hi("), "{lbl} hi");
+            assert!(c_src.contains("bowfin_i128_to_i64("), "{lbl} to_i64");
+        }
+        assert_eq!(
+            arm_c.replacen(
+                "Target Triple  : thumbv7em-none-eabihf",
+                "Target Triple  : x86_64-unknown-linux-gnu",
+                1
+            ),
+            linux_c
+        );
+        assert!(win_c.contains("#define BOWFIN_V2_DEFINING_MODULE_META 1"));
+        assert!(win_c
+            .contains("__declspec(dllexport) const BowfinModuleMetaV2 bowfin_v2_module_meta = {"));
+
+        // 3. Sentinel custody frames (cleanup_frame + TrustedRead ptr load) also
+        //    use align 4 on Cortex-M4F and align 8 on Linux/Win64.
+        let sentinel_src = include_str!("../../../examples/sentinel.bow");
+        let sentinel_limits = AdmissionLimits {
+            tokens: 2048,
+            frontend_work: 10_000_000_000_000_000,
+            working_storage: 1_073_741_824,
+            diagnostic_storage: 4_194_304,
+            ..AdmissionLimits::default()
+        };
+        let selection = Selection::sensor_demo(Scenario::Warning, Grants::ALL, &["monitor"])
+            .expect("selection");
+        let sentinel_exec =
+            prepare_execution_with_profile(sentinel_src, sentinel_limits, &selection)
+                .expect("prepare sentinel");
+        let arm_sentinel = prepare_named_native_module_v2_for_target(
+            &sentinel_exec,
+            "monitor",
+            NativeTarget::Thumbv7emNoneEabihf,
+        )
+        .expect("arm sentinel");
+        let arm_sentinel_ir = arm_sentinel.emit_llvm_ir().expect("arm sentinel ir");
+        assert!(arm_sentinel_ir.contains("%cleanup_frame = alloca %BowfinCleanupFrameV2, align 4"));
+        assert_llvm_ir_pointer_alignment(&arm_sentinel_ir, 4, "sentinel.bow thumbv7em");
+
+        // 4. Cross-wired Cortex-M4F triple / datalayout combinations fail closed.
+        let admitted = admit_named_entry(&multi_exec, "demo").expect("admit multi_ref");
+        let mut bad_arm_dl =
+            lower_plan_for_target(&admitted, NativeTarget::Thumbv7emNoneEabihf).expect("lower arm");
+        bad_arm_dl.llvm_datalayout = LLVM_DATALAYOUT_X86_64_LINUX_GNU.to_owned();
+        assert!(validate_plan(&admitted, &bad_arm_dl).is_err());
+        let forged = ValidatedNativePlanV2::forge_for_emitter_test(&multi_exec, &bad_arm_dl);
+        assert!(emit_llvm_ir(&forged).is_err());
+        assert!(emit_c17(&forged).is_err());
     }
 }

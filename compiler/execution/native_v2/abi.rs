@@ -45,37 +45,71 @@ pub(in crate::execution) const TARGET_TRIPLE_X86_64_WINDOWS_GNU: &str = "x86_64-
 pub(in crate::execution) const LLVM_DATALAYOUT_X86_64_WINDOWS_GNU: &str =
     "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
 
+// Canonical target triple and pinned LLVM 18.1.7 datalayout for 32-bit
+// bare-metal ARM Cortex-M4F hard-float native codegen (Target #3 in
+// docs/TARGET_ROADMAP.md). Under AAPCS (ARM EABI), pointers and function
+// pointers are 32-bit and 4-byte aligned (p:32:32, Fi8), 64-bit integers keep
+// 8-byte natural alignment (i64:64), aggregates align up to 32 bits (a:0:32)
+// unless promoted by an 8-byte member, native registers are 32-bit (n32), and
+// the call stack maintains 64-bit alignment (S64).
+pub(in crate::execution) const TARGET_TRIPLE_THUMBV7EM_NONE_EABIHF: &str = "thumbv7em-none-eabihf";
+pub(in crate::execution) const LLVM_DATALAYOUT_THUMBV7EM_NONE_EABIHF: &str =
+    "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64";
+
 // Binary container and object-file format targeted by Stage N2B-2 codegen.
+// Always pair ObjectFormat checks with TargetEnvironment so bare-metal ARM
+// EABI ELF is never conflated with hosted 64-bit Linux GNU ELF.
 // Kept concrete and zero-generic to satisfy TC-001 (scripts/verify-rustc-164250.py).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectFormat {
-    // Executable and Linkable Format used on x86_64-unknown-linux-gnu.
+    // Executable and Linkable Format used on Linux GNU and bare-metal ARM EABI.
     Elf,
     // Portable Executable / Common Object File Format used on x86_64-pc-windows-gnu.
     PeCoff,
 }
 
-// Closed descriptor for supported Stage N2B-2 x86_64 native compilation targets.
+// Operating environment classification distinguishing hosted OS targets (which
+// provide an OS process entry, dynamic shared-library loader, and GNU stack
+// notes on ELF) from freestanding bare-metal microcontroller targets (zero OS,
+// zero dynamic loader, and zero hosted GNU stack note directives).
+// Kept concrete and zero-generic to satisfy TC-001 (scripts/verify-rustc-164250.py).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetEnvironment {
+    // Hosted operating-system process and dynamic-loader environment.
+    HostedOs,
+    // Bare-metal freestanding execution environment with no OS or libc.
+    Freestanding,
+}
+
+// Closed descriptor for supported Stage N2B-2 native compilation targets.
 // Owns target triple, verified LLVM 18.1.7 datalayout, binary object format,
-// standalone executable suffix, and dynamic shared-library naming conventions.
+// execution environment, pointer width and alignment, standalone executable
+// suffix, and hosted dynamic shared-library naming conventions.
 // Kept concrete and zero-generic to satisfy TC-001 (scripts/verify-rustc-164250.py).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeTarget {
-    // Target #1: 64-bit Linux GNU System V AMD64 ELF.
+    // Target #1: 64-bit Linux GNU System V AMD64 hosted ELF.
     X86_64UnknownLinuxGnu,
-    // Target #2: 64-bit Windows MinGW-w64 Win64 PE-COFF.
+    // Target #2: 64-bit Windows MinGW-w64 Win64 hosted PE-COFF.
     X86_64PcWindowsGnu,
+    // Target #3: 32-bit bare-metal ARM Cortex-M4F hard-float freestanding ELF.
+    Thumbv7emNoneEabihf,
 }
 
 impl NativeTarget {
     // Complete closed list of supported Stage N2B-2 native compilation targets.
-    pub const ALL: [Self; 2] = [Self::X86_64UnknownLinuxGnu, Self::X86_64PcWindowsGnu];
+    pub const ALL: [Self; 3] = [
+        Self::X86_64UnknownLinuxGnu,
+        Self::X86_64PcWindowsGnu,
+        Self::Thumbv7emNoneEabihf,
+    ];
 
     // Canonical LLVM and toolchain target triple string for this target.
     pub const fn triple(self) -> &'static str {
         match self {
             Self::X86_64UnknownLinuxGnu => TARGET_TRIPLE_X86_64_LINUX_GNU,
             Self::X86_64PcWindowsGnu => TARGET_TRIPLE_X86_64_WINDOWS_GNU,
+            Self::Thumbv7emNoneEabihf => TARGET_TRIPLE_THUMBV7EM_NONE_EABIHF,
         }
     }
 
@@ -84,38 +118,68 @@ impl NativeTarget {
         match self {
             Self::X86_64UnknownLinuxGnu => LLVM_DATALAYOUT_X86_64_LINUX_GNU,
             Self::X86_64PcWindowsGnu => LLVM_DATALAYOUT_X86_64_WINDOWS_GNU,
+            Self::Thumbv7emNoneEabihf => LLVM_DATALAYOUT_THUMBV7EM_NONE_EABIHF,
         }
     }
 
     // Binary object-file and executable container format for this target.
     pub const fn object_format(self) -> ObjectFormat {
         match self {
-            Self::X86_64UnknownLinuxGnu => ObjectFormat::Elf,
+            Self::X86_64UnknownLinuxGnu | Self::Thumbv7emNoneEabihf => ObjectFormat::Elf,
             Self::X86_64PcWindowsGnu => ObjectFormat::PeCoff,
         }
     }
 
-    // Default filename suffix appended to linked standalone executables.
+    // Execution environment classification (HostedOs vs Freestanding) for this target.
+    pub const fn environment(self) -> TargetEnvironment {
+        match self {
+            Self::X86_64UnknownLinuxGnu | Self::X86_64PcWindowsGnu => TargetEnvironment::HostedOs,
+            Self::Thumbv7emNoneEabihf => TargetEnvironment::Freestanding,
+        }
+    }
+
+    // Native data and function pointer byte width on this target (8 on x86_64, 4 on Cortex-M4F).
+    pub const fn pointer_byte_size(self) -> u32 {
+        match self {
+            Self::X86_64UnknownLinuxGnu | Self::X86_64PcWindowsGnu => 8,
+            Self::Thumbv7emNoneEabihf => 4,
+        }
+    }
+
+    // Required natural byte alignment for pointer loads, stores, allocas, and
+    // pointer-only metadata aggregates on this target (8 on x86_64, 4 on AAPCS).
+    pub const fn pointer_align(self) -> u32 {
+        match self {
+            Self::X86_64UnknownLinuxGnu | Self::X86_64PcWindowsGnu => 8,
+            Self::Thumbv7emNoneEabihf => 4,
+        }
+    }
+
+    // Default filename suffix appended to linked standalone executables or firmware ELF images.
     pub const fn executable_suffix(self) -> &'static str {
         match self {
             Self::X86_64UnknownLinuxGnu => "",
             Self::X86_64PcWindowsGnu => ".exe",
+            Self::Thumbv7emNoneEabihf => ".elf",
         }
     }
 
-    // Default filename prefix prepended to linked dynamic shared libraries.
+    // Default filename prefix prepended to linked dynamic shared libraries on
+    // hosted targets (empty on freestanding targets, which reject SharedObject).
     pub const fn shared_library_prefix(self) -> &'static str {
         match self {
             Self::X86_64UnknownLinuxGnu => "lib",
-            Self::X86_64PcWindowsGnu => "",
+            Self::X86_64PcWindowsGnu | Self::Thumbv7emNoneEabihf => "",
         }
     }
 
-    // Default filename suffix appended to linked dynamic shared libraries.
+    // Default filename suffix appended to linked dynamic shared libraries on
+    // hosted targets (empty on freestanding targets, which reject SharedObject).
     pub const fn shared_library_suffix(self) -> &'static str {
         match self {
             Self::X86_64UnknownLinuxGnu => ".so",
             Self::X86_64PcWindowsGnu => ".dll",
+            Self::Thumbv7emNoneEabihf => "",
         }
     }
 
@@ -125,15 +189,18 @@ impl NativeTarget {
         match triple {
             TARGET_TRIPLE_X86_64_LINUX_GNU => Some(Self::X86_64UnknownLinuxGnu),
             TARGET_TRIPLE_X86_64_WINDOWS_GNU => Some(Self::X86_64PcWindowsGnu),
+            TARGET_TRIPLE_THUMBV7EM_NONE_EABIHF => Some(Self::Thumbv7emNoneEabihf),
             _ => None,
         }
     }
 
-    // Resolve a host (target_arch, target_os) pair to its native codegen target.
-    // On 64-bit Windows hosts, both MSVC-built bowfin.exe release binaries and
-    // GNU-built developer binaries map directly to X86_64PcWindowsGnu because
-    // both toolchains share the Microsoft x64 calling convention and BowfinAbiV2
-    // passes only fixed-width integer scalars and pointers across boundaries.
+    // Resolve a host (target_arch, target_os) pair to its hosted native codegen
+    // target. Freestanding bare-metal targets never run the host compiler binary
+    // and therefore never resolve as a host target. On 64-bit Windows hosts, both
+    // MSVC-built bowfin.exe release binaries and GNU-built developer binaries map
+    // directly to X86_64PcWindowsGnu because both toolchains share the Microsoft
+    // x64 calling convention and BowfinAbiV2 passes only fixed-width integer
+    // scalars and pointers across boundaries.
     pub fn resolve_host_target(arch: &str, os: &str) -> Option<Self> {
         match (arch, os) {
             ("x86_64", "linux") => Some(Self::X86_64UnknownLinuxGnu),
@@ -178,7 +245,7 @@ pub(in crate::execution) const NO_SITE_ID: u32 = u32::MAX;
 // Sentinel stored in BowfinStopSiteV2::range_id for non-range-trap sites.
 pub(in crate::execution) const NO_RANGE_ID: u32 = u32::MAX;
 
-// Stop subkind codes stored in BowfinExecCtx::reserved_flags to distinguish
+// Stop subkind codes stored in BowfinExecCtx::stop_subkind to distinguish
 // specific configured-limit or host-failure stop reasons without altering the
 // frozen BowfinStatus 0..=8 enum encoding.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -420,6 +487,19 @@ impl BowfinResourceHandleV2 {
     pub(in crate::execution) const fn raw(self) -> u64 {
         self.0
     }
+}
+
+// Stack-allocated intrusive cleanup frame node linked through
+// BowfinExecCtx::cleanup_frame_head across active resource-bearing frames,
+// mirroring BowfinCleanupFrameV2 in bowfin_rt_v2.h byte-for-byte (16 bytes on
+// 64-bit targets, 12 bytes on 32-bit AAPCS targets).
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::execution) struct BowfinCleanupFrameV2 {
+    pub(in crate::execution) prev: *mut BowfinCleanupFrameV2,
+    pub(in crate::execution) function_id: u32,
+    pub(in crate::execution) reserved_pad: u32,
 }
 
 // Fixed-capacity physical Sensor token slot inside BowfinCustodySessionV2.
@@ -734,14 +814,15 @@ pub(in crate::execution) const fn reconstruct_trap_value(lo: u64, hi: i64) -> i1
 }
 
 // Custody-capable Stage N2 execution context passed as the first pointer to
-// every generated bowfin_fn_N (352 bytes on 64-bit targets, 8-byte aligned).
+// every generated bowfin_fn_N (352 bytes on 64-bit targets, 344 bytes on
+// 32-bit AAPCS targets, 8-byte aligned on all targets).
 //
 // Resource-free modules (has_trusted_profile == 0) keep all five Stage N2B-2
 // tail fields zeroed/null throughout execution. Modules compiled with an
 // approved trusted profile bind custody_table and host_ops before root entry,
 // maintain an intrusive stack-allocated cleanup_frame_head chain during active
 // resource frames, record terminal non-Ok stops in terminal_state_tag without
-// releasing retained live resources, and encode stop subkinds in reserved_flags.
+// releasing retained live resources, and encode stop subkinds in stop_subkind.
 #[cfg_attr(not(test), allow(dead_code))]
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
@@ -762,12 +843,14 @@ pub(in crate::execution) struct BowfinExecCtx {
     pub(in crate::execution) trace_align_pad: u32,
     pub(in crate::execution) trace_call_sites: [u32; TRACE_CALL_SITES_CAPACITY],
 
-    // Stage N2B-2 native custody and stop-subkind tail (offsets 320..352).
+    // Stage N2B-2 native custody and stop-subkind tail (offsets 320..352 on
+    // 64-bit targets; offsets 320..340 plus 4 bytes trailing align-8 padding
+    // to 344 bytes on 32-bit AAPCS targets).
     pub(in crate::execution) cleanup_frame_head: *mut c_void,
     pub(in crate::execution) custody_table: *mut c_void,
     pub(in crate::execution) host_ops: *mut c_void,
     pub(in crate::execution) terminal_state_tag: u32,
-    pub(in crate::execution) reserved_flags: u32,
+    pub(in crate::execution) stop_subkind: u32,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -792,7 +875,7 @@ impl BowfinExecCtx {
             custody_table: std::ptr::null_mut(),
             host_ops: std::ptr::null_mut(),
             terminal_state_tag: 0,
-            reserved_flags: 0,
+            stop_subkind: 0,
         }
     }
 
@@ -826,7 +909,7 @@ impl BowfinExecCtx {
             && self.custody_table.is_null()
             && self.host_ops.is_null()
             && self.terminal_state_tag == 0
-            && self.reserved_flags == 0
+            && self.stop_subkind == 0
     }
 }
 
@@ -889,16 +972,44 @@ const _: () = {
     assert!(offset_of!(BowfinExecCtx, custody_table) == 328);
     assert!(offset_of!(BowfinExecCtx, host_ops) == 336);
     assert!(offset_of!(BowfinExecCtx, terminal_state_tag) == 344);
-    assert!(offset_of!(BowfinExecCtx, reserved_flags) == 348);
+    assert!(offset_of!(BowfinExecCtx, stop_subkind) == 348);
     assert!(size_of::<BowfinExecCtx>() == 352);
 
+    assert!(size_of::<BowfinCleanupFrameV2>() == 16);
+    assert!(align_of::<BowfinCleanupFrameV2>() == 8);
     assert!(size_of::<BowfinHostOpsV2>() == 40);
     assert!(size_of::<BowfinRangeMetaV2>() == 32);
+    assert!(offset_of!(BowfinRangeMetaV2, min_val) == 16);
     assert!(size_of::<BowfinFieldMetaV2>() == 24);
     assert!(size_of::<BowfinRecordMetaV2>() == 32);
     assert!(size_of::<BowfinFunctionMetaV2>() == 16);
     assert!(offset_of!(BowfinModuleMetaV2, root_thunk) == 80);
     assert!(size_of::<BowfinModuleMetaV2>() == 144);
+};
+
+// Compile-time 32-bit AAPCS layout and field-offset invariants matching the
+// INTPTR_MAX == INT32_MAX static assertions in bowfin_rt_v2.h. On 32-bit ARM
+// EABI, pointers are 4 bytes (align 4) while i64/u64 retain 8-byte alignment,
+// placing 4 bytes of padding after BowfinRangeMetaV2::name (min_val @ 16) and
+// 4 bytes of trailing padding at the end of BowfinExecCtx (340 -> 344 bytes).
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(offset_of!(BowfinExecCtx, custody_table) == 324);
+    assert!(offset_of!(BowfinExecCtx, host_ops) == 328);
+    assert!(offset_of!(BowfinExecCtx, terminal_state_tag) == 332);
+    assert!(offset_of!(BowfinExecCtx, stop_subkind) == 336);
+    assert!(size_of::<BowfinExecCtx>() == 344);
+
+    assert!(size_of::<BowfinCleanupFrameV2>() == 12);
+    assert!(align_of::<BowfinCleanupFrameV2>() == 4);
+    assert!(size_of::<BowfinHostOpsV2>() == 20);
+    assert!(size_of::<BowfinRangeMetaV2>() == 32);
+    assert!(offset_of!(BowfinRangeMetaV2, min_val) == 16);
+    assert!(size_of::<BowfinFieldMetaV2>() == 20);
+    assert!(size_of::<BowfinRecordMetaV2>() == 24);
+    assert!(size_of::<BowfinFunctionMetaV2>() == 12);
+    assert!(offset_of!(BowfinModuleMetaV2, root_thunk) == 80);
+    assert!(size_of::<BowfinModuleMetaV2>() == 112);
 };
 
 #[cfg(test)]
@@ -1047,14 +1158,16 @@ mod tests {
         assert_eq!(encode_trusted_binding(Binding::SensorReleaseV1), 3);
     }
 
-    // Verify closed NativeTarget and ObjectFormat descriptor properties, exact
-    // LLVM 18.1.7 datalayout parity (differing solely in m:e vs m:w mangling),
-    // fail-closed triple parsing, and MSVC-compatible Windows host resolution.
+    // Verify closed NativeTarget, ObjectFormat, and TargetEnvironment descriptor
+    // properties across Target #1 (Linux x86_64), Target #2 (Win64 PE-COFF), and
+    // Target #3 (ARM Cortex-M4F freestanding ELF), including pointer width and
+    // alignment, fail-closed triple parsing, and hosted-only host resolution.
     #[test]
     fn native_target_and_object_format_descriptors_and_host_resolution() {
         let linux = super::NativeTarget::X86_64UnknownLinuxGnu;
         let win64 = super::NativeTarget::X86_64PcWindowsGnu;
-        assert_eq!(super::NativeTarget::ALL, [linux, win64]);
+        let cm4f = super::NativeTarget::Thumbv7emNoneEabihf;
+        assert_eq!(super::NativeTarget::ALL, [linux, win64, cm4f]);
 
         assert_eq!(linux.triple(), "x86_64-unknown-linux-gnu");
         assert_eq!(
@@ -1062,6 +1175,9 @@ mod tests {
             "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
         );
         assert_eq!(linux.object_format(), super::ObjectFormat::Elf);
+        assert_eq!(linux.environment(), super::TargetEnvironment::HostedOs);
+        assert_eq!(linux.pointer_byte_size(), 8);
+        assert_eq!(linux.pointer_align(), 8);
         assert_eq!(linux.executable_suffix(), "");
         assert_eq!(linux.shared_library_prefix(), "lib");
         assert_eq!(linux.shared_library_suffix(), ".so");
@@ -1072,9 +1188,25 @@ mod tests {
             "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
         );
         assert_eq!(win64.object_format(), super::ObjectFormat::PeCoff);
+        assert_eq!(win64.environment(), super::TargetEnvironment::HostedOs);
+        assert_eq!(win64.pointer_byte_size(), 8);
+        assert_eq!(win64.pointer_align(), 8);
         assert_eq!(win64.executable_suffix(), ".exe");
         assert_eq!(win64.shared_library_prefix(), "");
         assert_eq!(win64.shared_library_suffix(), ".dll");
+
+        assert_eq!(cm4f.triple(), "thumbv7em-none-eabihf");
+        assert_eq!(
+            cm4f.llvm_datalayout(),
+            "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
+        );
+        assert_eq!(cm4f.object_format(), super::ObjectFormat::Elf);
+        assert_eq!(cm4f.environment(), super::TargetEnvironment::Freestanding);
+        assert_eq!(cm4f.pointer_byte_size(), 4);
+        assert_eq!(cm4f.pointer_align(), 4);
+        assert_eq!(cm4f.executable_suffix(), ".elf");
+        assert_eq!(cm4f.shared_library_prefix(), "");
+        assert_eq!(cm4f.shared_library_suffix(), "");
 
         // Confirm every datalayout field outside the mangling token (m:e vs m:w)
         // is character-for-character identical across both x86_64 targets.
@@ -1091,6 +1223,10 @@ mod tests {
             super::NativeTarget::from_triple("x86_64-pc-windows-gnu"),
             Some(win64)
         );
+        assert_eq!(
+            super::NativeTarget::from_triple("thumbv7em-none-eabihf"),
+            Some(cm4f)
+        );
         for unsupported in [
             "",
             "x86_64-pc-windows-msvc",
@@ -1098,13 +1234,16 @@ mod tests {
             "x86_64-pc-linux-gnu",
             "i686-pc-windows-gnu",
             "aarch64-unknown-linux-gnu",
-            "thumbv7em-none-eabihf",
+            "thumbv7em-none-eabi",
+            "thumbv6m-none-eabi",
+            "arm-none-eabihf",
         ] {
             assert_eq!(super::NativeTarget::from_triple(unsupported), None);
         }
 
         // Verify arch and OS host mapping treats 64-bit Windows hosts identically
-        // regardless of whether bowfin.exe itself was compiled by MSVC or MinGW.
+        // regardless of whether bowfin.exe itself was compiled by MSVC or MinGW,
+        // and never maps freestanding ARM triples as a compiler host.
         assert_eq!(
             super::NativeTarget::resolve_host_target("x86_64", "linux"),
             Some(linux)
@@ -1112,6 +1251,10 @@ mod tests {
         assert_eq!(
             super::NativeTarget::resolve_host_target("x86_64", "windows"),
             Some(win64)
+        );
+        assert_eq!(
+            super::NativeTarget::resolve_host_target("arm", "none"),
+            None
         );
         assert_eq!(
             super::NativeTarget::resolve_host_target("aarch64", "linux"),

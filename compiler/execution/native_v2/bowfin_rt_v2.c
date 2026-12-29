@@ -45,7 +45,6 @@
 #include <io.h>
 #endif
 
-__extension__ typedef unsigned __int128 bowfin_rt_u128;
 
 #define BOWFIN_V2_DEFAULT_STEPS UINT64_C(1000000)
 #define BOWFIN_V2_DEFAULT_CALL_DEPTH 64u
@@ -79,11 +78,11 @@ BOWFIN_RT_V2_SESSION_EXPORT int bowfin_rt_v2_n2b_slots_are_zeroed(const BowfinEx
            ctx->custody_table == NULL &&
            ctx->host_ops == NULL &&
            ctx->terminal_state_tag == 0u &&
-           ctx->reserved_flags == 0u;
+           ctx->stop_subkind == 0u;
 }
 
 static int bowfin_rt_v2_ctx_custody_shape_valid(const BowfinExecCtx *ctx) {
-    if (ctx == NULL || ctx->terminal_state_tag != 0u || ctx->reserved_flags != 0u) {
+    if (ctx == NULL || ctx->terminal_state_tag != 0u || ctx->stop_subkind != 0u) {
         return 0;
     }
     if (ctx->custody_table == NULL && ctx->host_ops == NULL) {
@@ -127,7 +126,7 @@ BOWFIN_RT_V2_SESSION_EXPORT void bowfin_rt_v2_ctx_init(
     ctx->custody_table = NULL;
     ctx->host_ops = NULL;
     ctx->terminal_state_tag = 0u;
-    ctx->reserved_flags = BOWFIN_STOP_SUBKIND_NONE;
+    ctx->stop_subkind = BOWFIN_STOP_SUBKIND_NONE;
 }
 
 /* --- Deterministic sensor-demo host bindings & fixed-capacity custody --- */
@@ -385,7 +384,7 @@ static BowfinStatus bowfin_check_host_phase_gate(
     if (ops->phase_gate != NULL &&
         !ops->phase_gate(session, ordinal, invocation, phase)) {
         bowfin_rt_v2_prepare_stop(ctx, stop_site_id);
-        ctx->reserved_flags = BOWFIN_STOP_SUBKIND_HOST_BOUNDARY_FAILURE;
+        ctx->stop_subkind = BOWFIN_STOP_SUBKIND_HOST_BOUNDARY_FAILURE;
         return BOWFIN_STATUS_HOST_FAILURE;
     }
     return BOWFIN_STATUS_OK;
@@ -617,7 +616,7 @@ static BowfinStatus bowfin_release_live_sensor_handle(
     if (!ops->sensor_release(session, identity)) {
         bowfin_custody_push_audit(session, BOWFIN_AUDIT_RELEASE_FAILURE, identity, 0u);
         bowfin_rt_v2_prepare_stop(ctx, site_id);
-        ctx->reserved_flags = BOWFIN_STOP_SUBKIND_HOST_RELEASE_FAILURE;
+        ctx->stop_subkind = BOWFIN_STOP_SUBKIND_HOST_RELEASE_FAILURE;
         return BOWFIN_STATUS_HOST_FAILURE;
     }
 
@@ -767,7 +766,7 @@ BowfinStatus bowfin_rt_v2_trusted_open(
     }
     if (session->live_count >= session->sensor_limit) {
         bowfin_rt_v2_prepare_stop(ctx, row->call_stop_site_id);
-        ctx->reserved_flags = BOWFIN_STOP_SUBKIND_LIVE_SENSOR_COUNT;
+        ctx->stop_subkind = BOWFIN_STOP_SUBKIND_LIVE_SENSOR_COUNT;
         return BOWFIN_STATUS_LIMIT_STORAGE;
     }
     if (session->next_invocation == UINT64_MAX || session->next_sensor == UINT64_MAX) {
@@ -1284,7 +1283,7 @@ BOWFIN_RT_V2_SESSION_EXPORT BowfinStatus bowfin_rt_v2_invoke_root(
     } else if (meta->has_trusted_profile == 1u) {
         if (ctx->custody_table == NULL || ctx->host_ops == NULL ||
             ctx->cleanup_frame_head != NULL || ctx->terminal_state_tag != 0u ||
-            ctx->reserved_flags != 0u) {
+            ctx->stop_subkind != 0u) {
             return BOWFIN_STATUS_INTERNAL_INTEGRITY;
         }
     } else {
@@ -1337,7 +1336,7 @@ BOWFIN_RT_V2_SESSION_EXPORT BowfinStatus bowfin_rt_v2_invoke_root(
             const BowfinCustodySessionV2 *session =
                 (const BowfinCustodySessionV2 *)ctx->custody_table;
             if (ctx->cleanup_frame_head != NULL || ctx->terminal_state_tag != 0u ||
-                ctx->reserved_flags != 0u || session == NULL ||
+                ctx->stop_subkind != 0u || session == NULL ||
                 session->live_count != 0u || session->pending_finish_active != 0u ||
                 session->pending_open_active != 0u ||
                 session->protected_finish_present != 0u ||
@@ -1464,28 +1463,61 @@ static int bowfin_out_push_u32(BowfinOutputBuf *out, uint32_t v) {
     return bowfin_out_push_bytes(out, buf, (size_t)n);
 }
 
+/*
+ * Format a signed 128-bit two's-complement integer represented as (lo, hi)
+ * into a NUL-terminated ASCII decimal string in out_buf[48] without using
+ * non-standard 128-bit integer extensions or emitting 128-bit (__udivmodti4)
+ * or 64-bit (__aeabi_uldivmod) software division libcalls.
+ *
+ * Two's-complement negation is computed across the two 64-bit unsigned limbs
+ * (correctly handling the minimum 128-bit value -2^127 where hi == INT64_MIN
+ * and lo == 0), and base-10 extraction divides eight big-endian 16-bit limbs
+ * using pure 32-bit unsigned division and remainder by 10u.
+ */
 static void bowfin_format_i128(uint64_t lo, int64_t hi, char out_buf[48]) {
-    bowfin_rt_u128 bits = ((bowfin_rt_u128)lo) | (((bowfin_rt_u128)(uint64_t)hi) << 64);
-    bowfin_rt_u128 mag;
+    uint64_t mag_lo = lo;
+    uint64_t mag_hi = (uint64_t)hi;
+    uint16_t limbs[8];
     char rev[44];
     size_t rlen = 0u;
     size_t pos = 0u;
+    size_t top = 0u;
 
-    if (hi < 0) {
+    if (hi < INT64_C(0)) {
         out_buf[pos++] = '-';
-        mag = (~bits) + (bowfin_rt_u128)1u;
-    } else {
-        mag = bits;
+        mag_lo = (~mag_lo) + UINT64_C(1);
+        mag_hi = (~mag_hi) + (mag_lo == UINT64_C(0) ? UINT64_C(1) : UINT64_C(0));
     }
-    if (mag == 0u) {
+    if (mag_hi == UINT64_C(0) && mag_lo == UINT64_C(0)) {
         out_buf[pos++] = '0';
         out_buf[pos] = '\0';
         return;
     }
-    while (mag > 0u) {
-        unsigned digit = (unsigned)(mag % (bowfin_rt_u128)10u);
-        rev[rlen++] = (char)('0' + digit);
-        mag /= (bowfin_rt_u128)10u;
+
+    limbs[0] = (uint16_t)(mag_hi >> 48);
+    limbs[1] = (uint16_t)(mag_hi >> 32);
+    limbs[2] = (uint16_t)(mag_hi >> 16);
+    limbs[3] = (uint16_t)mag_hi;
+    limbs[4] = (uint16_t)(mag_lo >> 48);
+    limbs[5] = (uint16_t)(mag_lo >> 32);
+    limbs[6] = (uint16_t)(mag_lo >> 16);
+    limbs[7] = (uint16_t)mag_lo;
+
+    while (top < 8u && limbs[top] == 0u) {
+        ++top;
+    }
+    while (top < 8u) {
+        uint32_t rem = 0u;
+        size_t k;
+        for (k = top; k < 8u; ++k) {
+            uint32_t cur = (rem << 16) | (uint32_t)limbs[k];
+            limbs[k] = (uint16_t)(cur / 10u);
+            rem = cur % 10u;
+        }
+        rev[rlen++] = (char)('0' + rem);
+        while (top < 8u && limbs[top] == 0u) {
+            ++top;
+        }
     }
     while (rlen > 0u) {
         out_buf[pos++] = rev[--rlen];
@@ -1757,7 +1789,7 @@ static int bowfin_render_stop_error(
             );
             break;
         case BOWFIN_STATUS_LIMIT_STORAGE:
-            if (ctx->reserved_flags == BOWFIN_STOP_SUBKIND_LIVE_SENSOR_COUNT) {
+            if (ctx->stop_subkind == BOWFIN_STOP_SUBKIND_LIVE_SENSOR_COUNT) {
                 (void)bowfin_out_push_cstr(
                     out,
                     "configured tool limit exhausted: live Sensor count (not a nontermination proof)"
@@ -1770,8 +1802,8 @@ static int bowfin_render_stop_error(
             }
             break;
         case BOWFIN_STATUS_HOST_FAILURE:
-            if (ctx->reserved_flags == BOWFIN_STOP_SUBKIND_HOST_RELEASE_FAILURE ||
-                ctx->reserved_flags == BOWFIN_STOP_SUBKIND_HOST_BOUNDARY_FAILURE) {
+            if (ctx->stop_subkind == BOWFIN_STOP_SUBKIND_HOST_RELEASE_FAILURE ||
+                ctx->stop_subkind == BOWFIN_STOP_SUBKIND_HOST_BOUNDARY_FAILURE) {
                 (void)bowfin_out_push_cstr(
                     out,
                     "detected host/tool failure: modeled abstract Host"
