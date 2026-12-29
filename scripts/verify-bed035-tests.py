@@ -604,7 +604,7 @@ ISSUE_206_P1_COMPLETE_SHA256 = "9ea0965b27e1266c8ecc8e0f798def3dc48f300f85e44c51
 # trap/depth/truncation boundaries). Peeled prior to Issue #206 Phase 1
 # projection so every predecessor manifest, target count, and SHA-256 digest
 # stays byte-identical while hash-pinning the complete live 40-target active
-# (2,907) and 27-test Stage N2 ignored workspace inventories across both Linux
+# (2,907) and 28-test Stage N2 ignored workspace inventories across both Linux
 # and Windows runners.
 ISSUE_206_P2_ADDITIONS = {
     "lib.rs::execution::native_v2::driver::tests::cortex_m4f_production_executable_driver_audits_arm_elf_and_evicts_sensor_demo_bloat": "issue_206_p2_driver_arm_elf_audit_and_sensor_demo_eviction",
@@ -613,12 +613,13 @@ ISSUE_206_P2_ADDITIONS = {
 ISSUE_206_P2_ADDITIONS_COUNT = 2
 ISSUE_206_P2_ADDITIONS_SHA256 = "d7ff92c317ce4f980efd6d83fddfb9757b8d1901c2620e8ca44b1d2e8a65fe0d"
 ISSUE_206_P2_IGNORED_ADDITIONS = {
+    "tests/execution_cli.rs::stage_n2_cm4f_f264_over_16k_diagnostic_three_way_and_toolchain_audits": "issue_206_p2_f264_over_16k_diagnostic_three_way_and_toolchain_audits",
     "tests/execution_cli.rs::stage_n2_cm4f_qemu_three_way_corpus_and_trap_parity": "issue_206_p2_cm4f_qemu_three_way_corpus_and_trap_parity",
 }
-ISSUE_206_P2_IGNORED_ADDITIONS_COUNT = 1
-ISSUE_206_P2_IGNORED_ADDITIONS_SHA256 = "bd0b0adbd7c0a5617e092d204b97d302a3443197110cc0641e6b37cb1c85e8d5"
-ISSUE_206_P2_LIVE_IGNORED_COUNT = 27
-ISSUE_206_P2_LIVE_IGNORED_SHA256 = "002242e5da32f1bfb220ca54f4d06744b1e576d8fcfd5891f6a3ef098c645b91"
+ISSUE_206_P2_IGNORED_ADDITIONS_COUNT = 2
+ISSUE_206_P2_IGNORED_ADDITIONS_SHA256 = "89566c04a39966cfdc794ebfa66720577706d60f9640637d0038efd0906e5694"
+ISSUE_206_P2_LIVE_IGNORED_COUNT = 28
+ISSUE_206_P2_LIVE_IGNORED_SHA256 = "3814d082ccf3ca5002ffd9d2ca9cede3d1fdd1404da66661d9878b3877dfea3e"
 ISSUE_206_P2_COMPLETE_COUNT = 2907
 ISSUE_206_P2_COMPLETE_SHA256 = "56a6e4a75beb0a0f8f33826402200e79da50fedae0c12fbc23020fa2796e9f48"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
