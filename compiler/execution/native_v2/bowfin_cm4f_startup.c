@@ -8,11 +8,15 @@
  *
  * Architectural responsibilities:
  * 1. Place the 16-entry architectural ARMv7-M vector table at .isr_vector
- *    (0x00000000) with Word 0 = &_estack (0x20030000, 8-byte aligned) and
- *    Word 1 = Reset_Handler (Thumb bit 0 set automatically by STT_FUNC).
- * 2. In naked Reset_Handler, initialize MSP, enable SCB->CPACR (0xE000ED88)
- *    bits 20..23 for CP10/CP11 VFPv4-SP-D16 full access, and execute dsb + isb
- *    barriers BEFORE entering any C stack frame compiled with -mfloat-abi=hard.
+ *    (ORIGIN(FLASH), such as 0x00000000 bare-metal or 0x00004000 above a 16 KiB
+ *    UF2 bootloader) with Word 0 = &_estack (8-byte AAPCS aligned) and Word 1 =
+ *    Reset_Handler (Thumb bit 0 set automatically by STT_FUNC).
+ * 2. In naked Reset_Handler, initialize MSP, program SCB->VTOR (0xE000ED08) to
+ *    &bowfin_cm4f_vector_table so fault and exception vectors always dispatch
+ *    through the application's relocated vector table regardless of bootloader
+ *    or SWD debugger entry state, enable SCB->CPACR (0xE000ED88) bits 20..23
+ *    for CP10/CP11 VFPv4-SP-D16 full access, and execute dsb + isb barriers
+ *    BEFORE entering any C stack frame compiled with -mfloat-abi=hard.
  * 3. Copy .data initializers from Flash (_sidata) to SRAM (_sdata.._edata),
  *    zero .bss (_sbss.._ebss), invoke bowfin_cm4f_entry(&bowfin_v2_module_meta),
  *    and park deterministically in a low-power wfi loop (with zero semihosting
@@ -129,7 +133,8 @@ void bowfin_cm4f_entry(const BowfinModuleMetaV2 *meta) {
 
 /*
  * C-level reset continuation invoked only after Reset_Handler has established
- * an 8-byte-aligned MSP and enabled CP10/CP11 VFPv4-SP-D16 access in CPACR.
+ * an 8-byte-aligned MSP, anchored SCB->VTOR to bowfin_cm4f_vector_table, and
+ * enabled CP10/CP11 VFPv4-SP-D16 access in SCB->CPACR.
  */
 void bowfin_cm4f_reset_c(void) {
     const uint32_t *src = &_sidata;
@@ -157,9 +162,11 @@ void bowfin_cm4f_reset_c(void) {
 }
 
 /*
- * Naked architectural Reset_Handler: sets MSP to _estack and enables full
- * access to FPU coprocessors CP10 and CP11 in SCB->CPACR (0xE000ED88 bits
- * 20..23) before any hard-float C prologue can touch VFP registers.
+ * Naked architectural Reset_Handler: sets MSP to _estack, sets SCB->VTOR
+ * (0xE000ED08) to the 128-byte-aligned bowfin_cm4f_vector_table Flash base,
+ * and enables full access to FPU coprocessors CP10 and CP11 in SCB->CPACR
+ * (0xE000ED88 bits 20..23) before any hard-float C prologue can touch VFP
+ * registers.
  */
 __attribute__((naked))
 void Reset_Handler(void) {
@@ -167,6 +174,9 @@ void Reset_Handler(void) {
         ".syntax unified\n\t"
         "ldr r0, =_estack\n\t"
         "msr msp, r0\n\t"
+        "ldr r0, =0xE000ED08\n\t"
+        "ldr r1, =bowfin_cm4f_vector_table\n\t"
+        "str r1, [r0]\n\t"
         "ldr r0, =0xE000ED88\n\t"
         "ldr r1, [r0]\n\t"
         "orr r1, r1, #(0xF << 20)\n\t"
