@@ -2111,9 +2111,9 @@ fn build_cm4f_qemu_pair(
 ) -> (std::path::PathBuf, std::path::PathBuf) {
     use bowfin_compiler::execution::{
         admit_native_build_for_target, audit_arm_cortex_m4f_elf_bytes,
-        compile_cortex_m4f_qemu_semihosting_elf, NativeBackend, NativeBuildRequest,
-        NativeOutputMode, NativeTarget, CORTEX_M4F_SRAM_END, EF_ARM_ABI_FLOAT_HARD,
-        EF_ARM_EABIMASK, EF_ARM_EABI_VER5,
+        audit_arm_cortex_m4f_qemu_semihosting_elf_bytes, compile_cortex_m4f_qemu_semihosting_elf,
+        NativeBackend, NativeBuildRequest, NativeOutputMode, NativeTarget, CORTEX_M4F_SRAM_END,
+        EF_ARM_ABI_FLOAT_HARD, EF_ARM_EABIMASK, EF_ARM_EABI_VER5,
     };
 
     let llvm_elf = scratch.join(format!("{stem}_llvm.elf"));
@@ -2142,7 +2142,19 @@ fn build_cm4f_qemu_pair(
         .unwrap_or_else(|e| panic!("{stem}:{b_label}: Cortex-M4F QEMU ELF build failed: {e}"));
 
         let elf_bytes = fs::read(out_path).expect("read linked Cortex-M4F QEMU ELF");
-        let summary = audit_arm_cortex_m4f_elf_bytes(
+        // [F-264-02] Test-only QEMU semihosting ELFs must ALWAYS fail closed when
+        // passed to the production audit_arm_cortex_m4f_elf_bytes gate.
+        let prod_reject = audit_arm_cortex_m4f_elf_bytes(
+            &elf_bytes,
+            allow_sensor_demo_sram,
+            &format!("{stem}:{b_label}:prod_gate"),
+        );
+        assert!(
+            prod_reject.is_err(),
+            "{stem}:{b_label}: production audit_arm_cortex_m4f_elf_bytes must reject QEMU semihosting ELF"
+        );
+
+        let summary = audit_arm_cortex_m4f_qemu_semihosting_elf_bytes(
             &elf_bytes,
             allow_sensor_demo_sram,
             &format!("{stem}:{b_label}"),
@@ -2152,12 +2164,6 @@ fn build_cm4f_qemu_pair(
         assert_ne!(summary.e_flags & EF_ARM_ABI_FLOAT_HARD, 0);
         assert_eq!(summary.initial_sp, CORTEX_M4F_SRAM_END);
         assert_eq!(summary.reset_vector & 1, 1);
-        if !allow_sensor_demo_sram {
-            assert_eq!(
-                summary.sram_static_bytes, 0,
-                "{stem}:{b_label}: normal freestanding Cortex-M4F build must allocate 0 static .data/.bss SRAM bytes"
-            );
-        }
     }
 
     (llvm_elf, c17_elf)
@@ -2739,4 +2745,292 @@ fn stage_n2_cm4f_qemu_three_way_corpus_and_trap_parity() {
             &format!("extremes::expr_nest [expr_depth={depth}]"),
         );
     }
+}
+
+// Verify PR #264 adversarial review repairs [F-264-01], [F-264-02], and [F-264-03]
+// end-to-end against live llc-18, arm-none-eabi-gcc, Host GNU gcc, and
+// qemu-system-arm:
+// 1. [F-264-01] A valid recursive Bowfin program within standard CLI admission
+//    and execution limits (--max-identifier-bytes 256, --max-call-depth 128,
+//    --max-trace-depth 64, default 65,536-byte rendered-output budget) that
+//    triggers a > 16,384-byte named-range trap diagnostic executes across
+//    Reference Interpreter (in-process and bowfin run CLI), Linux Hosted Native
+//    (Direct LLVM and Restricted C17), and Cortex-M4F QEMU (Direct LLVM and
+//    Restricted C17, plain stream and --machine-receipt), exiting with status 1
+//    and byte-identical diagnostic text across all engines.
+// 2. [F-264-01] Requesting --rendered-output 100000 on the freestanding QEMU
+//    harness (valid limit <= 1,048,576 exceeding the 65,540-byte static slice)
+//    fails closed with BOWFIN_RENDER_HOST (ERR:2 / RECEIPT:2) rather than ERR:1.
+// 3. [F-264-02] & [F-264-03] Authentic arm-none-eabi-gcc objects compiled with
+//    -mfloat-abi=soft or -mfloat-abi=softfp and authentic stripped ARM ELF
+//    objects/executables fail closed in audit_arm_elf_object_bytes and
+//    audit_arm_cortex_m4f_elf_bytes.
+#[test]
+#[ignore = "requires pinned llc-18, arm-none-eabi-gcc, and qemu-system-arm; run in stage-n2-arm-cortex-m4-qemu-parity"]
+fn stage_n2_cm4f_f264_over_16k_diagnostic_three_way_and_toolchain_audits() {
+    use bowfin_compiler::execution::{
+        audit_arm_cortex_m4f_elf_bytes, audit_arm_elf_object_bytes, prepare_execution,
+        AdmissionLimits, ExecutionLimits,
+    };
+
+    let scratch = CliScratchDir::new("stage-n2-cm4f-f264");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+
+    // 1. Construct a valid recursive Bowfin program with a 256-byte function
+    //    identifier whose 64-frame call trace produces a > 16,384-byte range-trap
+    //    diagnostic well within the default 65,536-byte rendered-output budget.
+    let long_fn = format!("deep_range_trap_trace_{}", "x".repeat(234));
+    assert_eq!(long_fn.len(), 256);
+    let bow_source = format!(
+        "// Recursive >16 KiB range-trap diagnostic parity fixture.\n\
+         type Step = range 0..100;\n\
+         fn {long_fn}(n: Step) -> Step {{\n\
+             if n == 0 {{\n\
+                 return n - 1;\n\
+             }}\n\
+             return {long_fn}(n - 1);\n\
+         }}\n\
+         fn trigger_large_diag() -> Step {{\n\
+             return {long_fn}(70);\n\
+         }}\n"
+    );
+    let bow_path = scratch.0.join("large_trap_diag.bow");
+    fs::write(&bow_path, &bow_source).unwrap();
+
+    let adm_limits = AdmissionLimits {
+        identifier_bytes: 256,
+        ..AdmissionLimits::default()
+    };
+    let exec_limits = ExecutionLimits {
+        call_depth: 128,
+        trace_depth: 64,
+        ..ExecutionLimits::default()
+    };
+    let checked_exec = prepare_execution(&bow_source, adm_limits).unwrap();
+
+    // 1a. Build Cortex-M4F QEMU Direct LLVM & Restricted C17 ELFs and assert 3-way
+    //     in-process interpreter vs QEMU parity (plain stream + --machine-receipt).
+    let (cm4f_llvm_elf, cm4f_c17_elf) = build_cm4f_qemu_pair(
+        &checked_exec,
+        "trigger_large_diag",
+        &scratch.0,
+        "f264_large_diag",
+        false,
+    );
+    let _ = assert_cm4f_three_way_qemu_run(
+        &checked_exec,
+        "trigger_large_diag",
+        false,
+        (&cm4f_llvm_elf, &cm4f_c17_elf),
+        exec_limits,
+        &[],
+        "f264_large_diag::trigger_large_diag",
+    );
+
+    // 1b. Run bowfin run CLI (Reference Interpreter), Linux Hosted Native
+    //     (--backend llvm and --backend c), and Cortex-M4F QEMU, asserting exit
+    //     code 1 and byte-identical > 16,384-byte stderr diagnostic text.
+    let interp_cli = Command::new(bin)
+        .args([
+            "run",
+            bow_path.to_str().unwrap(),
+            "--function",
+            "trigger_large_diag",
+            "--max-identifier-bytes",
+            "256",
+            "--max-call-depth",
+            "128",
+            "--max-trace-depth",
+            "64",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(interp_cli.status.code(), Some(1));
+    assert!(interp_cli.stdout.is_empty());
+    let expected_diag = String::from_utf8(interp_cli.stderr).expect("UTF-8 interpreter stderr");
+    assert!(
+        expected_diag.len() > 16_384 && expected_diag.len() < 65_536,
+        "expected diagnostic between 16,385 and 65,535 bytes, got {} bytes",
+        expected_diag.len()
+    );
+    assert!(expected_diag.contains("named-range trap: Step, inclusive 0..100, computed -1"));
+    assert!(expected_diag.contains("[call trace truncated]"));
+    assert!(!expected_diag.as_bytes().contains(&0x60));
+
+    let qemu_plain = run_cm4f_qemu_receipt_and_plain(
+        &cm4f_llvm_elf,
+        exec_limits,
+        &[],
+        "f264_large_diag [QEMU plain check]",
+    );
+    assert_eq!(qemu_plain.exit_code, 1);
+    assert_eq!(qemu_plain.plain_tag, "ERR:1");
+    assert_eq!(qemu_plain.plain_body, expected_diag);
+
+    for host_backend in ["llvm", "c"] {
+        let host_exe = scratch.0.join(format!("host_large_diag_{host_backend}"));
+        let build_host = Command::new(bin)
+            .args([
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "trigger_large_diag",
+                "--experimental-native",
+                "--backend",
+                host_backend,
+                "--max-identifier-bytes",
+                "256",
+                "-o",
+                host_exe.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            build_host.status.success(),
+            "Linux hosted build ({host_backend}) failed:
+{}",
+            String::from_utf8_lossy(&build_host.stderr)
+        );
+        let host_run = Command::new(&host_exe)
+            .args(["--call-depth", "128", "--trace-depth", "64"])
+            .output()
+            .unwrap();
+        assert_eq!(host_run.status.code(), Some(1));
+        assert!(host_run.stdout.is_empty());
+        let host_stderr = String::from_utf8(host_run.stderr).expect("UTF-8 host stderr");
+        assert_eq!(
+            host_stderr, expected_diag,
+            "Linux hosted native ({host_backend}) diagnostic diverged from Interpreter & Cortex-M4F QEMU"
+        );
+    }
+
+    // 2. [F-264-01] Verify --rendered-output 100000 (exceeding the 65,540-byte
+    //    static QEMU slice while within 1,048,576 max budget) reports ERR:2
+    //    (BOWFIN_RENDER_HOST) rather than misreporting ERR:1.
+    let (over_tag, over_body) = invoke_qemu_semihosted_cm4f(
+        &cm4f_c17_elf,
+        &["--rendered-output".to_owned(), "100000".to_owned()],
+        "over_cap_host",
+    );
+    assert_eq!(over_tag, "ERR:2");
+    assert_eq!(
+        over_body,
+        "error: detected host/tool failure: render allocation [diagnostic unavailable]
+"
+    );
+
+    // 3. [F-264-02] & [F-264-03] Compile authentic soft, softfp, and stripped ARM
+    //    artifacts with arm-none-eabi-gcc / arm-none-eabi-strip and verify they fail closed.
+    let probe_c = scratch.0.join("abi_probe.c");
+    fs::write(
+        &probe_c,
+        "float add_f32(float a, float b) { return a + b; }
+",
+    )
+    .unwrap();
+
+    let soft_o = scratch.0.join("probe_soft.o");
+    let soft_status = Command::new("arm-none-eabi-gcc")
+        .args([
+            "-c",
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-mfloat-abi=soft",
+            probe_c.to_str().unwrap(),
+            "-o",
+            soft_o.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(soft_status.success());
+    let soft_err = audit_arm_elf_object_bytes(&fs::read(&soft_o).unwrap(), "probe_soft.o")
+        .expect_err("authentic -mfloat-abi=soft object must fail closed");
+    assert!(soft_err.contains(".ARM.attributes"), "{soft_err}");
+
+    let softfp_o = scratch.0.join("probe_softfp.o");
+    let softfp_status = Command::new("arm-none-eabi-gcc")
+        .args([
+            "-c",
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-mfloat-abi=softfp",
+            "-mfpu=fpv4-sp-d16",
+            probe_c.to_str().unwrap(),
+            "-o",
+            softfp_o.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(softfp_status.success());
+    let softfp_err = audit_arm_elf_object_bytes(&fs::read(&softfp_o).unwrap(), "probe_softfp.o")
+        .expect_err("authentic -mfloat-abi=softfp object must fail closed");
+    assert!(softfp_err.contains("Tag_ABI_VFP_args"), "{softfp_err}");
+
+    let hard_o = scratch.0.join("probe_hard.o");
+    let hard_status = Command::new("arm-none-eabi-gcc")
+        .args([
+            "-c",
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-mfloat-abi=hard",
+            "-mfpu=fpv4-sp-d16",
+            probe_c.to_str().unwrap(),
+            "-o",
+            hard_o.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(hard_status.success());
+    audit_arm_elf_object_bytes(&fs::read(&hard_o).unwrap(), "probe_hard.o")
+        .expect("authentic -mfloat-abi=hard object must pass");
+
+    // Strip SHT_SYMTAB from probe_hard.o and a production Cortex-M4F .elf via
+    // arm-none-eabi-strip --strip-all and confirm both fail closed.
+    let stripped_o = scratch.0.join("probe_hard_stripped.o");
+    fs::copy(&hard_o, &stripped_o).unwrap();
+    let strip_o_st = Command::new("arm-none-eabi-strip")
+        .args(["--strip-all", stripped_o.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(strip_o_st.success());
+    assert!(
+        audit_arm_elf_object_bytes(&fs::read(&stripped_o).unwrap(), "stripped.o")
+            .unwrap_err()
+            .contains("SHT_SYMTAB")
+    );
+
+    let prod_elf = scratch.0.join("prod_for_strip.elf");
+    let prod_build = Command::new(bin)
+        .args([
+            "build",
+            bow_path.to_str().unwrap(),
+            "--function",
+            "trigger_large_diag",
+            "--experimental-native",
+            "--target",
+            "thumbv7em-none-eabihf",
+            "--backend",
+            "llvm",
+            "--max-identifier-bytes",
+            "256",
+            "-o",
+            prod_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(prod_build.status.success());
+    audit_arm_cortex_m4f_elf_bytes(&fs::read(&prod_elf).unwrap(), false, "prod_unstripped.elf")
+        .expect("unstripped production Cortex-M4F ELF must pass");
+    let strip_elf_st = Command::new("arm-none-eabi-strip")
+        .args(["--strip-all", prod_elf.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(strip_elf_st.success());
+    assert!(audit_arm_cortex_m4f_elf_bytes(
+        &fs::read(&prod_elf).unwrap(),
+        false,
+        "prod_stripped.elf"
+    )
+    .unwrap_err()
+    .contains("SHT_SYMTAB"));
 }
