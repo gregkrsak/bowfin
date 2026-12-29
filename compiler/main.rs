@@ -1096,31 +1096,24 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             return Err(2);
         }
     };
-    // Reject freestanding bare-metal linking and cross-OS hosted linking
-    // fail-closed before running frontend preparation or host toolchains.
+    // Freestanding bare-metal targets (such as thumbv7em-none-eabihf) permit
+    // cross-compiling and cross-linking standalone .elf executables from any
+    // host OS via llc-18 and arm-none-eabi-gcc while always rejecting
+    // dynamic shared-object output fail-closed. Hosted OS targets continue to
+    // require a matching host platform for executable and shared-object linking.
     if matches!(
         mode,
         NativeOutputMode::Executable(_) | NativeOutputMode::SharedObject(_)
     ) {
         if selected_target.environment() == TargetEnvironment::Freestanding {
-            let kind = match mode {
-                NativeOutputMode::SharedObject(_) => "shared-object linking",
-                _ => "freestanding native executable linking",
-            };
-            match host_target {
-                Some(host) => eprintln!(
-                    "error: {kind} from host {} to target {} is not yet supported; pass --emit-llvm or --emit-c for offline cross-target emission",
-                    host.triple(),
+            if matches!(mode, NativeOutputMode::SharedObject(_)) {
+                eprintln!(
+                    "error: shared-object linking is not supported on freestanding target {}; pass --backend <llvm|c> for a freestanding ELF executable or --emit-llvm / --emit-c for offline emission",
                     selected_target.triple()
-                ),
-                None => eprintln!(
-                    "error: {kind} for freestanding target {} is not yet supported; pass --emit-llvm or --emit-c for offline cross-target emission",
-                    selected_target.triple()
-                ),
+                );
+                return Err(2);
             }
-            return Err(2);
-        }
-        if host_target != Some(selected_target) {
+        } else if host_target != Some(selected_target) {
             match host_target {
                 Some(host) => eprintln!(
                     "error: cross-target native executable linking from host {} to target {} is not supported in Stage N2B-2; pass --emit-llvm or --emit-c for offline cross-target emission",
