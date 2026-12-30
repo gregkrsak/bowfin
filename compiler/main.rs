@@ -10,8 +10,8 @@ use bowfin_compiler::{ast, hir, lexer, parse_source_with_facts};
 // Import RELEASE_CODENAME from the compiler library crate root so CLI identity,
 // tests, and GitHub Actions workflows share one canonical codename definition.
 use bowfin_compiler::{
-    compile_source_with_facts, diagnostics::Diagnostic, execution, source_facts, verify,
-    FrontendError, RELEASE_CODENAME,
+    compile_source_with_facts, diagnostics::Diagnostic, execution, hash::format_sha3_256_hex,
+    source_facts, verify, FrontendError, RELEASE_CODENAME,
 };
 mod lint_reporting;
 mod run_reporting;
@@ -321,11 +321,12 @@ Run '{COMMAND} --help' for all commands, options, and exit codes.\n"
 
 // Render and write the primary Bowfin CLI reference to stdout, covering every
 // supported subcommand (normalized to lead with <file.bow>), global flag, lint
-// control, native compilation switch, bounded admission and execution budget
-// override (sourced directly from live compiler defaults and maximums), exit
-// code, and a concise pointer to --help-profiles for trusted execution profiles.
+// control, native compilation switch, freestanding Cortex-M4F firmware option,
+// bounded admission and execution budget override (sourced directly from live
+// compiler defaults and maximums), exit code, and a concise pointer to
+// --help-profiles for trusted execution profiles.
 fn print_full_help() -> Result<(), i32> {
-    use execution::{AdmissionLimits, ExecutionLimits};
+    use execution::{AdmissionLimits, CortexM4fMemoryMap, ExecutionLimits};
 
     let adm_def = AdmissionLimits::default();
     let adm_max = AdmissionLimits::MAX;
@@ -333,6 +334,7 @@ fn print_full_help() -> Result<(), i32> {
     let exec_max = ExecutionLimits::MAX;
     let lint_def = lint_reporting::DEFAULT_REPORT_BYTES;
     let lint_max = lint_reporting::MAX_REPORT_BYTES;
+    let cm4f_def = CortexM4fMemoryMap::DEFAULT;
 
     let reference = format!(
         "\
@@ -421,6 +423,18 @@ build Options:
   -o, --output <path>                Output path (defaults to <stem>, <stem>.exe, <stem>.elf, <stem>.ll, or <stem>.c)
   --llc <path>                       Override LLVM llc-18 binary path (or set BOWFIN_LLC)
   --gcc <path>                       Override authentic GNU gcc binary path (or set BOWFIN_GCC)
+  --flash-origin <addr>              Freestanding Cortex-M4F Flash base address in decimal or 0x hex
+                                     (default: 0x{:08x})
+  --flash-size <bytes>               Freestanding Cortex-M4F Flash capacity in bytes in decimal or 0x hex
+                                     (default: {})
+  --sram-origin <addr>               Freestanding Cortex-M4F SRAM base address in decimal or 0x hex
+                                     (default: 0x{:08x})
+  --sram-size <bytes>                Freestanding Cortex-M4F SRAM capacity in bytes in decimal or 0x hex
+                                     (default: {})
+  --bin-out <path>                   Emit audited freestanding Cortex-M4F flat binary (.bin)
+  --uf2-out <path>                   Emit audited freestanding Cortex-M4F Microsoft UF2 image (.uf2)
+  --uf2-family <id>                  Set non-zero 32-bit UF2 family ID in decimal or 0x hex (requires --uf2-out)
+  --print-sha3                       Print NIST FIPS 202 SHA3-256 digests (<hex>  <path>) on stdout
   (Also accepts trusted profile options from '{COMMAND} --help-profiles', --max-source-bytes,
    --max-tokens, --max-identifier-bytes, --max-frontend-work, --max-traversal-depth,
    --max-alias-depth, --max-alias-work, --max-admission-storage, --max-diagnostic-storage,
@@ -460,6 +474,10 @@ Exit Codes:
         adm_max.working_storage,
         adm_def.diagnostic_storage,
         adm_max.diagnostic_storage,
+        cm4f_def.flash_origin,
+        cm4f_def.flash_size,
+        cm4f_def.sram_origin,
+        cm4f_def.sram_size,
     );
     write_stdout(&reference)
 }
@@ -529,6 +547,26 @@ fn require_bow_source_path(path: &str) -> Result<(), i32> {
         return Err(2);
     }
     Ok(())
+}
+
+// Parse an unsigned 32-bit integer CLI option value written either in pure
+// ASCII decimal digits or with a 0x / 0X hexadecimal prefix, rejecting signs,
+// whitespace, underscores, empty strings, and 32-bit overflows fail-closed.
+fn parse_cli_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty() || raw.len() > 32 {
+        return None;
+    }
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        if !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse::<u32>().ok()
+    }
 }
 
 fn parse_profile_selection(
@@ -846,9 +884,9 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
 
 fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     use execution::{
-        admit_native_build_for_target, AdmissionLimits, NativeBackend, NativeBuildError,
-        NativeBuildRequest, NativeOutputMode, NativeRejectionDiagnostic, NativeTarget,
-        TargetEnvironment,
+        admit_native_build_for_target, AdmissionLimits, CortexM4fFirmwareOptions,
+        CortexM4fMemoryMap, NativeBackend, NativeBuildError, NativeBuildRequest, NativeOutputMode,
+        NativeRejectionDiagnostic, NativeTarget, TargetEnvironment,
     };
 
     let mut args = args.peekable();
@@ -870,6 +908,14 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     let mut explicit_output: Option<PathBuf> = None;
     let mut llc_override: Option<PathBuf> = None;
     let mut gcc_override: Option<PathBuf> = None;
+    let mut flash_origin_override: Option<u32> = None;
+    let mut flash_size_override: Option<u32> = None;
+    let mut sram_origin_override: Option<u32> = None;
+    let mut sram_size_override: Option<u32> = None;
+    let mut bin_output: Option<PathBuf> = None;
+    let mut uf2_output: Option<PathBuf> = None;
+    let mut uf2_family: Option<u32> = None;
+    let mut print_sha3 = false;
     let mut profile = None;
     let mut scenario = None;
     let mut grants = None;
@@ -880,8 +926,8 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     let mut flags = std::collections::BTreeSet::new();
 
     // Permit up to 64 distinct build option clauses so full profile, lint,
-    // admission-budget, toolchain-override, and --target invocations never
-    // crowd out valid CLI arguments.
+    // admission-budget, toolchain-override, Cortex-M4F memory-map, and
+    // firmware packaging invocations never crowd out valid CLI arguments.
     for _ in 0..64 {
         let Some(flag) = args.next() else {
             break;
@@ -905,6 +951,11 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
 
         if flag == "--experimental-native" {
             experimental_native = true;
+            continue;
+        }
+
+        if flag == "--print-sha3" {
+            print_sha3 = true;
             continue;
         }
 
@@ -1010,6 +1061,64 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
                 gcc_override = Some(PathBuf::from(value));
                 continue;
             }
+            "--flash-origin" => {
+                let Some(parsed) = parse_cli_u32(&value) else {
+                    eprintln!("error: invalid or overflowing --flash-origin address");
+                    return Err(2);
+                };
+                flash_origin_override = Some(parsed);
+                continue;
+            }
+            "--flash-size" => {
+                let Some(parsed) = parse_cli_u32(&value) else {
+                    eprintln!("error: invalid or overflowing --flash-size byte length");
+                    return Err(2);
+                };
+                flash_size_override = Some(parsed);
+                continue;
+            }
+            "--sram-origin" => {
+                let Some(parsed) = parse_cli_u32(&value) else {
+                    eprintln!("error: invalid or overflowing --sram-origin address");
+                    return Err(2);
+                };
+                sram_origin_override = Some(parsed);
+                continue;
+            }
+            "--sram-size" => {
+                let Some(parsed) = parse_cli_u32(&value) else {
+                    eprintln!("error: invalid or overflowing --sram-size byte length");
+                    return Err(2);
+                };
+                sram_size_override = Some(parsed);
+                continue;
+            }
+            "--bin-out" => {
+                if value.is_empty() || value.len() > 4096 {
+                    eprintln!("error: invalid --bin-out output path");
+                    return Err(2);
+                }
+                bin_output = Some(PathBuf::from(value));
+                continue;
+            }
+            "--uf2-out" => {
+                if value.is_empty() || value.len() > 4096 {
+                    eprintln!("error: invalid --uf2-out output path");
+                    return Err(2);
+                }
+                uf2_output = Some(PathBuf::from(value));
+                continue;
+            }
+            "--uf2-family" => {
+                let Some(parsed) = parse_cli_u32(&value).filter(|&id| id != 0) else {
+                    eprintln!(
+                        "error: invalid --uf2-family ID (expected non-zero 32-bit decimal or 0x hex value)"
+                    );
+                    return Err(2);
+                };
+                uf2_family = Some(parsed);
+                continue;
+            }
             _ => {}
         }
 
@@ -1096,6 +1205,59 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             return Err(2);
         }
     };
+
+    // Reject freestanding Cortex-M4F memory-map and .bin/.uf2 firmware flags
+    // fail-closed (exit code 2) whenever the target is not thumbv7em-none-eabihf
+    // or the output mode is offline textual emission rather than native linking.
+    let has_firmware_cli_flag = flash_origin_override.is_some()
+        || flash_size_override.is_some()
+        || sram_origin_override.is_some()
+        || sram_size_override.is_some()
+        || bin_output.is_some()
+        || uf2_output.is_some()
+        || uf2_family.is_some();
+    if has_firmware_cli_flag {
+        if selected_target != NativeTarget::Thumbv7emNoneEabihf {
+            eprintln!(
+                "error: Cortex-M4F memory-map and .bin/.uf2 firmware options require --target thumbv7em-none-eabihf (found {})",
+                selected_target.triple()
+            );
+            return Err(2);
+        }
+        if !matches!(mode, NativeOutputMode::Executable(_)) {
+            eprintln!(
+                "error: Cortex-M4F memory-map and .bin/.uf2 firmware options require --backend <llvm|c> executable linking (not --emit-llvm or --emit-c)"
+            );
+            return Err(2);
+        }
+    }
+    if uf2_family.is_some() && uf2_output.is_none() {
+        eprintln!("error: --uf2-family requires --uf2-out <path>");
+        return Err(2);
+    }
+
+    let memory_map = CortexM4fMemoryMap {
+        flash_origin: flash_origin_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.flash_origin),
+        flash_size: flash_size_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.flash_size),
+        sram_origin: sram_origin_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.sram_origin),
+        sram_size: sram_size_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.sram_size),
+    };
+    if selected_target == NativeTarget::Thumbv7emNoneEabihf
+        && matches!(mode, NativeOutputMode::Executable(_))
+    {
+        if let Err(reason) = memory_map.validate() {
+            eprintln!("error: {reason}");
+            return Err(2);
+        }
+        if uf2_output.is_some() && (memory_map.flash_origin & 0xFF) != 0 {
+            eprintln!(
+                "error: --uf2-out requires a 256-byte-aligned --flash-origin (found 0x{:08x})",
+                memory_map.flash_origin
+            );
+            return Err(2);
+        }
+    }
+
     // Freestanding bare-metal targets (such as thumbv7em-none-eabihf) permit
     // cross-compiling and cross-linking standalone .elf executables from any
     // host OS via llc-18 and arm-none-eabi-gcc while always rejecting
@@ -1140,10 +1302,30 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         Some(p) => p,
         None => derive_default_build_output(&path, mode, selected_target)?,
     };
-    if paths_collide(Path::new(&path), &output_path) {
+    let src_path_ref = Path::new(&path);
+    if paths_collide(src_path_ref, &output_path) {
         eprintln!("error: output path collides with input source path");
         return Err(2);
     }
+    if let Some(bin_p) = &bin_output {
+        if paths_collide(src_path_ref, bin_p) || paths_collide(&output_path, bin_p) {
+            eprintln!("error: --bin-out path collides with source or primary output path");
+            return Err(2);
+        }
+    }
+    if let Some(uf2_p) = &uf2_output {
+        if paths_collide(src_path_ref, uf2_p) || paths_collide(&output_path, uf2_p) {
+            eprintln!("error: --uf2-out path collides with source or primary output path");
+            return Err(2);
+        }
+    }
+    if let (Some(bin_p), Some(uf2_p)) = (&bin_output, &uf2_output) {
+        if paths_collide(bin_p, uf2_p) {
+            eprintln!("error: --bin-out path collides with --uf2-out path");
+            return Err(2);
+        }
+    }
+
     let file = match fs::File::open(&path) {
         Ok(f) => f,
         Err(_) => {
@@ -1247,8 +1429,42 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         llc_override,
         gcc_override,
     };
-    match session.finish(&request) {
-        Ok(()) => Ok(()),
+    let firmware = CortexM4fFirmwareOptions {
+        memory_map,
+        bin_output_path: bin_output,
+        uf2_output_path: uf2_output,
+        uf2_family_id: uf2_family,
+    };
+    match session.finish_with_firmware(&request, &firmware) {
+        Ok(summary) => {
+            if print_sha3 {
+                let mut report = format!(
+                    "{}  {}\n",
+                    format_sha3_256_hex(&summary.primary_sha3_256),
+                    summary.primary_output_path.display()
+                );
+                if let (Some(bin_path), Some(bin_digest)) =
+                    (&summary.bin_output_path, &summary.bin_sha3_256)
+                {
+                    report.push_str(&format!(
+                        "{}  {}\n",
+                        format_sha3_256_hex(bin_digest),
+                        bin_path.display()
+                    ));
+                }
+                if let (Some(uf2_path), Some(uf2_digest)) =
+                    (&summary.uf2_output_path, &summary.uf2_sha3_256)
+                {
+                    report.push_str(&format!(
+                        "{}  {}\n",
+                        format_sha3_256_hex(uf2_digest),
+                        uf2_path.display()
+                    ));
+                }
+                write_stdout(&report)?;
+            }
+            Ok(())
+        }
         Err(NativeBuildError::Toolchain(msg)) => {
             let text = format!("error: detected host/tool failure: {msg}");
             write_bounded_build_diagnostic(&text, 1, 1, allowance, true)
@@ -1293,7 +1509,8 @@ fn write_bounded_build_diagnostic(
 // Derive the default output filename in the current working directory from the
 // input .bow file stem, requested NativeOutputMode, and closed NativeTarget
 // when -o / --output is omitted (producing <stem>.ll, <stem>.c, <stem> vs
-// <stem>.exe for executables, and lib<stem>.so vs <stem>.dll for shared objects).
+// <stem>.exe vs <stem>.elf for executables, and lib<stem>.so vs <stem>.dll for
+// hosted shared objects).
 fn derive_default_build_output(
     input_path: &str,
     mode: execution::NativeOutputMode,
@@ -1333,13 +1550,7 @@ fn derive_default_build_output(
 }
 
 fn paths_collide(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
-        return ca == cb;
-    }
-    false
+    execution::paths_collide_normalized(a, b)
 }
 
 // These controls are CLI policy only; semantic preparation never parses them.
@@ -1420,11 +1631,11 @@ mod tests {
 
     use bowfin_compiler::execution::{NativeBackend, NativeOutputMode, NativeTarget};
 
-    use super::derive_default_build_output;
+    use super::{derive_default_build_output, parse_cli_u32};
 
-    // Verify default native build output filename derivation across Linux ELF
-    // and Windows PE-COFF targets for offline emission, standalone executables,
-    // and shared libraries (<stem>.dll on Windows, lib<stem>.so on Linux).
+    // Verify default native build output filename derivation across Linux ELF,
+    // Windows PE-COFF, and freestanding Cortex-M4F targets alongside strict
+    // decimal and 0x hexadecimal CLI 32-bit unsigned integer parsing.
     #[test]
     fn derive_default_build_output_formats_target_executables_and_shared_objects() {
         let linux = NativeTarget::X86_64UnknownLinuxGnu;
@@ -1507,5 +1718,62 @@ mod tests {
             derive_default_build_output("", NativeOutputMode::EmitC17, win64),
             Err(2)
         );
+
+        assert_eq!(parse_cli_u32("0"), Some(0));
+        assert_eq!(parse_cli_u32("507904"), Some(507_904));
+        assert_eq!(parse_cli_u32("0x00004000"), Some(0x0000_4000));
+        assert_eq!(parse_cli_u32("0X55114460"), Some(0x5511_4460));
+        assert_eq!(parse_cli_u32("0xFFFFFFFF"), Some(u32::MAX));
+        assert_eq!(parse_cli_u32(""), None);
+        assert_eq!(parse_cli_u32("0x"), None);
+        assert_eq!(parse_cli_u32("+16"), None);
+        assert_eq!(parse_cli_u32("-1"), None);
+        assert_eq!(parse_cli_u32("0x1_0000_0000"), None);
+        assert_eq!(parse_cli_u32("4294967296"), None);
+        assert_eq!(parse_cli_u32("0x100000000"), None);
+    }
+
+    // Verify [F-265-01] CLI paths_collide detects equivalent non-existent
+    // ./, .., and symlinked-parent output path aliases on clean builds.
+    #[test]
+    fn f265_01_cli_paths_collide_normalizes_nonexistent_relative_and_symlink_aliases() {
+        use std::path::Path;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::paths_collide;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bowfin-main-f265-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+        assert!(paths_collide(Path::new("fw.elf"), Path::new("./fw.elf")));
+        assert!(paths_collide(
+            Path::new("sub/../fw.elf"),
+            Path::new("./fw.elf")
+        ));
+        assert!(paths_collide(
+            &dir.join("fw.bin"),
+            &dir.join("sub").join("..").join("fw.bin")
+        ));
+        assert!(!paths_collide(&dir.join("fw.elf"), &dir.join("fw.bin")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_dir = dir.join("real_d");
+            let link_dir = dir.join("link_d");
+            std::fs::create_dir(&real_dir).unwrap();
+            symlink(&real_dir, &link_dir).unwrap();
+            assert!(paths_collide(
+                &real_dir.join("fw.uf2"),
+                &link_dir.join("fw.uf2")
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

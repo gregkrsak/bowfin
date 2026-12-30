@@ -31,6 +31,7 @@ pub(in crate::execution) mod driver;
 pub(in crate::execution) mod elf_arm_audit;
 pub(in crate::execution) mod emit_c;
 pub(in crate::execution) mod emit_llvm;
+pub(in crate::execution) mod firmware;
 pub(in crate::execution) mod pe_audit;
 pub(in crate::execution) mod plan;
 pub(in crate::execution) mod session;

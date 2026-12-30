@@ -5,6 +5,7 @@ mod bounded;
 pub mod diagnostics;
 pub mod effects;
 pub mod execution;
+pub mod hash;
 pub mod hir;
 pub mod lexer;
 #[cfg(test)]

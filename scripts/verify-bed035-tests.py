@@ -622,6 +622,40 @@ ISSUE_206_P2_LIVE_IGNORED_COUNT = 28
 ISSUE_206_P2_LIVE_IGNORED_SHA256 = "3814d082ccf3ca5002ffd9d2ca9cede3d1fdd1404da66661d9878b3877dfea3e"
 ISSUE_206_P2_COMPLETE_COUNT = 2907
 ISSUE_206_P2_COMPLETE_SHA256 = "56a6e4a75beb0a0f8f33826402200e79da50fedae0c12fbc23020fa2796e9f48"
+
+# Issue #206 Phase 3 (Target #3 PR 3 of 4: zero-dependency pure-Rust NIST FIPS
+# 202 SHA3-256 / Keccak-f[1600] module, board-agnostic parameterized
+# CortexM4fMemoryMap and bootloader-safe linker-script generation + ELF32 bounds
+# auditing, pure-Rust flat .bin physical LMA extractor, Microsoft .uf2 512-byte
+# block encoder + structural round-trip UF2 auditor, CLI firmware and
+# --print-sha3 options, and live LLVM 18 + arm-none-eabi-gcc + objcopy parity).
+# Peeled prior to Issue #206 Phase 2 projection so every predecessor manifest,
+# target count, and SHA-256 digest stays byte-identical while hash-pinning the
+# complete live 40-target active (2,916) and 29-test Stage N2 ignored workspace
+# inventories across both Linux and Windows runners (including PR #265 review
+# repairs F-265-01..F-265-04).
+ISSUE_206_P3_ADDITIONS = {
+    "lib.rs::execution::native_v2::driver::tests::cortex_m4f_phase3_driver_packages_bootloader_safe_bin_and_uf2_with_sha3_receipts": "issue_206_p3_driver_bootloader_safe_bin_uf2_and_sha3_receipts",
+    "lib.rs::execution::native_v2::driver::tests::f265_01_and_04_driver_normalizes_nonexistent_colliding_paths_and_stages_all_outputs_before_commit": "issue_206_p3_f265_01_04_driver_collision_normalization_and_atomic_multi_output_staging",
+    "lib.rs::execution::native_v2::elf_arm_audit::tests::cortex_m4f_memory_map_auditor_protects_bootloader_offset_and_rejects_invalid_maps": "issue_206_p3_memory_map_bootloader_offset_and_bounds_auditor",
+    "lib.rs::execution::native_v2::elf_arm_audit::tests::f265_02_and_03_elf_auditor_enforces_pt_load_section_backing_and_vtor_natural_alignment": "issue_206_p3_f265_02_03_pt_load_section_backing_and_vtor_natural_alignment",
+    "lib.rs::execution::native_v2::firmware::tests::firmware_bin_and_uf2_packaging_and_round_trip_auditor_enforce_boundaries": "issue_206_p3_bin_extractor_uf2_encoder_and_round_trip_auditor",
+    "lib.rs::hash::tests::sha3_256_matches_nist_fips_202_vectors_rate_boundaries_and_streaming_splits": "issue_206_p3_pure_rust_nist_fips_202_sha3_256_kat_and_streaming",
+    "main.rs::tests::f265_01_cli_paths_collide_normalizes_nonexistent_relative_and_symlink_aliases": "issue_206_p3_f265_01_cli_nonexistent_path_alias_collision_guard",
+    "tests/execution_cli.rs::f265_cli_rejects_nonexistent_path_aliases_and_rolls_back_missing_parent_multi_outputs": "issue_206_p3_f265_01_04_cli_nonexistent_alias_rejection_and_multi_output_rollback",
+    "tests/execution_cli.rs::target_3_phase3_cli_firmware_flags_sha3_receipts_and_fail_closed_validation": "issue_206_p3_cli_firmware_flags_sha3_stdout_and_fail_closed",
+}
+ISSUE_206_P3_ADDITIONS_COUNT = 9
+ISSUE_206_P3_ADDITIONS_SHA256 = "eb2b03ca7737ad0950c8a692f0abedebe88d0f036e622c3a9e4e14a38817cfa8"
+ISSUE_206_P3_IGNORED_ADDITIONS = {
+    "tests/execution_cli.rs::stage_n2_cm4f_phase3_bootloader_safe_llvm_and_c17_elf_bin_uf2_and_objcopy_parity": "issue_206_p3_cm4f_bootloader_safe_llvm_c17_elf_bin_uf2_objcopy_parity",
+}
+ISSUE_206_P3_IGNORED_ADDITIONS_COUNT = 1
+ISSUE_206_P3_IGNORED_ADDITIONS_SHA256 = "117d0194a02ffab98517c52960507a9643da1ae4f960b19aa40b910fe77c9246"
+ISSUE_206_P3_LIVE_IGNORED_COUNT = 29
+ISSUE_206_P3_LIVE_IGNORED_SHA256 = "c34b886f540eb224294dc0cd903650cf7cb0072f4c235cec3d9b4b6e0ad94e7e"
+ISSUE_206_P3_COMPLETE_COUNT = 2916
+ISSUE_206_P3_COMPLETE_SHA256 = "6a1191d52866254c7bec714d181f3b25fc8b5042c94e351ddd7c95224c58fdd7"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -747,7 +781,48 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Issue-#206-Phase-2 (Target #3 Phase 2)
+# First verify and hash-pin the live post-Issue-#206-Phase-3 (Target #3 Phase 3)
+# active and ignored test inventories across all 40 Cargo targets before peeling
+# pure-Rust SHA3-256, parameterized Cortex-M4F memory-map, and .bin / .uf2
+# packaging and round-trip auditor controls to recover the exact Issue #206
+# Phase 2 inventory.
+issue_206_p3_complete_actual = dict(actual)
+issue_206_p3_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_206_P3_ADDITIONS) == ISSUE_206_P3_ADDITIONS_COUNT, "unexpected Issue #206 Phase 3 addition definition count"
+assert inventory_digest(ISSUE_206_P3_ADDITIONS) == ISSUE_206_P3_ADDITIONS_SHA256, "changed Issue #206 Phase 3 addition inventory"
+assert all(issue_206_p3_complete_actual.get(identity) == "ok" for identity in ISSUE_206_P3_ADDITIONS), "missing or failing Issue #206 Phase 3 active control"
+assert not (set(ISSUE_206_P3_ADDITIONS) & (stage_n1_ignored | issue_206_p3_live_ignored)), "Issue #206 Phase 3 active and ignored inventories overlap"
+
+assert len(ISSUE_206_P3_IGNORED_ADDITIONS) == ISSUE_206_P3_IGNORED_ADDITIONS_COUNT, "unexpected Issue #206 Phase 3 ignored addition definition count"
+assert inventory_digest(ISSUE_206_P3_IGNORED_ADDITIONS) == ISSUE_206_P3_IGNORED_ADDITIONS_SHA256, "changed Issue #206 Phase 3 ignored addition inventory"
+assert set(ISSUE_206_P3_IGNORED_ADDITIONS) <= issue_206_p3_live_ignored, "missing Issue #206 Phase 3 ignored control"
+assert len(issue_206_p3_live_ignored) == ISSUE_206_P2_LIVE_IGNORED_COUNT + ISSUE_206_P3_IGNORED_ADDITIONS_COUNT == ISSUE_206_P3_LIVE_IGNORED_COUNT, "unexpected live Issue #206 Phase 3 ignored control count"
+assert inventory_digest(issue_206_p3_live_ignored) == ISSUE_206_P3_LIVE_IGNORED_SHA256, "changed live Issue #206 Phase 3 ignored control inventory"
+
+assert len(issue_206_p3_complete_actual) == ISSUE_206_P2_COMPLETE_COUNT + ISSUE_206_P3_ADDITIONS_COUNT == ISSUE_206_P3_COMPLETE_COUNT, "unexpected Issue #206 Phase 3 complete test count"
+assert inventory_digest(issue_206_p3_complete_actual) == ISSUE_206_P3_COMPLETE_SHA256, "changed Issue #206 Phase 3 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_206_p3_complete_actual.items()
+    if identity not in ISSUE_206_P3_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_206_P3_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+ignored_groups = [
+    [(name, outcome) for name, outcome in ig_group if target + "::" + name not in ISSUE_206_P3_IGNORED_ADDITIONS]
+    for target, ig_group in zip(targets, ignored_groups)
+]
+stage_n2a_ignored = {
+    identity
+    for identity in issue_206_p3_live_ignored
+    if identity not in ISSUE_206_P3_IGNORED_ADDITIONS
+}
+summaries = [len(group) for group in groups]
+
+# Next verify and hash-pin the projected post-Issue-#206-Phase-2 (Target #3 Phase 2)
 # active and ignored test inventories across all 40 Cargo targets before peeling
 # freestanding Cortex-M4F cross-linking, 82 KB sensor-demo eviction, ARM ELF32
 # auditor, and Layer-A QEMU 3-way parity controls to recover the exact Issue #206
@@ -2085,3 +2160,19 @@ for identity, classification in sorted(ISSUE_206_P2_IGNORED_ADDITIONS.items()):
 print(f"Issue #206 Phase 2 additions SHA-256: {inventory_digest(ISSUE_206_P2_ADDITIONS)}")
 print(f"Issue #206 Phase 2 live ignored controls SHA-256: {inventory_digest(issue_206_p2_live_ignored)}")
 print(f"Issue #206 Phase 2 live complete inventory SHA-256: {inventory_digest(issue_206_p2_complete_actual)}")
+
+assert not (set(issue_206_p2_complete_actual) & set(ISSUE_206_P3_ADDITIONS)), "Issue #206 Phase 3 addition substitutes a predecessor identity"
+assert set(issue_206_p3_complete_actual) == set(issue_206_p2_complete_actual) | set(ISSUE_206_P3_ADDITIONS), "unexpected or missing Issue #206 Phase 3 complete-profile identity"
+print(
+    f"Issue #206 Phase 3 (Target #3 Cortex-M4F) complete-profile reconciliation: {ISSUE_206_P2_COMPLETE_COUNT} exact Issue #206 Phase 2 predecessors + "
+    f"{ISSUE_206_P3_ADDITIONS_COUNT} classified SHA3-256/memory-map/UF2 Phase 3 active additions = "
+    f"{ISSUE_206_P3_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_206_P3_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_206_P3_ADDITIONS.items()):
+    print(f"Issue #206 Phase 3 control: {identity}; class={classification}")
+for identity, classification in sorted(ISSUE_206_P3_IGNORED_ADDITIONS.items()):
+    print(f"Issue #206 Phase 3 ignored control: {identity}; class={classification}")
+print(f"Issue #206 Phase 3 additions SHA-256: {inventory_digest(ISSUE_206_P3_ADDITIONS)}")
+print(f"Issue #206 Phase 3 live ignored controls SHA-256: {inventory_digest(issue_206_p3_live_ignored)}")
+print(f"Issue #206 Phase 3 live complete inventory SHA-256: {inventory_digest(issue_206_p3_complete_actual)}")
