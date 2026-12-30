@@ -3320,6 +3320,447 @@ fn target_3_phase3_cli_firmware_flags_sha3_receipts_and_fail_closed_validation()
     }
 }
 
+// Verify PR #265 adversarial review repairs [F-265-01] and [F-265-04] through
+// the public bowfin build CLI:
+// 1. [F-265-01] Clean-build invocations with non-existent colliding path
+//    aliases (such as -o fw.elf --bin-out ./fw.elf --print-sha3,
+//    --bin-out fw.bin --uf2-out ./fw.bin --print-sha3, sub/../ aliases across
+//    source/-o/--bin-out/--uf2-out, and symlinked parent directories) exit 2
+//    with zero output files written and zero stdout.
+// 2. [F-265-04] Multi-artifact firmware builds whose companion --bin-out or
+//    --uf2-out points into a missing parent directory exit 2 and roll back all
+//    staged sibling temporary files so zero partial .elf or .bin artifacts
+//    materialize on disk.
+#[test]
+fn f265_cli_rejects_nonexistent_path_aliases_and_rolls_back_missing_parent_multi_outputs() {
+    let scratch = CliScratchDir::new("f265-cli-collisions-and-staging");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+    let work_dir = scratch.0.join("clean_work");
+    fs::create_dir_all(work_dir.join("sub")).unwrap();
+
+    let bow_path = work_dir.join("demo.bow");
+    fs::write(
+        &bow_path,
+        "// PR #265 CLI collision and atomic multi-output staging fixture.\n\
+         type Percent = range 0..100;\n\
+         fn entry_demo() -> Percent { return 73; }\n",
+    )
+    .unwrap();
+
+    let collision_cases: &[(&str, &[&str])] = &[
+        (
+            "clean-build -o fw.elf vs --bin-out ./fw.elf with --print-sha3",
+            &[
+                "build",
+                "demo.bow",
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--flash-origin",
+                "0x00004000",
+                "--flash-size",
+                "507904",
+                "-o",
+                "fw.elf",
+                "--bin-out",
+                "./fw.elf",
+                "--print-sha3",
+            ],
+        ),
+        (
+            "clean-build --bin-out fw.bin vs --uf2-out ./fw.bin with --print-sha3",
+            &[
+                "build",
+                "demo.bow",
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "llvm",
+                "--flash-origin",
+                "0x00004000",
+                "--flash-size",
+                "507904",
+                "-o",
+                "clean.elf",
+                "--bin-out",
+                "fw.bin",
+                "--uf2-out",
+                "./fw.bin",
+                "--uf2-family",
+                "0x55114460",
+                "--print-sha3",
+            ],
+        ),
+        (
+            "clean-build -o fw.elf vs --uf2-out sub/../fw.elf",
+            &[
+                "build",
+                "demo.bow",
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--flash-origin",
+                "0x00004000",
+                "--flash-size",
+                "507904",
+                "-o",
+                "fw.elf",
+                "--uf2-out",
+                "sub/../fw.elf",
+                "--uf2-family",
+                "0x55114460",
+            ],
+        ),
+        (
+            "source demo.bow vs --emit-c sub/../demo.bow",
+            &[
+                "build",
+                "demo.bow",
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--emit-c",
+                "sub/../demo.bow",
+            ],
+        ),
+        (
+            "source ./demo.bow vs --bin-out sub/../demo.bow",
+            &[
+                "build",
+                "./demo.bow",
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "-o",
+                "fw.elf",
+                "--bin-out",
+                "sub/../demo.bow",
+            ],
+        ),
+        (
+            "source demo.bow vs --uf2-out ./demo.bow",
+            &[
+                "build",
+                "demo.bow",
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "-o",
+                "fw.elf",
+                "--uf2-out",
+                "./demo.bow",
+            ],
+        ),
+    ];
+
+    for &(case_name, argv) in collision_cases {
+        let out = Command::new(bin)
+            .current_dir(&work_dir)
+            .args(argv)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{case_name} must exit 2, got {:?} (stderr: {})",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{case_name} emitted stdout");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("collides"), "{case_name}: {stderr}");
+        assert!(!stderr.as_bytes().contains(&0x60), "{case_name}: {stderr}");
+        assert!(!work_dir.join("fw.elf").exists());
+        assert!(!work_dir.join("clean.elf").exists());
+        assert!(!work_dir.join("fw.bin").exists());
+    }
+
+    #[cfg(unix)]
+    {
+        use bowfin_compiler::execution::{EF_ARM_ABI_FLOAT_HARD, EF_ARM_EABI_VER5};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let real_dir = work_dir.join("real_out");
+        let link_dir = work_dir.join("link_out");
+        fs::create_dir(&real_dir).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let sym_out = Command::new(bin)
+            .current_dir(&work_dir)
+            .args([
+                "build",
+                "demo.bow",
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--flash-origin",
+                "0x00004000",
+                "--flash-size",
+                "507904",
+                "-o",
+                "real_out/fw.elf",
+                "--bin-out",
+                "link_out/fw.elf",
+                "--print-sha3",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(sym_out.status.code(), Some(2));
+        assert!(sym_out.stdout.is_empty());
+        assert!(!real_dir.join("fw.elf").exists());
+
+        // [F-265-04] End-to-end CLI invocation with a mock arm-none-eabi-gcc
+        // producing a valid 0x0000_4000 ELF: when --uf2-out or --bin-out targets
+        // a missing parent directory, bowfin build exits 2 and leaves zero
+        // newly created .elf or .bin files on disk.
+        let mock_dir = scratch.0.join("mock_f265_04");
+        fs::create_dir(&mock_dir).unwrap();
+
+        let push_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_le_bytes());
+        let push_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+
+        // Minimal compliant relocatable ARM EABI5 hard-float object (.o).
+        let mut obj = Vec::new();
+        let shstr = b"\0.text\0.symtab\0.strtab\0.ARM.attributes\0.shstrtab\0";
+        let strtab = b"\0bowfin_fn_0\0";
+        let mut symtab = vec![0u8; 16];
+        push_u32(&mut symtab, 1);
+        push_u32(&mut symtab, 1);
+        push_u32(&mut symtab, 4);
+        symtab.extend_from_slice(&[0x12, 0]);
+        push_u16(&mut symtab, 1);
+        let attrs: &[u8] = &[
+            0x41, 21, 0, 0, 0, b'a', b'e', b'a', b'b', b'i', 0, 1, 11, 0, 0, 0, 6, 13, 9, 2, 10, 6,
+            28, 1,
+        ];
+        let text_bytes: &[u8] = &[0x70, 0x47, 0x00, 0xBF];
+        let text_off = 52usize;
+        let sym_off = text_off + text_bytes.len();
+        let str_off = sym_off + symtab.len();
+        let attr_off = str_off + strtab.len();
+        let shstr_off = attr_off + attrs.len();
+        let shoff = shstr_off + shstr.len();
+        obj.extend_from_slice(&[0x7F, b'E', b'L', b'F', 1, 1, 1]);
+        obj.extend_from_slice(&[0u8; 9]);
+        push_u16(&mut obj, 1);
+        push_u16(&mut obj, 40);
+        push_u32(&mut obj, 1);
+        push_u32(&mut obj, 0);
+        push_u32(&mut obj, 0);
+        push_u32(&mut obj, u32::try_from(shoff).unwrap());
+        push_u32(&mut obj, EF_ARM_EABI_VER5);
+        push_u16(&mut obj, 52);
+        push_u16(&mut obj, 0);
+        push_u16(&mut obj, 0);
+        push_u16(&mut obj, 40);
+        push_u16(&mut obj, 6);
+        push_u16(&mut obj, 5);
+        obj.extend_from_slice(text_bytes);
+        obj.extend_from_slice(&symtab);
+        obj.extend_from_slice(strtab);
+        obj.extend_from_slice(attrs);
+        obj.extend_from_slice(shstr);
+        obj.extend_from_slice(&[0u8; 40]);
+        let push_sh = |b: &mut Vec<u8>,
+                       n: u32,
+                       t: u32,
+                       f: u32,
+                       a: u32,
+                       o: usize,
+                       s: usize,
+                       l: u32,
+                       es: u32| {
+            push_u32(b, n);
+            push_u32(b, t);
+            push_u32(b, f);
+            push_u32(b, a);
+            push_u32(b, u32::try_from(o).unwrap());
+            push_u32(b, u32::try_from(s).unwrap());
+            push_u32(b, l);
+            push_u32(b, 0);
+            push_u32(b, 4);
+            push_u32(b, es);
+        };
+        push_sh(&mut obj, 1, 1, 6, 0, text_off, text_bytes.len(), 0, 0);
+        push_sh(&mut obj, 7, 2, 0, 0, sym_off, symtab.len(), 3, 16);
+        push_sh(&mut obj, 15, 3, 0, 0, str_off, strtab.len(), 0, 0);
+        push_sh(&mut obj, 23, 0x7000_0003, 0, 0, attr_off, attrs.len(), 0, 0);
+        push_sh(&mut obj, 39, 3, 0, 0, shstr_off, shstr.len(), 0, 0);
+
+        // Minimal compliant linked 0x0000_4000 Cortex-M4F executable (.elf).
+        let mut elf = Vec::new();
+        let e_shstr = b"\0.isr_vector\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        let e_str = b"\0Reset_Handler\0bowfin_v2_module_meta\0";
+        let mut e_sym = vec![0u8; 16];
+        for &noff in &[1u32, 15u32] {
+            push_u32(&mut e_sym, noff);
+            push_u32(&mut e_sym, 0x0000_4041);
+            push_u32(&mut e_sym, 4);
+            e_sym.extend_from_slice(&[0x12, 0]);
+            push_u16(&mut e_sym, 2);
+        }
+        let e_text: &[u8] = &[0x70, 0x47, 0x00, 0xBF, 0x30, 0xBF, 0xFE, 0xE7];
+        let isr_off = 52 + 32;
+        let e_text_off = isr_off + 64;
+        let e_sym_off = e_text_off + e_text.len();
+        let e_str_off = e_sym_off + e_sym.len();
+        let e_shstr_off = e_str_off + e_str.len();
+        let e_shoff = e_shstr_off + e_shstr.len();
+        elf.extend_from_slice(&[0x7F, b'E', b'L', b'F', 1, 1, 1]);
+        elf.extend_from_slice(&[0u8; 9]);
+        push_u16(&mut elf, 2);
+        push_u16(&mut elf, 40);
+        push_u32(&mut elf, 1);
+        push_u32(&mut elf, 0x0000_4041);
+        push_u32(&mut elf, 52);
+        push_u32(&mut elf, u32::try_from(e_shoff).unwrap());
+        push_u32(&mut elf, EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD);
+        push_u16(&mut elf, 52);
+        push_u16(&mut elf, 32);
+        push_u16(&mut elf, 1);
+        push_u16(&mut elf, 40);
+        push_u16(&mut elf, 6);
+        push_u16(&mut elf, 5);
+        push_u32(&mut elf, 1);
+        push_u32(&mut elf, u32::try_from(isr_off).unwrap());
+        push_u32(&mut elf, 0x0000_4000);
+        push_u32(&mut elf, 0x0000_4000);
+        push_u32(&mut elf, 72);
+        push_u32(&mut elf, 72);
+        push_u32(&mut elf, 5);
+        push_u32(&mut elf, 0x1000);
+        push_u32(&mut elf, 0x2003_0000);
+        push_u32(&mut elf, 0x0000_4041);
+        for slot in 2..16 {
+            let v = if matches!(slot, 7..=10 | 13) {
+                0u32
+            } else {
+                0x0000_4045u32
+            };
+            push_u32(&mut elf, v);
+        }
+        elf.extend_from_slice(e_text);
+        elf.extend_from_slice(&e_sym);
+        elf.extend_from_slice(e_str);
+        elf.extend_from_slice(e_shstr);
+        elf.extend_from_slice(&[0u8; 40]);
+        push_sh(&mut elf, 1, 1, 2, 0x0000_4000, isr_off, 64, 0, 0);
+        push_sh(
+            &mut elf,
+            13,
+            1,
+            6,
+            0x0000_4040,
+            e_text_off,
+            e_text.len(),
+            0,
+            0,
+        );
+        push_sh(&mut elf, 19, 2, 0, 0, e_sym_off, e_sym.len(), 4, 16);
+        push_sh(&mut elf, 27, 3, 0, 0, e_str_off, e_str.len(), 0, 0);
+        push_sh(&mut elf, 35, 3, 0, 0, e_shstr_off, e_shstr.len(), 0, 0);
+
+        let obj_path = mock_dir.join("good.o");
+        let elf_path = mock_dir.join("good_4k.elf");
+        let mock_gcc = mock_dir.join("mock-arm-gcc");
+        fs::write(&obj_path, &obj).unwrap();
+        fs::write(&elf_path, &elf).unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-v\" ]; then echo 'gcc version 13.2.1 (Arm GNU Toolchain)'; exit 0; fi\n\
+             for a in \"$@\"; do if [ \"$a\" = \"-dM\" ]; then\n\
+               echo '#define __GNUC__ 13'; echo '#define __ARM_ARCH_7EM__ 1';\n\
+               echo '#define __thumb2__ 1'; echo '#define __ARM_PCS_VFP 1'; exit 0; fi; done\n\
+             is_c=0; out=''; prev=''\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = \"-c\" ]; then is_c=1; fi\n\
+               if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             if [ \"$is_c\" = \"1\" ]; then cp '{}' \"$out\"; else cp '{}' \"$out\"; fi\n",
+            obj_path.display(),
+            elf_path.display()
+        );
+        fs::write(&mock_gcc, script).unwrap();
+        fs::set_permissions(&mock_gcc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let atomic_probe_dir = scratch.0.join("cli_atomic_probe");
+        fs::create_dir(&atomic_probe_dir).unwrap();
+        let partial_elf = atomic_probe_dir.join("partial.elf");
+        let partial_bin = atomic_probe_dir.join("partial.bin");
+        let missing_uf2 = atomic_probe_dir.join("missing_parent_dir").join("fw.uf2");
+
+        let fail_uf2 = Command::new(bin)
+            .args([
+                "build",
+                bow_path.to_str().unwrap(),
+                "--function",
+                "entry_demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--gcc",
+                mock_gcc.to_str().unwrap(),
+                "--flash-origin",
+                "0x00004000",
+                "--flash-size",
+                "507904",
+                "-o",
+                partial_elf.to_str().unwrap(),
+                "--bin-out",
+                partial_bin.to_str().unwrap(),
+                "--uf2-out",
+                missing_uf2.to_str().unwrap(),
+                "--uf2-family",
+                "0x55114460",
+                "--print-sha3",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            fail_uf2.status.code(),
+            Some(2),
+            "stderr: {}",
+            String::from_utf8_lossy(&fail_uf2.stderr)
+        );
+        assert!(fail_uf2.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&fail_uf2.stderr)
+            .as_bytes()
+            .contains(&0x60));
+        assert!(
+            fs::read_dir(&atomic_probe_dir).unwrap().next().is_none(),
+            "failed multi-artifact CLI build must leave zero .elf, .bin, or staging files behind"
+        );
+    }
+}
+
 // Verify Target #3 Phase 3 end-to-end bootloader-safe Cortex-M4F firmware
 // compilation, pure-Rust .bin extraction (cross-checked byte-for-byte against
 // arm-none-eabi-objcopy -O binary), Microsoft .uf2 512-byte packaging and
@@ -3589,5 +4030,220 @@ void Reset_Handler(void) {
     assert_eq!(
         extracted_data_bin.bytes,
         fs::read(&data_objcopy_bin).unwrap()
+    );
+
+    // 3. Live arm-none-eabi-gcc + llc-18 adversarial counterexample regressions
+    //    for PR #265 findings [F-265-02] and [F-265-03]:
+    //    (a0) [F-265-02] Shrinking Flash PT_LOAD p_filesz/p_memsz on
+    //         ordinary_llvm.elf so .rodata (bowfin_v2_module_meta) is excluded
+    //         fails closed in both ELF32 auditing and flat .bin extraction.
+    let real_llvm_bytes = fs::read(scratch.0.join("ordinary_llvm.elf")).unwrap();
+    let l_phoff = usize::try_from(u32::from_le_bytes(
+        real_llvm_bytes[28..32].try_into().unwrap(),
+    ))
+    .unwrap();
+    let l_phentsize = usize::from(u16::from_le_bytes(
+        real_llvm_bytes[42..44].try_into().unwrap(),
+    ));
+    let l_phnum = usize::from(u16::from_le_bytes(
+        real_llvm_bytes[44..46].try_into().unwrap(),
+    ));
+    let l_shoff = usize::try_from(u32::from_le_bytes(
+        real_llvm_bytes[32..36].try_into().unwrap(),
+    ))
+    .unwrap();
+    let l_shentsize = usize::from(u16::from_le_bytes(
+        real_llvm_bytes[46..48].try_into().unwrap(),
+    ));
+    let l_shnum = usize::from(u16::from_le_bytes(
+        real_llvm_bytes[48..50].try_into().unwrap(),
+    ));
+    let l_shstrndx = usize::from(u16::from_le_bytes(
+        real_llvm_bytes[50..52].try_into().unwrap(),
+    ));
+    let shstr_base = l_shoff + l_shstrndx * l_shentsize;
+    let shstr_off = usize::try_from(u32::from_le_bytes(
+        real_llvm_bytes[shstr_base + 16..shstr_base + 20]
+            .try_into()
+            .unwrap(),
+    ))
+    .unwrap();
+    let mut rodata_vma: Option<u32> = None;
+    for s_idx in 0..l_shnum {
+        let sb = l_shoff + s_idx * l_shentsize;
+        let name_off = usize::try_from(u32::from_le_bytes(
+            real_llvm_bytes[sb..sb + 4].try_into().unwrap(),
+        ))
+        .unwrap();
+        let nul_end = real_llvm_bytes[shstr_off + name_off..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap();
+        if &real_llvm_bytes[shstr_off + name_off..shstr_off + name_off + nul_end] == b".rodata" {
+            rodata_vma = Some(u32::from_le_bytes(
+                real_llvm_bytes[sb + 12..sb + 16].try_into().unwrap(),
+            ));
+        }
+    }
+    let ro_vma = rodata_vma.expect("ordinary_llvm.elf must carry .rodata");
+    let mut dropped_rodata_elf = real_llvm_bytes.clone();
+    let mut shrunk_rodata_seg = false;
+    for ph_idx in 0..l_phnum {
+        let base = l_phoff + ph_idx * l_phentsize;
+        let p_type = u32::from_le_bytes(dropped_rodata_elf[base..base + 4].try_into().unwrap());
+        let p_vaddr =
+            u32::from_le_bytes(dropped_rodata_elf[base + 8..base + 12].try_into().unwrap());
+        let p_filesz =
+            u32::from_le_bytes(dropped_rodata_elf[base + 16..base + 20].try_into().unwrap());
+        if p_type == 1 && p_vaddr < ro_vma && p_vaddr.saturating_add(p_filesz) > ro_vma {
+            let cut = ro_vma - p_vaddr;
+            dropped_rodata_elf[base + 16..base + 20].copy_from_slice(&cut.to_le_bytes());
+            dropped_rodata_elf[base + 20..base + 24].copy_from_slice(&cut.to_le_bytes());
+            shrunk_rodata_seg = true;
+        }
+    }
+    assert!(shrunk_rodata_seg);
+    assert!(audit_arm_cortex_m4f_elf_bytes_with_map(
+        &dropped_rodata_elf,
+        &uf2_map,
+        false,
+        "dropped_rodata_llvm.elf"
+    )
+    .unwrap_err()
+    .contains(".rodata"));
+    assert!(extract_cortex_m4f_flat_binary(
+        &dropped_rodata_elf,
+        &uf2_map,
+        false,
+        "dropped_rodata_llvm.elf"
+    )
+    .is_err());
+
+    //    (a1) Live arm-none-eabi-gcc adversarial counterexample regressions for
+    //    PR #265 findings [F-265-02] and [F-265-03]:
+    //    (a) [F-265-02] Zeroing p_filesz on the writable SRAM .data PT_LOAD
+    //        segment of probe_nonzero_data.elf fails closed in both ELF32
+    //        auditing and flat .bin extraction.
+    let e_phoff = usize::try_from(u32::from_le_bytes(
+        data_elf_bytes[28..32].try_into().unwrap(),
+    ))
+    .unwrap();
+    let e_phentsize = usize::from(u16::from_le_bytes(
+        data_elf_bytes[42..44].try_into().unwrap(),
+    ));
+    let e_phnum = usize::from(u16::from_le_bytes(
+        data_elf_bytes[44..46].try_into().unwrap(),
+    ));
+    let mut corrupted_data_elf = data_elf_bytes.clone();
+    let mut zeroed_writable_load = false;
+    for ph_idx in 0..e_phnum {
+        let base = e_phoff + ph_idx * e_phentsize;
+        let p_type = u32::from_le_bytes(corrupted_data_elf[base..base + 4].try_into().unwrap());
+        let p_flags =
+            u32::from_le_bytes(corrupted_data_elf[base + 24..base + 28].try_into().unwrap());
+        let p_filesz =
+            u32::from_le_bytes(corrupted_data_elf[base + 16..base + 20].try_into().unwrap());
+        if p_type == 1 && (p_flags & 2) != 0 && p_filesz > 0 {
+            corrupted_data_elf[base + 16..base + 20].copy_from_slice(&0u32.to_le_bytes());
+            zeroed_writable_load = true;
+        }
+    }
+    assert!(zeroed_writable_load);
+    assert!(audit_arm_cortex_m4f_elf_bytes_with_map(
+        &corrupted_data_elf,
+        &uf2_map,
+        false,
+        "dropped_sidata.elf"
+    )
+    .unwrap_err()
+    .contains(".data"));
+    assert!(extract_cortex_m4f_flat_binary(
+        &corrupted_data_elf,
+        &uf2_map,
+        false,
+        "dropped_sidata.elf"
+    )
+    .is_err());
+
+    //    (b) [F-265-03] ATSAMD51-sized 153-entry (612-byte) .isr_vector linked
+    //        via arm-none-eabi-gcc passes at 1,024-byte-aligned 0x0000_4000 and
+    //        fails closed at 256-byte-aligned 0x0000_4100.
+    let probe_153_c = scratch.0.join("probe_153_vecs.c");
+    fs::write(
+        &probe_153_c,
+        r#"#include <stdint.h>
+extern uint32_t _estack;
+void Reset_Handler(void);
+void Default_H(void) { for (;;) { __asm__ volatile ("wfi"); } }
+#define H8 (uintptr_t)Default_H, (uintptr_t)Default_H, (uintptr_t)Default_H, (uintptr_t)Default_H, (uintptr_t)Default_H, (uintptr_t)Default_H, (uintptr_t)Default_H, (uintptr_t)Default_H
+__attribute__((section(".isr_vector"), used))
+const uintptr_t vecs[153] = {
+    (uintptr_t)&_estack, (uintptr_t)Reset_Handler,
+    (uintptr_t)Default_H, (uintptr_t)Default_H, (uintptr_t)Default_H,
+    (uintptr_t)Default_H, (uintptr_t)Default_H, 0u, 0u, 0u, 0u,
+    (uintptr_t)Default_H, (uintptr_t)Default_H, 0u,
+    (uintptr_t)Default_H, (uintptr_t)Default_H,
+    H8, H8, H8, H8, H8, H8, H8, H8,
+    H8, H8, H8, H8, H8, H8, H8, H8,
+    H8, (uintptr_t)Default_H
+};
+const uint32_t bowfin_v2_module_meta = 0xCAFEBABEu;
+void Reset_Handler(void) { for (;;) { __asm__ volatile ("wfi"); } }
+"#,
+    )
+    .unwrap();
+    let map_4100 = CortexM4fMemoryMap {
+        flash_origin: 0x0000_4100,
+        flash_size: 495 * 1024,
+        sram_origin: CORTEX_M4F_SRAM_ORIGIN,
+        sram_size: CORTEX_M4F_SRAM_SIZE_BYTES,
+    };
+    let ld_4100_path = scratch.0.join("vtor_4100.ld");
+    fs::write(
+        &ld_4100_path,
+        render_cortex_m4f_linker_script(&map_4100).unwrap(),
+    )
+    .unwrap();
+    let elf_153_4000 = scratch.0.join("samd51_153_at_4000.elf");
+    let elf_153_4100 = scratch.0.join("samd51_153_at_4100.elf");
+    for (ld_p, out_p) in [(&ld_4k_path, &elf_153_4000), (&ld_4100_path, &elf_153_4100)] {
+        let st = Command::new("arm-none-eabi-gcc")
+            .args([
+                "-std=c17",
+                "-O0",
+                "-mthumb",
+                "-mcpu=cortex-m4",
+                "-mfloat-abi=hard",
+                "-mfpu=fpv4-sp-d16",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-nostdlib",
+                "-T",
+                ld_p.to_str().unwrap(),
+                probe_153_c.to_str().unwrap(),
+                "-o",
+                out_p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    audit_arm_cortex_m4f_elf_bytes_with_map(
+        &fs::read(&elf_153_4000).unwrap(),
+        &uf2_map,
+        false,
+        "samd51_153_at_4000.elf",
+    )
+    .expect("153-vector table at 1024-byte-aligned 0x00004000 must pass");
+    let vtor_err = audit_arm_cortex_m4f_elf_bytes_with_map(
+        &fs::read(&elf_153_4100).unwrap(),
+        &map_4100,
+        false,
+        "samd51_153_at_4100.elf",
+    )
+    .expect_err("153-vector table at 0x00004100 must fail ARMv7-M 1024-byte VTOR alignment");
+    assert!(
+        vtor_err.contains("VTOR") && vtor_err.contains("1024-byte"),
+        "{vtor_err}"
     );
 }
