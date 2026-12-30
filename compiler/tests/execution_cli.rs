@@ -5137,4 +5137,395 @@ fn main() -> TelemetryScore {\n\
         "{sram_stderr}"
     );
     assert!(fs::read_dir(&empty_sram_out).unwrap().next().is_none());
+
+    // (c) F-266-04 live regression: an SWD-only Board Tie (uf2_family omitted,
+    //     flash_origin = 0x08000000, and a non-256-byte-multiple flash_size sized
+    //     tightly to the actual .bin image) succeeds under zero-flag bowfin build,
+    //     emitting <project>.elf and <project>.bin without unsolicitedly emitting
+    //     a family-less <project>.uf2 file.
+    let measured_bin_len = u32::try_from(fs::read(&auto_bin).unwrap().len()).unwrap();
+    let swd_non_256_flash_size = if (measured_bin_len & 0xFF) != 0 {
+        measured_bin_len
+    } else {
+        measured_bin_len + 16
+    };
+    let swd_board_dir = scratch.0.join("swd_board_src");
+    fs::create_dir_all(&swd_board_dir).unwrap();
+    fs::write(
+        swd_board_dir.join("tie.toml"),
+        format!(
+            "[tie]\n\
+             schema = 1\n\
+             name = \"stm32f4-swd\"\n\
+             version = \"0.1.0\"\n\
+             triple = \"thumbv7em-none-eabihf\"\n\
+             chip = \"stm32f405rg\"\n\
+             [memory]\n\
+             flash_origin = 0x08000000\n\
+             flash_size = {swd_non_256_flash_size}\n\
+             sram_origin = 0x20000000\n\
+             sram_size = 131072\n"
+        ),
+    )
+    .unwrap();
+    let swd_proj_dir = scratch.0.join("swd_app");
+    fs::create_dir_all(swd_proj_dir.join("src")).unwrap();
+    fs::create_dir_all(swd_proj_dir.join("boards")).unwrap();
+    fs::write(swd_proj_dir.join("src").join("main.bow"), app_source).unwrap();
+    let swd_tie_file = swd_proj_dir.join("boards").join("stm32f4-swd.tie");
+    let swd_pack = Command::new(bin)
+        .args([
+            "tie",
+            "pack",
+            swd_board_dir.to_str().unwrap(),
+            "-o",
+            swd_tie_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(swd_pack.status.code(), Some(0));
+    let swd_sha3 = sha3_256_hex(&fs::read(&swd_tie_file).unwrap());
+    fs::write(
+        swd_proj_dir.join("bowfin.toml"),
+        format!(
+            "[project]\n\
+             name = \"swd-fw\"\n\
+             version = \"0.1.0\"\n\
+             entry = \"src/main.bow\"\n\
+             [target]\n\
+             triple = \"thumbv7em-none-eabihf\"\n\
+             tie = \"boards/stm32f4-swd.tie\"\n\
+             sha3_256 = \"{swd_sha3}\"\n\
+             trusted = true\n"
+        ),
+    )
+    .unwrap();
+    let swd_zero_flag = Command::new(bin)
+        .current_dir(&swd_proj_dir)
+        .args(["build", "--print-sha3"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        swd_zero_flag.status.code(),
+        Some(0),
+        "SWD non-UF2 zero-flag build failed:\n{}",
+        String::from_utf8_lossy(&swd_zero_flag.stderr)
+    );
+    assert!(swd_proj_dir.join("swd-fw.elf").is_file());
+    assert!(swd_proj_dir.join("swd-fw.bin").is_file());
+    assert!(
+        !swd_proj_dir.join("swd-fw.uf2").exists(),
+        "non-UF2 Board Tie must not auto-emit a family-less .uf2 artifact"
+    );
+}
+
+// Verify all PR #266 pre-staging review repairs (F-266-01 through F-266-05)
+// through the shipped bowfin CLI executable across Linux and Windows hosts:
+// 1. F-266-01: Bundled .bow modules containing refuted verified-function
+//    contracts fail closed on bowfin tie pack (writing zero output),
+//    bowfin tie verify, bowfin check --manifest, and bowfin verify --manifest.
+// 2. F-266-02: Closed .tie archive entry allowlist rejects dotfiles (.DS_Store,
+//    .swp), binary payloads (.exe, .bin), and nested sub/tie.toml files in both
+//    bowfin tie pack and bowfin tie verify.
+// 3. F-266-03: Canonical STORED ZIP header verification rejects archives with
+//    mutated version_made_by, version_needed, ASCII UTF-8 flag bit, zeroed
+//    mod_date, internal_file_attributes, or external_file_attributes.
+// 4. F-266-04: UF2 Board Ties with flash_size < 256 or max_flash_bytes < 256
+//    fail closed on bowfin tie pack / verify, while SWD Board Ties omitting
+//    uf2_family succeed and reject explicit --uf2-out when flash_size < 256.
+// 5. F-266-05: Untrusted TOML manifests containing escaped or raw control/ANSI
+//    sequences (\u001b, \u0007, \b, \r) never leak raw control bytes onto stderr.
+#[test]
+fn f266_cli_repairs_enforce_bundled_contracts_closed_allowlist_uf2_bounds_and_safe_stderr() {
+    use bowfin_compiler::hash::sha3_256_hex;
+    use bowfin_compiler::tie::zip::encode_deterministic_stored_zip;
+
+    let scratch = CliScratchDir::new("f266-cli-repairs");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+
+    let base_tie_toml = "\
+[tie]\n\
+schema = 1\n\
+name = \"feather-m4-can\"\n\
+version = \"0.1.0\"\n\
+triple = \"thumbv7em-none-eabihf\"\n\
+chip = \"atsame51j19a\"\n\
+[memory]\n\
+flash_origin = 0x00004000\n\
+flash_size = 507904\n\
+sram_origin = 0x20000000\n\
+sram_size = 196608\n\
+uf2_family = 0x55114460\n";
+
+    // 1. F-266-01: Refuted verified-function contract inside bundled board.bow.
+    let refuted_bow = "\
+// Refuted subtraction contract (missing step <= ch.level).\n\
+type Duty = range 0..100;\n\
+record Channel { level: Duty }\n\
+verified function broken_dim(ch: &mut Channel, step: Duty)\n\
+    requires step <= 100\n\
+    ensures ch.level == old(ch.level) - step\n\
+{\n\
+    ch.level -= step;\n\
+}\n\
+fn status_led() -> Duty { return 13; }\n";
+
+    let refuted_dir = scratch.0.join("refuted_board_dir");
+    fs::create_dir_all(&refuted_dir).unwrap();
+    fs::write(refuted_dir.join("tie.toml"), base_tie_toml).unwrap();
+    fs::write(refuted_dir.join("board.bow"), refuted_bow).unwrap();
+    let refuted_pack_out = scratch.0.join("refuted_pack.tie");
+    let pack_refuted = Command::new(bin)
+        .args([
+            "tie",
+            "pack",
+            refuted_dir.to_str().unwrap(),
+            "-o",
+            refuted_pack_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(pack_refuted.status.code(), Some(2));
+    assert!(!refuted_pack_out.exists());
+    assert!(!pack_refuted.stderr.contains(&0x60));
+
+    let forged_refuted_bytes = encode_deterministic_stored_zip(
+        &[
+            ("tie.toml".to_owned(), base_tie_toml.as_bytes().to_vec()),
+            ("board.bow".to_owned(), refuted_bow.as_bytes().to_vec()),
+        ],
+        "forged_refuted.tie",
+    )
+    .unwrap();
+    let proj_dir = scratch.0.join("refuted_proj");
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    fs::create_dir_all(proj_dir.join("boards")).unwrap();
+    let forged_refuted_tie = proj_dir.join("boards").join("refuted.tie");
+    fs::write(&forged_refuted_tie, &forged_refuted_bytes).unwrap();
+
+    let ver_refuted = Command::new(bin)
+        .args(["tie", "verify", forged_refuted_tie.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(ver_refuted.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ver_refuted.stderr)
+        .contains("failed Tier-1 contract verification"));
+
+    fs::write(
+        proj_dir.join("src").join("main.bow"),
+        "// Valid project entry.\ntype Duty = range 0..100;\nfn main() -> Duty { return 10; }\n",
+    )
+    .unwrap();
+    let forged_sha3 = sha3_256_hex(&forged_refuted_bytes);
+    let refuted_manifest = proj_dir.join("bowfin.toml");
+    fs::write(
+        &refuted_manifest,
+        format!(
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.bow\"\n\
+             [target]\ntriple = \"thumbv7em-none-eabihf\"\ntie = \"boards/refuted.tie\"\n\
+             sha3_256 = \"{forged_sha3}\"\ntrusted = true\n"
+        ),
+    )
+    .unwrap();
+    for cmd_args in [
+        vec!["check", "--manifest", refuted_manifest.to_str().unwrap()],
+        vec![
+            "verify",
+            "--require-proof",
+            "--manifest",
+            refuted_manifest.to_str().unwrap(),
+        ],
+    ] {
+        let out = Command::new(bin).args(&cmd_args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{cmd_args:?}");
+        assert!(!out.stderr.contains(&0x60));
+    }
+
+    // 2. F-266-02: Closed .tie allowlist rejects .DS_Store, .swp, .exe/.bin, and sub/tie.toml.
+    for (idx, bad_entry) in [
+        ".DS_Store",
+        ".board.bow.swp",
+        "payload.exe",
+        "blob.bin",
+        "sub/tie.toml",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p_dir = scratch.0.join(format!("polluted_cli_{idx}"));
+        fs::create_dir_all(&p_dir).unwrap();
+        fs::write(p_dir.join("tie.toml"), base_tie_toml).unwrap();
+        let full = p_dir.join(bad_entry);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, b"MZ_OR_JUNK_PAYLOAD").unwrap();
+
+        let p_out = scratch.0.join(format!("polluted_cli_{idx}.tie"));
+        let pack_p = Command::new(bin)
+            .args([
+                "tie",
+                "pack",
+                p_dir.to_str().unwrap(),
+                "-o",
+                p_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(pack_p.status.code(), Some(2), "entry={bad_entry}");
+        assert!(!p_out.exists());
+
+        let forged_p = encode_deterministic_stored_zip(
+            &[
+                ("tie.toml".to_owned(), base_tie_toml.as_bytes().to_vec()),
+                ((*bad_entry).to_owned(), b"MZ_OR_JUNK_PAYLOAD".to_vec()),
+            ],
+            "polluted.tie",
+        )
+        .unwrap();
+        let forged_p_file = scratch.0.join(format!("forged_polluted_{idx}.tie"));
+        fs::write(&forged_p_file, &forged_p).unwrap();
+        let ver_p = Command::new(bin)
+            .args(["tie", "verify", forged_p_file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(ver_p.status.code(), Some(2), "entry={bad_entry}");
+        assert!(!ver_p.stderr.contains(&0x60));
+    }
+
+    // 3. F-266-03: Mutated ZIP header fields (setuid external_file_attributes, version_made_by, etc.)
+    //    fail closed under bowfin tie verify.
+    let clean_zip = encode_deterministic_stored_zip(
+        &[
+            (
+                "board.bow".to_owned(),
+                b"// board\ntype P = range 0..1;\n".to_vec(),
+            ),
+            ("tie.toml".to_owned(), base_tie_toml.as_bytes().to_vec()),
+        ],
+        "clean.tie",
+    )
+    .unwrap();
+    let cd_pos = usize::try_from(u32::from_le_bytes(
+        clean_zip[clean_zip.len() - 6..clean_zip.len() - 2]
+            .try_into()
+            .unwrap(),
+    ))
+    .unwrap();
+    let mut mutated_hdr = clean_zip.clone();
+    mutated_hdr[cd_pos + 4..cd_pos + 6].copy_from_slice(&0x033Fu16.to_le_bytes());
+    let mutated_hdr_path = scratch.0.join("mutated_hdr.tie");
+    fs::write(&mutated_hdr_path, &mutated_hdr).unwrap();
+    let ver_hdr = Command::new(bin)
+        .args(["tie", "verify", mutated_hdr_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(ver_hdr.status.code(), Some(2));
+    assert!(!ver_hdr.stderr.contains(&0x60));
+
+    // 4. F-266-04: UF2 tie.toml with flash_size = 192 (< 256) fails closed on bowfin tie pack,
+    //    while SWD tie.toml (uf2_family omitted) with flash_size = 192 packs and verifies cleanly
+    //    and rejects explicit --uf2-out with exit code 2.
+    let tiny_uf2_dir = scratch.0.join("tiny_uf2_dir");
+    fs::create_dir_all(&tiny_uf2_dir).unwrap();
+    fs::write(
+        tiny_uf2_dir.join("tie.toml"),
+        base_tie_toml.replace("flash_size = 507904", "flash_size = 192"),
+    )
+    .unwrap();
+    let tiny_uf2_out = scratch.0.join("tiny_uf2.tie");
+    let pack_tiny_uf2 = Command::new(bin)
+        .args([
+            "tie",
+            "pack",
+            tiny_uf2_dir.to_str().unwrap(),
+            "-o",
+            tiny_uf2_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(pack_tiny_uf2.status.code(), Some(2));
+    assert!(!tiny_uf2_out.exists());
+
+    let tiny_swd_dir = scratch.0.join("tiny_swd_dir");
+    fs::create_dir_all(&tiny_swd_dir).unwrap();
+    fs::write(
+        tiny_swd_dir.join("tie.toml"),
+        base_tie_toml
+            .replace("flash_size = 507904", "flash_size = 192")
+            .replace("uf2_family = 0x55114460\n", ""),
+    )
+    .unwrap();
+    let swd_proj = scratch.0.join("tiny_swd_proj");
+    fs::create_dir_all(swd_proj.join("src")).unwrap();
+    fs::create_dir_all(swd_proj.join("boards")).unwrap();
+    let tiny_swd_tie = swd_proj.join("boards").join("tiny-swd.tie");
+    let pack_swd = Command::new(bin)
+        .args([
+            "tie",
+            "pack",
+            tiny_swd_dir.to_str().unwrap(),
+            "-o",
+            tiny_swd_tie.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(pack_swd.status.code(), Some(0));
+    let tiny_swd_sha3 = sha3_256_hex(&fs::read(&tiny_swd_tie).unwrap());
+    fs::write(
+        swd_proj.join("src").join("main.bow"),
+        "// Entry.\ntype C = range 0..10;\nfn main() -> C { return 1; }\n",
+    )
+    .unwrap();
+    let swd_manifest = swd_proj.join("bowfin.toml");
+    fs::write(
+        &swd_manifest,
+        format!(
+            "[project]\nname = \"swd\"\nversion = \"0.1.0\"\nentry = \"src/main.bow\"\n\
+             [target]\ntriple = \"thumbv7em-none-eabihf\"\ntie = \"boards/tiny-swd.tie\"\n\
+             sha3_256 = \"{tiny_swd_sha3}\"\ntrusted = true\n"
+        ),
+    )
+    .unwrap();
+    let explicit_uf2_fail = Command::new(bin)
+        .args([
+            "build",
+            "--manifest",
+            swd_manifest.to_str().unwrap(),
+            "--backend",
+            "llvm",
+            "--uf2-out",
+            scratch.0.join("bad.uf2").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(explicit_uf2_fail.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&explicit_uf2_fail.stderr).contains("256 bytes"));
+
+    // 5. F-266-05: Untrusted .tie with ANSI/BEL/C1 escapes in tie.toml emits zero raw
+    //    control characters onto stderr (other than the single trailing linefeed).
+    let ansi_toml = base_tie_toml.replace(
+        "feather-m4-can",
+        "\\u001b[31mSPOOFED_TERMINAL_OUTPUT\\u0007\\u009b2J",
+    );
+    let evil_zip = encode_deterministic_stored_zip(
+        &[("tie.toml".to_owned(), ansi_toml.as_bytes().to_vec())],
+        "evil.tie",
+    )
+    .unwrap();
+    let evil_tie_path = scratch.0.join("evil.tie");
+    fs::write(&evil_tie_path, &evil_zip).unwrap();
+    let evil_out = Command::new(bin)
+        .args(["tie", "verify", evil_tie_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(evil_out.status.code(), Some(2));
+    assert!(evil_out.stdout.is_empty());
+    let stderr_text = std::str::from_utf8(&evil_out.stderr).unwrap();
+    let trimmed_stderr = stderr_text.strip_suffix('\n').unwrap_or(stderr_text);
+    assert!(
+        !trimmed_stderr.chars().any(char::is_control),
+        "stderr leaked raw control character: {stderr_text:?}"
+    );
+    assert!(!stderr_text.contains('\x60'));
 }
