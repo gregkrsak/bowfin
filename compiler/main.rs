@@ -1567,6 +1567,11 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             return Err(2);
         }
         let proj = loaded_project.as_ref().unwrap();
+        // Zero-flag executable builds driven by a pinned Board Tie automatically
+        // emit <project>.elf and <project>.bin, and automatically emit
+        // <project>.uf2 only when the Board Tie declares a UF2 bootloader family
+        // ID (uf2_family). SWD/JTAG-only Board Ties omit uf2_family and do not
+        // emit unrequested family-less .uf2 images unless --uf2-out is explicit.
         if matches!(mode, NativeOutputMode::Executable(_))
             && inline_output.is_none()
             && explicit_output.is_none()
@@ -1575,7 +1580,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         {
             let stem = &proj.manifest.project.name;
             bin_output = Some(proj.project_root.join(format!("{stem}.bin")));
-            if (verified_tie.manifest.memory.memory_map.flash_origin & 0xFF) == 0 {
+            if verified_tie.manifest.memory.uf2_family.is_some() {
                 uf2_output = Some(proj.project_root.join(format!("{stem}.uf2")));
             }
         }
@@ -1615,6 +1620,13 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             eprintln!(
                 "error: --uf2-out requires a 256-byte-aligned --flash-origin (found 0x{:08x})",
                 memory_map.flash_origin
+            );
+            return Err(2);
+        }
+        if uf2_output.is_some() && memory_map.flash_size < 256 {
+            eprintln!(
+                "error: --uf2-out requires a Flash region of at least 256 bytes (found {} bytes)",
+                memory_map.flash_size
             );
             return Err(2);
         }
