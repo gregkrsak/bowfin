@@ -194,6 +194,11 @@ pub const CORTEX_M4F_SYSTEM_SPACE_BASE: u32 = 0xE000_0000;
 /// Minimum 16-entry architectural ARMv7-M vector table size in bytes (16 * 4 = 64).
 const MIN_VECTOR_TABLE_BYTES: u32 = 64;
 
+/// Maximum Cortex-M4 vector table size in bytes (16 architectural core vectors
+/// plus 240 external IRQ vectors = 256 entries * 4 bytes = 1,024 bytes per ARM
+/// Cortex-M4 TRM DDI 0439B section 4.3).
+pub const MAX_CORTEX_M4F_VECTOR_TABLE_BYTES: u32 = 256 * 4;
+
 /// Minimum Flash capacity required to hold a 16-entry vector table plus at
 /// least 4 bytes of Thumb-2 reset code (68 bytes).
 const MIN_FLASH_REGION_BYTES: u32 = MIN_VECTOR_TABLE_BYTES + 4;
@@ -1397,6 +1402,43 @@ fn is_covered_by_exec_flash_load(phdrs: &[Elf32Phdr], code_addr: u32) -> bool {
     })
 }
 
+// Verify that a non-empty allocated initialized ELF32 section (SHF_ALLOC set,
+// sh_type != SHT_NOBITS, sh_size > 0 — covering .isr_vector, .text, .rodata,
+// .ARM.exidx, and writable SRAM .data initializers) is wholly contained inside
+// a file-backed PT_LOAD segment across [sh_addr .. sh_addr + sh_size) <=
+// [p_vaddr .. p_vaddr + p_filesz) with compatible permissions (PF_W iff
+// SHF_WRITE, PF_X when SHF_EXECINSTR) and matching file offset
+// p_offset + (sh_addr - p_vaddr) == sh_offset.
+fn is_section_backed_by_pt_load(phdrs: &[Elf32Phdr], sh: &Elf32Shdr) -> bool {
+    let Some(sec_end_vma) = sh.sh_addr.checked_add(sh.sh_size) else {
+        return false;
+    };
+    let sec_writable = (sh.sh_flags & SHF_WRITE) != 0;
+    let sec_executable = (sh.sh_flags & SHF_EXECINSTR) != 0;
+
+    phdrs.iter().any(|ph| {
+        if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
+            return false;
+        }
+        let seg_writable = (ph.p_flags & PF_W) != 0;
+        let seg_executable = (ph.p_flags & PF_X) != 0;
+        if seg_writable != sec_writable {
+            return false;
+        }
+        if sec_executable && !seg_executable {
+            return false;
+        }
+        let Some(seg_file_end_vma) = ph.p_vaddr.checked_add(ph.p_filesz) else {
+            return false;
+        };
+        if ph.p_vaddr > sh.sh_addr || sec_end_vma > seg_file_end_vma {
+            return false;
+        }
+        let vma_delta = sh.sh_addr - ph.p_vaddr;
+        ph.p_offset.checked_add(vma_delta) == Some(sh.sh_offset)
+    })
+}
+
 fn audit_arm_cortex_m4f_elf_bytes_with_policy(
     bytes: &[u8],
     map: &CortexM4fMemoryMap,
@@ -1604,6 +1646,19 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
                 ));
             }
         }
+
+        // Ensure every non-empty allocated initialized section (such as
+        // .isr_vector, .text, .rodata / bowfin_v2_module_meta, .ARM.exidx, and
+        // writable SRAM .data initializers) is completely backed by a
+        // file-resident PT_LOAD segment so flat .bin and .uf2 extraction can
+        // never silently truncate initialized image sections.
+        if sh.sh_type != SHT_NOBITS && sh.sh_size > 0 && !is_section_backed_by_pt_load(&phdrs, sh) {
+            let vma_end = sh.sh_addr.saturating_add(sh.sh_size);
+            return Err(format!(
+                "{label}: allocated initialized section '{sec_name}' (index {idx}, VMA [0x{:08x}..0x{vma_end:08x}], file offset 0x{:x}, sh_flags 0x{:x}) is not completely backed by a compatible file-resident PT_LOAD segment",
+                sh.sh_addr, sh.sh_offset, sh.sh_flags
+            ));
+        }
     }
 
     let isr =
@@ -1624,6 +1679,30 @@ fn audit_arm_cortex_m4f_elf_bytes_with_policy(
         return Err(format!(
             "{label}: .isr_vector size ({} bytes) must be a 4-byte-aligned table of at least 16 architectural vectors ({MIN_VECTOR_TABLE_BYTES} bytes)",
             isr.sh_size
+        ));
+    }
+    if isr.sh_size > MAX_CORTEX_M4F_VECTOR_TABLE_BYTES {
+        return Err(format!(
+            "{label}: .isr_vector size ({} bytes, {} vectors) exceeds Cortex-M4 ceiling of 256 vectors ({MAX_CORTEX_M4F_VECTOR_TABLE_BYTES} bytes)",
+            isr.sh_size,
+            isr.sh_size / 4
+        ));
+    }
+    // ARMv7-M Architecture Reference Manual (DDI 0403E.e section B3.2.5 VTOR):
+    // hardware indexes exception vectors by bitwise ORing (ExceptionNumber << 2)
+    // into SCB->VTOR TBLOFF rather than adding, requiring .isr_vector base
+    // alignment to max(128, next_power_of_two(sh_size)).
+    let required_vtor_align = isr
+        .sh_size
+        .checked_next_power_of_two()
+        .unwrap_or(MAX_CORTEX_M4F_VECTOR_TABLE_BYTES)
+        .max(CORTEX_M4F_VECTOR_TABLE_ALIGN_BYTES);
+    if (isr.sh_addr & (required_vtor_align - 1)) != 0 {
+        return Err(format!(
+            "{label}: .isr_vector base 0x{:08x} for {}-byte ({}-entry) vector table violates ARMv7-M VTOR TBLOFF natural alignment ({required_vtor_align}-byte alignment required)",
+            isr.sh_addr,
+            isr.sh_size,
+            isr.sh_size / 4
         ));
     }
 
@@ -2246,10 +2325,12 @@ pub(in crate::execution) mod tests {
         pub initial_sp: u32,
         pub reset_vector: u32,
         pub exception_vectors: [u32; 14],
+        pub extra_irq_vectors: &'a [u32],
         pub flash_p_flags: u32,
         pub sram_p_flags: u32,
         pub include_pt_interp: bool,
         pub include_symtab: bool,
+        pub rodata_bytes: &'a [u8],
         pub data_bytes: &'a [u8],
         pub data_lma_override: Option<u32>,
         pub bss_size: u32,
@@ -2273,10 +2354,12 @@ pub(in crate::execution) mod tests {
                 initial_sp: sp,
                 reset_vector: reset,
                 exception_vectors: compliant_exception_vectors_at(map.flash_origin),
+                extra_irq_vectors: &[],
                 flash_p_flags: PF_R | PF_X,
                 sram_p_flags: PF_R | PF_W,
                 include_pt_interp: false,
                 include_symtab: true,
+                rodata_bytes: &[],
                 data_bytes: &[],
                 data_lma_override: None,
                 bss_size: 16,
@@ -2290,8 +2373,12 @@ pub(in crate::execution) mod tests {
     pub(in crate::execution) fn build_synthetic_cortex_m4f_elf(
         spec: &SyntheticCortexM4fElfSpec<'_>,
     ) -> Vec<u8> {
+        let has_rodata = !spec.rodata_bytes.is_empty();
         let has_data = !spec.data_bytes.is_empty();
         let mut sec_names = vec![".isr_vector", ".text"];
+        if has_rodata {
+            sec_names.push(".rodata");
+        }
         if has_data {
             sec_names.push(".data");
         }
@@ -2302,13 +2389,16 @@ pub(in crate::execution) mod tests {
         }
         sec_names.push(".shstrtab");
 
+        let isr_size = 64usize + spec.extra_irq_vectors.len() * 4;
+        let text_vma = spec.flash_base + u32::try_from(isr_size).unwrap();
+
         let (shstrtab, sh_name_offs) = append_strtab(&sec_names);
         let (strtab, sym_name_offs) = append_strtab(spec.defined_symbols);
 
         let mut symtab = vec![0u8; ELF32_SYM_SIZE];
         for &name_off in &sym_name_offs {
             push_u32(&mut symtab, name_off);
-            push_u32(&mut symtab, spec.flash_base + 0x0000_0041);
+            push_u32(&mut symtab, text_vma | 1);
             push_u32(&mut symtab, 4);
             symtab.push(0x12);
             symtab.push(0);
@@ -2324,9 +2414,9 @@ pub(in crate::execution) mod tests {
         }
         let phoff = ELF32_EHDR_SIZE;
         let isr_off = phoff + usize::from(phnum) * ELF32_PHDR_SIZE;
-        let isr_size = 64usize;
         let text_off = isr_off + isr_size;
-        let mut cursor = text_off + spec.text_bytes.len();
+        let rodata_off = text_off + spec.text_bytes.len();
+        let mut cursor = rodata_off + spec.rodata_bytes.len();
         let data_off = cursor;
         cursor += spec.data_bytes.len();
 
@@ -2342,7 +2432,8 @@ pub(in crate::execution) mod tests {
         let shstrtab_off = cursor;
         let shoff = shstrtab_off + shstrtab.len();
 
-        let flash_filesz = u32::try_from(isr_size + spec.text_bytes.len()).unwrap();
+        let flash_filesz =
+            u32::try_from(isr_size + spec.text_bytes.len() + spec.rodata_bytes.len()).unwrap();
         let default_data_lma = (spec.flash_base + flash_filesz + 7) & !7;
         let data_lma = spec.data_lma_override.unwrap_or(default_data_lma);
         let data_filesz = u32::try_from(spec.data_bytes.len()).unwrap();
@@ -2427,16 +2518,22 @@ pub(in crate::execution) mod tests {
         }
         assert_eq!(out.len(), isr_off);
 
-        // .isr_vector payload (64 bytes = 16 architectural 32-bit words)
+        // .isr_vector payload (16 core words plus optional peripheral IRQ words)
         let mut isr = Vec::with_capacity(isr_size);
         push_u32(&mut isr, spec.initial_sp);
         push_u32(&mut isr, spec.reset_vector);
         for &vec_word in &spec.exception_vectors {
             push_u32(&mut isr, vec_word);
         }
+        for &irq_word in spec.extra_irq_vectors {
+            push_u32(&mut isr, irq_word);
+        }
         assert_eq!(isr.len(), isr_size);
         out.extend_from_slice(&isr);
         out.extend_from_slice(spec.text_bytes);
+        if has_rodata {
+            out.extend_from_slice(spec.rodata_bytes);
+        }
         if has_data {
             out.extend_from_slice(spec.data_bytes);
         }
@@ -2469,7 +2566,7 @@ pub(in crate::execution) mod tests {
         };
 
         out.extend_from_slice(&[0u8; ELF32_SHDR_SIZE]);
-        // 1: .isr_vector at flash_base (64 bytes)
+        // 1: .isr_vector at flash_base
         push_shdr(
             &mut out,
             sh_name_offs[0],
@@ -2477,23 +2574,38 @@ pub(in crate::execution) mod tests {
             SHF_ALLOC,
             spec.flash_base,
             isr_off,
-            64,
+            u32::try_from(isr_size).unwrap(),
             0,
             0,
         );
-        // 2: .text at flash_base + 0x40
+        // 2: .text immediately following .isr_vector
         push_shdr(
             &mut out,
             sh_name_offs[1],
             SHT_PROGBITS,
             SHF_ALLOC | SHF_EXECINSTR,
-            spec.flash_base + 0x40,
+            text_vma,
             text_off,
             u32::try_from(spec.text_bytes.len()).unwrap(),
             0,
             0,
         );
         let mut name_idx = 2usize;
+        if has_rodata {
+            let rodata_vma = text_vma + u32::try_from(spec.text_bytes.len()).unwrap();
+            push_shdr(
+                &mut out,
+                sh_name_offs[name_idx],
+                SHT_PROGBITS,
+                SHF_ALLOC,
+                rodata_vma,
+                rodata_off,
+                u32::try_from(spec.rodata_bytes.len()).unwrap(),
+                0,
+                0,
+            );
+            name_idx += 1;
+        }
         if has_data {
             push_shdr(
                 &mut out,
@@ -3162,5 +3274,240 @@ pub(in crate::execution) mod tests {
         .expect_err("file-backed p_filesz > 0 PT_LOAD past EOF must fail closed");
         assert!(trunc_err.contains("exceeds file length"), "{trunc_err}");
         assert!(!trunc_err.as_bytes().contains(&0x60));
+    }
+
+    /// Verify PR #265 adversarial review repairs [F-265-02] and [F-265-03]:
+    // 1. [F-265-02] Every non-empty SHF_ALLOC non-SHT_NOBITS section (.rodata,
+    //    .text, and writable SRAM .data initializers) must be wholly backed by
+    //    a compatible file-resident PT_LOAD segment across [p_vaddr .. p_vaddr
+    //    + p_filesz) at matching file offset p_offset + (sh_addr - p_vaddr) ==
+    //    sh_offset; unbacked or partially backed sections fail closed in both
+    //    audit_arm_cortex_m4f_elf_bytes_with_map and extract_cortex_m4f_flat_binary.
+    // 2. [F-265-03] Extended .isr_vector tables enforce the Cortex-M4 256-vector
+    //    (1,024-byte) ceiling and ARMv7-M SCB->VTOR natural power-of-two TBLOFF
+    //    alignment max(128, next_power_of_two(sh_size)).
+    #[test]
+    fn f265_02_and_03_elf_auditor_enforces_pt_load_section_backing_and_vtor_natural_alignment() {
+        use super::super::firmware::extract_cortex_m4f_flat_binary;
+        use super::MAX_CORTEX_M4F_VECTOR_TABLE_BYTES;
+
+        let uf2_map = CortexM4fMemoryMap {
+            flash_origin: 0x0000_4000,
+            flash_size: 496 * 1024,
+            sram_origin: CORTEX_M4F_SRAM_ORIGIN,
+            sram_size: CORTEX_M4F_SRAM_SIZE_BYTES,
+        };
+
+        // Baseline compliant 0x0000_4000 ELF carrying 16-byte .text, 32-byte
+        // .rodata (bowfin_v2_module_meta), and 16-byte writable SRAM .data.
+        let full_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            text_bytes: &[
+                0x70, 0x47, 0x00, 0xBF, 0x30, 0xBF, 0xFE, 0xE7, // vectors [0x4040..0x4048)
+                0x70, 0x47, 0x00, 0xBF, 0x70, 0x47, 0x00,
+                0xBF, // helper tail [0x4048..0x4050)
+            ],
+            rodata_bytes: &[0xA5; 32],
+            data_bytes: &[0x5A; 16],
+            ..SyntheticCortexM4fElfSpec::compliant_at_map(&uf2_map)
+        });
+        audit_arm_cortex_m4f_elf_bytes_with_map(&full_elf, &uf2_map, false, "full_ok.elf")
+            .expect("fully PT_LOAD-backed .isr_vector + .text + .rodata + .data ELF must pass");
+        let extracted_ok =
+            extract_cortex_m4f_flat_binary(&full_elf, &uf2_map, false, "full_ok.elf")
+                .expect("compliant multi-section flat binary extraction");
+        // 64 (.isr_vector) + 16 (.text) + 32 (.rodata) = 112 (8-byte aligned) + 16 (.data) = 128 B
+        assert_eq!(extracted_ok.bytes.len(), 128);
+
+        // [F-265-02(a)] Shrinking Flash PT_LOAD (PHDR[0]) p_filesz/p_memsz to
+        // omit .rodata completely (or partially by 4 bytes) fails closed.
+        let flash_filesz_full = 64u32 + 16u32 + 32u32;
+        for shrunk_flash_filesz in [64u32 + 16u32, flash_filesz_full - 4] {
+            let mut dropped_rodata = full_elf.clone();
+            let ph0_filesz = ELF32_EHDR_SIZE + 16;
+            let ph0_memsz = ELF32_EHDR_SIZE + 20;
+            dropped_rodata[ph0_filesz..ph0_filesz + 4]
+                .copy_from_slice(&shrunk_flash_filesz.to_le_bytes());
+            dropped_rodata[ph0_memsz..ph0_memsz + 4]
+                .copy_from_slice(&shrunk_flash_filesz.to_le_bytes());
+
+            let err = audit_arm_cortex_m4f_elf_bytes_with_map(
+                &dropped_rodata,
+                &uf2_map,
+                false,
+                "unbacked_rodata.elf",
+            )
+            .expect_err("unbacked or partially-backed .rodata must fail closed");
+            assert!(err.contains(".rodata") && err.contains("PT_LOAD"), "{err}");
+            assert!(!err.as_bytes().contains(&0x60));
+            assert!(extract_cortex_m4f_flat_binary(
+                &dropped_rodata,
+                &uf2_map,
+                false,
+                "unbacked_rodata.elf"
+            )
+            .is_err());
+        }
+
+        // [F-265-02(b)] Shrinking Flash PT_LOAD on a .rodata-free ELF so vector
+        // entry halfwords at 0x4040..0x4048 remain covered while trailing .text
+        // helper instructions at 0x4048..0x4050 are omitted fails closed.
+        let text_only_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            text_bytes: &[
+                0x70, 0x47, 0x00, 0xBF, 0x30, 0xBF, 0xFE, 0xE7, 0x70, 0x47, 0x00, 0xBF, 0x70, 0x47,
+                0x00, 0xBF,
+            ],
+            ..SyntheticCortexM4fElfSpec::compliant_at_map(&uf2_map)
+        });
+        let mut partial_text = text_only_elf;
+        let partial_text_sz = 64u32 + 12u32; // drops last 4 bytes of 16-byte .text
+        partial_text[ELF32_EHDR_SIZE + 16..ELF32_EHDR_SIZE + 20]
+            .copy_from_slice(&partial_text_sz.to_le_bytes());
+        partial_text[ELF32_EHDR_SIZE + 20..ELF32_EHDR_SIZE + 24]
+            .copy_from_slice(&partial_text_sz.to_le_bytes());
+        let text_err = audit_arm_cortex_m4f_elf_bytes_with_map(
+            &partial_text,
+            &uf2_map,
+            false,
+            "partial_text.elf",
+        )
+        .expect_err("partially PT_LOAD-backed .text tail must fail closed");
+        assert!(
+            text_err.contains(".text") && text_err.contains("PT_LOAD"),
+            "{text_err}"
+        );
+        assert!(!text_err.as_bytes().contains(&0x60));
+        assert!(
+            extract_cortex_m4f_flat_binary(&partial_text, &uf2_map, false, "partial_text.elf")
+                .is_err()
+        );
+
+        // [F-265-02(c)] Setting p_filesz = 0 (or 8 < 16) on writable SRAM .data
+        // PT_LOAD (PHDR[1]) fails closed so _sidata initializers cannot be dropped.
+        for shrunk_data_filesz in [0u32, 8u32] {
+            let mut dropped_data = full_elf.clone();
+            let ph1_filesz = ELF32_EHDR_SIZE + ELF32_PHDR_SIZE + 16;
+            dropped_data[ph1_filesz..ph1_filesz + 4]
+                .copy_from_slice(&shrunk_data_filesz.to_le_bytes());
+
+            let data_err = audit_arm_cortex_m4f_elf_bytes_with_map(
+                &dropped_data,
+                &uf2_map,
+                false,
+                "unbacked_data.elf",
+            )
+            .expect_err("unbacked or partially-backed SRAM .data must fail closed");
+            assert!(
+                data_err.contains(".data") && data_err.contains("PT_LOAD"),
+                "{data_err}"
+            );
+            assert!(!data_err.as_bytes().contains(&0x60));
+            assert!(extract_cortex_m4f_flat_binary(
+                &dropped_data,
+                &uf2_map,
+                false,
+                "unbacked_data.elf"
+            )
+            .is_err());
+        }
+
+        // [F-265-02(d)] Corrupting PHDR[1] p_offset or stripping PF_W so .data
+        // lacks file-offset correspondence or permission compatibility fails closed.
+        let mut wrong_data_off = full_elf.clone();
+        let ph1_off = ELF32_EHDR_SIZE + ELF32_PHDR_SIZE + 4;
+        let orig_data_off =
+            u32::from_le_bytes(wrong_data_off[ph1_off..ph1_off + 4].try_into().unwrap());
+        wrong_data_off[ph1_off..ph1_off + 4].copy_from_slice(&(orig_data_off - 4).to_le_bytes());
+        assert!(audit_arm_cortex_m4f_elf_bytes_with_map(
+            &wrong_data_off,
+            &uf2_map,
+            false,
+            "bad_data_off.elf"
+        )
+        .is_err());
+
+        // [F-265-03] ATSAMD51-sized 153-entry (612-byte = 16 core + 137 IRQ)
+        // vector table requires 1,024-byte (0x400) SCB->VTOR TBLOFF alignment:
+        // - Passes at 0x0000_4000 (16 KiB = 16 * 1024).
+        // - Fails closed at 0x0000_4100 (256-byte aligned, not 1,024-byte aligned).
+        let build_extended_irq_elf = |map: &CortexM4fMemoryMap, extra_irqs: usize| -> Vec<u8> {
+            let isr_bytes = u32::try_from(64 + extra_irqs * 4).unwrap();
+            let text_base = map.flash_origin + isr_bytes;
+            let reset = text_base | 1;
+            let handler = text_base + 5;
+            let core_vecs = [
+                handler, handler, handler, handler, handler, 0, 0, 0, 0, handler, handler, 0,
+                handler, handler,
+            ];
+            let irqs = vec![handler; extra_irqs];
+            build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+                e_entry: reset,
+                reset_vector: reset,
+                exception_vectors: core_vecs,
+                extra_irq_vectors: &irqs,
+                ..SyntheticCortexM4fElfSpec::compliant_at_map(map)
+            })
+        };
+
+        let samd51_aligned_4000 = build_extended_irq_elf(&uf2_map, 137); // 16 + 137 = 153 vectors (612 B)
+        audit_arm_cortex_m4f_elf_bytes_with_map(
+            &samd51_aligned_4000,
+            &uf2_map,
+            false,
+            "samd51_4000_ok.elf",
+        )
+        .expect("153-vector table at 1024-byte-aligned 0x00004000 must pass");
+
+        let misaligned_4100_map = CortexM4fMemoryMap {
+            flash_origin: 0x0000_4100,
+            flash_size: 495 * 1024,
+            sram_origin: CORTEX_M4F_SRAM_ORIGIN,
+            sram_size: CORTEX_M4F_SRAM_SIZE_BYTES,
+        };
+        assert!(misaligned_4100_map.validate().is_ok());
+        let samd51_misaligned_4100 = build_extended_irq_elf(&misaligned_4100_map, 137);
+        let vtor_align_err = audit_arm_cortex_m4f_elf_bytes_with_map(
+            &samd51_misaligned_4100,
+            &misaligned_4100_map,
+            false,
+            "samd51_4100_aliasing.elf",
+        )
+        .expect_err("153-vector table at 0x00004100 must fail 1024-byte VTOR alignment");
+        assert!(
+            vtor_align_err.contains("VTOR") && vtor_align_err.contains("1024-byte"),
+            "{vtor_align_err}"
+        );
+        assert!(!vtor_align_err.as_bytes().contains(&0x60));
+        assert!(extract_cortex_m4f_flat_binary(
+            &samd51_misaligned_4100,
+            &misaligned_4100_map,
+            false,
+            "samd51_4100_aliasing.elf"
+        )
+        .is_err());
+
+        // Maximum Cortex-M4 256-entry (1,024-byte = 16 core + 240 IRQ) table at
+        // 0x0000_4000 passes, whereas 257-entry (1,028-byte) table fails closed.
+        let max_256_vecs_elf = build_extended_irq_elf(&uf2_map, 240);
+        audit_arm_cortex_m4f_elf_bytes_with_map(
+            &max_256_vecs_elf,
+            &uf2_map,
+            false,
+            "cm4_256_vecs_ok.elf",
+        )
+        .expect("256-vector (1024-byte) Cortex-M4 ceiling table at 0x00004000 must pass");
+
+        let over_257_vecs_elf = build_extended_irq_elf(&uf2_map, 241);
+        let over_vec_err = audit_arm_cortex_m4f_elf_bytes_with_map(
+            &over_257_vecs_elf,
+            &uf2_map,
+            false,
+            "cm4_257_vecs_over.elf",
+        )
+        .expect_err("257-vector (1028-byte) table exceeding Cortex-M4 ceiling must fail closed");
+        assert!(
+            over_vec_err.contains(&MAX_CORTEX_M4F_VECTOR_TABLE_BYTES.to_string()),
+            "{over_vec_err}"
+        );
+        assert!(!over_vec_err.as_bytes().contains(&0x60));
     }
 }
