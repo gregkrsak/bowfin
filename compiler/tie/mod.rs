@@ -4,16 +4,24 @@
 //! Implements Target #3 Phase 4 offline project and Board Tie management using
 //! 100% Rust std with zero external crates and zero networking code (Issues #206,
 //! #209, #261, and #262):
-//! - [toml]: Strict zero-dependency minimal TOML subset parser.
-//! - [zip]: Deterministic STORED ZIP (.tie) writer and in-memory CRC-32 reader.
+//! - [toml]: Strict zero-dependency minimal TOML subset parser with control-byte
+//!   rejection and diagnostic sanitization.
+//! - [zip]: Deterministic bijective STORED ZIP (.tie) writer and in-memory
+//!   IEEE 802.3 CRC-32 reader.
 //! - [TieManifest] and [TieMemorySpec]: Schema 1 tie.toml validation backed by
-//!   [CortexM4fMemoryMap], optional non-zero UF2 family IDs (with 256-byte Flash
-//!   row alignment verification), and optional Flash / static-SRAM byte ceilings.
+//!   [CortexM4fMemoryMap], optional non-zero UF2 family IDs (requiring 256-byte
+//!   Flash origin alignment and at least one 256-byte UF2 Flash block in both
+//!   flash_size and max_flash_bytes), and optional Flash / static-SRAM ceilings.
+//! - [validate_board_tie_entry_path]: Strict closed .tie archive entry allowlist
+//!   permitting only root tie.toml and lowercase .bow source files while
+//!   rejecting dot-prefixed components, nested tie.toml files at any depth, and
+//!   arbitrary binary or non-Bowfin entries.
 //! - [verify_board_tie_bytes] and [verify_board_tie_file]: Tier-1 structural,
-//!   CRC-32, schema, memory-map, and bundled .bow static frontend verification.
+//!   CRC-32, closed-allowlist, schema, memory-map, and bundled .bow static
+//!   frontend + MIR lowering + verified-contract proof verification.
 //! - [pack_board_tie_directory]: Deterministic single-layer or two-layer
-//!   (--chip-dir) offline .tie packager with symlink rejection, self-verification
-//!   prior to disk commit, and atomic sibling-temporary file replacement.
+//!   (--chip-dir) offline .tie packager with symlink/dotfile/allowlist rejection,
+//!   self-verification prior to disk commit, and atomic sibling-temporary rename.
 //! - [BowfinManifest] and [load_and_verify_bowfin_project]: bowfin.toml loader
 //!   enforcing explicit trusted = true authorization, pre-parse NIST FIPS 202
 //!   SHA3-256 digest verification before touching any ZIP structure, target
@@ -34,12 +42,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bounded::AdmissionLimits;
 use crate::compile_source;
-use crate::execution::{paths_collide_normalized, CortexM4fMemoryMap, NativeBackend, NativeTarget};
+use crate::execution::{
+    paths_collide_normalized, CortexM4fMemoryMap, NativeBackend, NativeTarget, UF2_PAYLOAD_BYTES,
+};
 use crate::hash::{
     format_sha3_256_hex, parse_sha3_256_hex, sha3_256, SHA3_256_DIGEST_BYTES, SHA3_256_HEX_BYTES,
 };
 
-use self::toml::{parse_toml_subset, MAX_TOML_DOCUMENT_BYTES};
+use self::toml::{parse_toml_subset, sanitize_for_diagnostic, MAX_TOML_DOCUMENT_BYTES};
 use self::zip::{
     decode_deterministic_stored_zip, encode_deterministic_stored_zip, validate_tie_archive_path,
     StoredZipArchive, MAX_TIE_ARCHIVE_BYTES, MAX_TIE_ENTRIES, MAX_TIE_ENTRY_BYTES,
@@ -56,6 +66,13 @@ pub const TIE_SCHEMA_VERSION_V1: u32 = 1;
 
 /// Minimum Cortex-M4F Flash budget ceiling (16-entry 64-byte vector table + 4-byte Thumb-2 reset).
 const MIN_TIE_FLASH_BUDGET_BYTES: u32 = 68;
+
+/// Minimum Flash region and Flash budget size (256 bytes = one UF2 payload row)
+/// required whenever a Board Tie declares a UF2 bootloader family ID.
+const MIN_UF2_FLASH_BYTES: u32 = 256;
+
+// Statically lock MIN_UF2_FLASH_BYTES to the UF2 block payload constant.
+const _: () = assert!(MIN_UF2_FLASH_BYTES as usize == UF2_PAYLOAD_BYTES);
 
 /// Monotonic sequence counter for exclusive atomic sibling staging filenames.
 static TIE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -109,7 +126,8 @@ impl TieManifest {
         let (triple_raw, triple_line) = tie_tbl.require_string("triple", label)?;
         let Some(triple) = NativeTarget::from_triple(&triple_raw) else {
             return Err(format!(
-                "{label}:{triple_line}: unsupported target triple '{triple_raw}' in [tie]"
+                "{label}:{triple_line}: unsupported target triple '{}' in [tie]",
+                sanitize_for_diagnostic(&triple_raw)
             ));
         };
         if triple != NativeTarget::Thumbv7emNoneEabihf {
@@ -164,6 +182,12 @@ impl TieManifest {
                         memory_map.flash_origin
                     ));
                 }
+                if memory_map.flash_size < MIN_UF2_FLASH_BYTES {
+                    return Err(format!(
+                        "{label}:{line}: 'uf2_family' (0x{family:08x}) requires 'flash_size' ({} bytes) to be at least {MIN_UF2_FLASH_BYTES} bytes (one UF2 256-byte Flash payload block)",
+                        memory_map.flash_size
+                    ));
+                }
                 Some(family)
             }
             None => None,
@@ -175,6 +199,13 @@ impl TieManifest {
                     return Err(format!(
                         "{label}:{line}: 'max_flash_bytes' ({budget} bytes) must be at least {MIN_TIE_FLASH_BUDGET_BYTES} bytes"
                     ));
+                }
+                if let Some(family) = uf2_family {
+                    if budget < MIN_UF2_FLASH_BYTES {
+                        return Err(format!(
+                            "{label}:{line}: 'max_flash_bytes' ({budget} bytes) must be at least {MIN_UF2_FLASH_BYTES} bytes when 'uf2_family' (0x{family:08x}) is configured"
+                        ));
+                    }
                 }
                 if budget > memory_map.flash_size {
                     return Err(format!(
@@ -298,7 +329,8 @@ impl BowfinManifest {
             let (triple_raw, triple_line) = target_tbl.require_string("triple", label)?;
             let Some(triple) = NativeTarget::from_triple(&triple_raw) else {
                 return Err(format!(
-                    "{label}:{triple_line}: unsupported target triple '{triple_raw}' in [target] (expected x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu, or thumbv7em-none-eabihf)"
+                    "{label}:{triple_line}: unsupported target triple '{}' in [target] (expected x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu, or thumbv7em-none-eabihf)",
+                    sanitize_for_diagnostic(&triple_raw)
                 ));
             };
 
@@ -308,7 +340,8 @@ impl BowfinManifest {
                     "c" => Some(NativeBackend::C),
                     _ => {
                         return Err(format!(
-                            "{label}:{b_line}: unknown native backend '{raw_backend}' in [target] (expected 'llvm' or 'c')"
+                            "{label}:{b_line}: unknown native backend '{}' in [target] (expected 'llvm' or 'c')",
+                            sanitize_for_diagnostic(&raw_backend)
                         ));
                     }
                 },
@@ -321,17 +354,18 @@ impl BowfinManifest {
 
             let tie_binding = if let Some((tie_rel, tie_line)) = tie_opt {
                 validate_relative_tie_path(&tie_rel, label, tie_line)?;
+                let safe_tie_rel = sanitize_for_diagnostic(&tie_rel);
 
                 match trusted_opt {
                     Some((true, _)) => {}
                     Some((false, tr_line)) => {
                         return Err(format!(
-                            "{label}:{tr_line}: Board Tie '{tie_rel}' requires explicit 'trusted = true' authorization in [target] (found trusted = false)"
+                            "{label}:{tr_line}: Board Tie '{safe_tie_rel}' requires explicit 'trusted = true' authorization in [target] (found trusted = false)"
                         ));
                     }
                     None => {
                         return Err(format!(
-                            "{label}:{}: Board Tie '{tie_rel}' requires explicit 'trusted = true' authorization in [target]",
+                            "{label}:{}: Board Tie '{safe_tie_rel}' requires explicit 'trusted = true' authorization in [target]",
                             target_tbl.line
                         ));
                     }
@@ -339,7 +373,7 @@ impl BowfinManifest {
 
                 let Some((sha_hex, sha_line)) = sha_opt else {
                     return Err(format!(
-                        "{label}:{}: Board Tie '{tie_rel}' requires a 64-character lowercase 'sha3_256' digest in [target]",
+                        "{label}:{}: Board Tie '{safe_tie_rel}' requires a 64-character lowercase 'sha3_256' digest in [target]",
                         target_tbl.line
                     ));
                 };
@@ -405,15 +439,22 @@ fn validate_slug_identifier(
     label: &str,
     line: usize,
 ) -> Result<(), String> {
+    if let Some(ctrl) = value.chars().find(|ch| ch.is_control()) {
+        return Err(format!(
+            "{label}:{line}: '{field}' contains forbidden control character U+{:04X}",
+            u32::from(ctrl)
+        ));
+    }
     if value.is_empty() || value.len() > 64 {
         return Err(format!(
             "{label}:{line}: '{field}' must be between 1 and 64 characters"
         ));
     }
+    let safe_value = sanitize_for_diagnostic(value);
     let bytes = value.as_bytes();
     if !bytes[0].is_ascii_alphanumeric() {
         return Err(format!(
-            "{label}:{line}: '{field}' ('{value}') must start with an ASCII letter or digit"
+            "{label}:{line}: '{field}' ('{safe_value}') must start with an ASCII letter or digit"
         ));
     }
     if !bytes
@@ -421,7 +462,7 @@ fn validate_slug_identifier(
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return Err(format!(
-            "{label}:{line}: '{field}' ('{value}') may contain only ASCII letters, digits, '_', and '-'"
+            "{label}:{line}: '{field}' ('{safe_value}') may contain only ASCII letters, digits, '_', and '-'"
         ));
     }
     Ok(())
@@ -435,15 +476,22 @@ fn validate_version_string(
     label: &str,
     line: usize,
 ) -> Result<(), String> {
+    if let Some(ctrl) = value.chars().find(|ch| ch.is_control()) {
+        return Err(format!(
+            "{label}:{line}: '{field}' contains forbidden control character U+{:04X}",
+            u32::from(ctrl)
+        ));
+    }
     if value.is_empty() || value.len() > 64 {
         return Err(format!(
             "{label}:{line}: '{field}' must be between 1 and 64 characters"
         ));
     }
+    let safe_value = sanitize_for_diagnostic(value);
     let bytes = value.as_bytes();
     if !bytes[0].is_ascii_alphanumeric() {
         return Err(format!(
-            "{label}:{line}: '{field}' ('{value}') must start with an ASCII letter or digit"
+            "{label}:{line}: '{field}' ('{safe_value}') must start with an ASCII letter or digit"
         ));
     }
     if !bytes
@@ -451,7 +499,7 @@ fn validate_version_string(
         .all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b'+')
     {
         return Err(format!(
-            "{label}:{line}: '{field}' ('{value}') contains invalid version characters"
+            "{label}:{line}: '{field}' ('{safe_value}') contains invalid version characters"
         ));
     }
     Ok(())
@@ -463,6 +511,12 @@ fn validate_bowfin_function_identifier(
     label: &str,
     line: usize,
 ) -> Result<(), String> {
+    if let Some(ctrl) = value.chars().find(|ch| ch.is_control()) {
+        return Err(format!(
+            "{label}:{line}: 'function' in [project] contains forbidden control character U+{:04X}",
+            u32::from(ctrl)
+        ));
+    }
     let max_bytes = AdmissionLimits::MAX.identifier_bytes;
     if value.is_empty() || value.len() > max_bytes {
         return Err(format!(
@@ -476,7 +530,8 @@ fn validate_bowfin_function_identifier(
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
     {
         return Err(format!(
-            "{label}:{line}: invalid Bowfin function identifier '{value}' in [project]"
+            "{label}:{line}: invalid Bowfin function identifier '{}' in [project]",
+            sanitize_for_diagnostic(value)
         ));
     }
     Ok(())
@@ -494,7 +549,8 @@ fn validate_relative_bow_path(rel_path: &str, label: &str, line: usize) -> Resul
         .is_some();
     if !valid_ext || !valid_stem {
         return Err(format!(
-            "{label}:{line}: project entry path '{rel_path}' must carry the lowercase .bow extension"
+            "{label}:{line}: project entry path '{}' must carry the lowercase .bow extension",
+            sanitize_for_diagnostic(rel_path)
         ));
     }
     Ok(())
@@ -506,14 +562,76 @@ fn validate_relative_tie_path(rel_path: &str, label: &str, line: usize) -> Resul
     require_tie_file_extension(Path::new(rel_path), &format!("{label}:{line}"))
 }
 
+/// Enforce the closed archive entry allowlist for Board Tie (.tie) packages across
+/// both directory packaging and in-memory archive verification:
+/// 1. Path must satisfy [validate_tie_archive_path] (relative forward-slash UTF-8,
+///    no traversal, no empty segments, no colons/backslashes, no control characters).
+/// 2. No path component may start with '.' (forbids OS/editor dotfiles and hidden
+///    directories such as .DS_Store, .swp, .board.bow.swp, or .git/...).
+/// 3. tie.toml (matched case-insensitively) is permitted strictly at the archive
+///    root under exact lowercase name "tie.toml"; nested tie.toml files (such as
+///    sub/tie.toml or chip/tie.toml) and non-lowercase variants fail closed.
+/// 4. Every entry other than root "tie.toml" (at the root or any subdirectory depth)
+///    must be a Bowfin source file carrying a non-empty stem and exact lowercase
+///    ".bow" extension (rejecting arbitrary binaries, scripts, or extra files).
+pub fn validate_board_tie_entry_path(archive_path: &str, label: &str) -> Result<(), String> {
+    validate_tie_archive_path(archive_path, label)?;
+    let safe_path = sanitize_for_diagnostic(archive_path);
+
+    for segment in archive_path.split('/') {
+        if segment.starts_with('.') {
+            return Err(format!(
+                "{label}: hidden or dot-prefixed path component '{}' in '{safe_path}' is forbidden in .tie archives",
+                sanitize_for_diagnostic(segment)
+            ));
+        }
+    }
+
+    if archive_path == TIE_MANIFEST_ENTRY_NAME {
+        return Ok(());
+    }
+
+    let file_name = archive_path.rsplit('/').next().unwrap_or(archive_path);
+    if file_name.eq_ignore_ascii_case(TIE_MANIFEST_ENTRY_NAME) {
+        if archive_path.contains('/') {
+            return Err(format!(
+                "{label}: nested manifest '{safe_path}' is forbidden; '{TIE_MANIFEST_ENTRY_NAME}' is permitted only at the .tie archive root"
+            ));
+        }
+        return Err(format!(
+            "{label}: manifest entry '{safe_path}' must use exact lowercase '{TIE_MANIFEST_ENTRY_NAME}'"
+        ));
+    }
+
+    if let Some(stem) = file_name.strip_suffix(".bow") {
+        if !stem.is_empty() {
+            return Ok(());
+        }
+    }
+
+    if Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bow"))
+    {
+        return Err(format!(
+            "{label}: bundled Bowfin source '{safe_path}' must use lowercase .bow extension"
+        ));
+    }
+
+    Err(format!(
+        "{label}: disallowed archive entry '{safe_path}'; .tie archives permit only root '{TIE_MANIFEST_ENTRY_NAME}' and lowercase .bow source files"
+    ))
+}
+
 /// Require that a filesystem path ends with an exact lowercase .tie extension and
 /// non-empty filename stem with no trailing directory separator.
 pub fn require_tie_file_extension(path: &Path, label: &str) -> Result<(), String> {
     let raw = path.to_string_lossy();
+    let safe_display = sanitize_for_diagnostic(&raw);
     if raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR) {
         return Err(format!(
-            "{label}: Board Tie path '{}' must use the lowercase .tie extension",
-            path.display()
+            "{label}: Board Tie path '{safe_display}' must use the lowercase .tie extension"
         ));
     }
     let valid_ext = path.extension().and_then(|e| e.to_str()) == Some("tie");
@@ -524,8 +642,7 @@ pub fn require_tie_file_extension(path: &Path, label: &str) -> Result<(), String
         .is_some();
     if !valid_ext || !valid_stem {
         return Err(format!(
-            "{label}: Board Tie path '{}' must use the lowercase .tie extension",
-            path.display()
+            "{label}: Board Tie path '{safe_display}' must use the lowercase .tie extension"
         ));
     }
     Ok(())
@@ -626,7 +743,7 @@ fn resolve_contained_project_file(
         if meta.file_type().is_symlink() {
             return Err(format!(
                 "{label}: {role} '{}' traverses forbidden symlink '{}'",
-                rel_forward_slash,
+                sanitize_for_diagnostic(rel_forward_slash),
                 display_path.display()
             ));
         }
@@ -642,7 +759,7 @@ fn resolve_contained_project_file(
             return Err(format!(
                 "{label}: intermediate component '{}' of {role} '{}' is not a directory",
                 display_path.display(),
-                rel_forward_slash
+                sanitize_for_diagnostic(rel_forward_slash)
             ));
         }
     }
@@ -656,7 +773,7 @@ fn resolve_contained_project_file(
     if !canonical_leaf.starts_with(canonical_root) {
         return Err(format!(
             "{label}: {role} '{}' escapes project root '{}'",
-            rel_forward_slash,
+            sanitize_for_diagnostic(rel_forward_slash),
             project_root.display()
         ));
     }
@@ -666,13 +783,19 @@ fn resolve_contained_project_file(
 
 /// Perform full Tier-1 validation over an in-memory .tie archive byte slice:
 /// 1. Compute the 32-byte NIST FIPS 202 SHA3-256 digest.
-/// 2. Verify deterministic STORED ZIP framing, Local/Central header parity,
-///    zeroed 1980-01-01 timestamps, IEEE 802.3 CRC-32 checksums, strict
+/// 2. Verify canonical deterministic STORED ZIP framing, Local/Central header
+///    parity, zeroed 1980-01-01 timestamps, IEEE 802.3 CRC-32 checksums, strict
 ///    lexicographic ordering, and path-traversal/duplicate/slack absence.
-/// 3. Require and validate the root tie.toml Schema 1 manifest and its
-///    [CortexM4fMemoryMap], UF2 alignment, and Flash/SRAM budget ceilings.
-/// 4. Statically compile-check (lex, parse, resolve, type, ownership, and
-///    effect check) every bundled .bow file inside the archive.
+/// 3. Enforce the closed Board Tie entry allowlist ([validate_board_tie_entry_path])
+///    across every archive entry (rejecting dotfiles, nested tie.toml files,
+///    binaries, and any non-.bow non-root files).
+/// 4. Require and validate the root tie.toml Schema 1 manifest and its
+///    [CortexM4fMemoryMap], UF2 alignment and 256-byte minimum Flash size, and
+///    Flash/SRAM budget ceilings.
+/// 5. Statically verify every bundled .bow file through the full Bowfin frontend
+///    ([compile_source]), MIR control-flow lowering ([crate::mir::lower]), and
+///    verified-function contract prover ([crate::verify::verify_report]),
+///    failing closed if any diagnostic is produced.
 pub fn verify_board_tie_bytes(bytes: &[u8], label: &str) -> Result<VerifiedBoardTie, String> {
     if bytes.len() > MAX_TIE_ARCHIVE_BYTES {
         return Err(format!(
@@ -682,6 +805,10 @@ pub fn verify_board_tie_bytes(bytes: &[u8], label: &str) -> Result<VerifiedBoard
     }
     let digest = sha3_256(bytes);
     let archive = decode_deterministic_stored_zip(bytes, label)?;
+
+    for entry in &archive.entries {
+        validate_board_tie_entry_path(&entry.path, label)?;
+    }
 
     let Some(tie_entry) = archive.entry(TIE_MANIFEST_ENTRY_NAME) else {
         return Err(format!(
@@ -694,33 +821,42 @@ pub fn verify_board_tie_bytes(bytes: &[u8], label: &str) -> Result<VerifiedBoard
     let manifest_label = format!("{label}::{TIE_MANIFEST_ENTRY_NAME}");
     let manifest = TieManifest::parse(tie_toml_str, &manifest_label)?;
 
-    // Tier-1 trusted-boundary static source gate: every .bow interface or
-    // qualification program packaged inside the .tie archive must be valid UTF-8
-    // and pass full Bowfin frontend type, ownership, and effect checking.
+    // Tier-1 trusted-boundary static source and contract proof gate: every
+    // non-manifest entry is guaranteed by validate_board_tie_entry_path to be a
+    // lowercase .bow module and must pass UTF-8 validation, full frontend
+    // checking, MIR lowering, and verified-function contract verification.
     for entry in &archive.entries {
-        if Path::new(&entry.path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("bow"))
-        {
-            if Path::new(&entry.path).extension().and_then(|e| e.to_str()) != Some("bow") {
-                return Err(format!(
-                    "{label}: bundled Bowfin source '{}' must use lowercase .bow extension",
-                    entry.path
+        if entry.path == TIE_MANIFEST_ENTRY_NAME {
+            continue;
+        }
+        let safe_entry_path = sanitize_for_diagnostic(&entry.path);
+        let bow_src = std::str::from_utf8(&entry.data).map_err(|_| {
+            format!("{label}: bundled Bowfin source '{safe_entry_path}' is not valid UTF-8")
+        })?;
+        let program = compile_source(bow_src).map_err(|err| {
+            format!(
+                "{label}: bundled Bowfin source '{safe_entry_path}' failed Tier-1 static check: {}",
+                sanitize_for_diagnostic(&err.to_string())
+            )
+        })?;
+        let _mir = crate::mir::lower(&program);
+        let report = crate::verify::verify_report(&program);
+        if !report.diagnostics.is_empty() {
+            let mut rendered = String::new();
+            for (idx, diag) in report.diagnostics.iter().enumerate() {
+                if idx > 0 {
+                    rendered.push_str("; ");
+                }
+                rendered.push_str(&format!(
+                    "{} at {}:{}",
+                    sanitize_for_diagnostic(&diag.message),
+                    diag.span.line,
+                    diag.span.column
                 ));
             }
-            let bow_src = std::str::from_utf8(&entry.data).map_err(|_| {
-                format!(
-                    "{label}: bundled Bowfin source '{}' is not valid UTF-8",
-                    entry.path
-                )
-            })?;
-            compile_source(bow_src).map_err(|err| {
-                format!(
-                    "{label}: bundled Bowfin source '{}' failed Tier-1 static check: {err}",
-                    entry.path
-                )
-            })?;
+            return Err(format!(
+                "{label}: bundled Bowfin source '{safe_entry_path}' failed Tier-1 contract verification: {rendered}"
+            ));
         }
     }
 
@@ -733,14 +869,16 @@ pub fn verify_board_tie_bytes(bytes: &[u8], label: &str) -> Result<VerifiedBoard
 
 /// Read a .tie archive file from disk and run full Tier-1 validation.
 pub fn verify_board_tie_file(path: &Path) -> Result<VerifiedBoardTie, String> {
-    let label = path.display().to_string();
+    let label = sanitize_for_diagnostic(&path.display().to_string());
     require_tie_file_extension(path, "bowfin tie verify")?;
     let bytes = read_bounded_regular_file(path, MAX_TIE_ARCHIVE_BYTES, "bowfin tie verify")?;
     verify_board_tie_bytes(&bytes, &label)
 }
 
-/// Recursively collect all regular files inside base_dir without following symlinks,
-/// mapping each relative path to forward-slash notation prefixed by optional_prefix.
+/// Recursively collect all regular files inside root_dir without following symlinks,
+/// rejecting dot-prefixed files and hidden subdirectories prior to recursion,
+/// enforcing [validate_board_tie_entry_path] on every relative path, and mapping
+/// each entry to forward-slash notation prefixed by optional_prefix.
 fn collect_directory_entries_recursive(
     root_dir: &Path,
     current_dir: &Path,
@@ -798,6 +936,27 @@ fn collect_directory_entries_recursive(
                 child_path.display()
             ));
         }
+
+        let child_name_os = child_path.file_name().ok_or_else(|| {
+            format!(
+                "{label}: missing filename component for '{}'",
+                child_path.display()
+            )
+        })?;
+        let child_name = child_name_os.to_str().ok_or_else(|| {
+            format!(
+                "{label}: non-UTF-8 filename '{}' cannot be packaged into a .tie archive",
+                child_path.display()
+            )
+        })?;
+        if child_name.starts_with('.') {
+            return Err(format!(
+                "{label}: hidden or dot-prefixed entry '{}' ('{}') is forbidden inside a Board Tie source directory",
+                sanitize_for_diagnostic(child_name),
+                child_path.display()
+            ));
+        }
+
         if meta.is_dir() {
             collect_directory_entries_recursive(
                 root_dir,
@@ -845,7 +1004,7 @@ fn collect_directory_entries_recursive(
             }
         }
         let archive_path = rel_parts.join("/");
-        validate_tie_archive_path(&archive_path, label)?;
+        validate_board_tie_entry_path(&archive_path, label)?;
 
         if collected.len() >= MAX_TIE_ENTRIES {
             return Err(format!(
@@ -962,8 +1121,8 @@ fn output_resides_inside_source_dir(candidate_output: &Path, dir_path: &Path) ->
 
 /// Package a board authoring directory (and optional shared --chip-dir directory
 /// placed under chip/<relative_path>) into a deterministic STORED ZIP .tie
-/// archive, self-verifying full Tier-1 compliance in memory before atomically
-/// writing output_path.
+/// archive, enforcing the closed entry allowlist and self-verifying full Tier-1
+/// compliance in memory before atomically writing output_path.
 pub fn pack_board_tie_directory(
     board_dir: &Path,
     chip_dir: Option<&Path>,
@@ -1014,12 +1173,6 @@ pub fn pack_board_tie_directory(
                 c_dir.display()
             ));
         }
-        if chip_entries.contains_key("chip/tie.toml") {
-            return Err(format!(
-                "{label}: --chip-dir '{}' must not contain its own tie.toml manifest",
-                c_dir.display()
-            ));
-        }
         for (k, v) in chip_entries {
             if collected.contains_key(&k) {
                 return Err(format!(
@@ -1032,7 +1185,8 @@ pub fn pack_board_tie_directory(
 
     let raw_entries: Vec<(String, Vec<u8>)> = collected.into_iter().collect();
     let zip_bytes = encode_deterministic_stored_zip(&raw_entries, label)?;
-    let verified = verify_board_tie_bytes(&zip_bytes, &output_path.display().to_string())?;
+    let out_label = sanitize_for_diagnostic(&output_path.display().to_string());
+    let verified = verify_board_tie_bytes(&zip_bytes, &out_label)?;
     write_tie_file_atomically(output_path, &zip_bytes)?;
     Ok(verified)
 }
@@ -1042,11 +1196,11 @@ pub fn pack_board_tie_directory(
 /// 1. Explicit trusted = true authorization in \[target\].
 /// 2. Pre-parse NIST FIPS 202 SHA3-256 verification of the raw .tie bytes against
 ///    \[target\].sha3_256 BEFORE parsing any ZIP header or entry.
-/// 3. Full Tier-1 in-memory .tie archive, CRC-32, schema, memory-map, and bundled
-///    .bow verification.
+/// 3. Full Tier-1 in-memory .tie archive, CRC-32, closed entry allowlist, schema,
+///    memory-map, and bundled .bow frontend + MIR + contract verification.
 /// 4. Exact target triple match between bowfin.toml \[target\].triple and tie.toml \[tie\].triple.
 pub fn load_and_verify_bowfin_project(manifest_path: &Path) -> Result<LoadedBowfinProject, String> {
-    let label = manifest_path.display().to_string();
+    let label = sanitize_for_diagnostic(&manifest_path.display().to_string());
     let raw_manifest_bytes =
         read_bounded_regular_file(manifest_path, MAX_TOML_DOCUMENT_BYTES, &label)?;
     let manifest_text = std::str::from_utf8(&raw_manifest_bytes)
@@ -1076,10 +1230,10 @@ pub fn load_and_verify_bowfin_project(manifest_path: &Path) -> Result<LoadedBowf
     let mut verified_tie: Option<VerifiedBoardTie> = None;
     if let Some(target_spec) = &manifest.target {
         if let Some(binding) = &target_spec.tie_binding {
+            let safe_tie_rel = sanitize_for_diagnostic(&binding.tie_path);
             if !binding.trusted {
                 return Err(format!(
-                    "{label}: Board Tie '{}' requires explicit 'trusted = true' authorization",
-                    binding.tie_path
+                    "{label}: Board Tie '{safe_tie_rel}' requires explicit 'trusted = true' authorization"
                 ));
             }
             let resolved_tie_path = resolve_contained_project_file(
@@ -1098,20 +1252,18 @@ pub fn load_and_verify_bowfin_project(manifest_path: &Path) -> Result<LoadedBowf
             let actual_digest = sha3_256(&raw_tie_bytes);
             if actual_digest != binding.sha3_256 {
                 return Err(format!(
-                    "{label}: Board Tie SHA3-256 digest mismatch for '{}': bowfin.toml expected {}, computed {}",
-                    binding.tie_path,
+                    "{label}: Board Tie SHA3-256 digest mismatch for '{safe_tie_rel}': bowfin.toml expected {}, computed {}",
                     format_sha3_256_hex(&binding.sha3_256),
                     format_sha3_256_hex(&actual_digest)
                 ));
             }
 
-            let tie_label = resolved_tie_path.display().to_string();
+            let tie_label = sanitize_for_diagnostic(&resolved_tie_path.display().to_string());
             let verified = verify_board_tie_bytes(&raw_tie_bytes, &tie_label)?;
             if verified.manifest.triple != target_spec.triple {
                 return Err(format!(
-                    "{label}: target triple mismatch: bowfin.toml [target].triple is '{}', but Board Tie '{}' targets '{}'",
+                    "{label}: target triple mismatch: bowfin.toml [target].triple is '{}', but Board Tie '{safe_tie_rel}' targets '{}'",
                     target_spec.triple.triple(),
-                    binding.tie_path,
                     verified.manifest.triple.triple()
                 ));
             }
@@ -1135,9 +1287,10 @@ mod tests {
 
     use crate::hash::sha3_256_hex;
 
+    use super::zip::encode_deterministic_stored_zip;
     use super::{
-        load_and_verify_bowfin_project, pack_board_tie_directory, verify_board_tie_file,
-        BowfinManifest, TieManifest,
+        load_and_verify_bowfin_project, pack_board_tie_directory, validate_board_tie_entry_path,
+        verify_board_tie_bytes, verify_board_tie_file, BowfinManifest, TieManifest,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1162,6 +1315,23 @@ mod tests {
         }
     }
 
+    const VALID_TIE_TOML: &str = "\
+[tie]\n\
+schema = 1\n\
+name = \"feather-m4-can\"\n\
+version = \"0.1.0\"\n\
+triple = \"thumbv7em-none-eabihf\"\n\
+chip = \"atsame51j19a\"\n\
+\n\
+[memory]\n\
+flash_origin = 0x00004000\n\
+flash_size = 507904\n\
+sram_origin = 0x20000000\n\
+sram_size = 196608\n\
+uf2_family = 0x55114460\n\
+max_flash_bytes = 262144\n\
+max_sram_bytes = 32768\n";
+
     // Verify DRY two-layer Board Tie packaging (--chip-dir), byte-identical
     // determinism, bundled .bow Tier-1 frontend checking, tie.toml schema/memory
     // boundaries, bowfin.toml trusted = true enforcement, pre-parse SHA3-256
@@ -1181,23 +1351,7 @@ mod tests {
         )
         .unwrap();
 
-        let valid_tie_toml = "\
-[tie]\n\
-schema = 1\n\
-name = \"feather-m4-can\"\n\
-version = \"0.1.0\"\n\
-triple = \"thumbv7em-none-eabihf\"\n\
-chip = \"atsame51j19a\"\n\
-\n\
-[memory]\n\
-flash_origin = 0x00004000\n\
-flash_size = 507904\n\
-sram_origin = 0x20000000\n\
-sram_size = 196608\n\
-uf2_family = 0x55114460\n\
-max_flash_bytes = 262144\n\
-max_sram_bytes = 32768\n";
-        fs::write(board_dir.join("tie.toml"), valid_tie_toml).unwrap();
+        fs::write(board_dir.join("tie.toml"), VALID_TIE_TOML).unwrap();
         fs::write(
             board_dir.join("board.bow"),
             "// Feather M4 CAN safe pin index range.\ntype PinIndex = range 0..31;\nfn status_led_pin() -> PinIndex { return 13; }\n",
@@ -1222,7 +1376,7 @@ max_sram_bytes = 32768\n";
         // Bundled .bow syntax/type error inside a Board Tie fails Tier-1 pack before writing disk.
         let bad_board_dir = scratch.0.join("bad_board");
         fs::create_dir_all(&bad_board_dir).unwrap();
-        fs::write(bad_board_dir.join("tie.toml"), valid_tie_toml).unwrap();
+        fs::write(bad_board_dir.join("tie.toml"), VALID_TIE_TOML).unwrap();
         fs::write(
             bad_board_dir.join("broken.bow"),
             "// Invalid type mismatch.\ntype Small = range 0..5;\nfn bad() -> Small { return true; }\n",
@@ -1234,13 +1388,13 @@ max_sram_bytes = 32768\n";
 
         // tie.toml schema and memory-map validation failures.
         for bad_tie in [
-            valid_tie_toml.replace("schema = 1", "schema = 2"),
-            valid_tie_toml.replace("uf2_family = 0x55114460", "uf2_family = 0"),
-            valid_tie_toml.replace("flash_origin = 0x00004000", "flash_origin = 0x00004080"),
-            valid_tie_toml.replace("max_flash_bytes = 262144", "max_flash_bytes = 600000"),
-            valid_tie_toml.replace("max_flash_bytes = 262144", "max_flash_bytes = 32"),
-            valid_tie_toml.replace("max_sram_bytes = 32768", "max_sram_bytes = 300000"),
-            valid_tie_toml.replace("thumbv7em-none-eabihf", "x86_64-unknown-linux-gnu"),
+            VALID_TIE_TOML.replace("schema = 1", "schema = 2"),
+            VALID_TIE_TOML.replace("uf2_family = 0x55114460", "uf2_family = 0"),
+            VALID_TIE_TOML.replace("flash_origin = 0x00004000", "flash_origin = 0x00004080"),
+            VALID_TIE_TOML.replace("max_flash_bytes = 262144", "max_flash_bytes = 600000"),
+            VALID_TIE_TOML.replace("max_flash_bytes = 262144", "max_flash_bytes = 32"),
+            VALID_TIE_TOML.replace("max_sram_bytes = 32768", "max_sram_bytes = 300000"),
+            VALID_TIE_TOML.replace("thumbv7em-none-eabihf", "x86_64-unknown-linux-gnu"),
         ] {
             let err = TieManifest::parse(&bad_tie, "bad_tie.toml").unwrap_err();
             assert!(!err.contains('\x60'), "{err}");
@@ -1379,5 +1533,327 @@ max_sram_bytes = 32768\n";
                 pack_board_tie_directory(&bad_board_dir, None, &never_written).unwrap_err();
             assert!(pack_sym_err.contains("symlink"), "{pack_sym_err}");
         }
+    }
+
+    // F-266-01 regression: bundled .bow files inside a .tie archive must run
+    // mir::lower and verify::verify_report so a refuted verified-function
+    // contract is rejected by pack_board_tie_directory (writing zero output),
+    // verify_board_tie_file / verify_board_tie_bytes, and load_and_verify_bowfin_project
+    // while a valid proven verified-function contract succeeds.
+    #[test]
+    fn f266_01_bundled_bow_refuted_verified_contract_fails_pack_verify_and_project_load() {
+        let scratch = TieScratch::new("f266-01-bundled-contracts");
+
+        let refuted_bow = "\
+// Bundled board module with a refuted verified contract (missing step <= ch.level).\n\
+type Duty = range 0..100;\n\
+record Channel { level: Duty }\n\
+verified function broken_dim(ch: &mut Channel, step: Duty)\n\
+    requires step <= 100\n\
+    ensures ch.level == old(ch.level) - step\n\
+{\n\
+    ch.level -= step;\n\
+}\n\
+fn status_led() -> Duty {\n\
+    return 13;\n\
+}\n";
+
+        let sound_bow = "\
+// Bundled board module with a sound verified contract.\n\
+type Duty = range 0..100;\n\
+record Channel { level: Duty }\n\
+verified function safe_dim(ch: &mut Channel, step: Duty)\n\
+    requires step <= ch.level\n\
+    ensures ch.level == old(ch.level) - step\n\
+{\n\
+    ch.level -= step;\n\
+}\n\
+fn status_led() -> Duty {\n\
+    return 13;\n\
+}\n";
+
+        // 1. Positive control: a bundled .bow with a proven verified function passes pack & verify.
+        let sound_dir = scratch.0.join("sound_board");
+        fs::create_dir_all(&sound_dir).unwrap();
+        fs::write(sound_dir.join("tie.toml"), VALID_TIE_TOML).unwrap();
+        fs::write(sound_dir.join("board.bow"), sound_bow).unwrap();
+        let sound_tie = scratch.0.join("sound.tie");
+        pack_board_tie_directory(&sound_dir, None, &sound_tie).unwrap();
+        verify_board_tie_file(&sound_tie).unwrap();
+
+        // 2. pack_board_tie_directory rejects refuted verified contract and writes zero output.
+        let refuted_dir = scratch.0.join("refuted_board");
+        fs::create_dir_all(&refuted_dir).unwrap();
+        fs::write(refuted_dir.join("tie.toml"), VALID_TIE_TOML).unwrap();
+        fs::write(refuted_dir.join("board.bow"), refuted_bow).unwrap();
+        let unpacked_out = scratch.0.join("refuted_pack_out.tie");
+        let pack_err = pack_board_tie_directory(&refuted_dir, None, &unpacked_out).unwrap_err();
+        assert!(
+            pack_err.contains("failed Tier-1 contract verification") && !pack_err.contains('\x60'),
+            "{pack_err}"
+        );
+        assert!(!unpacked_out.exists(), "failed pack must write zero output");
+
+        // 3. Hand-encode a canonical STORED ZIP .tie carrying the refuted .bow source;
+        //    verify_board_tie_bytes, verify_board_tie_file, and load_and_verify_bowfin_project
+        //    (even with trusted = true and matching sha3_256) must all fail closed.
+        let forged_bytes = encode_deterministic_stored_zip(
+            &[
+                ("tie.toml".to_owned(), VALID_TIE_TOML.as_bytes().to_vec()),
+                ("board.bow".to_owned(), refuted_bow.as_bytes().to_vec()),
+            ],
+            "forged.tie",
+        )
+        .unwrap();
+        let mem_err = verify_board_tie_bytes(&forged_bytes, "forged.tie").unwrap_err();
+        assert!(
+            mem_err.contains("failed Tier-1 contract verification") && !mem_err.contains('\x60'),
+            "{mem_err}"
+        );
+
+        let proj_dir = scratch.0.join("proj");
+        fs::create_dir_all(proj_dir.join("src")).unwrap();
+        fs::create_dir_all(proj_dir.join("boards")).unwrap();
+        let forged_tie_path = proj_dir.join("boards").join("forged.tie");
+        fs::write(&forged_tie_path, &forged_bytes).unwrap();
+        let file_err = verify_board_tie_file(&forged_tie_path).unwrap_err();
+        assert!(file_err.contains("failed Tier-1 contract verification"));
+
+        fs::write(
+            proj_dir.join("src").join("main.bow"),
+            "// Project entry.\ntype Code = range 0..10;\nfn main() -> Code { return 1; }\n",
+        )
+        .unwrap();
+        let forged_sha3 = sha3_256_hex(&forged_bytes);
+        let manifest_path = proj_dir.join("bowfin.toml");
+        fs::write(
+            &manifest_path,
+            format!(
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.bow\"\n\
+                 [target]\ntriple = \"thumbv7em-none-eabihf\"\ntie = \"boards/forged.tie\"\n\
+                 sha3_256 = \"{forged_sha3}\"\ntrusted = true\n"
+            ),
+        )
+        .unwrap();
+        let proj_err = load_and_verify_bowfin_project(&manifest_path).unwrap_err();
+        assert!(
+            proj_err.contains("failed Tier-1 contract verification") && !proj_err.contains('\x60'),
+            "{proj_err}"
+        );
+    }
+
+    // F-266-02 regression: enforce a strict closed archive entry allowlist in both
+    // pack_board_tie_directory and verify_board_tie_bytes, rejecting dotfiles and
+    // hidden directories (.DS_Store, .swp, .board.bow.swp, .hidden/), nested
+    // tie.toml files at any depth (case-insensitively), and non-.bow binaries/files
+    // (.exe, .bin, .sh, uppercase .BOW).
+    #[test]
+    fn f266_02_closed_tie_entry_allowlist_rejects_dotfiles_binaries_and_nested_tie_toml() {
+        let scratch = TieScratch::new("f266-02-closed-allowlist");
+
+        // Unit check validate_board_tie_entry_path directly.
+        for allowed in [
+            "tie.toml",
+            "board.bow",
+            "chip/clock.bow",
+            "chip/sub/gpio.bow",
+        ] {
+            validate_board_tie_entry_path(allowed, "allow.tie")
+                .unwrap_or_else(|e| panic!("expected '{allowed}' to be allowed: {e}"));
+        }
+        for forbidden in [
+            ".DS_Store",
+            "chip/.DS_Store",
+            ".swp",
+            ".board.bow.swp",
+            "board.bow.swp",
+            ".bow",
+            ".hidden/clock.bow",
+            "chip/.hidden/clock.bow",
+            "payload.exe",
+            "firmware.bin",
+            "chip/blob.bin",
+            "script.sh",
+            "README.txt",
+            "Board.BOW",
+            "TIE.TOML",
+            "Tie.toml",
+            "sub/tie.toml",
+            "sub/TIE.TOML",
+            "chip/tie.toml",
+            "chip/sub/Tie.Toml",
+        ] {
+            let err = validate_board_tie_entry_path(forbidden, "deny.tie")
+                .expect_err(&format!("expected '{forbidden}' to be rejected"));
+            assert!(!err.contains('\x60'), "{err}");
+            assert!(!err.chars().any(char::is_control), "{err:?}");
+
+            // Also verify verify_board_tie_bytes rejects forged archives containing each forbidden path.
+            let entries = if forbidden.eq_ignore_ascii_case("tie.toml") {
+                vec![(forbidden.to_owned(), VALID_TIE_TOML.as_bytes().to_vec())]
+            } else {
+                vec![
+                    ("tie.toml".to_owned(), VALID_TIE_TOML.as_bytes().to_vec()),
+                    (forbidden.to_owned(), b"MZ\x90\x00binary_or_junk".to_vec()),
+                ]
+            };
+            let forged_zip = encode_deterministic_stored_zip(&entries, "forged.tie").unwrap();
+            let ver_err = verify_board_tie_bytes(&forged_zip, "forged.tie")
+                .expect_err(&format!("verify_board_tie_bytes must reject '{forbidden}'"));
+            assert!(!ver_err.contains('\x60'), "{ver_err}");
+        }
+
+        // Verify pack_board_tie_directory rejects each filesystem pollution case without writing output.
+        let pollution_cases: &[(&str, &[u8])] = &[
+            (".DS_Store", b"\x00\x00\x00\x01Bud1"),
+            (".board.bow.swp", b"b0VIM 9.0\x00"),
+            (".swp", b"swap"),
+            ("payload.exe", b"MZ\x90\x00\x03\x00"),
+            ("blob.bin", b"\x7fELF\x01\x01\x01"),
+            ("sub/tie.toml", b"NOT EVEN VALID TOML @@@"),
+            ("sub/TIE.TOML", VALID_TIE_TOML.as_bytes()),
+            (
+                ".hidden_dir/helper.bow",
+                b"// hidden\ntype A = range 0..1;\n",
+            ),
+        ];
+        for (idx, (rel_path, payload)) in pollution_cases.iter().enumerate() {
+            let dir = scratch.0.join(format!("polluted_{idx}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("tie.toml"), VALID_TIE_TOML).unwrap();
+            fs::write(
+                dir.join("board.bow"),
+                "// Valid board file.\ntype Pin = range 0..1;\nfn p() -> Pin { return 0; }\n",
+            )
+            .unwrap();
+            let target = dir.join(rel_path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&target, payload).unwrap();
+
+            let out_tie = scratch.0.join(format!("polluted_{idx}.tie"));
+            let err = pack_board_tie_directory(&dir, None, &out_tie)
+                .expect_err(&format!("pack must reject '{rel_path}'"));
+            assert!(!err.contains('\x60'), "{err}");
+            assert!(
+                !out_tie.exists(),
+                "failed pack for '{rel_path}' must write zero output"
+            );
+        }
+
+        // Empty hidden directory inside board_dir (such as an empty .cache directory) also fails closed.
+        let empty_dotdir_board = scratch.0.join("empty_dotdir_board");
+        fs::create_dir_all(empty_dotdir_board.join(".cache")).unwrap();
+        fs::write(empty_dotdir_board.join("tie.toml"), VALID_TIE_TOML).unwrap();
+        let dotdir_out = scratch.0.join("dotdir.tie");
+        assert!(pack_board_tie_directory(&empty_dotdir_board, None, &dotdir_out).is_err());
+        assert!(!dotdir_out.exists());
+    }
+
+    // F-266-04 regression: TieManifest::parse rejects uf2_family whenever
+    // flash_size < 256 or max_flash_bytes < 256, while accepting non-UF2 (SWD)
+    // manifests with flash_size < 256 (provided flash_size >= 68).
+    #[test]
+    fn f266_04_tie_manifest_rejects_uf2_family_with_sub_256_flash_size_or_budget() {
+        // 1. UF2 manifest with flash_size = 192 (< 256) fails closed.
+        let sub_256_uf2 = "\
+[tie]\n\
+schema = 1\n\
+name = \"tiny-uf2\"\n\
+version = \"0.1.0\"\n\
+triple = \"thumbv7em-none-eabihf\"\n\
+chip = \"atsamd51\"\n\
+[memory]\n\
+flash_origin = 0x00004000\n\
+flash_size = 192\n\
+sram_origin = 0x20000000\n\
+sram_size = 32768\n\
+uf2_family = 0x55114460\n";
+        let err = TieManifest::parse(sub_256_uf2, "tiny_uf2.toml").unwrap_err();
+        assert!(
+            err.contains("256 bytes") && err.contains("flash_size") && !err.contains('\x60'),
+            "{err}"
+        );
+
+        // 2. UF2 manifest with flash_size = 507904 (>= 256) but max_flash_bytes = 128 (< 256) fails closed.
+        let sub_256_uf2_budget =
+            VALID_TIE_TOML.replace("max_flash_bytes = 262144", "max_flash_bytes = 128");
+        let budget_err = TieManifest::parse(&sub_256_uf2_budget, "budget_uf2.toml").unwrap_err();
+        assert!(
+            budget_err.contains("256 bytes")
+                && budget_err.contains("max_flash_bytes")
+                && !budget_err.contains('\x60'),
+            "{budget_err}"
+        );
+
+        // 3. Non-UF2 SWD manifest (uf2_family omitted) with flash_size = 192 and max_flash_bytes = 128 succeeds.
+        let swd_small = "\
+[tie]\n\
+schema = 1\n\
+name = \"swd-probe\"\n\
+version = \"0.1.0\"\n\
+triple = \"thumbv7em-none-eabihf\"\n\
+chip = \"stm32f405\"\n\
+[memory]\n\
+flash_origin = 0x08000000\n\
+flash_size = 192\n\
+sram_origin = 0x20000000\n\
+sram_size = 32768\n\
+max_flash_bytes = 128\n";
+        let parsed_swd = TieManifest::parse(swd_small, "swd.toml").unwrap();
+        assert_eq!(parsed_swd.memory.uf2_family, None);
+        assert_eq!(parsed_swd.memory.memory_map.flash_size, 192);
+        assert_eq!(parsed_swd.memory.max_flash_bytes, Some(128));
+    }
+
+    // F-266-05 regression: untrusted tie.toml and bowfin.toml manifests containing
+    // escaped or raw C0/DEL/C1 control sequences (\u001b, \u0007, \u0000, \b, \r,
+    // \n, \u009b) never emit raw control characters in TieManifest::parse,
+    // BowfinManifest::parse, or verify_board_tie_bytes diagnostics.
+    #[test]
+    fn f266_05_manifest_diagnostics_never_leak_raw_control_or_ansi_escape_bytes() {
+        let evil_tie_manifests = [
+            VALID_TIE_TOML.replace(
+                "feather-m4-can",
+                "\\u001b[31mSPOOFED_TERMINAL_OUTPUT\\u0007",
+            ),
+            VALID_TIE_TOML.replace("0.1.0", "0.1.0\\rSPOOF"),
+            VALID_TIE_TOML.replace("thumbv7em-none-eabihf", "\\u001b[2J\\u0000"),
+            VALID_TIE_TOML.replace("atsame51j19a", "chip\\b\\u009b31m"),
+        ];
+
+        for evil_toml in &evil_tie_manifests {
+            let err = TieManifest::parse(evil_toml, "evil.tie::tie.toml").unwrap_err();
+            assert!(
+                !err.chars().any(char::is_control),
+                "TieManifest diagnostic leaked control byte: {err:?}"
+            );
+            assert!(!err.contains('\x60'), "{err}");
+
+            let zip_bytes = encode_deterministic_stored_zip(
+                &[("tie.toml".to_owned(), evil_toml.as_bytes().to_vec())],
+                "evil.tie",
+            )
+            .unwrap();
+            let zip_err = verify_board_tie_bytes(&zip_bytes, "evil.tie").unwrap_err();
+            assert!(
+                !zip_err.chars().any(char::is_control),
+                "verify_board_tie_bytes leaked control byte: {zip_err:?}"
+            );
+            assert!(!zip_err.contains('\x60'), "{zip_err}");
+        }
+
+        let evil_bowfin = "\
+[project]\n\
+name = \"\\u001b[31mSPOOF\\u0007\"\n\
+version = \"0.1.0\"\n\
+entry = \"src/main.bow\"\n";
+        let bf_err = BowfinManifest::parse(evil_bowfin, "bowfin.toml").unwrap_err();
+        assert!(
+            !bf_err.chars().any(char::is_control),
+            "BowfinManifest diagnostic leaked control byte: {bf_err:?}"
+        );
+        assert!(!bf_err.contains('\x60'), "{bf_err}");
     }
 }

@@ -4,17 +4,20 @@
 //! manifests (bowfin.toml) and Target Interface Encapsulation manifests (tie.toml)
 //! using 100% Rust std with zero external crates (Issues #261 and #262):
 //! - Section headers of the form \[table\] with ASCII bare-key identifiers.
-//! - Basic double-quoted UTF-8 string values ("...") with strict TOML 1.0 escape
-//!   decoding (\", \\, \b, \f, \n, \r, \t, \uXXXX, \UXXXXXXXX) and control-character
-//!   rejection.
+//! - Basic double-quoted UTF-8 string values ("...") supporting \" and \\ escapes
+//!   plus printable \uXXXX and \UXXXXXXXX Unicode scalar escapes while rejecting
+//!   all C0 (U+0000..=U+001F), DEL (U+007F), and C1 (U+0080..=U+009F) control
+//!   characters (both unescaped and escape-decoded) so untrusted manifests never
+//!   inject raw terminal or ANSI control sequences into diagnostics.
 //! - Unsigned integer literals in decimal or lowercase 0x hexadecimal notation with
 //!   validated single-underscore digit separators and 64-bit / 32-bit overflow checks.
 //! - Boolean literals (true and false).
 //! - Hash (#) line and end-of-line comments.
 //!
-//! Fails closed on unscoped top-level assignments, duplicate tables, duplicate keys,
-//! unknown tables or keys, trailing tokens, malformed escapes, leading-zero decimal
-//! integers, bare carriage returns, invalid types, and integer overflow.
+//! Fails closed with 1-based line-numbered diagnostics on unscoped top-level
+//! assignments, duplicate tables, duplicate keys, unknown tables or keys, trailing
+//! tokens, malformed or control-character escapes, leading-zero decimal integers,
+//! bare carriage returns, invalid types, and integer overflow.
 //!
 //! Per TC-001 (scripts/verify-rustc-164250.py), all structs and enums in this module
 //! are concrete types with zero generic bounds. Zero Markdown backticks appear
@@ -35,10 +38,27 @@ pub const MAX_TOML_KEYS_PER_TABLE: usize = 128;
 /// Maximum decoded UTF-8 byte length of a single string literal value (64 KiB).
 pub const MAX_TOML_STRING_BYTES: usize = 64 * 1024;
 
+/// Render an arbitrary string safely for single-line terminal diagnostics by
+/// escaping any Unicode control character (C0 U+0000..=U+001F, DEL U+007F, and
+/// C1 U+0080..=U+009F) via char::escape_default while preserving printable UTF-8.
+pub fn sanitize_for_diagnostic(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            for esc_ch in ch.escape_default() {
+                out.push(esc_ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Parsed typed value from a key = value assignment in the minimal TOML subset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TomlValue {
-    /// Decoded UTF-8 basic string literal.
+    /// Decoded UTF-8 basic string literal guaranteed free of Unicode control characters.
     String(String),
     /// Unsigned 64-bit integer literal parsed from decimal or 0x hexadecimal syntax.
     Integer(u64),
@@ -85,34 +105,51 @@ impl TomlTable {
             if !allowed_keys.contains(&entry.key.as_str()) {
                 return Err(format!(
                     "{label}:{}: unknown key '{}' in [{}]",
-                    entry.line, entry.key, self.name
+                    entry.line,
+                    sanitize_for_diagnostic(&entry.key),
+                    sanitize_for_diagnostic(&self.name)
                 ));
             }
         }
         Ok(())
     }
 
-    /// Require a string value for key, failing closed if missing or of another type.
+    /// Require a string value for key, failing closed if missing, of another type,
+    /// or containing any Unicode control character.
     pub fn require_string(&self, key: &str, label: &str) -> Result<(String, usize), String> {
         let Some(entry) = self.entry(key) else {
             return Err(format!(
                 "{label}:{}: missing required key '{}' in [{}]",
-                self.line, key, self.name
+                self.line,
+                sanitize_for_diagnostic(key),
+                sanitize_for_diagnostic(&self.name)
             ));
         };
         match &entry.value {
-            TomlValue::String(val) => Ok((val.clone(), entry.line)),
+            TomlValue::String(val) => {
+                if let Some(ctrl) = val.chars().find(|ch| ch.is_control()) {
+                    return Err(format!(
+                        "{label}:{}: control character U+{:04X} is forbidden in '{}' in [{}]",
+                        entry.line,
+                        u32::from(ctrl),
+                        sanitize_for_diagnostic(key),
+                        sanitize_for_diagnostic(&self.name)
+                    ));
+                }
+                Ok((val.clone(), entry.line))
+            }
             other => Err(format!(
                 "{label}:{}: expected string for '{}' in [{}], found {}",
                 entry.line,
-                key,
-                self.name,
+                sanitize_for_diagnostic(key),
+                sanitize_for_diagnostic(&self.name),
                 other.kind_name()
             )),
         }
     }
 
-    /// Read an optional string value for key, failing closed if present with a non-string type.
+    /// Read an optional string value for key, failing closed if present with a
+    /// non-string type or containing any Unicode control character.
     pub fn optional_string(
         &self,
         key: &str,
@@ -122,12 +159,23 @@ impl TomlTable {
             return Ok(None);
         };
         match &entry.value {
-            TomlValue::String(val) => Ok(Some((val.clone(), entry.line))),
+            TomlValue::String(val) => {
+                if let Some(ctrl) = val.chars().find(|ch| ch.is_control()) {
+                    return Err(format!(
+                        "{label}:{}: control character U+{:04X} is forbidden in '{}' in [{}]",
+                        entry.line,
+                        u32::from(ctrl),
+                        sanitize_for_diagnostic(key),
+                        sanitize_for_diagnostic(&self.name)
+                    ));
+                }
+                Ok(Some((val.clone(), entry.line)))
+            }
             other => Err(format!(
                 "{label}:{}: expected string for '{}' in [{}], found {}",
                 entry.line,
-                key,
-                self.name,
+                sanitize_for_diagnostic(key),
+                sanitize_for_diagnostic(&self.name),
                 other.kind_name()
             )),
         }
@@ -139,7 +187,9 @@ impl TomlTable {
         let Some(entry) = self.entry(key) else {
             return Err(format!(
                 "{label}:{}: missing required key '{}' in [{}]",
-                self.line, key, self.name
+                self.line,
+                sanitize_for_diagnostic(key),
+                sanitize_for_diagnostic(&self.name)
             ));
         };
         match &entry.value {
@@ -149,8 +199,8 @@ impl TomlTable {
                         "{label}:{}: integer value {} for '{}' in [{}] exceeds 32-bit unsigned maximum ({})",
                         entry.line,
                         raw,
-                        key,
-                        self.name,
+                        sanitize_for_diagnostic(key),
+                        sanitize_for_diagnostic(&self.name),
                         u32::MAX
                     )
                 })?;
@@ -159,8 +209,8 @@ impl TomlTable {
             other => Err(format!(
                 "{label}:{}: expected unsigned 32-bit integer for '{}' in [{}], found {}",
                 entry.line,
-                key,
-                self.name,
+                sanitize_for_diagnostic(key),
+                sanitize_for_diagnostic(&self.name),
                 other.kind_name()
             )),
         }
@@ -179,8 +229,8 @@ impl TomlTable {
                         "{label}:{}: integer value {} for '{}' in [{}] exceeds 32-bit unsigned maximum ({})",
                         entry.line,
                         raw,
-                        key,
-                        self.name,
+                        sanitize_for_diagnostic(key),
+                        sanitize_for_diagnostic(&self.name),
                         u32::MAX
                     )
                 })?;
@@ -189,8 +239,8 @@ impl TomlTable {
             other => Err(format!(
                 "{label}:{}: expected unsigned 32-bit integer for '{}' in [{}], found {}",
                 entry.line,
-                key,
-                self.name,
+                sanitize_for_diagnostic(key),
+                sanitize_for_diagnostic(&self.name),
                 other.kind_name()
             )),
         }
@@ -206,8 +256,8 @@ impl TomlTable {
             other => Err(format!(
                 "{label}:{}: expected boolean (true or false) for '{}' in [{}], found {}",
                 entry.line,
-                key,
-                self.name,
+                sanitize_for_diagnostic(key),
+                sanitize_for_diagnostic(&self.name),
                 other.kind_name()
             )),
         }
@@ -228,8 +278,12 @@ impl TomlDocument {
 
     /// Require that a \[table\] section exists in the document.
     pub fn require_table(&self, name: &str, label: &str) -> Result<&TomlTable, String> {
-        self.table(name)
-            .ok_or_else(|| format!("{label}: missing required [{name}] table"))
+        self.table(name).ok_or_else(|| {
+            format!(
+                "{label}: missing required [{}] table",
+                sanitize_for_diagnostic(name)
+            )
+        })
     }
 
     /// Reject any \[table\] section in the document that does not appear in allowed_tables.
@@ -238,7 +292,8 @@ impl TomlDocument {
             if !allowed_tables.contains(&table.name.as_str()) {
                 return Err(format!(
                     "{label}:{}: unknown table [{}]",
-                    table.line, table.name
+                    table.line,
+                    sanitize_for_diagnostic(&table.name)
                 ));
             }
         }
@@ -270,7 +325,8 @@ const fn is_bare_key_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
-/// Validate a non-empty TOML bare identifier used for a \[table\] header or key name.
+/// Validate a non-empty TOML bare identifier used for a \[table\] header or key name,
+/// sanitizing any offending characters before formatting diagnostics.
 fn validate_bare_key(raw: &str, line: usize, role: &str) -> Result<(), TomlParseError> {
     if raw.is_empty() {
         return Err(TomlParseError {
@@ -281,7 +337,10 @@ fn validate_bare_key(raw: &str, line: usize, role: &str) -> Result<(), TomlParse
     if raw.len() > 128 {
         return Err(TomlParseError {
             line,
-            message: format!("{role} name '{raw}' exceeds 128-byte limit"),
+            message: format!(
+                "{role} name '{}' exceeds 128-byte limit",
+                sanitize_for_diagnostic(raw)
+            ),
         });
     }
     for byte in raw.bytes() {
@@ -289,7 +348,8 @@ fn validate_bare_key(raw: &str, line: usize, role: &str) -> Result<(), TomlParse
             return Err(TomlParseError {
                 line,
                 message: format!(
-                    "invalid character in {role} name '{raw}' (expected ASCII letters, digits, '_', or '-')"
+                    "invalid character in {role} name '{}' (expected ASCII letters, digits, '_', or '-')",
+                    sanitize_for_diagnostic(raw)
                 ),
             });
         }
@@ -297,12 +357,13 @@ fn validate_bare_key(raw: &str, line: usize, role: &str) -> Result<(), TomlParse
     Ok(())
 }
 
-/// Reject forbidden ASCII control characters inside unquoted comment tails (TOML 1.0
-/// permits tab 0x09 and printable UTF-8, while forbidding 0x00..=0x08, 0x0A..=0x1F, and 0x7F).
+/// Reject forbidden Unicode control characters inside unquoted comment tails (permitting
+/// horizontal tab 0x09 and printable UTF-8 while forbidding C0 0x00..=0x08 / 0x0A..=0x1F,
+/// DEL 0x7F, and C1 U+0080..=U+009F).
 fn validate_comment_text(comment: &str, line: usize) -> Result<(), TomlParseError> {
     for ch in comment.chars() {
-        let code = u32::from(ch);
-        if (code <= 0x08) || (0x0A..=0x1F).contains(&code) || code == 0x7F {
+        if ch.is_control() && ch != '\t' {
+            let code = u32::from(ch);
             return Err(TomlParseError {
                 line,
                 message: format!("forbidden control character U+{code:04X} inside comment"),
@@ -333,7 +394,8 @@ fn expect_end_of_line(rest: &str, line: usize, context: &str) -> Result<(), Toml
 }
 
 /// Parse a double-quoted basic string literal starting at raw[0] == b'"', returning
-/// the decoded UTF-8 string and the remaining unparsed slice on the same line.
+/// the decoded UTF-8 string (verified free of C0, DEL, and C1 control characters)
+/// and the remaining unparsed slice on the same line.
 fn parse_basic_string(raw: &str, line: usize) -> Result<(String, &str), TomlParseError> {
     debug_assert!(raw.starts_with('"'));
     if raw.starts_with("\"\"\"") {
@@ -361,22 +423,51 @@ fn parse_basic_string(raw: &str, line: usize) -> Result<(String, &str), TomlPars
             let decoded = match esc {
                 '"' => '"',
                 '\\' => '\\',
-                'b' => '\u{0008}',
-                'f' => '\u{000C}',
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                'u' => parse_unicode_escape(&mut chars, 4, line)?,
-                'U' => parse_unicode_escape(&mut chars, 8, line)?,
-                other => {
+                'b' | 'f' | 'n' | 'r' | 't' => {
+                    let ctrl_code: u32 = match esc {
+                        'b' => 0x0008,
+                        'f' => 0x000C,
+                        'n' => 0x000A,
+                        'r' => 0x000D,
+                        _ => 0x0009,
+                    };
                     return Err(TomlParseError {
                         line,
                         message: format!(
-                            "unsupported escape sequence '\\{other}' in string literal"
+                            "control-character escape '\\{esc}' (U+{ctrl_code:04X}) is forbidden in Bowfin TOML manifest string literal"
+                        ),
+                    });
+                }
+                'u' => parse_unicode_escape(&mut chars, 4, line)?,
+                'U' => parse_unicode_escape(&mut chars, 8, line)?,
+                other => {
+                    if other.is_control() {
+                        return Err(TomlParseError {
+                            line,
+                            message: format!(
+                                "forbidden control character U+{:04X} in string escape sequence",
+                                u32::from(other)
+                            ),
+                        });
+                    }
+                    return Err(TomlParseError {
+                        line,
+                        message: format!(
+                            "unsupported escape sequence '\\{}' in string literal",
+                            sanitize_for_diagnostic(&other.to_string())
                         ),
                     });
                 }
             };
+            if decoded.is_control() {
+                return Err(TomlParseError {
+                    line,
+                    message: format!(
+                        "decoded control character U+{:04X} is forbidden in Bowfin TOML manifest string literal",
+                        u32::from(decoded)
+                    ),
+                });
+            }
             if out.len() + decoded.len_utf8() > MAX_TOML_STRING_BYTES {
                 return Err(TomlParseError {
                     line,
@@ -388,8 +479,8 @@ fn parse_basic_string(raw: &str, line: usize) -> Result<(String, &str), TomlPars
             out.push(decoded);
             continue;
         }
-        let code = u32::from(ch);
-        if (code <= 0x08) || (0x0A..=0x1F).contains(&code) || code == 0x7F {
+        if ch.is_control() {
+            let code = u32::from(ch);
             return Err(TomlParseError {
                 line,
                 message: format!(
@@ -434,7 +525,10 @@ fn parse_unicode_escape(
         let Some(nibble) = hex_ch.to_digit(16) else {
             return Err(TomlParseError {
                 line,
-                message: format!("non-hexadecimal character '{hex_ch}' in Unicode escape sequence"),
+                message: format!(
+                    "non-hexadecimal character '{}' in Unicode escape sequence",
+                    sanitize_for_diagnostic(&hex_ch.to_string())
+                ),
             });
         };
         accum = (accum << 4) | nibble;
@@ -454,11 +548,12 @@ fn parse_unsigned_integer(token: &str, line: usize) -> Result<u64, TomlParseErro
             message: "empty integer literal".to_owned(),
         });
     }
+    let safe_token = sanitize_for_diagnostic(token);
     if token.starts_with('+') || token.starts_with('-') {
         return Err(TomlParseError {
             line,
             message: format!(
-                "signed integer literal '{token}' is not supported (expected unsigned integer)"
+                "signed integer literal '{safe_token}' is not supported (expected unsigned integer)"
             ),
         });
     }
@@ -466,17 +561,17 @@ fn parse_unsigned_integer(token: &str, line: usize) -> Result<u64, TomlParseErro
         return Err(TomlParseError {
             line,
             message: format!(
-                "unsupported integer prefix in '{token}' (use decimal or lowercase 0x hexadecimal)"
+                "unsupported integer prefix in '{safe_token}' (use decimal or lowercase 0x hexadecimal)"
             ),
         });
     }
 
     if let Some(hex_body) = token.strip_prefix("0x") {
-        let cleaned = strip_validated_underscores(hex_body, 16, token, line)?;
+        let cleaned = strip_validated_underscores(hex_body, 16, &safe_token, line)?;
         u64::from_str_radix(&cleaned, 16).map_err(|_| TomlParseError {
             line,
             message: format!(
-                "hexadecimal integer literal '{token}' overflows 64-bit unsigned range"
+                "hexadecimal integer literal '{safe_token}' overflows 64-bit unsigned range"
             ),
         })
     } else {
@@ -484,14 +579,16 @@ fn parse_unsigned_integer(token: &str, line: usize) -> Result<u64, TomlParseErro
             return Err(TomlParseError {
                 line,
                 message: format!(
-                    "leading zeros are forbidden on decimal integer literal '{token}' (use 0x for hexadecimal)"
+                    "leading zeros are forbidden on decimal integer literal '{safe_token}' (use 0x for hexadecimal)"
                 ),
             });
         }
-        let cleaned = strip_validated_underscores(token, 10, token, line)?;
+        let cleaned = strip_validated_underscores(token, 10, &safe_token, line)?;
         cleaned.parse::<u64>().map_err(|_| TomlParseError {
             line,
-            message: format!("decimal integer literal '{token}' overflows 64-bit unsigned range"),
+            message: format!(
+                "decimal integer literal '{safe_token}' overflows 64-bit unsigned range"
+            ),
         })
     }
 }
@@ -501,13 +598,13 @@ fn parse_unsigned_integer(token: &str, line: usize) -> Result<u64, TomlParseErro
 fn strip_validated_underscores(
     digits: &str,
     radix: u32,
-    full_token: &str,
+    safe_full_token: &str,
     line: usize,
 ) -> Result<String, TomlParseError> {
     if digits.is_empty() {
         return Err(TomlParseError {
             line,
-            message: format!("missing digits in integer literal '{full_token}'"),
+            message: format!("missing digits in integer literal '{safe_full_token}'"),
         });
     }
     let bytes = digits.as_bytes();
@@ -515,7 +612,7 @@ fn strip_validated_underscores(
         return Err(TomlParseError {
             line,
             message: format!(
-                "leading or trailing underscore is forbidden in integer literal '{full_token}'"
+                "leading or trailing underscore is forbidden in integer literal '{safe_full_token}'"
             ),
         });
     }
@@ -527,7 +624,7 @@ fn strip_validated_underscores(
                 return Err(TomlParseError {
                     line,
                     message: format!(
-                        "consecutive underscores are forbidden in integer literal '{full_token}'"
+                        "consecutive underscores are forbidden in integer literal '{safe_full_token}'"
                     ),
                 });
             }
@@ -538,7 +635,10 @@ fn strip_validated_underscores(
         if !ch.is_digit(radix) {
             return Err(TomlParseError {
                 line,
-                message: format!("invalid character '{ch}' in value '{full_token}'"),
+                message: format!(
+                    "invalid character '{}' in value '{safe_full_token}'",
+                    sanitize_for_diagnostic(&ch.to_string())
+                ),
             });
         }
         cleaned.push(ch);
@@ -600,7 +700,7 @@ fn parse_value_and_tail(raw_rhs: &str, line: usize) -> Result<TomlValue, TomlPar
 
 /// Parse a UTF-8 TOML subset manifest (bowfin.toml or tie.toml) into a validated
 /// [TomlDocument], rejecting duplicate tables, duplicate keys, unscoped assignments,
-/// bare carriage returns, and malformed literals fail-closed.
+/// bare carriage returns, control characters, and malformed literals fail-closed.
 pub fn parse_toml_subset(source: &str) -> Result<TomlDocument, TomlParseError> {
     if source.len() > MAX_TOML_DOCUMENT_BYTES {
         return Err(TomlParseError {
@@ -732,13 +832,14 @@ pub fn parse_toml_subset(source: &str) -> Result<TomlDocument, TomlParseError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_toml_subset, TomlValue};
+    use super::{parse_toml_subset, sanitize_for_diagnostic, TomlValue};
 
-    // Verify valid TOML subset parsing (tables, escaped UTF-8 strings, decimal and
-    // 0x hex integers with single underscores, booleans, CRLF/LF endings, and '#'
-    // comments) alongside fail-closed rejection of duplicate tables/keys, unknown
-    // tables/keys, trailing garbage, malformed escapes, leading-zero decimals,
-    // invalid underscore placement, type mismatches, and 32/64-bit overflows.
+    // Verify valid TOML subset parsing (tables, printable escaped UTF-8 strings,
+    // decimal and lowercase 0x hex integers with single underscores, booleans,
+    // CRLF/LF endings, and '#' comments) alongside fail-closed rejection of
+    // duplicate tables/keys, unknown tables/keys, trailing garbage, malformed
+    // escapes, leading-zero decimals, invalid underscore placement, type
+    // mismatches, and 32/64-bit overflows.
     #[test]
     fn toml_subset_parser_decodes_valid_manifests_and_rejects_malformed_inputs() {
         let valid = "\
@@ -747,7 +848,7 @@ mod tests {
 name = \"pixel-dust\"\n\
 version = \"0.1.0\"\n\
 entry = \"src/main.bow\"\n\
-notes = \"line1\\nline2\\t\\\"quoted\\\"\\\\slash\\u0041\\U000003A9\"\n\
+notes = \"alpha \\\"quoted\\\" \\\\slash \\u0041 \\U000003A9\"\n\
 \n\
 [memory]\n\
 flash_origin = 0x0000_4000 # 16 KiB UF2 bootloader offset\n\
@@ -770,7 +871,7 @@ disabled = false\n";
         );
         assert_eq!(
             proj.require_string("notes", "test.toml").unwrap().0,
-            "line1\nline2\t\"quoted\"\\slashA\u{03A9}"
+            "alpha \"quoted\" \\slash A \u{03A9}"
         );
         assert_eq!(proj.optional_string("absent", "test.toml").unwrap(), None);
 
@@ -853,6 +954,58 @@ disabled = false\n";
             let err =
                 parse_toml_subset(bad).expect_err(&format!("expected rejection for: {bad:?}"));
             let rendered = err.to_string();
+            assert!(
+                !rendered.contains('\x60'),
+                "diagnostic must not contain backticks: {rendered}"
+            );
+            assert!(
+                !rendered.chars().any(char::is_control),
+                "diagnostic must not contain control characters: {rendered:?}"
+            );
+        }
+    }
+
+    // F-266-05 regression: verify that escaped C0, DEL, and C1 control sequences
+    // (\u001b, \u0007, \u0000, \u007f, \u0080, \u009b, \U0000001b, \b, \f, \n,
+    // \r, \t) and raw control bytes inside untrusted TOML strings, keys, tables,
+    // unquoted values, or comments fail closed without ever emitting raw control
+    // characters into diagnostic messages.
+    #[test]
+    fn f266_05_toml_rejects_escaped_and_raw_control_characters_without_leaking_raw_bytes() {
+        assert_eq!(
+            sanitize_for_diagnostic("\x1b[31mSPOOF\x07\u{009b}2J"),
+            "\\u{1b}[31mSPOOF\\u{7}\\u{9b}2J"
+        );
+
+        let control_payloads = [
+            "[tie]\nname = \"\\u001b[31mSPOOFED_TERMINAL_OUTPUT\\u0007\"\n",
+            "[tie]\nname = \"\\U0000001B[31mSPOOF\"\n",
+            "[tie]\nname = \"nul\\u0000byte\"\n",
+            "[tie]\nname = \"bel\\u0007ring\"\n",
+            "[tie]\nname = \"del\\u007fchar\"\n",
+            "[tie]\nname = \"c1_pad\\u0080char\"\n",
+            "[tie]\nname = \"c1_csi\\u009b31m\"\n",
+            "[tie]\nname = \"back\\bspace\"\n",
+            "[tie]\nname = \"form\\ffeed\"\n",
+            "[tie]\nname = \"carriage\\rreturn\"\n",
+            "[tie]\nname = \"new\\nline\"\n",
+            "[tie]\nname = \"horiz\\ttab\"\n",
+            "[tie]\nname = \"raw_c1_\u{009b}31m\"\n",
+            "# comment with C1 CSI \u{009b}31m\n[tie]\n",
+            "[\x1b[31mtable]\nname = \"x\"\n",
+            "[tie]\n\x1b[31mkey = \"x\"\n",
+            "[tie]\nnum = 0x1\x1b[31m\n",
+            "[tie]\nname = \"\\\x1b\"\n",
+        ];
+
+        for bad in control_payloads {
+            let err = parse_toml_subset(bad)
+                .expect_err(&format!("expected control-character rejection for {bad:?}"));
+            let rendered = err.to_string();
+            assert!(
+                !rendered.chars().any(char::is_control),
+                "diagnostic leaked raw control character for {bad:?}: {rendered:?}"
+            );
             assert!(
                 !rendered.contains('\x60'),
                 "diagnostic must not contain backticks: {rendered}"

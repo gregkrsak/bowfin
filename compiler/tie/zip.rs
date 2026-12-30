@@ -6,24 +6,30 @@
 //! - IEEE 802.3 reflected CRC-32 (polynomial 0xEDB8_8320) computed via a const
 //!   256-entry lookup table and verified on every archive entry.
 //! - Deterministic archive generation: forward-slash normalized relative entry
-//!   paths sorted in strict lexicographic UTF-8 byte order, canonical MS-DOS epoch
-//!   timestamp 1980-01-01 00:00:00 (time 0x0000, date 0x0021), zero extra fields,
-//!   zero comments, and contiguous Local File Header + Central Directory + EOCD
-//!   framing producing byte-for-byte identical .tie archives across hosts and runs.
-//! - Strict in-memory verification with zero temporary filesystem extraction:
-//!   enforces archive/entry/count bounds, zero trailing bytes after EOCD, zero
-//!   prepended or inter-entry slack bytes, exact Local/Central header equivalence,
-//!   method == 0 (STORED), compressed_size == uncompressed_size, deterministic
-//!   zeroed timestamps, IEEE 802.3 CRC-32 payload integrity, strict lexicographic
+//!   paths sorted in strict lexicographic UTF-8 byte order, canonical PKWARE
+//!   version 2.0 (20) made-by and needed-to-extract fields, canonical general-
+//!   purpose flags (0x0000 for pure ASCII paths, 0x0800 for non-ASCII UTF-8
+//!   paths), canonical MS-DOS epoch timestamp 1980-01-01 00:00:00 (time 0x0000,
+//!   date 0x0021), zeroed internal and external file attributes, zero extra
+//!   fields, zero comments, and contiguous Local File Header + Central Directory
+//!   + EOCD framing producing byte-for-byte identical .tie archives across hosts.
+//! - Strict bijective in-memory verification with zero temporary filesystem
+//!   extraction: enforces archive/entry/count bounds, zero trailing bytes after
+//!   EOCD, zero prepended or inter-entry slack bytes, exact canonical header
+//!   fields matching encode_deterministic_stored_zip (so encode(decode(bytes))
+//!   reproduces bytes identically), method == 0 (STORED), compressed_size ==
+//!   uncompressed_size, IEEE 802.3 CRC-32 payload integrity, strict lexicographic
 //!   entry ordering, case-insensitive path uniqueness, and zero path-traversal or
 //!   OS-device components ("..", ".", leading/trailing "/", "\\", ":", NUL, or
-//!   control bytes).
+//!   Unicode control characters).
 //!
 //! Per TC-001 (scripts/verify-rustc-164250.py), all structs in this module are
 //! concrete types with zero generic bounds. Zero Markdown backticks appear
 //! anywhere in source, comments, or diagnostics.
 
 use std::collections::BTreeSet;
+
+use super::toml::sanitize_for_diagnostic;
 
 /// Hard upper bound on total .tie archive byte size (16 MiB).
 pub const MAX_TIE_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
@@ -55,14 +61,14 @@ const ZIP_CENTRAL_HEADER_FIXED_BYTES: usize = 46;
 /// Fixed byte size of a commentless ZIP End of Central Directory record.
 const ZIP_EOCD_FIXED_BYTES: usize = 22;
 
-/// PKWARE version 2.0 (20) required/made-by field for basic STORED archives.
-const ZIP_VERSION_STORED_20: u16 = 20;
+/// PKWARE version 2.0 (20) required/made-by field for canonical STORED .tie archives.
+pub const ZIP_VERSION_STORED_20: u16 = 20;
 
 /// PKWARE compression method 0 (STORED, uncompressed).
 pub const ZIP_METHOD_STORED: u16 = 0;
 
 /// PKWARE general-purpose bit flag 11 indicating UTF-8 filename encoding.
-const ZIP_FLAG_UTF8_PATH: u16 = 0x0800;
+pub const ZIP_FLAG_UTF8_PATH: u16 = 0x0800;
 
 /// Deterministic MS-DOS epoch modification time for 00:00:00 (0x0000).
 pub const ZIP_DOS_EPOCH_TIME: u16 = 0x0000;
@@ -133,53 +139,64 @@ impl StoredZipArchive {
 
 /// Validate a relative entry path inside a .tie archive, rejecting empty paths,
 /// overlong paths, leading or trailing slashes, backslashes, colons/drive prefixes,
-/// empty segments, "." or ".." traversal components, NUL bytes, and ASCII control bytes.
+/// empty segments, "." or ".." traversal components, NUL bytes, and Unicode
+/// control characters (C0, DEL, and C1).
 pub fn validate_tie_archive_path(path: &str, label: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err(format!("{label}: archive entry path must not be empty"));
     }
+    for ch in path.chars() {
+        if ch.is_control() {
+            return Err(format!(
+                "{label}: archive entry path contains forbidden control character U+{:04X}",
+                u32::from(ch)
+            ));
+        }
+    }
     if path.len() > MAX_TIE_PATH_BYTES {
         return Err(format!(
-            "{label}: archive entry path '{path}' ({} bytes) exceeds {MAX_TIE_PATH_BYTES}-byte limit",
+            "{label}: archive entry path '{}' ({} bytes) exceeds {MAX_TIE_PATH_BYTES}-byte limit",
+            sanitize_for_diagnostic(path),
             path.len()
         ));
     }
     for byte in path.bytes() {
-        if byte < 0x20 || byte == 0x7F {
-            return Err(format!(
-                "{label}: archive entry path contains forbidden control byte 0x{byte:02x}"
-            ));
-        }
         if byte == b'\\' {
             return Err(format!(
-                "{label}: archive entry path '{path}' contains forbidden backslash separator '\\'"
+                "{label}: archive entry path '{}' contains forbidden backslash separator '\\'",
+                sanitize_for_diagnostic(path)
             ));
         }
         if byte == b':' {
             return Err(format!(
-                "{label}: archive entry path '{path}' contains forbidden drive or stream separator ':'"
+                "{label}: archive entry path '{}' contains forbidden drive or stream separator ':'",
+                sanitize_for_diagnostic(path)
             ));
         }
     }
     if path.starts_with('/') {
         return Err(format!(
-            "{label}: archive entry path '{path}' must be relative (leading '/' is forbidden)"
+            "{label}: archive entry path '{}' must be relative (leading '/' is forbidden)",
+            sanitize_for_diagnostic(path)
         ));
     }
     if path.ends_with('/') {
         return Err(format!(
-            "{label}: archive entry path '{path}' must name a regular file (trailing '/' directory entries are forbidden)"
+            "{label}: archive entry path '{}' must name a regular file (trailing '/' directory entries are forbidden)",
+            sanitize_for_diagnostic(path)
         ));
     }
     for segment in path.split('/') {
         if segment.is_empty() {
             return Err(format!(
-                "{label}: archive entry path '{path}' contains an empty '//' path segment"
+                "{label}: archive entry path '{}' contains an empty '//' path segment",
+                sanitize_for_diagnostic(path)
             ));
         }
         if segment == "." || segment == ".." {
             return Err(format!(
-                "{label}: archive entry path '{path}' contains forbidden traversal segment '{segment}'"
+                "{label}: archive entry path '{}' contains forbidden traversal segment '{segment}'",
+                sanitize_for_diagnostic(path)
             ));
         }
     }
@@ -354,20 +371,20 @@ pub fn encode_deterministic_stored_zip(
 /// Internal parsed Central Directory record cross-checked against its Local File Header.
 struct CentralEntryMeta {
     path: String,
-    version_needed: u16,
     flags: u16,
-    mod_time: u16,
-    mod_date: u16,
     crc32: u32,
     size: u32,
     local_header_offset: u32,
 }
 
 /// Parse and verify a deterministic PKWARE STORED ZIP (.tie) archive entirely in
-/// memory without touching the filesystem, failing closed on compression methods
-/// other than STORED (0), CRC-32 mismatches, Local/Central header discrepancies,
-/// non-zeroed timestamps, extra fields, comments, slack or trailing bytes,
-/// unsorted or duplicate paths, path traversal, or archive/entry size violations.
+/// memory without touching the filesystem, failing closed on any deviation from
+/// canonical encode_deterministic_stored_zip header framing (version_made_by == 20,
+/// version_needed == 20, flags == 0x0000 for ASCII or 0x0800 for non-ASCII UTF-8,
+/// method == 0 STORED, mod_time == 0x0000, mod_date == 0x0021, internal/external
+/// file attributes == 0), CRC-32 mismatches, Local/Central header discrepancies,
+/// extra fields, comments, slack or trailing bytes, unsorted or duplicate paths,
+/// path traversal, or archive/entry size violations.
 pub fn decode_deterministic_stored_zip(
     bytes: &[u8],
     label: &str,
@@ -444,7 +461,7 @@ pub fn decode_deterministic_stored_zip(
         ));
     }
 
-    // 1. Parse and validate all Central Directory File Headers.
+    // 1. Parse and validate all Central Directory File Headers against exact canonical values.
     let mut central_entries: Vec<CentralEntryMeta> = Vec::with_capacity(entry_count);
     let mut lower_seen: BTreeSet<String> = BTreeSet::new();
     let mut cursor = cd_offset_usize;
@@ -464,6 +481,7 @@ pub fn decode_deterministic_stored_zip(
                 "{label}: invalid central directory signature 0x{sig:08x} at entry {idx}"
             ));
         }
+        let version_made_by = read_u16_le(bytes, cursor + 4).unwrap();
         let version_needed = read_u16_le(bytes, cursor + 6).unwrap();
         let flags = read_u16_le(bytes, cursor + 8).unwrap();
         let method = read_u16_le(bytes, cursor + 10).unwrap();
@@ -476,8 +494,20 @@ pub fn decode_deterministic_stored_zip(
         let extra_len = usize::from(read_u16_le(bytes, cursor + 30).unwrap());
         let comment_len = usize::from(read_u16_le(bytes, cursor + 32).unwrap());
         let disk_start = read_u16_le(bytes, cursor + 34).unwrap();
+        let internal_file_attributes = read_u16_le(bytes, cursor + 36).unwrap();
+        let external_file_attributes = read_u32_le(bytes, cursor + 38).unwrap();
         let local_header_offset = read_u32_le(bytes, cursor + 42).unwrap();
 
+        if version_made_by != ZIP_VERSION_STORED_20 {
+            return Err(format!(
+                "{label}: non-canonical ZIP version_made_by {version_made_by} (0x{version_made_by:04x}) on central entry {idx}; expected {ZIP_VERSION_STORED_20}"
+            ));
+        }
+        if version_needed != ZIP_VERSION_STORED_20 {
+            return Err(format!(
+                "{label}: non-canonical ZIP version_needed {version_needed} (0x{version_needed:04x}) on central entry {idx}; expected {ZIP_VERSION_STORED_20}"
+            ));
+        }
         if (flags & !ZIP_FLAG_UTF8_PATH) != 0 {
             return Err(format!(
                 "{label}: unsupported ZIP general-purpose flags 0x{flags:04x} on central entry {idx} (encryption and data descriptors are forbidden)"
@@ -488,10 +518,9 @@ pub fn decode_deterministic_stored_zip(
                 "{label}: unsupported ZIP compression method {method} on entry {idx} (only STORED method 0 is permitted in .tie archives)"
             ));
         }
-        if mod_time != ZIP_DOS_EPOCH_TIME || (mod_date != ZIP_DOS_EPOCH_DATE && mod_date != 0x0000)
-        {
+        if mod_time != ZIP_DOS_EPOCH_TIME || mod_date != ZIP_DOS_EPOCH_DATE {
             return Err(format!(
-                "{label}: non-deterministic DOS timestamp (time=0x{mod_time:04x}, date=0x{mod_date:04x}) on entry {idx}; .tie archives require zeroed 1980-01-01 00:00:00 timestamps"
+                "{label}: non-canonical DOS timestamp (time=0x{mod_time:04x}, date=0x{mod_date:04x}) on entry {idx}; .tie archives require 1980-01-01 00:00:00 (time=0x{ZIP_DOS_EPOCH_TIME:04x}, date=0x{ZIP_DOS_EPOCH_DATE:04x})"
             ));
         }
         if comp_size != uncomp_size {
@@ -516,6 +545,16 @@ pub fn decode_deterministic_stored_zip(
                 "{label}: non-zero disk start {disk_start} on central entry {idx}"
             ));
         }
+        if internal_file_attributes != 0 {
+            return Err(format!(
+                "{label}: non-canonical ZIP internal_file_attributes 0x{internal_file_attributes:04x} on central entry {idx}; expected 0x0000"
+            ));
+        }
+        if external_file_attributes != 0 {
+            return Err(format!(
+                "{label}: non-canonical ZIP external_file_attributes 0x{external_file_attributes:08x} on central entry {idx}; expected 0x00000000"
+            ));
+        }
 
         let name_end = header_end
             .checked_add(name_len)
@@ -528,11 +567,16 @@ pub fn decode_deterministic_stored_zip(
         let path_str = std::str::from_utf8(&bytes[header_end..name_end])
             .map_err(|_| format!("{label}: central entry {idx} filename is not valid UTF-8"))?;
         validate_tie_archive_path(path_str, label)?;
-        if path_str.is_ascii() && (flags & ZIP_FLAG_UTF8_PATH) != 0 {
-            // Permit UTF-8 bit on ASCII filenames if consistent with Local Header.
-        } else if !path_str.is_ascii() && (flags & ZIP_FLAG_UTF8_PATH) == 0 {
+
+        let expected_flags: u16 = if path_str.is_ascii() {
+            0x0000
+        } else {
+            ZIP_FLAG_UTF8_PATH
+        };
+        if flags != expected_flags {
             return Err(format!(
-                "{label}: non-ASCII entry path '{path_str}' must set UTF-8 flag bit 0x0800"
+                "{label}: non-canonical ZIP general-purpose flags 0x{flags:04x} for '{}' on central entry {idx}; expected 0x{expected_flags:04x}",
+                sanitize_for_diagnostic(path_str)
             ));
         }
 
@@ -557,10 +601,7 @@ pub fn decode_deterministic_stored_zip(
 
         central_entries.push(CentralEntryMeta {
             path: path_str.to_owned(),
-            version_needed,
             flags,
-            mod_time,
-            mod_date,
             crc32,
             size: uncomp_size,
             local_header_offset,
@@ -576,7 +617,7 @@ pub fn decode_deterministic_stored_zip(
     }
 
     // 2. Walk Local File Headers contiguously from offset 0 to cd_offset, verifying
-    //    exact field-by-field parity with Central Directory and IEEE 802.3 CRC-32.
+    //    exact canonical values, field-by-field parity with Central Directory, and IEEE 802.3 CRC-32.
     let mut expected_local_offset: usize = 0;
     let mut verified_entries: Vec<StoredZipEntry> = Vec::with_capacity(entry_count);
 
@@ -613,7 +654,7 @@ pub fn decode_deterministic_stored_zip(
         let local_date = read_u16_le(bytes, expected_local_offset + 12).unwrap();
         let local_crc = read_u32_le(bytes, expected_local_offset + 14).unwrap();
         let local_comp = read_u32_le(bytes, expected_local_offset + 18).unwrap();
-        let local_uncomp = read_u32_le(bytes, expected_local_offset + 22).unwrap();
+        let local_uncomp = read_u16_or_u32_size(bytes, expected_local_offset + 22);
         let local_name_len = usize::from(read_u16_le(bytes, expected_local_offset + 26).unwrap());
         let local_extra_len = usize::from(read_u16_le(bytes, expected_local_offset + 28).unwrap());
 
@@ -623,18 +664,18 @@ pub fn decode_deterministic_stored_zip(
                 meta.path
             ));
         }
-        if local_ver != meta.version_needed
+        if local_ver != ZIP_VERSION_STORED_20
             || local_flags != meta.flags
             || local_method != ZIP_METHOD_STORED
-            || local_time != meta.mod_time
-            || local_date != meta.mod_date
+            || local_time != ZIP_DOS_EPOCH_TIME
+            || local_date != ZIP_DOS_EPOCH_DATE
             || local_crc != meta.crc32
             || local_comp != meta.size
             || local_uncomp != meta.size
             || local_name_len != meta.path.len()
         {
             return Err(format!(
-                "{label}: Local File Header does not match Central Directory metadata for '{}'",
+                "{label}: Local File Header does not match canonical Central Directory metadata for '{}'",
                 meta.path
             ));
         }
@@ -688,6 +729,11 @@ pub fn decode_deterministic_stored_zip(
     })
 }
 
+/// Read the 32-bit little-endian uncompressed size field from a checked 30-byte Local File Header.
+fn read_u16_or_u32_size(bytes: &[u8], offset: usize) -> u32 {
+    read_u32_le(bytes, offset).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::hash::sha3_256;
@@ -695,7 +741,7 @@ mod tests {
     use super::{
         crc32_ieee, decode_deterministic_stored_zip, encode_deterministic_stored_zip,
         validate_tie_archive_path, ZIP_CENTRAL_DIR_HEADER_SIG, ZIP_DOS_EPOCH_DATE,
-        ZIP_DOS_EPOCH_TIME, ZIP_LOCAL_FILE_HEADER_SIG,
+        ZIP_DOS_EPOCH_TIME, ZIP_FLAG_UTF8_PATH, ZIP_LOCAL_FILE_HEADER_SIG, ZIP_VERSION_STORED_20,
     };
 
     // Verify IEEE 802.3 CRC-32 standard check vectors, order-independent byte-for-byte
@@ -767,6 +813,7 @@ mod tests {
             "tie.toml:stream",
             "bad\0name.bow",
             "bad\x1fname.bow",
+            "bad\u{009b}31m.bow",
         ] {
             assert!(
                 validate_tie_archive_path(bad_path, "test.tie").is_err(),
@@ -869,5 +916,142 @@ mod tests {
         prepended[plen - 6..plen - 2].copy_from_slice(&shifted_cd.to_le_bytes());
         let slack_err = decode_deterministic_stored_zip(&prepended, "prepended.tie").unwrap_err();
         assert!(slack_err.contains("non-contiguous") && !slack_err.contains('\x60'));
+    }
+
+    // F-266-03 regression: verify decode_deterministic_stored_zip enforces exact
+    // canonical header fields (version_made_by == 20, version_needed == 20,
+    // mod_time == 0x0000, mod_date == 0x0021, internal_file_attributes == 0,
+    // external_file_attributes == 0, and flags == 0x0000 for ASCII paths or
+    // 0x0800 for non-ASCII UTF-8 paths) so encode(decode(bytes)) == bytes holds
+    // identically and every mutated header field fails closed.
+    #[test]
+    fn f266_03_stored_zip_decoder_enforces_canonical_headers_and_bijective_reencoding() {
+        let ascii_and_utf8_entries = vec![
+            ("board.bow".to_owned(), b"// ascii path\n".to_vec()),
+            (
+                "chip/\u{03b1}_clock.bow".to_owned(),
+                b"// utf8 path\n".to_vec(),
+            ),
+            ("tie.toml".to_owned(), b"[tie]\nschema = 1\n".to_vec()),
+        ];
+        let canonical =
+            encode_deterministic_stored_zip(&ascii_and_utf8_entries, "canonical.tie").unwrap();
+        let decoded = decode_deterministic_stored_zip(&canonical, "canonical.tie").unwrap();
+        let reencoded_inputs: Vec<(String, Vec<u8>)> = decoded
+            .entries
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.data.clone()))
+            .collect();
+        let reencoded =
+            encode_deterministic_stored_zip(&reencoded_inputs, "reencoded.tie").unwrap();
+        assert_eq!(
+            reencoded, canonical,
+            "encode(decode(bytes)) must reproduce canonical archive bytes identically"
+        );
+
+        let cd0 = usize::try_from(u32::from_le_bytes(
+            canonical[canonical.len() - 6..canonical.len() - 2]
+                .try_into()
+                .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            u16::from_le_bytes(canonical[cd0 + 4..cd0 + 6].try_into().unwrap()),
+            ZIP_VERSION_STORED_20
+        );
+        assert_eq!(
+            u16::from_le_bytes(canonical[cd0 + 6..cd0 + 8].try_into().unwrap()),
+            ZIP_VERSION_STORED_20
+        );
+        // Entry 1 ("chip/\u{03b1}_clock.bow") sits immediately after entry 0 ("board.bow", 9-byte name).
+        let cd1 = cd0 + 46 + "board.bow".len();
+        let lh1 = usize::try_from(u32::from_le_bytes(
+            canonical[cd1 + 42..cd1 + 46].try_into().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            u16::from_le_bytes(canonical[cd1 + 8..cd1 + 10].try_into().unwrap()),
+            ZIP_FLAG_UTF8_PATH
+        );
+
+        // 1. Mutated version_made_by (Unix OS + PKZIP 6.3 = 0x033F) fails closed.
+        let mut bad_made_by = canonical.clone();
+        bad_made_by[cd0 + 4..cd0 + 6].copy_from_slice(&0x033Fu16.to_le_bytes());
+        let err = decode_deterministic_stored_zip(&bad_made_by, "made_by.tie").unwrap_err();
+        assert!(
+            err.contains("version_made_by") && !err.contains('\x60'),
+            "{err}"
+        );
+
+        // 2. Mutated version_needed (ZIP64 version 45 in both Local and Central) fails closed.
+        let mut bad_ver_needed = canonical.clone();
+        bad_ver_needed[4..6].copy_from_slice(&45u16.to_le_bytes());
+        bad_ver_needed[cd0 + 6..cd0 + 8].copy_from_slice(&45u16.to_le_bytes());
+        let err = decode_deterministic_stored_zip(&bad_ver_needed, "ver_needed.tie").unwrap_err();
+        assert!(
+            err.contains("version_needed") && !err.contains('\x60'),
+            "{err}"
+        );
+
+        // 3. Mutated mod_date = 0x0000 (invalid DOS month/day 0) in Local + Central fails closed.
+        let mut bad_zero_date = canonical.clone();
+        bad_zero_date[12..14].copy_from_slice(&0x0000u16.to_le_bytes());
+        bad_zero_date[cd0 + 14..cd0 + 16].copy_from_slice(&0x0000u16.to_le_bytes());
+        let err = decode_deterministic_stored_zip(&bad_zero_date, "zero_date.tie").unwrap_err();
+        assert!(
+            err.contains("DOS timestamp") && !err.contains('\x60'),
+            "{err}"
+        );
+
+        // 4. Mutated mod_time = 0x0001 in Local + Central fails closed.
+        let mut bad_mod_time = canonical.clone();
+        bad_mod_time[10..12].copy_from_slice(&0x0001u16.to_le_bytes());
+        bad_mod_time[cd0 + 12..cd0 + 14].copy_from_slice(&0x0001u16.to_le_bytes());
+        let err = decode_deterministic_stored_zip(&bad_mod_time, "mod_time.tie").unwrap_err();
+        assert!(
+            err.contains("DOS timestamp") && !err.contains('\x60'),
+            "{err}"
+        );
+
+        // 5. Mutated internal_file_attributes = 0xBEEF in Central fails closed.
+        let mut bad_int_attr = canonical.clone();
+        bad_int_attr[cd0 + 36..cd0 + 38].copy_from_slice(&0xBEEFu16.to_le_bytes());
+        let err = decode_deterministic_stored_zip(&bad_int_attr, "int_attr.tie").unwrap_err();
+        assert!(
+            err.contains("internal_file_attributes") && !err.contains('\x60'),
+            "{err}"
+        );
+
+        // 6. Mutated external_file_attributes (Unix setuid 0o104777 << 16 | 0xCAFE) fails closed.
+        let mut bad_ext_attr = canonical.clone();
+        let unix_setuid_ext: u32 = (0o104777u32 << 16) | 0xCAFE;
+        bad_ext_attr[cd0 + 38..cd0 + 42].copy_from_slice(&unix_setuid_ext.to_le_bytes());
+        let err = decode_deterministic_stored_zip(&bad_ext_attr, "ext_attr.tie").unwrap_err();
+        assert!(
+            err.contains("external_file_attributes") && !err.contains('\x60'),
+            "{err}"
+        );
+
+        // 7. Setting UTF-8 flag 0x0800 on pure-ASCII "board.bow" in Local + Central fails closed.
+        let mut bad_ascii_utf8_flag = canonical.clone();
+        bad_ascii_utf8_flag[6..8].copy_from_slice(&ZIP_FLAG_UTF8_PATH.to_le_bytes());
+        bad_ascii_utf8_flag[cd0 + 8..cd0 + 10].copy_from_slice(&ZIP_FLAG_UTF8_PATH.to_le_bytes());
+        let err =
+            decode_deterministic_stored_zip(&bad_ascii_utf8_flag, "ascii_flag.tie").unwrap_err();
+        assert!(
+            err.contains("general-purpose flags") && !err.contains('\x60'),
+            "{err}"
+        );
+
+        // 8. Clearing UTF-8 flag to 0x0000 on non-ASCII "chip/\u{03b1}_clock.bow" fails closed.
+        let mut bad_non_ascii_zero_flag = canonical.clone();
+        bad_non_ascii_zero_flag[lh1 + 6..lh1 + 8].copy_from_slice(&0u16.to_le_bytes());
+        bad_non_ascii_zero_flag[cd1 + 8..cd1 + 10].copy_from_slice(&0u16.to_le_bytes());
+        let err =
+            decode_deterministic_stored_zip(&bad_non_ascii_zero_flag, "utf8_flag.tie").unwrap_err();
+        assert!(
+            err.contains("general-purpose flags") && !err.contains('\x60'),
+            "{err}"
+        );
     }
 }
