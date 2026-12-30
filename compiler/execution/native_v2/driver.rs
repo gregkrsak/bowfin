@@ -112,6 +112,22 @@ impl CortexM4fFirmwareOptions {
     }
 }
 
+/// Optional freestanding ARM Cortex-M4F Flash and static-SRAM (.data + .bss)
+/// byte ceilings supplied by a Board Tie (tie.toml \[memory\]) and enforced in
+/// memory prior to committing any .elf, .bin, or .uf2 artifact to disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct CortexM4fMemoryBudgets {
+    pub max_flash_bytes: Option<u32>,
+    pub max_sram_bytes: Option<u32>,
+}
+
+impl CortexM4fMemoryBudgets {
+    /// Return true when either a Flash or static-SRAM byte ceiling is configured.
+    pub const fn has_ceilings(&self) -> bool {
+        self.max_flash_bytes.is_some() || self.max_sram_bytes.is_some()
+    }
+}
+
 /// Concrete receipt of materialized build artifacts and their verified 32-byte
 /// NIST FIPS 202 SHA3-256 digests returned by
 /// [NativeBuildSession::finish_with_firmware].
@@ -209,7 +225,20 @@ impl<'a> NativeBuildSession<'a> {
         request: &NativeBuildRequest,
         firmware: &CortexM4fFirmwareOptions,
     ) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
-        validate_firmware_options(self.target(), request, firmware)?;
+        self.finish_with_firmware_and_budgets(request, firmware, CortexM4fMemoryBudgets::default())
+    }
+
+    /// Consume the admitted session, validate target, firmware packaging, and
+    /// Board Tie Flash/SRAM budget ceilings fail-closed, audit all produced
+    /// artifacts in memory before writing to disk, and return each materialized
+    /// path with its verified NIST FIPS 202 SHA3-256 digest.
+    pub fn finish_with_firmware_and_budgets(
+        self,
+        request: &NativeBuildRequest,
+        firmware: &CortexM4fFirmwareOptions,
+        budgets: CortexM4fMemoryBudgets,
+    ) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
+        validate_firmware_options_and_budgets(self.target(), request, firmware, budgets)?;
         match request.mode {
             NativeOutputMode::EmitLlvmIr => {
                 let ir = self
@@ -244,7 +273,13 @@ impl<'a> NativeBuildSession<'a> {
                 })
             }
             NativeOutputMode::Executable(backend) => {
-                compile_native_executable_with_firmware(&self.prepared, backend, request, firmware)
+                compile_native_executable_with_firmware_and_budgets(
+                    &self.prepared,
+                    backend,
+                    request,
+                    firmware,
+                    budgets,
+                )
             }
             NativeOutputMode::SharedObject(backend) => {
                 compile_prepared_shared_object(
@@ -575,12 +610,27 @@ fn driver_paths_collide(a: &Path, b: &Path) -> bool {
     paths_collide_normalized(a, b)
 }
 
+#[cfg(test)]
 fn validate_firmware_options(
     target: NativeTarget,
     request: &NativeBuildRequest,
     firmware: &CortexM4fFirmwareOptions,
 ) -> Result<(), NativeBuildError> {
-    if firmware.has_custom_settings() {
+    validate_firmware_options_and_budgets(
+        target,
+        request,
+        firmware,
+        CortexM4fMemoryBudgets::default(),
+    )
+}
+
+fn validate_firmware_options_and_budgets(
+    target: NativeTarget,
+    request: &NativeBuildRequest,
+    firmware: &CortexM4fFirmwareOptions,
+    budgets: CortexM4fMemoryBudgets,
+) -> Result<(), NativeBuildError> {
+    if firmware.has_custom_settings() || budgets.has_ceilings() {
         if target != NativeTarget::Thumbv7emNoneEabihf {
             return Err(NativeBuildError::Toolchain(format!(
                 "freestanding Cortex-M4F memory-map and .bin/.uf2 firmware options require target thumbv7em-none-eabihf (found {})",
@@ -650,6 +700,22 @@ fn validate_firmware_options(
                 ));
             }
         }
+        if let Some(max_flash) = budgets.max_flash_bytes {
+            if max_flash == 0 || max_flash > firmware.memory_map.flash_size {
+                return Err(NativeBuildError::Toolchain(format!(
+                    "Board Tie max_flash_bytes ceiling ({max_flash} bytes) must lie within 1..={} bytes",
+                    firmware.memory_map.flash_size
+                )));
+            }
+        }
+        if let Some(max_sram) = budgets.max_sram_bytes {
+            if max_sram > firmware.memory_map.sram_size {
+                return Err(NativeBuildError::Toolchain(format!(
+                    "Board Tie max_sram_bytes ceiling ({max_sram} bytes) exceeds configured SRAM size ({} bytes)",
+                    firmware.memory_map.sram_size
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -673,6 +739,7 @@ fn audit_and_write_linked_executable(
     .map(|_| ())
 }
 
+#[cfg(test)]
 fn audit_and_write_linked_executable_with_firmware(
     target: NativeTarget,
     allow_sensor_demo_sram: bool,
@@ -680,6 +747,26 @@ fn audit_and_write_linked_executable_with_firmware(
     exe_bytes: &[u8],
     output_path: &Path,
     firmware: &CortexM4fFirmwareOptions,
+) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
+    audit_and_write_linked_executable_with_firmware_and_budgets(
+        target,
+        allow_sensor_demo_sram,
+        allow_qemu_semihosting,
+        exe_bytes,
+        output_path,
+        firmware,
+        CortexM4fMemoryBudgets::default(),
+    )
+}
+
+fn audit_and_write_linked_executable_with_firmware_and_budgets(
+    target: NativeTarget,
+    allow_sensor_demo_sram: bool,
+    allow_qemu_semihosting: bool,
+    exe_bytes: &[u8],
+    output_path: &Path,
+    firmware: &CortexM4fFirmwareOptions,
+    budgets: CortexM4fMemoryBudgets,
 ) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
     let mut staged_bin: Option<(PathBuf, Vec<u8>, [u8; SHA3_256_DIGEST_BYTES])> = None;
     let mut staged_uf2: Option<(PathBuf, Vec<u8>, [u8; SHA3_256_DIGEST_BYTES])> = None;
@@ -710,17 +797,44 @@ fn audit_and_write_linked_executable_with_firmware(
                     "linked Cortex-M4F executable",
                 )
             };
-            audit_res.map_err(|reason| {
+            let elf_summary = audit_res.map_err(|reason| {
                 NativeBuildError::Toolchain(format!(
                     "ARM Cortex-M4F ELF verification failed ({reason})"
                 ))
             })?;
 
-            // Extract and round-trip audit optional .bin and .uf2 images in
-            // memory BEFORE writing any output artifact so a packaging or UF2
-            // audit failure leaves zero partial files on disk.
-            if firmware.bin_output_path.is_some() || firmware.uf2_output_path.is_some() {
-                if allow_qemu_semihosting {
+            // Enforce optional Board Tie static-SRAM and Flash load ceilings
+            // in memory before extracting or committing any output files.
+            if let Some(max_sram) = budgets.max_sram_bytes {
+                if elf_summary.sram_static_bytes > max_sram {
+                    return Err(NativeBuildError::Toolchain(format!(
+                        "linked Cortex-M4F static SRAM footprint ({} bytes: .data={} B, .bss={} B) exceeds Board Tie max_sram_bytes ceiling ({max_sram} bytes)",
+                        elf_summary.sram_static_bytes,
+                        elf_summary.data_bytes,
+                        elf_summary.bss_bytes
+                    )));
+                }
+            }
+            if let Some(max_flash) = budgets.max_flash_bytes {
+                if elf_summary.flash_load_bytes > max_flash {
+                    return Err(NativeBuildError::Toolchain(format!(
+                        "linked Cortex-M4F Flash load footprint ({} bytes) exceeds Board Tie max_flash_bytes ceiling ({max_flash} bytes)",
+                        elf_summary.flash_load_bytes
+                    )));
+                }
+            }
+
+            // Extract and round-trip audit optional .bin and .uf2 images (and
+            // physical Flash LMA span whenever max_flash_bytes is configured)
+            // in memory BEFORE writing any output artifact so a packaging,
+            // UF2 audit, or Flash ceiling failure leaves zero partial files.
+            let need_flat_binary = firmware.bin_output_path.is_some()
+                || firmware.uf2_output_path.is_some()
+                || (budgets.max_flash_bytes.is_some() && !allow_qemu_semihosting);
+            if need_flat_binary {
+                if (firmware.bin_output_path.is_some() || firmware.uf2_output_path.is_some())
+                    && allow_qemu_semihosting
+                {
                     return Err(NativeBuildError::Toolchain(
                         "production Cortex-M4F .bin/.uf2 packaging forbids QEMU semihosting shims"
                             .to_owned(),
@@ -737,6 +851,15 @@ fn audit_and_write_linked_executable_with_firmware(
                         "ARM Cortex-M4F flat binary extraction failed ({reason})"
                     ))
                 })?;
+
+                if let Some(max_flash) = budgets.max_flash_bytes {
+                    let span_bytes = u32::try_from(bin_img.bytes.len()).unwrap_or(u32::MAX);
+                    if span_bytes > max_flash {
+                        return Err(NativeBuildError::Toolchain(format!(
+                            "linked Cortex-M4F physical Flash image span ({span_bytes} bytes) exceeds Board Tie max_flash_bytes ceiling ({max_flash} bytes)"
+                        )));
+                    }
+                }
 
                 if let Some(uf2_path) = &firmware.uf2_output_path {
                     let uf2_bytes = encode_uf2_image(
@@ -858,11 +981,12 @@ pub fn compile_cortex_m4f_qemu_semihosting_elf_with_map(
         memory_map: *memory_map,
         ..CortexM4fFirmwareOptions::default()
     };
-    compile_native_executable_internal(
+    compile_native_executable_internal_with_budgets(
         &session.prepared,
         backend,
         request,
         &firmware,
+        CortexM4fMemoryBudgets::default(),
         NativeTarget::host(),
         true,
     )
@@ -913,17 +1037,19 @@ pub fn encode_trusted_audit_event(
     }
 }
 
-fn compile_native_executable_with_firmware(
+fn compile_native_executable_with_firmware_and_budgets(
     prepared: &PreparedNativeModuleV2<'_>,
     backend: NativeBackend,
     request: &NativeBuildRequest,
     firmware: &CortexM4fFirmwareOptions,
+    budgets: CortexM4fMemoryBudgets,
 ) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
-    compile_native_executable_internal(
+    compile_native_executable_internal_with_budgets(
         prepared,
         backend,
         request,
         firmware,
+        budgets,
         NativeTarget::host(),
         false,
     )
@@ -950,11 +1076,32 @@ fn compile_native_executable_with_host(
     .map(|_| ())
 }
 
+#[cfg(test)]
 fn compile_native_executable_internal(
     prepared: &PreparedNativeModuleV2<'_>,
     backend: NativeBackend,
     request: &NativeBuildRequest,
     firmware: &CortexM4fFirmwareOptions,
+    host_target: Option<NativeTarget>,
+    link_qemu_semihost: bool,
+) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
+    compile_native_executable_internal_with_budgets(
+        prepared,
+        backend,
+        request,
+        firmware,
+        CortexM4fMemoryBudgets::default(),
+        host_target,
+        link_qemu_semihost,
+    )
+}
+
+fn compile_native_executable_internal_with_budgets(
+    prepared: &PreparedNativeModuleV2<'_>,
+    backend: NativeBackend,
+    request: &NativeBuildRequest,
+    firmware: &CortexM4fFirmwareOptions,
+    budgets: CortexM4fMemoryBudgets,
     host_target: Option<NativeTarget>,
     link_qemu_semihost: bool,
 ) -> Result<NativeBuildArtifactsSummary, NativeBuildError> {
@@ -1244,14 +1391,15 @@ fn compile_native_executable_internal(
     let exe_bytes = fs::read(&staged_exe).map_err(|e| {
         NativeBuildError::Toolchain(format!("failed to read linked native executable: {e}"))
     })?;
-    validate_firmware_options(target, request, firmware)?;
-    audit_and_write_linked_executable_with_firmware(
+    validate_firmware_options_and_budgets(target, request, firmware, budgets)?;
+    audit_and_write_linked_executable_with_firmware_and_budgets(
         target,
         needs_sensor_demo,
         link_qemu_semihost,
         &exe_bytes,
         &request.output_path,
         firmware,
+        budgets,
     )
 }
 
@@ -5247,5 +5395,173 @@ fi
             fs::read_dir(&clean_out_dir).unwrap().next().is_none(),
             "clean_out_dir must contain zero partial .elf or temp staging files after failed --bin-out staging"
         );
+    }
+
+    // Verify Target #3 Phase 4 Board Tie Flash and static-SRAM budget ceilings
+    // enforce max_flash_bytes (across both ELF load bytes and contiguous physical
+    // Flash LMA span) and max_sram_bytes (.data + .bss) in memory BEFORE writing
+    // any .elf, .bin, or .uf2 file to disk.
+    #[test]
+    fn cortex_m4f_phase4_driver_enforces_board_tie_flash_and_sram_budget_ceilings_atomically() {
+        use super::super::abi::NativeTarget;
+        use super::super::elf_arm_audit::tests::{
+            build_synthetic_cortex_m4f_elf, SyntheticCortexM4fElfSpec,
+        };
+        use super::super::elf_arm_audit::{
+            CortexM4fMemoryMap, CORTEX_M4F_SRAM_ORIGIN, CORTEX_M4F_SRAM_SIZE_BYTES,
+        };
+        use super::{
+            audit_and_write_linked_executable_with_firmware_and_budgets,
+            validate_firmware_options_and_budgets, CortexM4fFirmwareOptions,
+            CortexM4fMemoryBudgets,
+        };
+
+        let scratch = ScratchWorkspace::new("phase4-budgets").expect("scratch");
+        let uf2_map = CortexM4fMemoryMap {
+            flash_origin: 0x0000_4000,
+            flash_size: 507_904,
+            sram_origin: CORTEX_M4F_SRAM_ORIGIN,
+            sram_size: CORTEX_M4F_SRAM_SIZE_BYTES,
+        };
+
+        // 1. Out-of-range budget ceilings exceeding flash_size / sram_size or
+        //    used on non-Cortex-M4F targets fail closed in option validation.
+        let req_cm4f = NativeBuildRequest {
+            mode: NativeOutputMode::Executable(NativeBackend::Llvm),
+            output_path: scratch.dir.join("ok.elf"),
+            llc_override: None,
+            gcc_override: None,
+        };
+        let fw_opts = CortexM4fFirmwareOptions {
+            memory_map: uf2_map,
+            bin_output_path: Some(scratch.dir.join("ok.bin")),
+            uf2_output_path: Some(scratch.dir.join("ok.uf2")),
+            uf2_family_id: Some(0x5511_4460),
+        };
+        assert!(validate_firmware_options_and_budgets(
+            NativeTarget::X86_64UnknownLinuxGnu,
+            &req_cm4f,
+            &CortexM4fFirmwareOptions::default(),
+            CortexM4fMemoryBudgets {
+                max_flash_bytes: Some(4096),
+                max_sram_bytes: None,
+            },
+        )
+        .is_err());
+        assert!(validate_firmware_options_and_budgets(
+            NativeTarget::Thumbv7emNoneEabihf,
+            &req_cm4f,
+            &fw_opts,
+            CortexM4fMemoryBudgets {
+                max_flash_bytes: Some(0),
+                max_sram_bytes: None,
+            },
+        )
+        .is_err());
+        assert!(validate_firmware_options_and_budgets(
+            NativeTarget::Thumbv7emNoneEabihf,
+            &req_cm4f,
+            &fw_opts,
+            CortexM4fMemoryBudgets {
+                max_flash_bytes: Some(600_000),
+                max_sram_bytes: None,
+            },
+        )
+        .is_err());
+        assert!(validate_firmware_options_and_budgets(
+            NativeTarget::Thumbv7emNoneEabihf,
+            &req_cm4f,
+            &fw_opts,
+            CortexM4fMemoryBudgets {
+                max_flash_bytes: None,
+                max_sram_bytes: Some(300_000),
+            },
+        )
+        .is_err());
+
+        // 2. Zero-SRAM synthetic ELF at 0x00004000 passes with max_sram_bytes = Some(0)
+        //    and generous max_flash_bytes = Some(4096), materializing .elf, .bin, and .uf2.
+        let zero_sram_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            data_bytes: &[],
+            bss_size: 0,
+            ..SyntheticCortexM4fElfSpec::compliant_at_map(&uf2_map)
+        });
+        let pass_summary = audit_and_write_linked_executable_with_firmware_and_budgets(
+            NativeTarget::Thumbv7emNoneEabihf,
+            false,
+            false,
+            &zero_sram_elf,
+            &req_cm4f.output_path,
+            &fw_opts,
+            CortexM4fMemoryBudgets {
+                max_flash_bytes: Some(4096),
+                max_sram_bytes: Some(0),
+            },
+        )
+        .expect("compliant zero-SRAM ELF within Flash ceiling should materialize");
+        assert!(pass_summary.primary_output_path.is_file());
+        assert!(pass_summary.bin_output_path.unwrap().is_file());
+        assert!(pass_summary.uf2_output_path.unwrap().is_file());
+
+        // 3. Exceeding max_flash_bytes fails closed BEFORE writing .elf, .bin, or .uf2.
+        let tight_flash_dir = scratch.dir.join("tight_flash");
+        fs::create_dir(&tight_flash_dir).unwrap();
+        let flash_err = audit_and_write_linked_executable_with_firmware_and_budgets(
+            NativeTarget::Thumbv7emNoneEabihf,
+            false,
+            false,
+            &zero_sram_elf,
+            &tight_flash_dir.join("fail.elf"),
+            &CortexM4fFirmwareOptions {
+                memory_map: uf2_map,
+                bin_output_path: Some(tight_flash_dir.join("fail.bin")),
+                uf2_output_path: Some(tight_flash_dir.join("fail.uf2")),
+                uf2_family_id: Some(0x5511_4460),
+            },
+            CortexM4fMemoryBudgets {
+                max_flash_bytes: Some(68),
+                max_sram_bytes: Some(0),
+            },
+        )
+        .expect_err("Flash footprint above max_flash_bytes must fail closed");
+        assert!(
+            flash_err.to_string().contains("max_flash_bytes")
+                && !flash_err.to_string().contains('\x60'),
+            "{flash_err}"
+        );
+        assert!(fs::read_dir(&tight_flash_dir).unwrap().next().is_none());
+
+        // 4. Exceeding max_sram_bytes fails closed BEFORE writing .elf, .bin, or .uf2.
+        let nonzero_sram_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            data_bytes: &[1, 2, 3, 4, 5, 6, 7, 8],
+            bss_size: 16,
+            ..SyntheticCortexM4fElfSpec::compliant_at_map(&uf2_map)
+        });
+        let tight_sram_dir = scratch.dir.join("tight_sram");
+        fs::create_dir(&tight_sram_dir).unwrap();
+        let sram_err = audit_and_write_linked_executable_with_firmware_and_budgets(
+            NativeTarget::Thumbv7emNoneEabihf,
+            false,
+            false,
+            &nonzero_sram_elf,
+            &tight_sram_dir.join("fail.elf"),
+            &CortexM4fFirmwareOptions {
+                memory_map: uf2_map,
+                bin_output_path: Some(tight_sram_dir.join("fail.bin")),
+                uf2_output_path: Some(tight_sram_dir.join("fail.uf2")),
+                uf2_family_id: Some(0x5511_4460),
+            },
+            CortexM4fMemoryBudgets {
+                max_flash_bytes: Some(4096),
+                max_sram_bytes: Some(16),
+            },
+        )
+        .expect_err("24-byte static SRAM above 16-byte max_sram_bytes must fail closed");
+        assert!(
+            sram_err.to_string().contains("max_sram_bytes")
+                && !sram_err.to_string().contains('\x60'),
+            "{sram_err}"
+        );
+        assert!(fs::read_dir(&tight_sram_dir).unwrap().next().is_none());
     }
 }
