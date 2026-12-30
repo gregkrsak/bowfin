@@ -3268,7 +3268,7 @@ fn issue_267_driver_enforces_shared_adversarial_path_matrix_before_toolchain_or_
     let poison_tool = scratch.dir.join("must_never_be_invoked_tool");
 
     for case in ADVERSARIAL_OUTPUT_PATH_MATRIX {
-        let bad_out = clean_out.join(case.rel_path);
+        let bad_out = case.candidate_under(&clean_out);
 
         // 1. Primary outputs across all NativeTarget descriptors and output modes.
         for target in NativeTarget::ALL {
