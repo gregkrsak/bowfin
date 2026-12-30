@@ -11,6 +11,7 @@ pub mod lexer;
 #[cfg(test)]
 mod lint_reporting;
 pub mod mir;
+pub mod output_path;
 pub mod ownership;
 pub mod parser;
 pub mod resolve;
@@ -25,6 +26,7 @@ pub mod verify;
 use std::fmt;
 
 use ast::Program;
+pub use output_path::ValidatedOutputPath;
 use source_facts::{SourceFacts, SourcePrepared};
 
 /// Canonical public release codename paired with the active Bowfin package
