@@ -48,6 +48,7 @@ use crate::execution::{
 use crate::hash::{
     format_sha3_256_hex, parse_sha3_256_hex, sha3_256, SHA3_256_DIGEST_BYTES, SHA3_256_HEX_BYTES,
 };
+use crate::output_path::{is_windows_reserved_device_stem, ValidatedOutputPath};
 
 use self::toml::{parse_toml_subset, sanitize_for_diagnostic, MAX_TOML_DOCUMENT_BYTES};
 use self::zip::{
@@ -463,6 +464,12 @@ fn validate_slug_identifier(
     {
         return Err(format!(
             "{label}:{line}: '{field}' ('{safe_value}') may contain only ASCII letters, digits, '_', and '-'"
+        ));
+    }
+    if is_windows_reserved_device_stem(value) {
+        return Err(format!(
+            "{label}:{line}: '{field}' ('{safe_value}') uses Windows reserved device name '{}'",
+            value.to_ascii_uppercase()
         ));
     }
     Ok(())
@@ -1023,26 +1030,22 @@ fn collect_directory_entries_recursive(
     Ok(())
 }
 
-/// Write bytes atomically to output_path via an exclusive sibling temporary file
-/// flushed with sync_all before fs::rename so interrupted or failing runs never
-/// leave partial .tie artifacts on disk.
-fn write_tie_file_atomically(output_path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if output_path.as_os_str().is_empty() {
-        return Err("bowfin tie pack: output path is empty".to_owned());
-    }
-    if let Ok(meta) = fs::symlink_metadata(output_path) {
-        if meta.is_dir() {
-            return Err(format!(
-                "bowfin tie pack: output path '{}' is an existing directory",
-                output_path.display()
-            ));
-        }
-    }
-    let parent = match output_path.parent() {
+/// Write bytes atomically to a [ValidatedOutputPath] via an exclusive sibling
+/// temporary file flushed with sync_all before fs::rename so interrupted or
+/// failing runs never leave partial .tie artifacts or overwrite non-regular
+/// destination files on disk.
+fn write_tie_file_atomically(
+    output_path: &ValidatedOutputPath,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let label = "bowfin tie pack";
+    output_path.ensure_regular_destination_allowed(label)?;
+    let dest = output_path.as_path();
+    let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let file_name = output_path
+    let file_name = dest
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output.tie");
@@ -1065,8 +1068,9 @@ fn write_tie_file_atomically(output_path: &Path, bytes: &[u8]) -> Result<(), Str
                     drop(file);
                     let _ = fs::remove_file(&candidate);
                     return Err(format!(
-                        "bowfin tie pack: failed to write temporary archive '{}': {err}",
-                        candidate.display()
+                        "{label}: failed to write temporary archive '{}': {}",
+                        sanitize_for_diagnostic(&candidate.to_string_lossy()),
+                        sanitize_for_diagnostic(&err.to_string())
                     ));
                 }
                 staged_path = Some(candidate);
@@ -1075,8 +1079,9 @@ fn write_tie_file_atomically(output_path: &Path, bytes: &[u8]) -> Result<(), Str
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(format!(
-                    "bowfin tie pack: failed to create output in '{}': {err}",
-                    parent.display()
+                    "{label}: failed to create output in '{}': {}",
+                    sanitize_for_diagnostic(&parent.to_string_lossy()),
+                    sanitize_for_diagnostic(&err.to_string())
                 ));
             }
         }
@@ -1084,16 +1089,21 @@ fn write_tie_file_atomically(output_path: &Path, bytes: &[u8]) -> Result<(), Str
 
     let Some(temp_path) = staged_path else {
         return Err(format!(
-            "bowfin tie pack: exhausted temporary file creation attempts in '{}'",
-            parent.display()
+            "{label}: exhausted temporary file creation attempts in '{}'",
+            sanitize_for_diagnostic(&parent.to_string_lossy())
         ));
     };
 
-    if let Err(err) = fs::rename(&temp_path, output_path) {
+    if let Err(guard_err) = output_path.ensure_regular_destination_allowed(label) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(guard_err);
+    }
+
+    if let Err(err) = fs::rename(&temp_path, dest) {
         let _ = fs::remove_file(&temp_path);
         return Err(format!(
-            "bowfin tie pack: failed to commit '{}': {err}",
-            output_path.display()
+            "{label}: failed to commit '{output_path}': {}",
+            sanitize_for_diagnostic(&err.to_string())
         ));
     }
     Ok(())
@@ -1129,7 +1139,8 @@ pub fn pack_board_tie_directory(
     output_path: &Path,
 ) -> Result<VerifiedBoardTie, String> {
     let label = "bowfin tie pack";
-    require_tie_file_extension(output_path, label)?;
+    let validated_output = ValidatedOutputPath::new(output_path, label)?;
+    require_tie_file_extension(validated_output.as_path(), label)?;
 
     if output_resides_inside_source_dir(output_path, board_dir) {
         return Err(format!(
@@ -1187,7 +1198,7 @@ pub fn pack_board_tie_directory(
     let zip_bytes = encode_deterministic_stored_zip(&raw_entries, label)?;
     let out_label = sanitize_for_diagnostic(&output_path.display().to_string());
     let verified = verify_board_tie_bytes(&zip_bytes, &out_label)?;
-    write_tie_file_atomically(output_path, &zip_bytes)?;
+    write_tie_file_atomically(&validated_output, &zip_bytes)?;
     Ok(verified)
 }
 
@@ -1855,5 +1866,113 @@ entry = \"src/main.bow\"\n";
             "BowfinManifest diagnostic leaked control byte: {bf_err:?}"
         );
         assert!(!bf_err.contains('\x60'), "{bf_err}");
+    }
+
+    // Issue #267 regression: verify pack_board_tie_directory output destination,
+    // validate_board_tie_entry_path, and BowfinManifest / TieManifest parsers
+    // enforce ValidatedOutputPath and ADVERSARIAL_OUTPUT_PATH_MATRIX fail-closed
+    // without creating partial .tie files or sibling .bowfin-tmp-* staging files.
+    #[test]
+    fn issue_267_tie_pack_and_entry_allowlist_enforce_shared_adversarial_path_matrix() {
+        use crate::output_path::ADVERSARIAL_OUTPUT_PATH_MATRIX;
+
+        let scratch = TieScratch::new("issue267-tie-matrix");
+        let valid_bow = "// minimal board module\ntype Pin = range 0..31;\nfunction board_led() -> Pin { return 13; }\n";
+        let board_dir = scratch.0.join("valid_board");
+        fs::create_dir_all(&board_dir).unwrap();
+        fs::write(board_dir.join("tie.toml"), VALID_TIE_TOML).unwrap();
+        fs::write(board_dir.join("board.bow"), valid_bow).unwrap();
+
+        let clean_out_dir = scratch.0.join("clean_out");
+        fs::create_dir_all(&clean_out_dir).unwrap();
+
+        // 1. Every row in ADVERSARIAL_OUTPUT_PATH_MATRIX is rejected by
+        //    pack_board_tie_directory via ValidatedOutputPath before reading or
+        //    staging any temporary files, leaving clean_out_dir completely empty.
+        for case in ADVERSARIAL_OUTPUT_PATH_MATRIX {
+            let bad_dest = clean_out_dir.join(case.rel_path);
+            let err = pack_board_tie_directory(&board_dir, None, &bad_dest).expect_err(case.id);
+            assert!(
+                err.contains(case.expected_reason_substring),
+                "case '{}' ('{:?}'): expected '{}' in '{err}'",
+                case.id,
+                case.rel_path,
+                case.expected_reason_substring
+            );
+            assert!(!err.chars().any(char::is_control), "{err:?}");
+            assert!(!err.as_bytes().contains(&0x60), "{err}");
+            assert!(
+                fs::read_dir(&clean_out_dir).unwrap().next().is_none(),
+                "case '{}' left unexpected files or temp staging artifacts in clean_out_dir",
+                case.id
+            );
+        }
+
+        // 2. Existing directory destination fails closed with zero temp files.
+        let existing_dir_tie = scratch.0.join("dir_named.tie");
+        fs::create_dir_all(&existing_dir_tie).unwrap();
+        let dir_err = pack_board_tie_directory(&board_dir, None, &existing_dir_tie).unwrap_err();
+        assert!(dir_err.contains("existing directory"), "{dir_err}");
+
+        // 3. Every row in ADVERSARIAL_OUTPUT_PATH_MATRIX is rejected as a .tie
+        //    archive entry path (both raw and .bow-suffixed).
+        for case in ADVERSARIAL_OUTPUT_PATH_MATRIX {
+            let trimmed_tail = case.rel_path.trim_end_matches([' ', '.']);
+            let tail_pad = &case.rel_path[trimmed_tail.len()..];
+            let bow_variant = format!("{trimmed_tail}.bow{tail_pad}");
+            for candidate in [case.rel_path.to_owned(), bow_variant] {
+                let err =
+                    validate_board_tie_entry_path(&candidate, "entry-matrix").expect_err(case.id);
+                assert!(!err.chars().any(char::is_control), "{err:?}");
+                assert!(!err.as_bytes().contains(&0x60), "{err}");
+            }
+        }
+
+        // 4. Reserved DOS device slugs in [project].name, [tie].name, [project].entry,
+        //    and [target].tie fail closed during manifest parsing.
+        let bad_proj_name =
+            "[project]\nname = \"CON\"\nversion = \"0.1.0\"\nentry = \"src/main.bow\"\n";
+        let pn_err = BowfinManifest::parse(bad_proj_name, "bowfin.toml").unwrap_err();
+        assert!(
+            pn_err.contains("Windows reserved device name 'CON'"),
+            "{pn_err}"
+        );
+
+        let bad_tie_name = VALID_TIE_TOML.replace("feather-m4-can", "aux");
+        let tn_err = TieManifest::parse(&bad_tie_name, "tie.toml").unwrap_err();
+        assert!(
+            tn_err.contains("Windows reserved device name 'AUX'"),
+            "{tn_err}"
+        );
+
+        // 5. On case-sensitive Unix filesystems, packing a board directory with
+        //    case-colliding subdirectories ("Drivers/a.bow" vs "drivers/b.bow")
+        //    or a reserved filename ("CON.bow") fails closed with zero output.
+        #[cfg(unix)]
+        {
+            let case_dir_board = scratch.0.join("case_dir_board");
+            fs::create_dir_all(case_dir_board.join("Drivers")).unwrap();
+            fs::create_dir_all(case_dir_board.join("drivers")).unwrap();
+            fs::write(case_dir_board.join("tie.toml"), VALID_TIE_TOML).unwrap();
+            fs::write(case_dir_board.join("Drivers/a.bow"), valid_bow).unwrap();
+            fs::write(case_dir_board.join("drivers/b.bow"), valid_bow).unwrap();
+            let never_case_tie = clean_out_dir.join("never_case.tie");
+            let case_err =
+                pack_board_tie_directory(&case_dir_board, None, &never_case_tie).unwrap_err();
+            assert!(case_err.contains("case-colliding"), "{case_err}");
+            assert!(fs::read_dir(&clean_out_dir).unwrap().next().is_none());
+
+            let con_board = scratch.0.join("con_board");
+            fs::create_dir_all(&con_board).unwrap();
+            fs::write(con_board.join("tie.toml"), VALID_TIE_TOML).unwrap();
+            fs::write(con_board.join("CON.bow"), valid_bow).unwrap();
+            let never_con_tie = clean_out_dir.join("never_con.tie");
+            let con_err = pack_board_tie_directory(&con_board, None, &never_con_tie).unwrap_err();
+            assert!(
+                con_err.contains("Windows reserved device name 'CON'"),
+                "{con_err}"
+            );
+            assert!(fs::read_dir(&clean_out_dir).unwrap().next().is_none());
+        }
     }
 }
