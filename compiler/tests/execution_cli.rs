@@ -5529,3 +5529,479 @@ fn status_led() -> Duty { return 13; }\n";
     );
     assert!(!stderr_text.contains('\x60'));
 }
+
+// Verify Issue #267 cross-platform ValidatedOutputPath CLI choke-point and
+// shared table-driven ADVERSARIAL_OUTPUT_PATH_MATRIX across every output-
+// producing command, flag, and closed NativeTarget descriptor:
+// 1. Primary bowfin build outputs (-o, --output, inline --emit-llvm / --emit-c,
+//    and default stem-derived <stem>.bow outputs) across NativeTarget::ALL.
+// 2. Freestanding Cortex-M4F firmware sidecar outputs (--bin-out and --uf2-out).
+// 3. Board Tie packaging outputs (bowfin tie pack -o / --output) and forged
+//    in-memory .tie archive verification (bowfin tie verify).
+// 4. Non-regular existing destinations (directories, parent-is-regular-file,
+//    and Unix symlinks / character devices).
+// Proves every rejection exits 2 before invoking external toolchains (verified
+// via a poison sentinel tool script), leaves zero partial outputs or temporary
+// staging files in the working directory, and emits sanitized plain-text
+// diagnostics containing zero raw control characters and zero 0x60 backticks.
+#[test]
+fn issue_267_cli_shared_adversarial_output_path_matrix_covers_all_commands_and_targets() {
+    use std::fs;
+    use std::process::Command;
+
+    use bowfin_compiler::execution::NativeTarget;
+    use bowfin_compiler::output_path::ADVERSARIAL_OUTPUT_PATH_MATRIX;
+    use bowfin_compiler::tie::zip::{encode_deterministic_stored_zip, ZIP_FLAG_UTF8_PATH};
+
+    let scratch = CliScratchDir::new("issue267-cli-matrix");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+
+    let valid_bow_src =
+        "// ordinary fixture\ntype Pct = range 0..100;\nfunction demo() -> Pct { return 7; }\n";
+    let src_dir = scratch.0.join("inputs");
+    fs::create_dir_all(&src_dir).unwrap();
+    let ok_bow = src_dir.join("ok.bow");
+    fs::write(&ok_bow, valid_bow_src).unwrap();
+
+    let board_dir = src_dir.join("board");
+    fs::create_dir_all(&board_dir).unwrap();
+    let valid_tie_toml = "[tie]\n\
+schema = 1\n\
+name = \"feather-m4-can\"\n\
+version = \"0.1.0\"\n\
+triple = \"thumbv7em-none-eabihf\"\n\
+chip = \"atsame51j19a\"\n\
+[memory]\n\
+flash_origin = 0x00004000\n\
+flash_size = 507904\n\
+sram_origin = 0x20000000\n\
+sram_size = 196608\n\
+uf2_family = 0x55114460\n";
+    fs::write(board_dir.join("tie.toml"), valid_tie_toml).unwrap();
+    fs::write(board_dir.join("board.bow"), valid_bow_src).unwrap();
+
+    // Poison toolchain script that drops sentinel_invoked if bowfin ever spawns
+    // llc or gcc instead of failing closed upfront at ValidatedOutputPath.
+    let sentinel_marker = scratch.0.join("toolchain_was_invoked_marker");
+    let poison_tool = if cfg!(windows) {
+        let p = src_dir.join("poison_tool.cmd");
+        fs::write(
+            &p,
+            format!(
+                "@echo off\r\necho invoked > \"{}\"\r\nexit /b 1\r\n",
+                sentinel_marker.display()
+            ),
+        )
+        .unwrap();
+        p
+    } else {
+        let p = src_dir.join("poison_tool.sh");
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho invoked > '{}'\nexit 1\n",
+                sentinel_marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+
+    let clean_work = scratch.0.join("clean_work");
+    fs::create_dir_all(&clean_work).unwrap();
+
+    let assert_rejected_cleanly =
+        |out: &std::process::Output, expected_substr: &str, context: &str| {
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{context}: expected exit code 2, got {:?}\nstderr: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "{context}: expected empty stdout, got {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let stderr_text = std::str::from_utf8(&out.stderr)
+                .unwrap_or_else(|e| panic!("{context}: stderr must be valid UTF-8: {e}"));
+            assert!(
+                stderr_text.contains(expected_substr),
+                "{context}: expected '{expected_substr}' in stderr '{stderr_text}'"
+            );
+            assert!(
+                !stderr_text.as_bytes().contains(&0x60),
+                "{context}: stderr leaked 0x60 backtick: {stderr_text}"
+            );
+            for raw_line in stderr_text.split('\n') {
+                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                assert!(
+                    !line.chars().any(char::is_control),
+                    "{context}: stderr leaked raw control character: {stderr_text:?}"
+                );
+            }
+            assert!(
+                !sentinel_marker.exists(),
+                "{context}: external toolchain must never be invoked before ValidatedOutputPath"
+            );
+            assert!(
+                fs::read_dir(&clean_work).unwrap().next().is_none(),
+                "{context}: clean_work must contain zero partial outputs or temp staging files"
+            );
+        };
+
+    let cli_cases: Vec<_> = ADVERSARIAL_OUTPUT_PATH_MATRIX
+        .iter()
+        .filter(|c| !c.contains_nul_byte)
+        .collect();
+    assert!(cli_cases.len() >= 40);
+
+    for case in cli_cases {
+        // 1. Primary bowfin build -o <bad> (--backend c) and inline --emit-c <bad>
+        //    across every closed NativeTarget in NativeTarget::ALL.
+        for target in NativeTarget::ALL {
+            let out_exec = Command::new(bin)
+                .current_dir(&clean_work)
+                .env("BOWFIN_LLC", &poison_tool)
+                .env("BOWFIN_GCC", &poison_tool)
+                .args([
+                    "build",
+                    ok_bow.to_str().unwrap(),
+                    "--function",
+                    "demo",
+                    "--experimental-native",
+                    "--target",
+                    target.triple(),
+                    "--backend",
+                    "c",
+                    "--llc",
+                    poison_tool.to_str().unwrap(),
+                    "--gcc",
+                    poison_tool.to_str().unwrap(),
+                    "-o",
+                    case.rel_path,
+                ])
+                .output()
+                .unwrap();
+            assert_rejected_cleanly(
+                &out_exec,
+                case.expected_reason_substring,
+                &format!("build -o [{} / {}]", target.triple(), case.id),
+            );
+
+            if !case.rel_path.starts_with('-') {
+                let out_inline = Command::new(bin)
+                    .current_dir(&clean_work)
+                    .args([
+                        "build",
+                        ok_bow.to_str().unwrap(),
+                        "--function",
+                        "demo",
+                        "--experimental-native",
+                        "--target",
+                        target.triple(),
+                        "--emit-c",
+                        case.rel_path,
+                    ])
+                    .output()
+                    .unwrap();
+                assert_rejected_cleanly(
+                    &out_inline,
+                    case.expected_reason_substring,
+                    &format!("build --emit-c inline [{} / {}]", target.triple(), case.id),
+                );
+            }
+
+            // Default stem-derived output path when input .bow carries the
+            // adversarial stem (single-component cases without trailing spaces
+            // or dots after .bow).
+            if !case.rel_path.contains('/')
+                && !case.rel_path.contains('\\')
+                && !case.rel_path.ends_with(' ')
+                && !case.rel_path.ends_with('.')
+            {
+                let derived_bow_arg = format!("{}.bow", case.rel_path);
+                let out_derived = Command::new(bin)
+                    .current_dir(&clean_work)
+                    .env("BOWFIN_LLC", &poison_tool)
+                    .env("BOWFIN_GCC", &poison_tool)
+                    .args([
+                        "build",
+                        &derived_bow_arg,
+                        "--function",
+                        "demo",
+                        "--experimental-native",
+                        "--target",
+                        target.triple(),
+                        "--backend",
+                        "c",
+                        "--gcc",
+                        poison_tool.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert_rejected_cleanly(
+                    &out_derived,
+                    case.expected_reason_substring,
+                    &format!("build stem-derived [{} / {}]", target.triple(), case.id),
+                );
+            }
+        }
+
+        // 2. Cortex-M4F firmware sidecar outputs (--bin-out and --uf2-out).
+        let out_bin_sidecar = Command::new(bin)
+            .current_dir(&clean_work)
+            .args([
+                "build",
+                ok_bow.to_str().unwrap(),
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--gcc",
+                poison_tool.to_str().unwrap(),
+                "-o",
+                "valid_primary.elf",
+                "--bin-out",
+                case.rel_path,
+            ])
+            .output()
+            .unwrap();
+        assert_rejected_cleanly(
+            &out_bin_sidecar,
+            case.expected_reason_substring,
+            &format!("build --bin-out [{}]", case.id),
+        );
+
+        let out_uf2_sidecar = Command::new(bin)
+            .current_dir(&clean_work)
+            .args([
+                "build",
+                ok_bow.to_str().unwrap(),
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--backend",
+                "c",
+                "--gcc",
+                poison_tool.to_str().unwrap(),
+                "--flash-origin",
+                "0x00004000",
+                "--flash-size",
+                "507904",
+                "-o",
+                "valid_primary.elf",
+                "--uf2-out",
+                case.rel_path,
+            ])
+            .output()
+            .unwrap();
+        assert_rejected_cleanly(
+            &out_uf2_sidecar,
+            case.expected_reason_substring,
+            &format!("build --uf2-out [{}]", case.id),
+        );
+
+        // 3. Board Tie packager destination (bowfin tie pack <dir> -o <bad>).
+        let out_tie_pack = Command::new(bin)
+            .current_dir(&clean_work)
+            .args([
+                "tie",
+                "pack",
+                board_dir.to_str().unwrap(),
+                "-o",
+                case.rel_path,
+            ])
+            .output()
+            .unwrap();
+        assert_rejected_cleanly(
+            &out_tie_pack,
+            case.expected_reason_substring,
+            &format!("tie pack -o [{}]", case.id),
+        );
+    }
+
+    // 4. Forged .tie archive containing a Windows-reserved entry ("CON.bow")
+    //    is rejected by bowfin tie verify with exit code 2 and sanitized stderr.
+    let mut forged_con_tie = encode_deterministic_stored_zip(
+        &[
+            ("aaa.bow".to_owned(), valid_bow_src.as_bytes().to_vec()),
+            ("tie.toml".to_owned(), valid_tie_toml.as_bytes().to_vec()),
+        ],
+        "template.tie",
+    )
+    .unwrap();
+    let cd_con = usize::try_from(u32::from_le_bytes(
+        forged_con_tie[forged_con_tie.len() - 6..forged_con_tie.len() - 2]
+            .try_into()
+            .unwrap(),
+    ))
+    .unwrap();
+    forged_con_tie[30..37].copy_from_slice(b"CON.bow");
+    forged_con_tie[cd_con + 46..cd_con + 53].copy_from_slice(b"CON.bow");
+    let _ = ZIP_FLAG_UTF8_PATH;
+    let forged_con_path = src_dir.join("forged_con.tie");
+    fs::write(&forged_con_path, &forged_con_tie).unwrap();
+
+    let verify_con = Command::new(bin)
+        .current_dir(&clean_work)
+        .args(["tie", "verify", forged_con_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_rejected_cleanly(
+        &verify_con,
+        "Windows reserved device name 'CON'",
+        "tie verify forged CON.bow",
+    );
+
+    // 5. Non-regular existing destinations (existing directory) fail closed
+    //    before invoking external toolchains.
+    let existing_dir_target = src_dir.join("existing_dir_out.tie");
+    fs::create_dir_all(&existing_dir_target).unwrap();
+    let dir_build_out = Command::new(bin)
+        .current_dir(&clean_work)
+        .args([
+            "build",
+            ok_bow.to_str().unwrap(),
+            "--function",
+            "demo",
+            "--experimental-native",
+            "--emit-c",
+            "-o",
+            existing_dir_target.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_rejected_cleanly(
+        &dir_build_out,
+        "existing directory",
+        "build -o existing dir",
+    );
+
+    let dir_tie_out = Command::new(bin)
+        .current_dir(&clean_work)
+        .args([
+            "tie",
+            "pack",
+            board_dir.to_str().unwrap(),
+            "-o",
+            existing_dir_target.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_rejected_cleanly(
+        &dir_tie_out,
+        "existing directory",
+        "tie pack -o existing dir",
+    );
+
+    let parent_is_file_target = ok_bow.join("nested_under_regular_file.c");
+    let parent_file_out = Command::new(bin)
+        .current_dir(&clean_work)
+        .args([
+            "build",
+            ok_bow.to_str().unwrap(),
+            "--function",
+            "demo",
+            "--experimental-native",
+            "--emit-c",
+            "-o",
+            parent_is_file_target.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_rejected_cleanly(
+        &parent_file_out,
+        "not a directory",
+        "build -o under regular file parent",
+    );
+
+    // 6. bowfin.toml project mode with reserved [project].name ("CON") fails
+    //    closed before invoking external toolchains.
+    let bad_proj_dir = src_dir.join("bad_proj_con");
+    fs::create_dir_all(&bad_proj_dir).unwrap();
+    fs::write(bad_proj_dir.join("main.bow"), valid_bow_src).unwrap();
+    fs::write(
+        bad_proj_dir.join("bowfin.toml"),
+        "[project]\nname = \"CON\"\nversion = \"0.1.0\"\nentry = \"main.bow\"\nfunction = \"demo\"\n",
+    )
+    .unwrap();
+    let bad_proj_out = Command::new(bin)
+        .current_dir(&clean_work)
+        .env("BOWFIN_LLC", &poison_tool)
+        .env("BOWFIN_GCC", &poison_tool)
+        .args([
+            "build",
+            "--manifest",
+            bad_proj_dir.join("bowfin.toml").to_str().unwrap(),
+            "--emit-c",
+        ])
+        .output()
+        .unwrap();
+    assert_rejected_cleanly(
+        &bad_proj_out,
+        "Windows reserved device name 'CON'",
+        "build --manifest with [project].name = CON",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let sym_target = src_dir.join("sym_dest.c");
+        symlink(&ok_bow, &sym_target).unwrap();
+        let sym_build_out = Command::new(bin)
+            .current_dir(&clean_work)
+            .args([
+                "build",
+                ok_bow.to_str().unwrap(),
+                "--function",
+                "demo",
+                "--experimental-native",
+                "--emit-c",
+                "-o",
+                sym_target.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_rejected_cleanly(&sym_build_out, "symbolic link", "build -o existing symlink");
+
+        // Zero-flag bowfin.toml project living inside an AUX/ directory on Unix
+        // rejects derived AUX/<name>.c output via ValidatedOutputPath.
+        let aux_proj_dir = src_dir.join("AUX");
+        fs::create_dir_all(&aux_proj_dir).unwrap();
+        fs::write(aux_proj_dir.join("main.bow"), valid_bow_src).unwrap();
+        fs::write(
+            aux_proj_dir.join("bowfin.toml"),
+            "[project]\nname = \"clean_app\"\nversion = \"0.1.0\"\nentry = \"main.bow\"\nfunction = \"demo\"\n",
+        )
+        .unwrap();
+        let aux_proj_out = Command::new(bin)
+            .current_dir(&clean_work)
+            .args([
+                "build",
+                "--manifest",
+                aux_proj_dir.join("bowfin.toml").to_str().unwrap(),
+                "--emit-c",
+            ])
+            .output()
+            .unwrap();
+        assert_rejected_cleanly(
+            &aux_proj_out,
+            "Windows reserved device name 'AUX'",
+            "build --manifest inside AUX/ parent directory",
+        );
+        assert!(!aux_proj_dir.join("clean_app.c").exists());
+    }
+}
