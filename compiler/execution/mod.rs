@@ -15,6 +15,7 @@ pub(crate) use native::test_gate::{emit as n1_emit_test, matrix as n1_matrix_tes
 mod render;
 
 pub use crate::bounded::{AdmissionLimits, ResourceFailure, ResourceKind};
+pub use crate::output_path::ValidatedOutputPath;
 use crate::{
     bounded::{Context, START},
     hir::{self, FunctionId, ValueType},
