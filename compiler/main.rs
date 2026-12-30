@@ -1970,6 +1970,14 @@ fn write_bounded_build_diagnostic(
 // when -o / --output is omitted (producing <stem>.ll, <stem>.c, <stem> vs
 // <stem>.exe vs <stem>.elf for executables, and lib<stem>.so vs <stem>.dll for
 // hosted shared objects).
+//
+// Performs strictly lexical portable-component validation on both the extracted
+// stem and the formatted filename without probing the caller's current working
+// directory on disk ([F-268-01]). Filesystem destination validation via
+// ValidatedOutputPath::new runs in run_build only after joining onto
+// proj.project_root for bowfin.toml project builds so out-of-directory
+// invocations (bowfin build --manifest <dir>/bowfin.toml where <dir> matches
+// [project].name) inspect <dir>/<derived> rather than directory <dir> in CWD.
 fn derive_default_build_output(
     input_path: &str,
     mode: execution::NativeOutputMode,
@@ -1987,11 +1995,11 @@ fn derive_default_build_output(
         eprintln!("error: {msg}");
         return Err(2);
     }
-    let derived = match mode {
-        execution::NativeOutputMode::EmitLlvmIr => PathBuf::from(format!("{stem}.ll")),
-        execution::NativeOutputMode::EmitC17 => PathBuf::from(format!("{stem}.c")),
+    let derived_name = match mode {
+        execution::NativeOutputMode::EmitLlvmIr => format!("{stem}.ll"),
+        execution::NativeOutputMode::EmitC17 => format!("{stem}.c"),
         execution::NativeOutputMode::Executable(_) => {
-            PathBuf::from(format!("{stem}{}", target.executable_suffix()))
+            format!("{stem}{}", target.executable_suffix())
         }
         // Derive a target-conventional shared-library filename on hosted targets,
         // and fail closed on freestanding bare-metal targets with no dynamic loader.
@@ -2003,19 +2011,18 @@ fn derive_default_build_output(
                 );
                 return Err(2);
             }
-            PathBuf::from(format!(
+            format!(
                 "{}{stem}{}",
                 target.shared_library_prefix(),
                 target.shared_library_suffix()
-            ))
+            )
         }
     };
-    ValidatedOutputPath::new(&derived, "bowfin build")
-        .map(ValidatedOutputPath::into_path_buf)
-        .map_err(|msg| {
-            eprintln!("error: {msg}");
-            2
-        })
+    if let Err(msg) = validate_portable_path_component(&derived_name, "bowfin build") {
+        eprintln!("error: {msg}");
+        return Err(2);
+    }
+    Ok(PathBuf::from(derived_name))
 }
 
 fn paths_collide(a: &Path, b: &Path) -> bool {
@@ -2290,5 +2297,20 @@ mod tests {
                 }
             }
         }
+
+        // [F-268-01] Lexical derivation must not collide with an existing same-named
+        // subdirectory in CWD prior to proj.project_root.join(derived).
+        let scratch_cwd_collision =
+            std::env::temp_dir().join(format!("bowfin-f268-01-derive-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(scratch_cwd_collision.join("examples"));
+        assert_eq!(
+            derive_default_build_output(
+                "examples",
+                NativeOutputMode::Executable(NativeBackend::C),
+                NativeTarget::X86_64UnknownLinuxGnu
+            ),
+            Ok(PathBuf::from("examples"))
+        );
+        let _ = std::fs::remove_dir_all(&scratch_cwd_collision);
     }
 }
