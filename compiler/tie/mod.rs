@@ -1890,7 +1890,7 @@ entry = \"src/main.bow\"\n";
         //    pack_board_tie_directory via ValidatedOutputPath before reading or
         //    staging any temporary files, leaving clean_out_dir completely empty.
         for case in ADVERSARIAL_OUTPUT_PATH_MATRIX {
-            let bad_dest = clean_out_dir.join(case.rel_path);
+            let bad_dest = case.candidate_under(&clean_out_dir);
             let err = pack_board_tie_directory(&board_dir, None, &bad_dest).expect_err(case.id);
             assert!(
                 err.contains(case.expected_reason_substring),
