@@ -1003,6 +1003,51 @@ fn stage_n2a_cli_build_native_executables_llvm_and_c_parity() {
         b"Small(7)
 "
     );
+
+    // [F-268-01] Out-of-directory bowfin build --manifest hello/bowfin.toml
+    // (where project directory name matches [project].name and -o is omitted)
+    // must materialize <ws>/hello/hello (or hello.exe on Windows) without
+    // falsely colliding against directory <ws>/hello in caller CWD.
+    let manifest_ws = scratch.0.join("f268_manifest_ws");
+    let hello_proj = manifest_ws.join("hello");
+    fs::create_dir_all(hello_proj.join("src")).unwrap();
+    fs::create_dir_all(manifest_ws.join("hello.exe")).unwrap();
+    fs::write(
+        hello_proj.join("bowfin.toml"),
+        "[project]\nname = \"hello\"\nversion = \"0.1.0\"\nentry = \"src/main.bow\"\n",
+    )
+    .unwrap();
+    fs::write(
+        hello_proj.join("src").join("main.bow"),
+        "// [F-268-01] hosted out-of-directory project build fixture\ntype Small = range 0..10;\nfn main() -> Small { return 1; }\n",
+    )
+    .unwrap();
+    for backend in ["c", "llvm"] {
+        let expected_proj_exe =
+            hello_proj.join(format!("hello{}", host_target.executable_suffix()));
+        let _ = fs::remove_file(&expected_proj_exe);
+        let proj_build = Command::new(N2A_COMMANDS[0].0)
+            .current_dir(&manifest_ws)
+            .args([
+                "build",
+                "--manifest",
+                "hello/bowfin.toml",
+                "--experimental-native",
+                "--backend",
+                backend,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            proj_build.status.success(),
+            "out-of-dir manifest build ({backend}) failed: {}",
+            String::from_utf8_lossy(&proj_build.stderr)
+        );
+        assert!(expected_proj_exe.is_file());
+        let proj_run = Command::new(&expected_proj_exe).output().unwrap();
+        assert_eq!(proj_run.status.code(), Some(0));
+        assert_eq!(proj_run.stdout, b"Small(1)\n");
+    }
 }
 
 // Verify tool-free offline Direct LLVM IR and 5-section Restricted C17 emission
@@ -2488,7 +2533,8 @@ fn stage_n2_cm4f_qemu_three_way_corpus_and_trap_parity() {
                     prepare_execution_with_profile(&source, adm_limits, &sel).unwrap()
                 } else {
                     prepare_execution(&source, adm_limits).unwrap()
-                };
+                }
+                ;
                 let (ll_elf, c_elf) = build_cm4f_qemu_pair(
                     &exec,
                     root,
@@ -5660,7 +5706,7 @@ uf2_family = 0x55114460\n";
         .iter()
         .filter(|c| !c.contains_nul_byte)
         .collect();
-    assert!(cli_cases.len() >= 40);
+    assert_eq!(cli_cases.len(), 47);
 
     for case in cli_cases {
         // 1. Primary bowfin build -o <bad> (--backend c) and inline --emit-c <bad>
@@ -5721,7 +5767,8 @@ uf2_family = 0x55114460\n";
             // Default stem-derived output path when input .bow carries the
             // adversarial stem (single-component cases without trailing spaces
             // or dots after .bow).
-            if !case.rel_path.contains('/')
+            if !case.tests_raw_prefix
+                && !case.rel_path.contains('/')
                 && !case.rel_path.contains('\\')
                 && !case.rel_path.ends_with(' ')
                 && !case.rel_path.ends_with('.')
@@ -6003,5 +6050,405 @@ uf2_family = 0x55114460\n";
             "build --manifest inside AUX/ parent directory",
         );
         assert!(!aux_proj_dir.join("clean_app.c").exists());
+    }
+}
+
+// Regression suite for PR #268 review repairs ([F-268-01] and [F-268-03]):
+// 1. [F-268-01]: Out-of-directory bowfin build --manifest hello/bowfin.toml
+//    without -o (where <dir> equals [project].name and caller CWD also contains
+//    hello.c, hello.ll, and hello.exe directories) validates the joined
+//    <project_root>/<derived> output path rather than inspecting <ws>/hello in
+//    caller CWD, succeeding across --emit-c, --emit-llvm, and hosted native
+//    executable mode (--experimental-native --backend c).
+// 2. [F-268-03] Case A: Output paths beneath a dangling symbolic-link parent
+//    (direct or nested) or symlink-to-regular-file parent fail closed with exit
+//    code 2 inside ValidatedOutputPath before external toolchains execute.
+// 3. [F-268-03] Case B: Output paths beneath a symbolic-link parent resolving
+//    into a Windows-reserved directory name (alias_dir -> AUX, single-hop or
+//    multi-hop, relative or absolute, new or pre-existing leaf file) fail
+//    closed with exit code 2 without writing into AUX/ or invoking toolchains,
+//    while a symbolic-link parent targeting a portable directory succeeds.
+#[test]
+fn f268_cli_repairs_enforce_out_of_dir_manifest_builds_and_symlink_ancestor_guards() {
+    use std::fs;
+    use std::process::Command;
+
+    use bowfin_compiler::execution::NativeTarget;
+
+    let scratch = CliScratchDir::new("f268-cli-repairs");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+
+    // 1. [F-268-01] Out-of-directory project workspace <ws>/hello/bowfin.toml
+    //    with [project] name = "hello" and colliding CWD directories in <ws>/.
+    let ws_dir = scratch.0.join("ws");
+    let hello_dir = ws_dir.join("hello");
+    fs::create_dir_all(hello_dir.join("src")).unwrap();
+    fs::create_dir_all(ws_dir.join("hello.c")).unwrap();
+    fs::create_dir_all(ws_dir.join("hello.ll")).unwrap();
+    fs::create_dir_all(ws_dir.join("hello.exe")).unwrap();
+
+    let hello_src =
+        "// [F-268-01] out-of-directory project build\ntype Small = range 0..10;\nfn main() -> Small { return 1; }\n";
+    fs::write(hello_dir.join("src").join("main.bow"), hello_src).unwrap();
+    fs::write(
+        hello_dir.join("bowfin.toml"),
+        "[project]\nname = \"hello\"\nversion = \"0.1.0\"\nentry = \"src/main.bow\"\n",
+    )
+    .unwrap();
+
+    let out_emit_c = Command::new(bin)
+        .current_dir(&ws_dir)
+        .args(["build", "--manifest", "hello/bowfin.toml", "--emit-c"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_emit_c.status.code(),
+        Some(0),
+        "out-of-dir --emit-c failed: {}",
+        String::from_utf8_lossy(&out_emit_c.stderr)
+    );
+    assert!(hello_dir.join("hello.c").is_file());
+
+    let out_emit_ll = Command::new(bin)
+        .current_dir(&ws_dir)
+        .args(["build", "--manifest", "hello/bowfin.toml", "--emit-llvm"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_emit_ll.status.code(),
+        Some(0),
+        "out-of-dir --emit-llvm failed: {}",
+        String::from_utf8_lossy(&out_emit_ll.stderr)
+    );
+    assert!(hello_dir.join("hello.ll").is_file());
+
+    // Hosted native executable mode (--experimental-native --backend c) from
+    // <ws>/ without -o:
+    // (a) Deterministic cross-host probe proving ValidatedOutputPath accepts
+    //     <ws>/hello/hello (or hello.exe) and reaches toolchain invocation
+    //     rather than falsely failing with "existing directory" on <ws>/hello.
+    if let Some(host_target) = NativeTarget::host() {
+        let probe_dir = scratch.0.join("probe_tools");
+        fs::create_dir_all(&probe_dir).unwrap();
+        let reached_gcc_marker = probe_dir.join("reached_gcc_marker");
+        let probe_gcc = if cfg!(windows) {
+            let p = probe_dir.join("probe_gcc.cmd");
+            fs::write(
+                &p,
+                format!(
+                    "@echo off\r\necho reached > \"{}\"\r\nexit /b 1\r\n",
+                    reached_gcc_marker.display()
+                ),
+            )
+            .unwrap();
+            p
+        } else {
+            let p = probe_dir.join("probe_gcc.sh");
+            fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\necho reached > '{}'\nexit 1\n",
+                    reached_gcc_marker.display()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+
+        let probe_exec = Command::new(bin)
+            .current_dir(&ws_dir)
+            .args([
+                "build",
+                "--manifest",
+                "hello/bowfin.toml",
+                "--experimental-native",
+                "--backend",
+                "c",
+                "--gcc",
+                probe_gcc.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let probe_stderr = String::from_utf8_lossy(&probe_exec.stderr);
+        assert!(
+            !probe_stderr.contains("existing directory"),
+            "ValidatedOutputPath falsely matched CWD directory <ws>/hello: {probe_stderr}"
+        );
+        assert!(
+            reached_gcc_marker.exists(),
+            "expected ValidatedOutputPath to admit <ws>/hello/hello{} and reach gcc; stderr: {probe_stderr}",
+            host_target.executable_suffix()
+        );
+
+        // (b) When authentic GNU gcc is installed on the host (true on both
+        //     ubuntu-latest and windows-2022 CI runners), build and execute the
+        //     real native binary <ws>/hello/hello (or hello.exe) end-to-end.
+        let gcc_cmd =
+            std::env::var_os("BOWFIN_GCC").unwrap_or_else(|| std::ffi::OsString::from("gcc"));
+        let has_authentic_gnu_gcc = Command::new(&gcc_cmd)
+            .arg("-v")
+            .output()
+            .map(|o| {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+                .to_ascii_lowercase();
+                o.status.success()
+                    && combined.contains("gcc version")
+                    && !combined.contains("clang version")
+            })
+            .unwrap_or(false);
+
+        if has_authentic_gnu_gcc {
+            let expected_exe = hello_dir.join(format!("hello{}", host_target.executable_suffix()));
+            let live_build = Command::new(bin)
+                .current_dir(&ws_dir)
+                .args([
+                    "build",
+                    "--manifest",
+                    "hello/bowfin.toml",
+                    "--experimental-native",
+                    "--backend",
+                    "c",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                live_build.status.code(),
+                Some(0),
+                "live out-of-dir hosted native build failed: {}",
+                String::from_utf8_lossy(&live_build.stderr)
+            );
+            assert!(
+                expected_exe.is_file(),
+                "expected materialized executable at {}",
+                expected_exe.display()
+            );
+            let live_run = Command::new(&expected_exe).output().unwrap();
+            assert_eq!(live_run.status.code(), Some(0));
+            assert_eq!(live_run.stdout, b"Small(1)\n");
+        }
+    }
+
+    // 2. [F-268-03] Unix ancestor symlink reproducers (Case A dangling symlink
+    //    parent and Case B symlinked parent resolving into AUX/).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let sym_work = scratch.0.join("sym_work");
+        fs::create_dir_all(&sym_work).unwrap();
+        let ok_bow = sym_work.join("ok.bow");
+        fs::write(&ok_bow, hello_src).unwrap();
+
+        let board_dir = sym_work.join("board");
+        fs::create_dir_all(&board_dir).unwrap();
+        fs::write(
+            board_dir.join("tie.toml"),
+            "[tie]\nschema = 1\nname = \"feather-m4-can\"\nversion = \"0.1.0\"\ntriple = \"thumbv7em-none-eabihf\"\nchip = \"atsame51j19a\"\n[memory]\nflash_origin = 0x00004000\nflash_size = 507904\nsram_origin = 0x20000000\nsram_size = 196608\nuf2_family = 0x55114460\n",
+        )
+        .unwrap();
+        fs::write(board_dir.join("board.bow"), hello_src).unwrap();
+
+        let poison_marker = scratch.0.join("f268_03_poison_invoked");
+        let poison_gcc = scratch.0.join("poison_gcc.sh");
+        fs::write(
+            &poison_gcc,
+            format!(
+                "#!/bin/sh\necho invoked > '{}'\nexit 1\n",
+                poison_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&poison_gcc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Case A: Dangling-symlink parent and symlink-to-file parent must fail
+        // closed with exit code 2 before external gcc is ever spawned.
+        let dangling_dir = sym_work.join("dangling_dir");
+        symlink(sym_work.join("does_not_exist_target"), &dangling_dir).unwrap();
+
+        let file_link_dir = sym_work.join("file_link_dir");
+        symlink(&ok_bow, &file_link_dir).unwrap();
+
+        for (out_arg, expected_reason) in [
+            ("dangling_dir/out_bin", "dangling or broken symbolic link"),
+            (
+                "dangling_dir/nested/out_bin",
+                "dangling or broken symbolic link",
+            ),
+            ("file_link_dir/out_bin", "not a directory"),
+        ] {
+            let res = Command::new(bin)
+                .current_dir(&sym_work)
+                .env("BOWFIN_GCC", &poison_gcc)
+                .args([
+                    "build",
+                    "ok.bow",
+                    "--function",
+                    "main",
+                    "--experimental-native",
+                    "--backend",
+                    "c",
+                    "--gcc",
+                    poison_gcc.to_str().unwrap(),
+                    "-o",
+                    out_arg,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(res.status.code(), Some(2), "{out_arg}");
+            assert!(res.stdout.is_empty(), "{out_arg}");
+            let stderr_text = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr_text.contains(expected_reason),
+                "case '{out_arg}': expected '{expected_reason}' in '{stderr_text}'"
+            );
+            assert!(!stderr_text.as_bytes().contains(&0x60), "{stderr_text}");
+            assert!(
+                !poison_marker.exists(),
+                "case '{out_arg}' spawned external gcc despite invalid symlink parent"
+            );
+        }
+
+        let tie_dangling = Command::new(bin)
+            .current_dir(&sym_work)
+            .args([
+                "tie",
+                "pack",
+                board_dir.to_str().unwrap(),
+                "-o",
+                "dangling_dir/out.tie",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(tie_dangling.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&tie_dangling.stderr)
+            .contains("dangling or broken symbolic link"));
+
+        // Case B: Symlinked parent directory targeting AUX/ (relative, absolute,
+        // multi-hop, and pre-existing leaf inside AUX/) must fail closed with
+        // exit code 2 without writing AUX/out.c or spawning external gcc.
+        let aux_dir = sym_work.join("AUX");
+        fs::create_dir_all(aux_dir.join("sub")).unwrap();
+        fs::write(aux_dir.join("preexisting.c"), b"/* sentinel */\n").unwrap();
+
+        symlink(std::path::Path::new("AUX"), sym_work.join("alias_dir")).unwrap();
+        symlink(&aux_dir, sym_work.join("abs_alias_dir")).unwrap();
+        symlink(
+            std::path::Path::new("alias_dir/sub"),
+            sym_work.join("multihop_dir"),
+        )
+        .unwrap();
+
+        for bad_out in [
+            "alias_dir/out.c",
+            "alias_dir/preexisting.c",
+            "abs_alias_dir/out.c",
+            "multihop_dir/out.c",
+        ] {
+            let emit_res = Command::new(bin)
+                .current_dir(&sym_work)
+                .args([
+                    "build",
+                    "ok.bow",
+                    "--function",
+                    "main",
+                    "--experimental-native",
+                    "--emit-c",
+                    "-o",
+                    bad_out,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(emit_res.status.code(), Some(2), "{bad_out}");
+            let stderr_text = String::from_utf8_lossy(&emit_res.stderr);
+            assert!(
+                stderr_text.contains("Windows reserved device name 'AUX'"),
+                "case '{bad_out}': unexpected stderr '{stderr_text}'"
+            );
+            assert!(!stderr_text.as_bytes().contains(&0x60), "{stderr_text}");
+
+            let exec_res = Command::new(bin)
+                .current_dir(&sym_work)
+                .env("BOWFIN_GCC", &poison_gcc)
+                .args([
+                    "build",
+                    "ok.bow",
+                    "--function",
+                    "main",
+                    "--experimental-native",
+                    "--backend",
+                    "c",
+                    "--gcc",
+                    poison_gcc.to_str().unwrap(),
+                    "-o",
+                    bad_out,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(exec_res.status.code(), Some(2), "{bad_out}");
+            assert!(!poison_marker.exists(), "{bad_out} invoked external gcc");
+        }
+        assert!(!aux_dir.join("out.c").exists());
+        assert!(!aux_dir.join("sub").join("out.c").exists());
+        assert_eq!(
+            fs::read(aux_dir.join("preexisting.c")).unwrap(),
+            b"/* sentinel */\n"
+        );
+
+        let tie_aux = Command::new(bin)
+            .current_dir(&sym_work)
+            .args([
+                "tie",
+                "pack",
+                board_dir.to_str().unwrap(),
+                "-o",
+                "alias_dir/board.tie",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(tie_aux.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&tie_aux.stderr).contains("Windows reserved device name 'AUX'")
+        );
+        assert!(!aux_dir.join("board.tie").exists());
+
+        // Positive control: symlinked parent directory targeting a valid
+        // portable directory succeeds cleanly.
+        let valid_real_dir = sym_work.join("portable_out_dir");
+        fs::create_dir_all(&valid_real_dir).unwrap();
+        symlink(
+            std::path::Path::new("portable_out_dir"),
+            sym_work.join("portable_alias"),
+        )
+        .unwrap();
+        let ok_sym_dir = Command::new(bin)
+            .current_dir(&sym_work)
+            .args([
+                "build",
+                "ok.bow",
+                "--function",
+                "main",
+                "--experimental-native",
+                "--emit-c",
+                "-o",
+                "portable_alias/out.c",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            ok_sym_dir.status.code(),
+            Some(0),
+            "valid symlinked directory output failed: {}",
+            String::from_utf8_lossy(&ok_sym_dir.stderr)
+        );
+        assert!(valid_real_dir.join("out.c").is_file());
     }
 }
