@@ -399,7 +399,7 @@ ISSUE_186B_ADDITIONS = {
     "tests/ownership.rs::lsec_on_error_positive_lifo_cuts_loop_scoping_and_identifier_noncollision": "issue_186b_lsec_on_error_positive_lifo_and_noncollision",
     "tests/ownership.rs::lsec_on_error_rejects_exit_edge_loan_and_move_conflicts_duplicates_and_branch_mismatches": "issue_186b_lsec_on_error_exit_edge_and_branch_rejections",
     "tests/ownership.rs::lsec_on_error_rejects_happy_path_drops_l2_call_violations_and_effect_gaps": "issue_186b_lsec_on_error_l1_l2_and_effects_rejections",
-    "tests/ownership.rs::lsec_on_error_validates_arming_time_mutability_moves_and_intra_call_aliasing_without_freezing_l3_borrows": "issue_186b_lsec_on_error_arming_time_validation_and_l3_transient_borrows",
+    "tests/ownership.rs::lsec_on_error_validates_arming_time_mutability_moves_and_intra-call_aliasing_without_freezing_l3_borrows".replace("intra-call", "intra_call"): "issue_186b_lsec_on_error_arming_time_validation_and_l3_transient_borrows",
 }
 ISSUE_186B_ADDITIONS_COUNT = 7
 ISSUE_186B_ADDITIONS_SHA256 = "dce29db97b9e898779e2a03f38b01e11357729f680f3acf60f69edb224e0ae5c"
@@ -666,17 +666,25 @@ ISSUE_206_P3_COMPLETE_SHA256 = "6a1191d52866254c7bec714d181f3b25fc8b5042c94e351d
 # LLVM + Restricted C17 + QEMU Tier-1 bootloader-safe qualification). Peeled
 # prior to Issue #206 Phase 3 projection so every predecessor manifest, target
 # count, and SHA-256 digest stays byte-identical while hash-pinning the complete
-# live 40-target active (2,921) and 30-test Stage N2 ignored workspace
-# inventories across both Linux and Windows runners.
+# live 40-target active (2,928) and 30-test Stage N2 ignored workspace
+# inventories across both Linux and Windows runners (including PR #266 review
+# repairs F-266-01..F-266-05).
 ISSUE_206_P4_ADDITIONS = {
     "lib.rs::execution::native_v2::driver::tests::cortex_m4f_phase4_driver_enforces_board_tie_flash_and_sram_budget_ceilings_atomically": "issue_206_p4_driver_board_tie_flash_and_sram_budget_ceilings",
     "lib.rs::tie::tests::board_tie_packager_manifest_loader_and_trust_sha3_gates_fail_closed": "issue_206_p4_board_tie_packager_manifest_trust_and_preparse_sha3",
+    "lib.rs::tie::tests::f266_01_bundled_bow_refuted_verified_contract_fails_pack_verify_and_project_load": "issue_206_p4_f266_01_bundled_bow_mir_and_verified_contract_gate",
+    "lib.rs::tie::tests::f266_02_closed_tie_entry_allowlist_rejects_dotfiles_binaries_and_nested_tie_toml": "issue_206_p4_f266_02_closed_tie_entry_allowlist",
+    "lib.rs::tie::tests::f266_04_tie_manifest_rejects_uf2_family_with_sub_256_flash_size_or_budget": "issue_206_p4_f266_04_uf2_family_256_byte_flash_floor",
+    "lib.rs::tie::tests::f266_05_manifest_diagnostics_never_leak_raw_control_or_ansi_escape_bytes": "issue_206_p4_f266_05_manifest_diagnostic_control_sanitization",
+    "lib.rs::tie::toml::tests::f266_05_toml_rejects_escaped_and_raw_control_characters_without_leaking_raw_bytes": "issue_206_p4_f266_05_toml_control_escape_rejection_and_sanitization",
     "lib.rs::tie::toml::tests::toml_subset_parser_decodes_valid_manifests_and_rejects_malformed_inputs": "issue_206_p4_pure_rust_minimal_toml_subset_parser",
     "lib.rs::tie::zip::tests::deterministic_stored_zip_round_trips_crc32_and_rejects_tampering_and_traversal": "issue_206_p4_deterministic_stored_zip_crc32_reader_and_writer",
+    "lib.rs::tie::zip::tests::f266_03_stored_zip_decoder_enforces_canonical_headers_and_bijective_reencoding": "issue_206_p4_f266_03_canonical_stored_zip_headers_and_bijection",
+    "tests/execution_cli.rs::f266_cli_repairs_enforce_bundled_contracts_closed_allowlist_uf2_bounds_and_safe_stderr": "issue_206_p4_f266_cli_repairs_contracts_allowlist_uf2_and_stderr",
     "tests/execution_cli.rs::target_3_phase4_cli_board_tie_pack_verify_manifest_and_fail_closed_gates": "issue_206_p4_cli_tie_pack_verify_manifest_and_fail_closed_gates",
 }
-ISSUE_206_P4_ADDITIONS_COUNT = 5
-ISSUE_206_P4_ADDITIONS_SHA256 = "8340b5dc8177d399e9d392e87bacc2cddd1342e3bf2d65bc58fa6b6654c1775c"
+ISSUE_206_P4_ADDITIONS_COUNT = 12
+ISSUE_206_P4_ADDITIONS_SHA256 = "069738acb13e502a238afdd9a39cfcd0cbcb254dcf706f5e0a9a049948db665f"
 ISSUE_206_P4_IGNORED_ADDITIONS = {
     "tests/execution_cli.rs::stage_n2_cm4f_phase4_tier1_board_tie_manifest_llvm_and_c17_qualification": "issue_206_p4_cm4f_tier1_board_tie_llvm_c17_and_qemu_4k_qualification",
 }
@@ -684,8 +692,8 @@ ISSUE_206_P4_IGNORED_ADDITIONS_COUNT = 1
 ISSUE_206_P4_IGNORED_ADDITIONS_SHA256 = "581bbb38df6c25c052379fbb6b62124ec2eaf1483f90912aec6ed921a88e6877"
 ISSUE_206_P4_LIVE_IGNORED_COUNT = 30
 ISSUE_206_P4_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
-ISSUE_206_P4_COMPLETE_COUNT = 2921
-ISSUE_206_P4_COMPLETE_SHA256 = "22262f20d54072b182d24f8bf87b011d2f33153bf3a7a13727fbabeef0490e95"
+ISSUE_206_P4_COMPLETE_COUNT = 2928
+ISSUE_206_P4_COMPLETE_SHA256 = "e9053df5deb142cc9900ed88929e788e9399020aa922e4369180f5e9190c8d5d"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
