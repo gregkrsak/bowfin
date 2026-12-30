@@ -297,7 +297,7 @@ fn run() -> Result<(), i32> {
             "verified supported integer contracts"
         } else {
             "checked supported integer contracts"
-        } ;
+        };
         println!("{status}: {path}");
         if ordinary > 0 {
             println!("  ordinary MIR control-flow lowering passed: {} functions (not executed or verified)", mir.functions().len());
