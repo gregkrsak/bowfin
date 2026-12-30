@@ -10,7 +10,11 @@ use bowfin_compiler::{ast, hir, lexer, parse_source_with_facts};
 // Import RELEASE_CODENAME from the compiler library crate root so CLI identity,
 // tests, and GitHub Actions workflows share one canonical codename definition.
 use bowfin_compiler::{
-    compile_source_with_facts, diagnostics::Diagnostic, execution, hash::format_sha3_256_hex,
+    compile_source_with_facts,
+    diagnostics::Diagnostic,
+    execution,
+    hash::format_sha3_256_hex,
+    output_path::{sanitize_for_diagnostic, validate_portable_path_component, ValidatedOutputPath},
     source_facts, verify, FrontendError, RELEASE_CODENAME,
 };
 mod lint_reporting;
@@ -112,7 +116,10 @@ fn run() -> Result<(), i32> {
     // Unknown top-level commands fail closed on stderr with exit code 2 and a
     // direct pointer to bowfin --help without printing the welcome banner.
     if command != "check" && command != "verify" {
-        eprintln!("error: unknown command '{command}'");
+        eprintln!(
+            "error: unknown command '{}'",
+            sanitize_for_diagnostic(&command)
+        );
         eprintln!("run '{COMMAND} --help' for usage");
         return Err(2);
     }
@@ -178,7 +185,10 @@ fn run() -> Result<(), i32> {
             return Err(2);
         }
         if path.is_some() {
-            eprintln!("error: unexpected extra input path '{arg}'");
+            eprintln!(
+                "error: unexpected extra input path '{}'",
+                sanitize_for_diagnostic(&arg)
+            );
             print_usage();
             return Err(2);
         }
@@ -974,10 +984,6 @@ fn run_tie(args: impl Iterator<Item = String>) -> Result<(), i32> {
                         eprintln!("error: missing output path after {arg}");
                         return Err(2);
                     };
-                    if val.is_empty() || val.len() > 4096 {
-                        eprintln!("error: invalid output path for '{COMMAND} tie pack'");
-                        return Err(2);
-                    }
                     output_path = Some(PathBuf::from(val));
                     continue;
                 }
@@ -998,11 +1004,17 @@ fn run_tie(args: impl Iterator<Item = String>) -> Result<(), i32> {
                     continue;
                 }
                 if arg.starts_with('-') {
-                    eprintln!("error: unknown '{COMMAND} tie pack' option '{arg}'");
+                    eprintln!(
+                        "error: unknown '{COMMAND} tie pack' option '{}'",
+                        sanitize_for_diagnostic(&arg)
+                    );
                     return Err(2);
                 }
                 if source_dir.is_some() {
-                    eprintln!("error: unexpected extra positional argument '{arg}' for '{COMMAND} tie pack'");
+                    eprintln!(
+                        "error: unexpected extra positional argument '{}' for '{COMMAND} tie pack'",
+                        sanitize_for_diagnostic(&arg)
+                    );
                     return Err(2);
                 }
                 if arg.is_empty() || arg.len() > 4096 {
@@ -1027,10 +1039,15 @@ usage: {COMMAND} tie pack <source-dir> -o <out.tie> [--chip-dir <dir>]"
                 return Err(2);
             };
 
+            let validated_out =
+                ValidatedOutputPath::new(&out_path, "bowfin tie pack").map_err(|msg| {
+                    eprintln!("error: {msg}");
+                    2
+                })?;
             let verified = bowfin_compiler::tie::pack_board_tie_directory(
                 &src_dir,
                 chip_dir.as_deref(),
-                &out_path,
+                validated_out.as_path(),
             )
             .map_err(|msg| {
                 eprintln!("error: {msg}");
@@ -1051,12 +1068,16 @@ usage: {COMMAND} tie pack <source-dir> -o <out.tie> [--chip-dir <dir>]"
                     return Err(2);
                 }
                 if arg.starts_with('-') {
-                    eprintln!("error: unknown '{COMMAND} tie verify' option '{arg}'");
+                    eprintln!(
+                        "error: unknown '{COMMAND} tie verify' option '{}'",
+                        sanitize_for_diagnostic(&arg)
+                    );
                     return Err(2);
                 }
                 if tie_file.is_some() {
                     eprintln!(
-                        "error: unexpected extra argument '{arg}' for '{COMMAND} tie verify'"
+                        "error: unexpected extra argument '{}' for '{COMMAND} tie verify'",
+                        sanitize_for_diagnostic(&arg)
                     );
                     return Err(2);
                 }
@@ -1088,7 +1109,10 @@ usage: {COMMAND} tie verify <file.tie>"
             ))
         }
         other => {
-            eprintln!("error: unknown tie subcommand '{other}' (expected 'pack' or 'verify')");
+            eprintln!(
+                "error: unknown tie subcommand '{}' (expected 'pack' or 'verify')",
+                sanitize_for_diagnostic(other)
+            );
             Err(2)
         }
     }
@@ -1167,7 +1191,10 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             if manifest_path.is_some() {
                 eprintln!("error: cannot combine --manifest with an explicit .bow input path");
             } else {
-                eprintln!("error: unexpected positional build argument '{flag}'");
+                eprintln!(
+                    "error: unexpected positional build argument '{}'",
+                    sanitize_for_diagnostic(&flag)
+                );
             }
             return Err(2);
         }
@@ -1200,8 +1227,8 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             if let Some(peeked) = args.peek() {
                 if !peeked.starts_with('-') {
                     let val = args.next().unwrap();
-                    if val.is_empty() || val.len() > 4096 || inline_output.is_some() {
-                        eprintln!("error: invalid or duplicate build output path");
+                    if inline_output.is_some() {
+                        eprintln!("error: duplicate build output path");
                         return Err(2);
                     }
                     inline_output = Some(PathBuf::from(val));
@@ -1278,10 +1305,6 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
                 continue;
             }
             "-o" | "--output" => {
-                if value.is_empty() || value.len() > 4096 {
-                    eprintln!("error: invalid build output path");
-                    return Err(2);
-                }
                 explicit_output = Some(PathBuf::from(value));
                 continue;
             }
@@ -1334,18 +1357,10 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
                 continue;
             }
             "--bin-out" => {
-                if value.is_empty() || value.len() > 4096 {
-                    eprintln!("error: invalid --bin-out output path");
-                    return Err(2);
-                }
                 bin_output = Some(PathBuf::from(value));
                 continue;
             }
             "--uf2-out" => {
-                if value.is_empty() || value.len() > 4096 {
-                    eprintln!("error: invalid --uf2-out output path");
-                    return Err(2);
-                }
                 uf2_output = Some(PathBuf::from(value));
                 continue;
             }
@@ -1632,6 +1647,110 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         }
     }
 
+    if admission.validate().is_err() {
+        eprintln!("error: configured build limit is zero or exceeds supported maximum");
+        return Err(2);
+    }
+    let selection =
+        parse_profile_selection(profile, scenario, grants, sensor_limit, &entry, false)?;
+    require_bow_source_path(&path)?;
+
+    // Route primary, --bin-out, and --uf2-out output paths (both explicit and
+    // stem-derived) through ValidatedOutputPath before checking cross-host
+    // linking support, opening source files, or invoking external toolchains.
+    let raw_output_path = match inline_output.or(explicit_output) {
+        Some(p) => p,
+        None => {
+            if let Some(proj) = &loaded_project {
+                let derived = derive_default_build_output(
+                    &proj.manifest.project.name,
+                    mode,
+                    selected_target,
+                )?;
+                proj.project_root.join(derived)
+            } else {
+                derive_default_build_output(&path, mode, selected_target)?
+            }
+        }
+    };
+    let validated_output =
+        ValidatedOutputPath::new(&raw_output_path, "bowfin build").map_err(|msg| {
+            eprintln!("error: {msg}");
+            2
+        })?;
+    let validated_bin_output = match bin_output {
+        Some(p) => Some(
+            ValidatedOutputPath::new(&p, "bowfin build --bin-out").map_err(|msg| {
+                eprintln!("error: {msg}");
+                2
+            })?,
+        ),
+        None => None,
+    };
+    let validated_uf2_output = match uf2_output {
+        Some(p) => Some(
+            ValidatedOutputPath::new(&p, "bowfin build --uf2-out").map_err(|msg| {
+                eprintln!("error: {msg}");
+                2
+            })?,
+        ),
+        None => None,
+    };
+    let output_path = validated_output.into_path_buf();
+    let bin_output = validated_bin_output.map(ValidatedOutputPath::into_path_buf);
+    let uf2_output = validated_uf2_output.map(ValidatedOutputPath::into_path_buf);
+
+    let src_path_ref = Path::new(&path);
+    if paths_collide(src_path_ref, &output_path) {
+        eprintln!("error: output path collides with input source path");
+        return Err(2);
+    }
+    if let Some(proj) = &loaded_project {
+        let mut protected_inputs: Vec<PathBuf> = vec![proj.manifest_path.clone()];
+        if let Some(binding) = proj
+            .manifest
+            .target
+            .as_ref()
+            .and_then(|t| t.tie_binding.as_ref())
+        {
+            protected_inputs.push(proj.project_root.join(&binding.tie_path));
+        }
+        for protected in &protected_inputs {
+            if paths_collide(protected, &output_path)
+                || bin_output
+                    .as_deref()
+                    .is_some_and(|bp| paths_collide(protected, bp))
+                || uf2_output
+                    .as_deref()
+                    .is_some_and(|up| paths_collide(protected, up))
+            {
+                eprintln!(
+                    "error: build output path collides with project manifest or Board Tie archive '{}'",
+                    sanitize_for_diagnostic(&protected.to_string_lossy())
+                );
+                return Err(2);
+            }
+        }
+    }
+    if let Some(bin_p) = &bin_output {
+        if paths_collide(src_path_ref, bin_p) || paths_collide(&output_path, bin_p) {
+            eprintln!("error: --bin-out path collides with source or primary output path");
+            return Err(2);
+        }
+    }
+    if let Some(uf2_p) = &uf2_output {
+        if paths_collide(src_path_ref, uf2_p) || paths_collide(&output_path, uf2_p) {
+            eprintln!("error: --uf2-out path collides with source or primary output path");
+            return Err(2);
+        }
+    }
+    if let (Some(bin_p), Some(uf2_p)) = (&bin_output, &uf2_output) {
+        if paths_collide(bin_p, uf2_p) {
+            eprintln!("error: --bin-out path collides with --uf2-out path");
+            return Err(2);
+        }
+    }
+
     // Freestanding bare-metal targets (such as thumbv7em-none-eabihf) permit
     // cross-compiling and cross-linking standalone .elf executables from any
     // host OS via llc-18 and arm-none-eabi-gcc while always rejecting
@@ -1662,78 +1781,6 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
                     selected_target.triple()
                 ),
             }
-            return Err(2);
-        }
-    }
-    if admission.validate().is_err() {
-        eprintln!("error: configured build limit is zero or exceeds supported maximum");
-        return Err(2);
-    }
-    let selection =
-        parse_profile_selection(profile, scenario, grants, sensor_limit, &entry, false)?;
-    require_bow_source_path(&path)?;
-    let output_path = match inline_output.or(explicit_output) {
-        Some(p) => p,
-        None => {
-            if let Some(proj) = &loaded_project {
-                let derived = derive_default_build_output(
-                    &proj.manifest.project.name,
-                    mode,
-                    selected_target,
-                )?;
-                proj.project_root.join(derived)
-            } else {
-                derive_default_build_output(&path, mode, selected_target)?
-            }
-        }
-    };
-    let src_path_ref = Path::new(&path);
-    if paths_collide(src_path_ref, &output_path) {
-        eprintln!("error: output path collides with input source path");
-        return Err(2);
-    }
-    if let Some(proj) = &loaded_project {
-        let mut protected_inputs: Vec<PathBuf> = vec![proj.manifest_path.clone()];
-        if let Some(binding) = proj
-            .manifest
-            .target
-            .as_ref()
-            .and_then(|t| t.tie_binding.as_ref())
-        {
-            protected_inputs.push(proj.project_root.join(&binding.tie_path));
-        }
-        for protected in &protected_inputs {
-            if paths_collide(protected, &output_path)
-                || bin_output
-                    .as_deref()
-                    .is_some_and(|bp| paths_collide(protected, bp))
-                || uf2_output
-                    .as_deref()
-                    .is_some_and(|up| paths_collide(protected, up))
-            {
-                eprintln!(
-                    "error: build output path collides with project manifest or Board Tie archive '{}'",
-                    protected.display()
-                );
-                return Err(2);
-            }
-        }
-    }
-    if let Some(bin_p) = &bin_output {
-        if paths_collide(src_path_ref, bin_p) || paths_collide(&output_path, bin_p) {
-            eprintln!("error: --bin-out path collides with source or primary output path");
-            return Err(2);
-        }
-    }
-    if let Some(uf2_p) = &uf2_output {
-        if paths_collide(src_path_ref, uf2_p) || paths_collide(&output_path, uf2_p) {
-            eprintln!("error: --uf2-out path collides with source or primary output path");
-            return Err(2);
-        }
-    }
-    if let (Some(bin_p), Some(uf2_p)) = (&bin_output, &uf2_output) {
-        if paths_collide(bin_p, uf2_p) {
-            eprintln!("error: --bin-out path collides with --uf2-out path");
             return Err(2);
         }
     }
@@ -1936,7 +1983,11 @@ fn derive_default_build_output(
         eprintln!("error: unable to derive output filename; specify -o <output>");
         return Err(2);
     };
-    Ok(match mode {
+    if let Err(msg) = validate_portable_path_component(stem, "bowfin build") {
+        eprintln!("error: {msg}");
+        return Err(2);
+    }
+    let derived = match mode {
         execution::NativeOutputMode::EmitLlvmIr => PathBuf::from(format!("{stem}.ll")),
         execution::NativeOutputMode::EmitC17 => PathBuf::from(format!("{stem}.c")),
         execution::NativeOutputMode::Executable(_) => {
@@ -1958,7 +2009,13 @@ fn derive_default_build_output(
                 target.shared_library_suffix()
             ))
         }
-    })
+    };
+    ValidatedOutputPath::new(&derived, "bowfin build")
+        .map(ValidatedOutputPath::into_path_buf)
+        .map_err(|msg| {
+            eprintln!("error: {msg}");
+            2
+        })
 }
 
 fn paths_collide(a: &Path, b: &Path) -> bool {
@@ -2187,5 +2244,51 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Verify Issue #267 default stem-derived output path validation rejects
+    // reserved DOS device stems, trailing spaces/dots, invalid Win32 characters,
+    // and control characters across every NativeTarget and NativeOutputMode
+    // (including Linux SharedObject lib<stem>.so where "lib" prefixes the stem).
+    #[test]
+    fn issue_267_derive_default_build_output_rejects_adversarial_stems_across_all_targets() {
+        use bowfin_compiler::execution::TargetEnvironment;
+        use bowfin_compiler::output_path::WINDOWS_RESERVED_DEVICE_STEMS;
+
+        for stem in WINDOWS_RESERVED_DEVICE_STEMS {
+            for input_form in [
+                format!("{stem}.bow"),
+                format!("{}.bow", stem.to_ascii_lowercase()),
+                format!("examples/{stem}.bow"),
+                format!("{stem} .bow"),
+                format!("{stem}..bow"),
+            ] {
+                for target in NativeTarget::ALL {
+                    let modes: &[NativeOutputMode] =
+                        if target.environment() == TargetEnvironment::Freestanding {
+                            &[
+                                NativeOutputMode::EmitLlvmIr,
+                                NativeOutputMode::EmitC17,
+                                NativeOutputMode::Executable(NativeBackend::Llvm),
+                            ]
+                        } else {
+                            &[
+                                NativeOutputMode::EmitLlvmIr,
+                                NativeOutputMode::EmitC17,
+                                NativeOutputMode::Executable(NativeBackend::Llvm),
+                                NativeOutputMode::SharedObject(NativeBackend::Llvm),
+                            ]
+                        };
+                    for &mode in modes {
+                        assert_eq!(
+                            derive_default_build_output(&input_form, mode, target),
+                            Err(2),
+                            "input='{input_form}' target={} mode={mode:?} must fail closed",
+                            target.triple()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
