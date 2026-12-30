@@ -399,7 +399,7 @@ ISSUE_186B_ADDITIONS = {
     "tests/ownership.rs::lsec_on_error_positive_lifo_cuts_loop_scoping_and_identifier_noncollision": "issue_186b_lsec_on_error_positive_lifo_and_noncollision",
     "tests/ownership.rs::lsec_on_error_rejects_exit_edge_loan_and_move_conflicts_duplicates_and_branch_mismatches": "issue_186b_lsec_on_error_exit_edge_and_branch_rejections",
     "tests/ownership.rs::lsec_on_error_rejects_happy_path_drops_l2_call_violations_and_effect_gaps": "issue_186b_lsec_on_error_l1_l2_and_effects_rejections",
-    "tests/ownership.rs::lsec_on_error_validates_arming_time_mutability_moves_and_intra_call_aliasing_without_freezing_l3_borrows": "issue_186b_lsec_on_error_arming_time_validation_and_l3_transient_borrows",
+    "tests/ownership.rs::lsec_on_error_validates_arming_time_mutability_moves_and_intra-call_aliasing_without_freezing_l3_borrows".replace("intra-call", "intra_call"): "issue_186b_lsec_on_error_arming_time_validation_and_l3_transient_borrows",
 }
 ISSUE_186B_ADDITIONS_COUNT = 7
 ISSUE_186B_ADDITIONS_SHA256 = "dce29db97b9e898779e2a03f38b01e11357729f680f3acf60f69edb224e0ae5c"
@@ -702,7 +702,7 @@ ISSUE_206_P4_COMPLETE_SHA256 = "e9053df5deb142cc9900ed88929e788e9399020aa922e436
 # commands, targets, firmware sidecars, and Board Tie packaging/verification).
 # Peeled prior to Issue #206 Phase 4 projection so every predecessor manifest,
 # target count, and SHA-256 digest stays byte-identical while hash-pinning the
-# complete live 40-target active (2,934) and 30-test Stage N2 ignored workspace
+# complete live 40-target active (2,935) and 30-test Stage N2 ignored workspace
 # inventories across both Linux and Windows runners.
 ISSUE_267_ADDITIONS = {
     "lib.rs::execution::native_v2::driver::tests::issue_267_driver_enforces_shared_adversarial_path_matrix_before_toolchain_or_staging": "issue_267_driver_validated_output_path_and_shared_matrix",
@@ -710,14 +710,15 @@ ISSUE_267_ADDITIONS = {
     "lib.rs::tie::tests::issue_267_tie_pack_and_entry_allowlist_enforce_shared_adversarial_path_matrix": "issue_267_tie_pack_and_entry_shared_matrix",
     "lib.rs::tie::zip::tests::issue_267_zip_entry_paths_enforce_shared_adversarial_matrix_and_segment_case_collisions": "issue_267_zip_entry_shared_matrix_and_segment_case_collisions",
     "main.rs::tests::issue_267_derive_default_build_output_rejects_adversarial_stems_across_all_targets": "issue_267_default_stem_output_validation_across_all_targets",
+    "tests/execution_cli.rs::f268_cli_repairs_enforce_out_of_dir_manifest_builds_and_symlink_ancestor_guards": "issue_267_f268_out_of_dir_manifest_and_ancestor_symlink_cli_repairs",
     "tests/execution_cli.rs::issue_267_cli_shared_adversarial_output_path_matrix_covers_all_commands_and_targets": "issue_267_cli_shared_adversarial_path_matrix_all_commands_and_targets",
 }
-ISSUE_267_ADDITIONS_COUNT = 6
-ISSUE_267_ADDITIONS_SHA256 = "d3d1644d2949bb86ab812618e82e17f1f096ab83689307a6ebcc07f2e0e71186"
+ISSUE_267_ADDITIONS_COUNT = 7
+ISSUE_267_ADDITIONS_SHA256 = "c5f90489ca62568fe15b9c6358f000e692f652d97ccf541c4f17776dfd927b02"
 ISSUE_267_LIVE_IGNORED_COUNT = 30
 ISSUE_267_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
-ISSUE_267_COMPLETE_COUNT = 2934
-ISSUE_267_COMPLETE_SHA256 = "9ee713ec4435cc1ef8c87ed54beae5c810c03460182789917a3e379c1f05d1a3"
+ISSUE_267_COMPLETE_COUNT = 2935
+ISSUE_267_COMPLETE_SHA256 = "eb066e60219e5c70bbf5cbb008ddce3eaad330ff53e556e07533ae51c66e8461"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -883,7 +884,7 @@ assert all(issue_206_p4_complete_actual.get(identity) == "ok" for identity in IS
 assert not (set(ISSUE_206_P4_ADDITIONS) & (stage_n1_ignored | issue_206_p4_live_ignored)), "Issue #206 Phase 4 active and ignored inventories overlap"
 
 assert len(ISSUE_206_P4_IGNORED_ADDITIONS) == ISSUE_206_P4_IGNORED_ADDITIONS_COUNT, "unexpected Issue #206 Phase 4 ignored addition definition count"
-assert inventory_digest(ISSUE_206_P4_IGNORED_ADDITIONS) == ISSUE_206_P4_IGNORED_ADDITIONS_SHA256, "changed Issue #206 Phase 4 ignored addition inventory"
+assert inventory_digest(ISSUE_206_P4_IGNORED_ADDITIONS) == ISSUE_206_P4_IGNORED_SHA256, "changed Issue #206 Phase 4 ignored addition inventory"
 assert set(ISSUE_206_P4_IGNORED_ADDITIONS) <= issue_206_p4_live_ignored, "missing Issue #206 Phase 4 ignored control"
 assert len(issue_206_p4_live_ignored) == ISSUE_206_P3_LIVE_IGNORED_COUNT + ISSUE_206_P4_IGNORED_ADDITIONS_COUNT == ISSUE_206_P4_LIVE_IGNORED_COUNT, "unexpected live Issue #206 Phase 4 ignored control count"
 assert inventory_digest(issue_206_p4_live_ignored) == ISSUE_206_P4_LIVE_IGNORED_SHA256, "changed live Issue #206 Phase 4 ignored control inventory"
@@ -924,7 +925,7 @@ assert all(issue_206_p3_complete_actual.get(identity) == "ok" for identity in IS
 assert not (set(ISSUE_206_P3_ADDITIONS) & (stage_n1_ignored | issue_206_p3_live_ignored)), "Issue #206 Phase 3 active and ignored inventories overlap"
 
 assert len(ISSUE_206_P3_IGNORED_ADDITIONS) == ISSUE_206_P3_IGNORED_ADDITIONS_COUNT, "unexpected Issue #206 Phase 3 ignored addition definition count"
-assert inventory_digest(ISSUE_206_P3_IGNORED_ADDITIONS) == ISSUE_206_P3_IGNORED_ADDITIONS_SHA256, "changed Issue #206 Phase 3 ignored addition inventory"
+assert inventory_digest(ISSUE_206_P3_IGNORED_ADDITIONS) == ISSUE_206_P3_IGNORED_SHA256, "changed Issue #206 Phase 3 ignored addition inventory"
 assert set(ISSUE_206_P3_IGNORED_ADDITIONS) <= issue_206_p3_live_ignored, "missing Issue #206 Phase 3 ignored control"
 assert len(issue_206_p3_live_ignored) == ISSUE_206_P2_LIVE_IGNORED_COUNT + ISSUE_206_P3_IGNORED_ADDITIONS_COUNT == ISSUE_206_P3_LIVE_IGNORED_COUNT, "unexpected live Issue #206 Phase 3 ignored control count"
 assert inventory_digest(issue_206_p3_live_ignored) == ISSUE_206_P3_LIVE_IGNORED_SHA256, "changed live Issue #206 Phase 3 ignored control inventory"
@@ -965,7 +966,7 @@ assert all(issue_206_p2_complete_actual.get(identity) == "ok" for identity in IS
 assert not (set(ISSUE_206_P2_ADDITIONS) & (stage_n1_ignored | issue_206_p2_live_ignored)), "Issue #206 Phase 2 active and ignored inventories overlap"
 
 assert len(ISSUE_206_P2_IGNORED_ADDITIONS) == ISSUE_206_P2_IGNORED_ADDITIONS_COUNT, "unexpected Issue #206 Phase 2 ignored addition definition count"
-assert inventory_digest(ISSUE_206_P2_IGNORED_ADDITIONS) == ISSUE_206_P2_IGNORED_ADDITIONS_SHA256, "changed Issue #206 Phase 2 ignored addition inventory"
+assert inventory_digest(ISSUE_206_P2_IGNORED_ADDITIONS) == ISSUE_206_P2_IGNORED_SHA256, "changed Issue #206 Phase 2 ignored addition inventory"
 assert set(ISSUE_206_P2_IGNORED_ADDITIONS) <= issue_206_p2_live_ignored, "missing Issue #206 Phase 2 ignored control"
 assert len(issue_206_p2_live_ignored) == ISSUE_206_P1_LIVE_IGNORED_COUNT + ISSUE_206_P2_IGNORED_ADDITIONS_COUNT == ISSUE_206_P2_LIVE_IGNORED_COUNT, "unexpected live Issue #206 Phase 2 ignored control count"
 assert inventory_digest(issue_206_p2_live_ignored) == ISSUE_206_P2_LIVE_IGNORED_SHA256, "changed live Issue #206 Phase 2 ignored control inventory"
@@ -1006,7 +1007,7 @@ assert all(issue_206_p1_complete_actual.get(identity) == "ok" for identity in IS
 assert not (set(ISSUE_206_P1_ADDITIONS) & (stage_n1_ignored | issue_206_p1_live_ignored)), "Issue #206 Phase 1 active and ignored inventories overlap"
 
 assert len(ISSUE_206_P1_IGNORED_ADDITIONS) == ISSUE_206_P1_IGNORED_ADDITIONS_COUNT, "unexpected Issue #206 Phase 1 ignored addition definition count"
-assert inventory_digest(ISSUE_206_P1_IGNORED_ADDITIONS) == ISSUE_206_P1_IGNORED_ADDITIONS_SHA256, "changed Issue #206 Phase 1 ignored addition inventory"
+assert inventory_digest(ISSUE_206_P1_IGNORED_ADDITIONS) == ISSUE_206_P1_IGNORED_SHA256, "changed Issue #206 Phase 1 ignored addition inventory"
 assert set(ISSUE_206_P1_IGNORED_ADDITIONS) <= issue_206_p1_live_ignored, "missing Issue #206 Phase 1 ignored control"
 assert len(issue_206_p1_live_ignored) == ISSUE_255_P3_LIVE_IGNORED_COUNT + ISSUE_206_P1_IGNORED_ADDITIONS_COUNT == ISSUE_206_P1_LIVE_IGNORED_COUNT, "unexpected live Issue #206 Phase 1 ignored control count"
 assert inventory_digest(issue_206_p1_live_ignored) == ISSUE_206_P1_LIVE_IGNORED_SHA256, "changed live Issue #206 Phase 1 ignored control inventory"
@@ -1102,7 +1103,7 @@ assert all(issue_255_p1_complete_actual.get(identity) == "ok" for identity in IS
 assert not (set(ISSUE_255_P1_ADDITIONS) & (stage_n1_ignored | issue_255_p1_live_ignored)), "Issue #255 Phase 1 active and ignored inventories overlap"
 
 assert len(ISSUE_255_P1_IGNORED_ADDITIONS) == ISSUE_255_P1_IGNORED_ADDITIONS_COUNT, "unexpected Issue #255 Phase 1 ignored addition definition count"
-assert inventory_digest(ISSUE_255_P1_IGNORED_ADDITIONS) == ISSUE_255_P1_IGNORED_ADDITIONS_SHA256, "changed Issue #255 Phase 1 ignored addition inventory"
+assert inventory_digest(ISSUE_255_P1_IGNORED_ADDITIONS) == ISSUE_255_P1_IGNORED_SHA256, "changed Issue #255 Phase 1 ignored addition inventory"
 assert set(ISSUE_255_P1_IGNORED_ADDITIONS) <= issue_255_p1_live_ignored, "missing Issue #255 Phase 1 ignored control"
 assert len(issue_255_p1_live_ignored) == ISSUE_228_LIVE_IGNORED_COUNT + ISSUE_255_P1_IGNORED_ADDITIONS_COUNT == ISSUE_255_P1_LIVE_IGNORED_COUNT, "unexpected live Issue #255 Phase 1 ignored control count"
 assert inventory_digest(issue_255_p1_live_ignored) == ISSUE_255_P1_LIVE_IGNORED_SHA256, "changed live Issue #255 Phase 1 ignored control inventory"
@@ -1353,7 +1354,7 @@ assert all(issue_186a_complete_actual.get(identity) == "ok" for identity in ISSU
 assert not (set(ISSUE_186A_ADDITIONS) & (stage_n1_ignored | issue_186a_live_ignored)), "Issue #186a active and ignored inventories overlap"
 
 assert len(ISSUE_186A_IGNORED_ADDITIONS) == ISSUE_186A_IGNORED_ADDITIONS_COUNT, "unexpected Issue #186a ignored addition definition count"
-assert inventory_digest(ISSUE_186A_IGNORED_ADDITIONS) == ISSUE_186A_IGNORED_ADDITIONS_SHA256, "changed Issue #186a ignored addition inventory"
+assert inventory_digest(ISSUE_186A_IGNORED_ADDITIONS) == ISSUE_186A_IGNORED_SHA256, "changed Issue #186a ignored addition inventory"
 assert set(ISSUE_186A_IGNORED_ADDITIONS) <= issue_186a_live_ignored, "missing Issue #186a ignored control"
 assert len(issue_186a_live_ignored) == STAGE_N2B2B_LIVE_IGNORED_COUNT + ISSUE_186A_IGNORED_ADDITIONS_COUNT == ISSUE_186A_LIVE_IGNORED_COUNT, "unexpected live Issue #186a ignored control count"
 assert inventory_digest(issue_186a_live_ignored) == ISSUE_186A_LIVE_IGNORED_SHA256, "changed live Issue #186a ignored control inventory"
