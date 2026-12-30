@@ -2533,8 +2533,7 @@ fn stage_n2_cm4f_qemu_three_way_corpus_and_trap_parity() {
                     prepare_execution_with_profile(&source, adm_limits, &sel).unwrap()
                 } else {
                     prepare_execution(&source, adm_limits).unwrap()
-                }
-                ;
+                };
                 let (ll_elf, c_elf) = build_cm4f_qemu_pair(
                     &exec,
                     root,
