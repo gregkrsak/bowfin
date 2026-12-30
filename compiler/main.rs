@@ -75,7 +75,7 @@ fn run() -> Result<(), i32> {
     // exit code 0 and rejecting extra trailing arguments with exit code 2.
     if matches!(
         command.as_str(),
-        "check" | "verify" | "run" | "build" | "audit"
+        "check" | "verify" | "run" | "build" | "audit" | "tie"
     ) && matches!(args.peek().map(String::as_str), Some("--help" | "-h"))
     {
         let _ = args.next();
@@ -90,7 +90,7 @@ fn run() -> Result<(), i32> {
     // misinterpreting it as a subcommand flag or positional source path.
     if matches!(
         command.as_str(),
-        "check" | "verify" | "run" | "build" | "audit"
+        "check" | "verify" | "run" | "build" | "audit" | "tie"
     ) && args.peek().map(String::as_str) == Some("--help-profiles")
     {
         eprintln!("error: unexpected arguments alongside --help-profiles");
@@ -103,6 +103,10 @@ fn run() -> Result<(), i32> {
 
     if command == "build" {
         return run_build(args);
+    }
+
+    if command == "tie" {
+        return run_tie(args);
     }
 
     // Unknown top-level commands fail closed on stderr with exit code 2 and a
@@ -120,6 +124,7 @@ fn run() -> Result<(), i32> {
     // check, help flags mixed with other arguments, unknown flags, and extra
     // input paths fail closed with exit code 2.
     let mut path: Option<String> = None;
+    let mut manifest_path: Option<String> = None;
     let mut require_proof = false;
     let mut lint = lint_reporting::Settings::default();
     let mut level_seen = false;
@@ -128,6 +133,22 @@ fn run() -> Result<(), i32> {
         if arg == "--help" || arg == "-h" || arg == "--help-profiles" {
             eprintln!("error: unexpected arguments alongside {arg}");
             return Err(2);
+        }
+        if arg == "--manifest" {
+            if manifest_path.is_some() {
+                eprintln!("error: duplicate --manifest option");
+                return Err(2);
+            }
+            let Some(value) = args.next() else {
+                eprintln!("error: missing --manifest path value");
+                return Err(2);
+            };
+            if value.is_empty() || value.len() > 4096 {
+                eprintln!("error: invalid --manifest path");
+                return Err(2);
+            }
+            manifest_path = Some(value);
+            continue;
         }
         if arg == "--require-proof" {
             if command != "verify" {
@@ -164,10 +185,39 @@ fn run() -> Result<(), i32> {
         path = Some(arg);
     }
 
-    let Some(path) = path else {
-        eprintln!("error: missing .bow input path");
-        print_usage();
+    if manifest_path.is_some() && path.is_some() {
+        eprintln!("error: cannot combine --manifest with an explicit .bow input path");
         return Err(2);
+    }
+
+    let path = if let Some(explicit_bow) = path {
+        explicit_bow
+    } else if let Some(explicit_manifest) = manifest_path {
+        let loaded =
+            bowfin_compiler::tie::load_and_verify_bowfin_project(Path::new(&explicit_manifest))
+                .map_err(|msg| {
+                    eprintln!("error: {msg}");
+                    2
+                })?;
+        loaded.entry_path.to_string_lossy().into_owned()
+    } else {
+        match fs::symlink_metadata(bowfin_compiler::tie::BOWFIN_MANIFEST_FILENAME) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("error: missing .bow input path");
+                print_usage();
+                return Err(2);
+            }
+            _ => {
+                let loaded = bowfin_compiler::tie::load_and_verify_bowfin_project(Path::new(
+                    bowfin_compiler::tie::BOWFIN_MANIFEST_FILENAME,
+                ))
+                .map_err(|msg| {
+                    eprintln!("error: {msg}");
+                    2
+                })?;
+                loaded.entry_path.to_string_lossy().into_owned()
+            }
+        }
     };
     require_bow_source_path(&path)?;
 
@@ -247,7 +297,7 @@ fn run() -> Result<(), i32> {
             "verified supported integer contracts"
         } else {
             "checked supported integer contracts"
-        };
+        } ;
         println!("{status}: {path}");
         if ordinary > 0 {
             println!("  ordinary MIR control-flow lowering passed: {} functions (not executed or verified)", mir.functions().len());
@@ -352,17 +402,20 @@ Usage:
   {COMMAND} run <file.bow> --function <name> [options]
   {COMMAND} audit <file.bow> --function <name> --profile sensor-demo [options]
   {COMMAND} build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm [<path>] | --emit-c [<path>]) [options]
+  {COMMAND} tie pack <source-dir> -o <out.tie> [--chip-dir <dir>]
+  {COMMAND} tie verify <file.tie>
   {COMMAND} --help | -h | help
   {COMMAND} <command> --help | -h
   {COMMAND} --help-profiles
   {COMMAND} --version | -V
 
 Commands:
-  check    Type-check, ownership-check, and effect-check a .bow file
+  check    Type-check, ownership-check, and effect-check a .bow file or bowfin.toml project
   verify   Verify contracts (use --require-proof to require >= 1 proof)
   run      Execute a .bow program in the reference interpreter
-  build    Compile a .bow program (--experimental-native)
+  build    Compile a .bow program (--experimental-native) or bowfin.toml project
   audit    Inspect execution trace and custody audit output
+  tie      Package or verify an offline Target Interface Encapsulation (.tie) archive
   help     Print this complete CLI reference
 
 Global Options:
@@ -371,6 +424,7 @@ Global Options:
   -V, --version                      Print the Bowfin version and release codename and exit 0
 
 check & verify Options:
+  --manifest <path>                  Load bowfin.toml project manifest (auto-discovered in current directory)
   --require-proof                    (verify only) Require >= 1 proven verified function body
   --allow commentless-source         Suppress warnings for nonempty .bow files with no // comments
   --warn commentless-source          Warn on nonempty .bow files with no // comments (default)
@@ -414,6 +468,7 @@ run & audit Options:
   (Also accepts --allow, --warn, --deny commentless-source and --max-lint-report-bytes.)
 
 build Options:
+  --manifest <path>                  Load bowfin.toml project manifest (auto-discovered in current directory)
   --function <name>                  Entry function identifier to compile (required)
   --experimental-native              Enable experimental Stage N2B-2 native compilation (required)
   --target <triple>                  Select native target triple (x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu, or thumbv7em-none-eabihf)
@@ -439,6 +494,10 @@ build Options:
    --max-tokens, --max-identifier-bytes, --max-frontend-work, --max-traversal-depth,
    --max-alias-depth, --max-alias-work, --max-admission-storage, --max-diagnostic-storage,
    --max-output-bytes, --allow, --warn, --deny, and --max-lint-report-bytes.)
+
+tie Options:
+  -o, --output <out.tie>             Destination path for bowfin tie pack (.tie archive)
+  --chip-dir <dir>                   Optional shared MCU silicon directory packaged under chip/
 
 Exit Codes:
   0    Success (checks/proofs passed, program completed, or welcome/help/version printed)
@@ -882,22 +941,187 @@ fn run_execution(mut args: impl Iterator<Item = String>, audit: bool) -> Result<
     }
 }
 
+fn run_tie(args: impl Iterator<Item = String>) -> Result<(), i32> {
+    let mut args = args.peekable();
+    let Some(action) = args.next() else {
+        eprintln!(
+            "usage: {COMMAND} tie <pack <source-dir> -o <out.tie> [--chip-dir <dir>] | verify <file.tie>>"
+        );
+        return Err(2);
+    };
+    if action == "--help" || action == "-h" || action == "--help-profiles" {
+        eprintln!("error: unexpected arguments alongside {action}");
+        return Err(2);
+    }
+
+    match action.as_str() {
+        "pack" => {
+            let mut source_dir: Option<PathBuf> = None;
+            let mut chip_dir: Option<PathBuf> = None;
+            let mut output_path: Option<PathBuf> = None;
+
+            while let Some(arg) = args.next() {
+                if arg == "--help" || arg == "-h" || arg == "--help-profiles" {
+                    eprintln!("error: unexpected arguments alongside {arg}");
+                    return Err(2);
+                }
+                if arg == "-o" || arg == "--output" {
+                    if output_path.is_some() {
+                        eprintln!("error: duplicate -o / --output option for '{COMMAND} tie pack'");
+                        return Err(2);
+                    }
+                    let Some(val) = args.next() else {
+                        eprintln!("error: missing output path after {arg}");
+                        return Err(2);
+                    };
+                    if val.is_empty() || val.len() > 4096 {
+                        eprintln!("error: invalid output path for '{COMMAND} tie pack'");
+                        return Err(2);
+                    }
+                    output_path = Some(PathBuf::from(val));
+                    continue;
+                }
+                if arg == "--chip-dir" {
+                    if chip_dir.is_some() {
+                        eprintln!("error: duplicate --chip-dir option for '{COMMAND} tie pack'");
+                        return Err(2);
+                    }
+                    let Some(val) = args.next() else {
+                        eprintln!("error: missing directory path after --chip-dir");
+                        return Err(2);
+                    };
+                    if val.is_empty() || val.len() > 4096 {
+                        eprintln!("error: invalid --chip-dir path for '{COMMAND} tie pack'");
+                        return Err(2);
+                    }
+                    chip_dir = Some(PathBuf::from(val));
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    eprintln!("error: unknown '{COMMAND} tie pack' option '{arg}'");
+                    return Err(2);
+                }
+                if source_dir.is_some() {
+                    eprintln!("error: unexpected extra positional argument '{arg}' for '{COMMAND} tie pack'");
+                    return Err(2);
+                }
+                if arg.is_empty() || arg.len() > 4096 {
+                    eprintln!("error: invalid source directory path for '{COMMAND} tie pack'");
+                    return Err(2);
+                }
+                source_dir = Some(PathBuf::from(arg));
+            }
+
+            let Some(src_dir) = source_dir else {
+                eprintln!(
+                    "error: missing <source-dir> for '{COMMAND} tie pack'
+usage: {COMMAND} tie pack <source-dir> -o <out.tie> [--chip-dir <dir>]"
+                );
+                return Err(2);
+            };
+            let Some(out_path) = output_path else {
+                eprintln!(
+                    "error: '{COMMAND} tie pack' requires -o <out.tie>
+usage: {COMMAND} tie pack <source-dir> -o <out.tie> [--chip-dir <dir>]"
+                );
+                return Err(2);
+            };
+
+            let verified = bowfin_compiler::tie::pack_board_tie_directory(
+                &src_dir,
+                chip_dir.as_deref(),
+                &out_path,
+            )
+            .map_err(|msg| {
+                eprintln!("error: {msg}");
+                2
+            })?;
+            write_stdout(&format!(
+                "{}  {}
+",
+                verified.sha3_256_hex(),
+                out_path.display()
+            ))
+        }
+        "verify" => {
+            let mut tie_file: Option<PathBuf> = None;
+            for arg in args {
+                if arg == "--help" || arg == "-h" || arg == "--help-profiles" {
+                    eprintln!("error: unexpected arguments alongside {arg}");
+                    return Err(2);
+                }
+                if arg.starts_with('-') {
+                    eprintln!("error: unknown '{COMMAND} tie verify' option '{arg}'");
+                    return Err(2);
+                }
+                if tie_file.is_some() {
+                    eprintln!(
+                        "error: unexpected extra argument '{arg}' for '{COMMAND} tie verify'"
+                    );
+                    return Err(2);
+                }
+                if arg.is_empty() || arg.len() > 4096 {
+                    eprintln!("error: invalid .tie path for '{COMMAND} tie verify'");
+                    return Err(2);
+                }
+                tie_file = Some(PathBuf::from(arg));
+            }
+
+            let Some(target_tie) = tie_file else {
+                eprintln!(
+                    "error: missing <file.tie> for '{COMMAND} tie verify'
+usage: {COMMAND} tie verify <file.tie>"
+                );
+                return Err(2);
+            };
+
+            let verified =
+                bowfin_compiler::tie::verify_board_tie_file(&target_tie).map_err(|msg| {
+                    eprintln!("error: {msg}");
+                    2
+                })?;
+            write_stdout(&format!(
+                "{}  {}
+",
+                verified.sha3_256_hex(),
+                target_tie.display()
+            ))
+        }
+        other => {
+            eprintln!("error: unknown tie subcommand '{other}' (expected 'pack' or 'verify')");
+            Err(2)
+        }
+    }
+}
+
 fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     use execution::{
         admit_native_build_for_target, AdmissionLimits, CortexM4fFirmwareOptions,
-        CortexM4fMemoryMap, NativeBackend, NativeBuildError, NativeBuildRequest, NativeOutputMode,
-        NativeRejectionDiagnostic, NativeTarget, TargetEnvironment,
+        CortexM4fMemoryBudgets, CortexM4fMemoryMap, NativeBackend, NativeBuildError,
+        NativeBuildRequest, NativeOutputMode, NativeRejectionDiagnostic, NativeTarget,
+        TargetEnvironment,
     };
 
     let mut args = args.peekable();
-    let Some(path) = args.next() else {
+    if args.peek().is_none()
+        && matches!(
+            fs::symlink_metadata(bowfin_compiler::tie::BOWFIN_MANIFEST_FILENAME),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+    {
         eprintln!(
             "usage: {COMMAND} build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm | --emit-c) [-o <output>]"
         );
         return Err(2);
+    }
+
+    let positional_path: Option<String> = match args.peek() {
+        Some(first) if !first.starts_with('-') => args.next(),
+        _ => None,
     };
 
     let mut admission = AdmissionLimits::default();
+    let mut manifest_path: Option<PathBuf> = None;
     let mut entry = None;
     let mut experimental_native = false;
     let mut requested_target: Option<NativeTarget> = None;
@@ -937,6 +1161,14 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         // missing option values.
         if flag == "--help" || flag == "-h" || flag == "--help-profiles" {
             eprintln!("error: unexpected arguments alongside {flag}");
+            return Err(2);
+        }
+        if !flag.starts_with('-') {
+            if manifest_path.is_some() {
+                eprintln!("error: cannot combine --manifest with an explicit .bow input path");
+            } else {
+                eprintln!("error: unexpected positional build argument '{flag}'");
+            }
             return Err(2);
         }
         let dedup_key = if flag == "--output" {
@@ -1008,6 +1240,14 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             continue;
         }
         match flag.as_str() {
+            "--manifest" => {
+                if value.is_empty() || value.len() > 4096 {
+                    eprintln!("error: invalid --manifest path");
+                    return Err(2);
+                }
+                manifest_path = Some(PathBuf::from(value));
+                continue;
+            }
             "--function" => {
                 if value.is_empty() || value.len() > AdmissionLimits::MAX.identifier_bytes {
                     eprintln!("error: selected function name exceeds supported maximum");
@@ -1158,20 +1398,86 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         eprintln!("error: too many build options");
         return Err(2);
     }
-    if !experimental_native {
+    if positional_path.is_some() && manifest_path.is_some() {
+        eprintln!("error: cannot combine --manifest with an explicit .bow input path");
+        return Err(2);
+    }
+
+    let loaded_project = if positional_path.is_some() {
+        None
+    } else if let Some(explicit_manifest) = &manifest_path {
+        Some(
+            bowfin_compiler::tie::load_and_verify_bowfin_project(explicit_manifest).map_err(
+                |msg| {
+                    eprintln!("error: {msg}");
+                    2
+                },
+            )?,
+        )
+    } else {
+        match fs::symlink_metadata(bowfin_compiler::tie::BOWFIN_MANIFEST_FILENAME) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "usage: {COMMAND} build <file.bow> --function <name> --experimental-native (--backend <llvm|c> | --emit-llvm | --emit-c) [-o <output>]"
+                );
+                return Err(2);
+            }
+            _ => Some(
+                bowfin_compiler::tie::load_and_verify_bowfin_project(Path::new(
+                    bowfin_compiler::tie::BOWFIN_MANIFEST_FILENAME,
+                ))
+                .map_err(|msg| {
+                    eprintln!("error: {msg}");
+                    2
+                })?,
+            ),
+        }
+    };
+
+    let path = match (&positional_path, &loaded_project) {
+        (Some(explicit_bow), None) => explicit_bow.clone(),
+        (None, Some(proj)) => proj.entry_path.to_string_lossy().into_owned(),
+        _ => unreachable!("resolved either explicit .bow path or bowfin.toml project"),
+    };
+
+    if loaded_project.is_none() && !experimental_native {
         eprintln!(
             "error: native compilation is experimental in Stage N2B-2; pass --experimental-native (or use '{COMMAND} run' for interpreter execution)"
         );
         return Err(2);
     }
-    let Some(entry) = entry else {
-        eprintln!("error: build requires --function <name>");
-        return Err(2);
+
+    let entry = match (entry, &loaded_project) {
+        (Some(cli_fn), _) => cli_fn,
+        (None, Some(proj)) => proj
+            .manifest
+            .project
+            .function
+            .clone()
+            .unwrap_or_else(|| "main".to_owned()),
+        (None, None) => {
+            eprintln!("error: build requires --function <name>");
+            return Err(2);
+        }
     };
+
     if emit_llvm && emit_c {
         eprintln!("error: --emit-llvm and --emit-c cannot be combined");
         return Err(2);
     }
+
+    let effective_backend = match (backend, &loaded_project) {
+        (Some(cli_b), _) => Some(cli_b),
+        (None, Some(proj)) if !emit_llvm && !emit_c => Some(
+            proj.manifest
+                .target
+                .as_ref()
+                .and_then(|t| t.backend)
+                .unwrap_or(NativeBackend::Llvm),
+        ),
+        (None, _) => None,
+    };
+
     let mode = if emit_llvm {
         if backend == Some(NativeBackend::C) {
             eprintln!("error: --emit-llvm conflicts with --backend c");
@@ -1184,7 +1490,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             return Err(2);
         }
         NativeOutputMode::EmitC17
-    } else if let Some(b) = backend {
+    } else if let Some(b) = effective_backend {
         NativeOutputMode::Executable(b)
     } else {
         eprintln!("error: build requires --backend <llvm|c>, --emit-llvm, or --emit-c");
@@ -1195,6 +1501,23 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         eprintln!("error: output path specified more than once");
         return Err(2);
     }
+
+    if let Some(proj) = &loaded_project {
+        if let Some(target_spec) = &proj.manifest.target {
+            if let Some(cli_target) = requested_target {
+                if cli_target != target_spec.triple {
+                    eprintln!(
+                        "error: --target '{}' conflicts with bowfin.toml [target].triple '{}'",
+                        cli_target.triple(),
+                        target_spec.triple.triple()
+                    );
+                    return Err(2);
+                }
+            }
+            requested_target = Some(target_spec.triple);
+        }
+    }
+
     let host_target = NativeTarget::host();
     let selected_target = match requested_target.or(host_target) {
         Some(target) => target,
@@ -1209,13 +1532,13 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     // Reject freestanding Cortex-M4F memory-map and .bin/.uf2 firmware flags
     // fail-closed (exit code 2) whenever the target is not thumbv7em-none-eabihf
     // or the output mode is offline textual emission rather than native linking.
-    let has_firmware_cli_flag = flash_origin_override.is_some()
+    let has_manual_map_or_family_cli_flag = flash_origin_override.is_some()
         || flash_size_override.is_some()
         || sram_origin_override.is_some()
         || sram_size_override.is_some()
-        || bin_output.is_some()
-        || uf2_output.is_some()
         || uf2_family.is_some();
+    let has_firmware_cli_flag =
+        has_manual_map_or_family_cli_flag || bin_output.is_some() || uf2_output.is_some();
     if has_firmware_cli_flag {
         if selected_target != NativeTarget::Thumbv7emNoneEabihf {
             eprintln!(
@@ -1231,17 +1554,56 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
             return Err(2);
         }
     }
-    if uf2_family.is_some() && uf2_output.is_none() {
-        eprintln!("error: --uf2-family requires --uf2-out <path>");
-        return Err(2);
-    }
 
-    let memory_map = CortexM4fMemoryMap {
-        flash_origin: flash_origin_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.flash_origin),
-        flash_size: flash_size_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.flash_size),
-        sram_origin: sram_origin_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.sram_origin),
-        sram_size: sram_size_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.sram_size),
+    let mut memory_budgets = CortexM4fMemoryBudgets::default();
+    let memory_map = if let Some(verified_tie) = loaded_project
+        .as_ref()
+        .and_then(|p| p.verified_tie.as_ref())
+    {
+        if has_manual_map_or_family_cli_flag {
+            eprintln!(
+                "error: manual Cortex-M4F memory-map and --uf2-family CLI overrides cannot be combined with a pinned Board Tie (.tie) in bowfin.toml"
+            );
+            return Err(2);
+        }
+        let proj = loaded_project.as_ref().unwrap();
+        if matches!(mode, NativeOutputMode::Executable(_))
+            && inline_output.is_none()
+            && explicit_output.is_none()
+            && bin_output.is_none()
+            && uf2_output.is_none()
+        {
+            let stem = &proj.manifest.project.name;
+            bin_output = Some(proj.project_root.join(format!("{stem}.bin")));
+            if (verified_tie.manifest.memory.memory_map.flash_origin & 0xFF) == 0 {
+                uf2_output = Some(proj.project_root.join(format!("{stem}.uf2")));
+            }
+        }
+        if matches!(mode, NativeOutputMode::Executable(_)) {
+            if uf2_output.is_some() {
+                uf2_family = verified_tie.manifest.memory.uf2_family;
+            }
+            memory_budgets = CortexM4fMemoryBudgets {
+                max_flash_bytes: verified_tie.manifest.memory.max_flash_bytes,
+                max_sram_bytes: verified_tie.manifest.memory.max_sram_bytes,
+            };
+            verified_tie.manifest.memory.memory_map
+        } else {
+            CortexM4fMemoryMap::DEFAULT
+        }
+    } else {
+        if uf2_family.is_some() && uf2_output.is_none() {
+            eprintln!("error: --uf2-family requires --uf2-out <path>");
+            return Err(2);
+        }
+        CortexM4fMemoryMap {
+            flash_origin: flash_origin_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.flash_origin),
+            flash_size: flash_size_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.flash_size),
+            sram_origin: sram_origin_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.sram_origin),
+            sram_size: sram_size_override.unwrap_or(CortexM4fMemoryMap::DEFAULT.sram_size),
+        }
     };
+
     if selected_target == NativeTarget::Thumbv7emNoneEabihf
         && matches!(mode, NativeOutputMode::Executable(_))
     {
@@ -1300,12 +1662,50 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     require_bow_source_path(&path)?;
     let output_path = match inline_output.or(explicit_output) {
         Some(p) => p,
-        None => derive_default_build_output(&path, mode, selected_target)?,
+        None => {
+            if let Some(proj) = &loaded_project {
+                let derived = derive_default_build_output(
+                    &proj.manifest.project.name,
+                    mode,
+                    selected_target,
+                )?;
+                proj.project_root.join(derived)
+            } else {
+                derive_default_build_output(&path, mode, selected_target)?
+            }
+        }
     };
     let src_path_ref = Path::new(&path);
     if paths_collide(src_path_ref, &output_path) {
         eprintln!("error: output path collides with input source path");
         return Err(2);
+    }
+    if let Some(proj) = &loaded_project {
+        let mut protected_inputs: Vec<PathBuf> = vec![proj.manifest_path.clone()];
+        if let Some(binding) = proj
+            .manifest
+            .target
+            .as_ref()
+            .and_then(|t| t.tie_binding.as_ref())
+        {
+            protected_inputs.push(proj.project_root.join(&binding.tie_path));
+        }
+        for protected in &protected_inputs {
+            if paths_collide(protected, &output_path)
+                || bin_output
+                    .as_deref()
+                    .is_some_and(|bp| paths_collide(protected, bp))
+                || uf2_output
+                    .as_deref()
+                    .is_some_and(|up| paths_collide(protected, up))
+            {
+                eprintln!(
+                    "error: build output path collides with project manifest or Board Tie archive '{}'",
+                    protected.display()
+                );
+                return Err(2);
+            }
+        }
     }
     if let Some(bin_p) = &bin_output {
         if paths_collide(src_path_ref, bin_p) || paths_collide(&output_path, bin_p) {
@@ -1435,7 +1835,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
         uf2_output_path: uf2_output,
         uf2_family_id: uf2_family,
     };
-    match session.finish_with_firmware(&request, &firmware) {
+    match session.finish_with_firmware_and_budgets(&request, &firmware, memory_budgets) {
         Ok(summary) => {
             if print_sha3 {
                 let mut report = format!(
