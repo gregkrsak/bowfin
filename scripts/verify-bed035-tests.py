@@ -656,6 +656,36 @@ ISSUE_206_P3_LIVE_IGNORED_COUNT = 29
 ISSUE_206_P3_LIVE_IGNORED_SHA256 = "c34b886f540eb224294dc0cd903650cf7cb0072f4c235cec3d9b4b6e0ad94e7e"
 ISSUE_206_P3_COMPLETE_COUNT = 2916
 ISSUE_206_P3_COMPLETE_SHA256 = "6a1191d52866254c7bec714d181f3b25fc8b5042c94e351ddd7c95224c58fdd7"
+
+# Issue #206 / #261 Phase 4 (Target #3 PR 4 of 4: zero-dependency minimal TOML
+# subset parser, deterministic STORED ZIP .tie archive writer and in-memory
+# IEEE 802.3 CRC-32 reader, bowfin.toml and tie.toml Schema 1 loaders with
+# pre-parse SHA3-256 verification and explicit trusted = true authorization,
+# two-layer --chip-dir bowfin tie pack / bowfin tie verify CLI subcommands,
+# pre-commit Cortex-M4F Flash/SRAM budget ceiling enforcement, and live Direct
+# LLVM + Restricted C17 + QEMU Tier-1 bootloader-safe qualification). Peeled
+# prior to Issue #206 Phase 3 projection so every predecessor manifest, target
+# count, and SHA-256 digest stays byte-identical while hash-pinning the complete
+# live 40-target active (2,921) and 30-test Stage N2 ignored workspace
+# inventories across both Linux and Windows runners.
+ISSUE_206_P4_ADDITIONS = {
+    "lib.rs::execution::native_v2::driver::tests::cortex_m4f_phase4_driver_enforces_board_tie_flash_and_sram_budget_ceilings_atomically": "issue_206_p4_driver_board_tie_flash_and_sram_budget_ceilings",
+    "lib.rs::tie::tests::board_tie_packager_manifest_loader_and_trust_sha3_gates_fail_closed": "issue_206_p4_board_tie_packager_manifest_trust_and_preparse_sha3",
+    "lib.rs::tie::toml::tests::toml_subset_parser_decodes_valid_manifests_and_rejects_malformed_inputs": "issue_206_p4_pure_rust_minimal_toml_subset_parser",
+    "lib.rs::tie::zip::tests::deterministic_stored_zip_round_trips_crc32_and_rejects_tampering_and_traversal": "issue_206_p4_deterministic_stored_zip_crc32_reader_and_writer",
+    "tests/execution_cli.rs::target_3_phase4_cli_board_tie_pack_verify_manifest_and_fail_closed_gates": "issue_206_p4_cli_tie_pack_verify_manifest_and_fail_closed_gates",
+}
+ISSUE_206_P4_ADDITIONS_COUNT = 5
+ISSUE_206_P4_ADDITIONS_SHA256 = "8340b5dc8177d399e9d392e87bacc2cddd1342e3bf2d65bc58fa6b6654c1775c"
+ISSUE_206_P4_IGNORED_ADDITIONS = {
+    "tests/execution_cli.rs::stage_n2_cm4f_phase4_tier1_board_tie_manifest_llvm_and_c17_qualification": "issue_206_p4_cm4f_tier1_board_tie_llvm_c17_and_qemu_4k_qualification",
+}
+ISSUE_206_P4_IGNORED_ADDITIONS_COUNT = 1
+ISSUE_206_P4_IGNORED_ADDITIONS_SHA256 = "581bbb38df6c25c052379fbb6b62124ec2eaf1483f90912aec6ed921a88e6877"
+ISSUE_206_P4_LIVE_IGNORED_COUNT = 30
+ISSUE_206_P4_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
+ISSUE_206_P4_COMPLETE_COUNT = 2921
+ISSUE_206_P4_COMPLETE_SHA256 = "22262f20d54072b182d24f8bf87b011d2f33153bf3a7a13727fbabeef0490e95"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -781,7 +811,48 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Issue-#206-Phase-3 (Target #3 Phase 3)
+# First verify and hash-pin the live post-Issue-#206-Phase-4 (Target #3 Phase 4)
+# active and ignored test inventories across all 40 Cargo targets before peeling
+# bowfin.toml, deterministic STORED ZIP .tie, Board Tie pack/verify, Flash/SRAM
+# budget ceiling, and Tier-1 qualification controls to recover the exact Issue
+# #206 Phase 3 inventory.
+issue_206_p4_complete_actual = dict(actual)
+issue_206_p4_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_206_P4_ADDITIONS) == ISSUE_206_P4_ADDITIONS_COUNT, "unexpected Issue #206 Phase 4 addition definition count"
+assert inventory_digest(ISSUE_206_P4_ADDITIONS) == ISSUE_206_P4_ADDITIONS_SHA256, "changed Issue #206 Phase 4 addition inventory"
+assert all(issue_206_p4_complete_actual.get(identity) == "ok" for identity in ISSUE_206_P4_ADDITIONS), "missing or failing Issue #206 Phase 4 active control"
+assert not (set(ISSUE_206_P4_ADDITIONS) & (stage_n1_ignored | issue_206_p4_live_ignored)), "Issue #206 Phase 4 active and ignored inventories overlap"
+
+assert len(ISSUE_206_P4_IGNORED_ADDITIONS) == ISSUE_206_P4_IGNORED_ADDITIONS_COUNT, "unexpected Issue #206 Phase 4 ignored addition definition count"
+assert inventory_digest(ISSUE_206_P4_IGNORED_ADDITIONS) == ISSUE_206_P4_IGNORED_ADDITIONS_SHA256, "changed Issue #206 Phase 4 ignored addition inventory"
+assert set(ISSUE_206_P4_IGNORED_ADDITIONS) <= issue_206_p4_live_ignored, "missing Issue #206 Phase 4 ignored control"
+assert len(issue_206_p4_live_ignored) == ISSUE_206_P3_LIVE_IGNORED_COUNT + ISSUE_206_P4_IGNORED_ADDITIONS_COUNT == ISSUE_206_P4_LIVE_IGNORED_COUNT, "unexpected live Issue #206 Phase 4 ignored control count"
+assert inventory_digest(issue_206_p4_live_ignored) == ISSUE_206_P4_LIVE_IGNORED_SHA256, "changed live Issue #206 Phase 4 ignored control inventory"
+
+assert len(issue_206_p4_complete_actual) == ISSUE_206_P3_COMPLETE_COUNT + ISSUE_206_P4_ADDITIONS_COUNT == ISSUE_206_P4_COMPLETE_COUNT, "unexpected Issue #206 Phase 4 complete test count"
+assert inventory_digest(issue_206_p4_complete_actual) == ISSUE_206_P4_COMPLETE_SHA256, "changed Issue #206 Phase 4 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_206_p4_complete_actual.items()
+    if identity not in ISSUE_206_P4_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_206_P4_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+ignored_groups = [
+    [(name, outcome) for name, outcome in ig_group if target + "::" + name not in ISSUE_206_P4_IGNORED_ADDITIONS]
+    for target, ig_group in zip(targets, ignored_groups)
+]
+stage_n2a_ignored = {
+    identity
+    for identity in issue_206_p4_live_ignored
+    if identity not in ISSUE_206_P4_IGNORED_ADDITIONS
+}
+summaries = [len(group) for group in groups]
+
+# Next verify and hash-pin the projected post-Issue-#206-Phase-3 (Target #3 Phase 3)
 # active and ignored test inventories across all 40 Cargo targets before peeling
 # pure-Rust SHA3-256, parameterized Cortex-M4F memory-map, and .bin / .uf2
 # packaging and round-trip auditor controls to recover the exact Issue #206
@@ -2176,3 +2247,19 @@ for identity, classification in sorted(ISSUE_206_P3_IGNORED_ADDITIONS.items()):
 print(f"Issue #206 Phase 3 additions SHA-256: {inventory_digest(ISSUE_206_P3_ADDITIONS)}")
 print(f"Issue #206 Phase 3 live ignored controls SHA-256: {inventory_digest(issue_206_p3_live_ignored)}")
 print(f"Issue #206 Phase 3 live complete inventory SHA-256: {inventory_digest(issue_206_p3_complete_actual)}")
+
+assert not (set(issue_206_p3_complete_actual) & set(ISSUE_206_P4_ADDITIONS)), "Issue #206 Phase 4 addition substitutes a predecessor identity"
+assert set(issue_206_p4_complete_actual) == set(issue_206_p3_complete_actual) | set(ISSUE_206_P4_ADDITIONS), "unexpected or missing Issue #206 Phase 4 complete-profile identity"
+print(
+    f"Issue #206 Phase 4 (Target #3 Cortex-M4F / #261) complete-profile reconciliation: {ISSUE_206_P3_COMPLETE_COUNT} exact Issue #206 Phase 3 predecessors + "
+    f"{ISSUE_206_P4_ADDITIONS_COUNT} classified bowfin.toml/tie/Tier-1 Phase 4 active additions = "
+    f"{ISSUE_206_P4_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_206_P4_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_206_P4_ADDITIONS.items()):
+    print(f"Issue #206 Phase 4 control: {identity}; class={classification}")
+for identity, classification in sorted(ISSUE_206_P4_IGNORED_ADDITIONS.items()):
+    print(f"Issue #206 Phase 4 ignored control: {identity}; class={classification}")
+print(f"Issue #206 Phase 4 additions SHA-256: {inventory_digest(ISSUE_206_P4_ADDITIONS)}")
+print(f"Issue #206 Phase 4 live ignored controls SHA-256: {inventory_digest(issue_206_p4_live_ignored)}")
+print(f"Issue #206 Phase 4 live complete inventory SHA-256: {inventory_digest(issue_206_p4_complete_actual)}")
