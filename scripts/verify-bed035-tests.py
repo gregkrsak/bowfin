@@ -586,7 +586,7 @@ ISSUE_206_P1_ADDITIONS = {
     "tests/execution_cli.rs::target_3_phase1_cli_cortex_m4f_offline_emit_default_elf_derivation_and_fail_closed_link": "issue_206_p1_cli_cortex_m4f_offline_emit_and_fail_closed_link",
 }
 ISSUE_206_P1_ADDITIONS_COUNT = 3
-ISSUE_206_P1_ADDITIONS_SHA256 = "3e8711dc8daac70f0d536e2d9eaa919229f68a0f898684933ae5ae2ca79530"
+ISSUE_206_P1_ADDITIONS_SHA256 = "3e8711dc8daac70f0d536e2d9eaa919229f68a0f89868684933ae5ae2ca79530"
 ISSUE_206_P1_IGNORED_ADDITIONS = {
     "lib.rs::execution::native_v2::driver::tests::cortex_m4f_llvm18_corpus_object_codegen_and_portable_i128_c17_parity": "issue_206_p1_llvm18_arm_elf_corpus_and_portable_i128_c17_parity",
 }
