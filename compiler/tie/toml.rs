@@ -777,7 +777,7 @@ pub fn parse_toml_subset(source: &str) -> Result<TomlDocument, TomlParseError> {
         // Parse key = value assignment inside the active [table].
         let Some(eq_pos) = trimmed.find('=') else {
             return Err(TomlParseError {
-                line,
+                line: line_no,
                 message: "expected [table] header or 'key = value' assignment".to_owned(),
             });
         };
