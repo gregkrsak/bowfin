@@ -478,14 +478,101 @@ fn audit_compiled_runtime_object(
 // on production builds, and bounded SRAM footprint on freestanding ARM
 // Cortex-M4F), writing output_path atomically only on success so non-compliant
 // binaries never materialize at the requested destination.
-fn driver_paths_collide(a: &Path, b: &Path) -> bool {
+// Normalize a candidate input or output path for pre-write collision detection
+// even when the target file or intermediate subdirectories do not yet exist on
+// disk (the normal clean-build state).
+//
+// Resolves relative paths against base_dir (current_dir), strips CurDir (.)
+// segments, collapses ParentDir (..) segments against preceding normal
+// components, and canonicalizes the deepest existing prefix at each step so
+// symlinked parent directories (such as link_dir/fw.elf vs real_dir/fw.elf or
+// link_dir/../sibling/fw.elf) and non-existent relative aliases (fw.elf vs
+// ./fw.elf or sub/../fw.elf) normalize to an identical PathBuf.
+fn normalize_path_for_collision_with_base(path: &Path, base_dir: Option<&Path>) -> PathBuf {
+    use std::path::Component;
+
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(cwd) = base_dir {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    if let Ok(canon) = fs::canonicalize(&joined) {
+        return canon;
+    }
+
+    let mut acc = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Prefix(pre) => acc.push(pre.as_os_str()),
+            Component::RootDir => {
+                acc.push(Component::RootDir.as_os_str());
+                if let Ok(canon) = fs::canonicalize(&acc) {
+                    acc = canon;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&acc) {
+                    acc = canon;
+                }
+                match acc.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        acc.pop();
+                        if !acc.as_os_str().is_empty() {
+                            if let Ok(canon) = fs::canonicalize(&acc) {
+                                acc = canon;
+                            }
+                        }
+                    }
+                    Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                    None | Some(Component::ParentDir) | Some(Component::CurDir) => {
+                        acc.push(Component::ParentDir.as_os_str());
+                    }
+                }
+            }
+            Component::Normal(seg) => {
+                acc.push(seg);
+                if let Ok(canon) = fs::canonicalize(&acc) {
+                    acc = canon;
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// Determine whether two candidate input or output paths designate the same
+/// filesystem location, handling non-existent target files on clean builds,
+/// relative ./ and .. aliases, and symlinked ancestor directories.
+#[doc(hidden)]
+pub fn paths_collide_normalized(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
+    }
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
     }
     if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
         return ca == cb;
     }
-    false
+    let cwd = env::current_dir().ok();
+    let na = normalize_path_for_collision_with_base(a, cwd.as_deref());
+    let nb = normalize_path_for_collision_with_base(b, cwd.as_deref());
+    na == nb
+}
+
+fn driver_paths_collide(a: &Path, b: &Path) -> bool {
+    paths_collide_normalized(a, b)
 }
 
 fn validate_firmware_options(
@@ -686,20 +773,22 @@ fn audit_and_write_linked_executable_with_firmware(
     }
 
     let primary_sha3 = sha3_256(exe_bytes);
-    write_file_atomically(output_path, exe_bytes, true)?;
+    let mut batch: Vec<(&Path, &[u8], bool)> = vec![(output_path, exe_bytes, true)];
+    if let Some((ref path, ref bytes, _)) = staged_bin {
+        batch.push((path.as_path(), bytes.as_slice(), false));
+    }
+    if let Some((ref path, ref bytes, _)) = staged_uf2 {
+        batch.push((path.as_path(), bytes.as_slice(), false));
+    }
+    write_files_atomically(&batch)?;
 
-    let (bin_output_path, bin_sha3_256) = if let Some((path, bytes, digest)) = staged_bin {
-        write_file_atomically(&path, &bytes, false)?;
-        (Some(path), Some(digest))
-    } else {
-        (None, None)
+    let (bin_output_path, bin_sha3_256) = match staged_bin {
+        Some((path, _, digest)) => (Some(path), Some(digest)),
+        None => (None, None),
     };
-
-    let (uf2_output_path, uf2_sha3_256) = if let Some((path, bytes, digest)) = staged_uf2 {
-        write_file_atomically(&path, &bytes, false)?;
-        (Some(path), Some(digest))
-    } else {
-        (None, None)
+    let (uf2_output_path, uf2_sha3_256) = match staged_uf2 {
+        Some((path, _, digest)) => (Some(path), Some(digest)),
+        None => (None, None),
     };
 
     Ok(NativeBuildArtifactsSummary {
@@ -1455,20 +1544,19 @@ fn run_checked_tool(cmd: &mut Command, step_label: &str) -> Result<(), NativeBui
     Ok(())
 }
 
-fn write_file_atomically(
-    output_path: &Path,
-    bytes: &[u8],
-    executable: bool,
-) -> Result<(), NativeBuildError> {
-    write_file_atomically_with_seq(output_path, bytes, executable, &DRIVER_SEQ)
+// Concrete handle for an exclusively created, synced temporary sibling file
+// staged inside its destination parent directory prior to final atomic rename.
+struct StagedOutputFile {
+    staging_path: PathBuf,
+    destination_path: PathBuf,
 }
 
-fn write_file_atomically_with_seq(
+fn stage_file_atomically_with_seq(
     output_path: &Path,
     bytes: &[u8],
     #[cfg_attr(not(unix), allow(unused_variables))] executable: bool,
     seq_counter: &AtomicU64,
-) -> Result<(), NativeBuildError> {
+) -> Result<StagedOutputFile, NativeBuildError> {
     if output_path.as_os_str().is_empty() {
         return Err(NativeBuildError::Toolchain("empty output path".to_owned()));
     }
@@ -1505,7 +1593,7 @@ fn write_file_atomically_with_seq(
         )));
     };
 
-    let write_res = (|| -> Result<(), std::io::Error> {
+    let prep_res = (|| -> Result<(), std::io::Error> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -1514,16 +1602,76 @@ fn write_file_atomically_with_seq(
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
         }
-        fs::rename(&staging, output_path)?;
         Ok(())
     })();
 
-    if let Err(err) = write_res {
+    if let Err(err) = prep_res {
         let _ = fs::remove_file(&staging);
         return Err(NativeBuildError::Toolchain(format!(
             "failed to write output artifact '{}': {err}",
             output_path.display()
         )));
+    }
+
+    Ok(StagedOutputFile {
+        staging_path: staging,
+        destination_path: output_path.to_path_buf(),
+    })
+}
+
+fn write_file_atomically(
+    output_path: &Path,
+    bytes: &[u8],
+    executable: bool,
+) -> Result<(), NativeBuildError> {
+    write_file_atomically_with_seq(output_path, bytes, executable, &DRIVER_SEQ)
+}
+
+fn write_file_atomically_with_seq(
+    output_path: &Path,
+    bytes: &[u8],
+    executable: bool,
+    seq_counter: &AtomicU64,
+) -> Result<(), NativeBuildError> {
+    let staged = stage_file_atomically_with_seq(output_path, bytes, executable, seq_counter)?;
+    if let Err(err) = fs::rename(&staged.staging_path, &staged.destination_path) {
+        let _ = fs::remove_file(&staged.staging_path);
+        return Err(NativeBuildError::Toolchain(format!(
+            "failed to write output artifact '{}': {err}",
+            output_path.display()
+        )));
+    }
+    Ok(())
+}
+
+// Stage and sync exclusive sibling temporary files for every requested output
+// artifact BEFORE committing any final fs::rename so a missing parent
+// directory, permission failure, or I/O failure on a companion .bin or .uf2
+// artifact unlinks all staged temporary siblings and leaves zero newly created
+// primary .elf or .bin files on disk.
+fn write_files_atomically(targets: &[(&Path, &[u8], bool)]) -> Result<(), NativeBuildError> {
+    let mut staged: Vec<StagedOutputFile> = Vec::with_capacity(targets.len());
+    for &(dest, bytes, executable) in targets {
+        match stage_file_atomically_with_seq(dest, bytes, executable, &DRIVER_SEQ) {
+            Ok(item) => staged.push(item),
+            Err(err) => {
+                for prev in &staged {
+                    let _ = fs::remove_file(&prev.staging_path);
+                }
+                return Err(err);
+            }
+        }
+    }
+    for (idx, item) in staged.iter().enumerate() {
+        if let Err(err) = fs::rename(&item.staging_path, &item.destination_path) {
+            for rem in &staged[idx..] {
+                let _ = fs::remove_file(&rem.staging_path);
+            }
+            return Err(NativeBuildError::Toolchain(format!(
+                "failed to write output artifact '{}': {err}",
+                item.destination_path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -4922,5 +5070,182 @@ fi
             assert_eq!(uf2_audit.base_address, 0x0000_4000);
             assert_eq!(uf2_audit.family_id, Some(0x5511_4460));
         }
+    }
+
+    // Verify PR #265 adversarial review repairs [F-265-01] and [F-265-04]:
+    // 1. [F-265-01] Equivalent non-existent output path aliases (./, .., and
+    //    symlinked parent directories) are detected as colliding and rejected
+    //    fail-closed before writing any file.
+    // 2. [F-265-04] Multi-artifact firmware builds stage and sync all sibling
+    //    temporary files before committing renames, leaving zero newly created
+    //    .elf, .bin, .uf2, or .bowfin-stage-*.tmp files on disk when a
+    //    companion --bin-out or --uf2-out parent directory does not exist.
+    #[test]
+    fn f265_01_and_04_driver_normalizes_nonexistent_colliding_paths_and_stages_all_outputs_before_commit(
+    ) {
+        use std::path::Path;
+
+        use super::super::abi::NativeTarget;
+        use super::super::elf_arm_audit::tests::{
+            build_synthetic_cortex_m4f_elf, SyntheticCortexM4fElfSpec,
+        };
+        use super::super::elf_arm_audit::{
+            CortexM4fMemoryMap, CORTEX_M4F_SRAM_ORIGIN, CORTEX_M4F_SRAM_SIZE_BYTES,
+        };
+        use super::{
+            audit_and_write_linked_executable_with_firmware,
+            normalize_path_for_collision_with_base, paths_collide_normalized,
+            validate_firmware_options, CortexM4fFirmwareOptions,
+        };
+
+        let scratch = ScratchWorkspace::new("f265-01-04-driver").expect("scratch");
+        let sub_dir = scratch.dir.join("sub");
+        fs::create_dir(&sub_dir).unwrap();
+
+        // 1. Non-existent relative ./ and .. aliases normalize to identical targets.
+        assert_eq!(
+            normalize_path_for_collision_with_base(Path::new("fw.elf"), Some(&scratch.dir)),
+            normalize_path_for_collision_with_base(Path::new("./fw.elf"), Some(&scratch.dir))
+        );
+        assert_eq!(
+            normalize_path_for_collision_with_base(Path::new("fw.elf"), Some(&scratch.dir)),
+            normalize_path_for_collision_with_base(Path::new("sub/../fw.elf"), Some(&scratch.dir))
+        );
+        assert_eq!(
+            normalize_path_for_collision_with_base(Path::new("fw.elf"), Some(&scratch.dir)),
+            normalize_path_for_collision_with_base(
+                Path::new("missing_sub/../fw.elf"),
+                Some(&scratch.dir)
+            )
+        );
+        assert_ne!(
+            normalize_path_for_collision_with_base(Path::new("fw.elf"), Some(&scratch.dir)),
+            normalize_path_for_collision_with_base(Path::new("./fw.bin"), Some(&scratch.dir))
+        );
+
+        let abs_fw = scratch.dir.join("fw.elf");
+        let dot_alias = scratch.dir.join(".").join("fw.elf");
+        let parent_alias = sub_dir.join("..").join("fw.elf");
+        assert!(!abs_fw.exists());
+        assert!(paths_collide_normalized(&abs_fw, &dot_alias));
+        assert!(paths_collide_normalized(&abs_fw, &parent_alias));
+        assert!(!paths_collide_normalized(
+            &abs_fw,
+            &scratch.dir.join("fw.bin")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_out_dir = scratch.dir.join("real_out");
+            let link_out_dir = scratch.dir.join("link_out");
+            fs::create_dir(&real_out_dir).unwrap();
+            symlink(&real_out_dir, &link_out_dir).unwrap();
+
+            assert!(paths_collide_normalized(
+                &real_out_dir.join("fw.elf"),
+                &link_out_dir.join("fw.elf")
+            ));
+            assert!(paths_collide_normalized(
+                &real_out_dir.join("nested_uncreated").join("fw.uf2"),
+                &link_out_dir.join("nested_uncreated").join("fw.uf2")
+            ));
+        }
+
+        let uf2_map = CortexM4fMemoryMap {
+            flash_origin: 0x0000_4000,
+            flash_size: 496 * 1024,
+            sram_origin: CORTEX_M4F_SRAM_ORIGIN,
+            sram_size: CORTEX_M4F_SRAM_SIZE_BYTES,
+        };
+
+        // 2. validate_firmware_options rejects non-existent ./ and .. collisions
+        //    across (-o, --bin-out), (-o, --uf2-out), and (--bin-out, --uf2-out).
+        let req_primary = NativeBuildRequest {
+            mode: NativeOutputMode::Executable(NativeBackend::C),
+            output_path: abs_fw.clone(),
+            llc_override: None,
+            gcc_override: None,
+        };
+        for bad_fw in [
+            CortexM4fFirmwareOptions {
+                memory_map: uf2_map,
+                bin_output_path: Some(dot_alias.clone()),
+                uf2_output_path: None,
+                uf2_family_id: None,
+            },
+            CortexM4fFirmwareOptions {
+                memory_map: uf2_map,
+                bin_output_path: None,
+                uf2_output_path: Some(parent_alias.clone()),
+                uf2_family_id: Some(0x5511_4460),
+            },
+            CortexM4fFirmwareOptions {
+                memory_map: uf2_map,
+                bin_output_path: Some(scratch.dir.join("fw.bin")),
+                uf2_output_path: Some(scratch.dir.join(".").join("fw.bin")),
+                uf2_family_id: Some(0x5511_4460),
+            },
+        ] {
+            let err =
+                validate_firmware_options(NativeTarget::Thumbv7emNoneEabihf, &req_primary, &bad_fw)
+                    .expect_err("non-existent colliding output alias must fail closed");
+            assert!(err.to_string().contains("collides"), "{err}");
+            assert!(!err.to_string().as_bytes().contains(&0x60));
+        }
+
+        // 3. [F-265-04] Missing companion --bin-out or --uf2-out parent directory
+        //    aborts during pre-rename staging and leaves zero newly created .elf,
+        //    .bin, .uf2, or .bowfin-stage-*.tmp files in out_dir.
+        let valid_4k_elf = build_synthetic_cortex_m4f_elf(&SyntheticCortexM4fElfSpec {
+            data_bytes: &[0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80],
+            ..SyntheticCortexM4fElfSpec::compliant_at_map(&uf2_map)
+        });
+        let clean_out_dir = scratch.dir.join("atomic_stage_probe");
+        fs::create_dir(&clean_out_dir).unwrap();
+        let primary_elf = clean_out_dir.join("partial.elf");
+        let valid_bin = clean_out_dir.join("partial.bin");
+        let missing_uf2 = clean_out_dir.join("missing_uf2_parent").join("fw.uf2");
+        let missing_bin = clean_out_dir.join("missing_bin_parent").join("fw.bin");
+
+        let uf2_parent_err = audit_and_write_linked_executable_with_firmware(
+            NativeTarget::Thumbv7emNoneEabihf,
+            false,
+            false,
+            &valid_4k_elf,
+            &primary_elf,
+            &CortexM4fFirmwareOptions {
+                memory_map: uf2_map,
+                bin_output_path: Some(valid_bin.clone()),
+                uf2_output_path: Some(missing_uf2),
+                uf2_family_id: Some(0x5511_4460),
+            },
+        )
+        .expect_err("missing --uf2-out parent directory must fail closed");
+        assert!(!uf2_parent_err.to_string().as_bytes().contains(&0x60));
+        assert!(
+            fs::read_dir(&clean_out_dir).unwrap().next().is_none(),
+            "clean_out_dir must contain zero partial .elf/.bin or temp staging files after failed --uf2-out staging"
+        );
+
+        let bin_parent_err = audit_and_write_linked_executable_with_firmware(
+            NativeTarget::Thumbv7emNoneEabihf,
+            false,
+            false,
+            &valid_4k_elf,
+            &primary_elf,
+            &CortexM4fFirmwareOptions {
+                memory_map: uf2_map,
+                bin_output_path: Some(missing_bin),
+                uf2_output_path: None,
+                uf2_family_id: None,
+            },
+        )
+        .expect_err("missing --bin-out parent directory must fail closed");
+        assert!(!bin_parent_err.to_string().as_bytes().contains(&0x60));
+        assert!(
+            fs::read_dir(&clean_out_dir).unwrap().next().is_none(),
+            "clean_out_dir must contain zero partial .elf or temp staging files after failed --bin-out staging"
+        );
     }
 }
