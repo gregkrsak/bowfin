@@ -41,6 +41,7 @@ pub use native_v2::driver::{
 #[doc(hidden)]
 pub use native_v2::driver::{
     compile_cortex_m4f_qemu_semihosting_elf, compile_cortex_m4f_qemu_semihosting_elf_with_map,
+    paths_collide_normalized,
 };
 pub use native_v2::elf_arm_audit::{
     audit_arm_cortex_m4f_elf_bytes, audit_arm_cortex_m4f_elf_bytes_with_map,
@@ -50,7 +51,8 @@ pub use native_v2::elf_arm_audit::{
     CORTEX_M4F_FLASH_ORIGIN, CORTEX_M4F_SRAM_END, CORTEX_M4F_SRAM_ORIGIN,
     CORTEX_M4F_SRAM_SIZE_BYTES, CORTEX_M4F_SYSTEM_SPACE_BASE, CORTEX_M4F_VECTOR_TABLE_ALIGN_BYTES,
     EF_ARM_ABI_FLOAT_HARD, EF_ARM_EABIMASK, EF_ARM_EABI_VER5, MAX_CORTEX_M4F_NORMAL_SRAM_BYTES,
-    MAX_CORTEX_M4F_SENSOR_DEMO_SRAM_BYTES, MIN_CORTEX_M4F_STACK_RESERVE_BYTES,
+    MAX_CORTEX_M4F_SENSOR_DEMO_SRAM_BYTES, MAX_CORTEX_M4F_VECTOR_TABLE_BYTES,
+    MIN_CORTEX_M4F_STACK_RESERVE_BYTES,
 };
 #[doc(hidden)]
 pub use native_v2::elf_arm_audit::{

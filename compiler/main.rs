@@ -1550,13 +1550,7 @@ fn derive_default_build_output(
 }
 
 fn paths_collide(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
-        return ca == cb;
-    }
-    false
+    execution::paths_collide_normalized(a, b)
 }
 
 // These controls are CLI policy only; semantic preparation never parses them.
@@ -1737,5 +1731,49 @@ mod tests {
         assert_eq!(parse_cli_u32("0x1_0000_0000"), None);
         assert_eq!(parse_cli_u32("4294967296"), None);
         assert_eq!(parse_cli_u32("0x100000000"), None);
+    }
+
+    // Verify [F-265-01] CLI paths_collide detects equivalent non-existent
+    // ./, .., and symlinked-parent output path aliases on clean builds.
+    #[test]
+    fn f265_01_cli_paths_collide_normalizes_nonexistent_relative_and_symlink_aliases() {
+        use std::path::Path;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::paths_collide;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bowfin-main-f265-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+        assert!(paths_collide(Path::new("fw.elf"), Path::new("./fw.elf")));
+        assert!(paths_collide(
+            Path::new("sub/../fw.elf"),
+            Path::new("./fw.elf")
+        ));
+        assert!(paths_collide(
+            &dir.join("fw.bin"),
+            &dir.join("sub").join("..").join("fw.bin")
+        ));
+        assert!(!paths_collide(&dir.join("fw.elf"), &dir.join("fw.bin")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_dir = dir.join("real_d");
+            let link_dir = dir.join("link_d");
+            std::fs::create_dir(&real_dir).unwrap();
+            symlink(&real_dir, &link_dir).unwrap();
+            assert!(paths_collide(
+                &real_dir.join("fw.uf2"),
+                &link_dir.join("fw.uf2")
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
