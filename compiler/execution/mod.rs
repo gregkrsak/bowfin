@@ -32,9 +32,9 @@ pub use native_v2::custody_view::{
 };
 pub use native_v2::driver::{
     admit_native_build, admit_native_build_for_target, encode_trusted_audit_event,
-    CortexM4fFirmwareOptions, NativeBackend, NativeBuildArtifactsSummary, NativeBuildError,
-    NativeBuildRequest, NativeBuildSession, NativeOutputMode, NativeRejectionDiagnostic,
-    NativeRejectionSiteSummary,
+    CortexM4fFirmwareOptions, CortexM4fMemoryBudgets, NativeBackend, NativeBuildArtifactsSummary,
+    NativeBuildError, NativeBuildRequest, NativeBuildSession, NativeOutputMode,
+    NativeRejectionDiagnostic, NativeRejectionSiteSummary,
 };
 // Keep test-only Layer-A QEMU semihosting helpers hidden from public cargo doc
 // API documentation while remaining accessible to workspace integration tests.

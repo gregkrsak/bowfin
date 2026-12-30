@@ -17,6 +17,7 @@ pub mod resolve;
 #[cfg(test)]
 mod run_reporting;
 pub mod source_facts;
+pub mod tie;
 pub mod trusted;
 pub mod types;
 pub mod verify;
