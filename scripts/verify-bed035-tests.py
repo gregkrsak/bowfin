@@ -694,6 +694,30 @@ ISSUE_206_P4_LIVE_IGNORED_COUNT = 30
 ISSUE_206_P4_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
 ISSUE_206_P4_COMPLETE_COUNT = 2928
 ISSUE_206_P4_COMPLETE_SHA256 = "e9053df5deb142cc9900ed88929e788e9399020aa922e4369180f5e9190c8d5d"
+
+# Issue #267 (cross-platform ValidatedOutputPath safety choke-point, sanitized
+# control/backtick-free path diagnostics, non-regular destination refusal,
+# directory-segment case-collision rejection in .tie archives, and shared
+# table-driven ADVERSARIAL_OUTPUT_PATH_MATRIX across all output-producing CLI
+# commands, targets, firmware sidecars, and Board Tie packaging/verification).
+# Peeled prior to Issue #206 Phase 4 projection so every predecessor manifest,
+# target count, and SHA-256 digest stays byte-identical while hash-pinning the
+# complete live 40-target active (2,934) and 30-test Stage N2 ignored workspace
+# inventories across both Linux and Windows runners.
+ISSUE_267_ADDITIONS = {
+    "lib.rs::execution::native_v2::driver::tests::issue_267_driver_enforces_shared_adversarial_path_matrix_before_toolchain_or_staging": "issue_267_driver_validated_output_path_and_shared_matrix",
+    "lib.rs::output_path::tests::validated_output_path_enforces_shared_adversarial_matrix_and_non_regular_guards": "issue_267_validated_output_path_unit_matrix_and_non_regular_guards",
+    "lib.rs::tie::tests::issue_267_tie_pack_and_entry_allowlist_enforce_shared_adversarial_path_matrix": "issue_267_tie_pack_and_entry_shared_matrix",
+    "lib.rs::tie::zip::tests::issue_267_zip_entry_paths_enforce_shared_adversarial_matrix_and_segment_case_collisions": "issue_267_zip_entry_shared_matrix_and_segment_case_collisions",
+    "main.rs::tests::issue_267_derive_default_build_output_rejects_adversarial_stems_across_all_targets": "issue_267_default_stem_output_validation_across_all_targets",
+    "tests/execution_cli.rs::issue_267_cli_shared_adversarial_output_path_matrix_covers_all_commands_and_targets": "issue_267_cli_shared_adversarial_path_matrix_all_commands_and_targets",
+}
+ISSUE_267_ADDITIONS_COUNT = 6
+ISSUE_267_ADDITIONS_SHA256 = "d3d1644d2949bb86ab812618e82e17f1f096ab83689307a6ebcc07f2e0e71186"
+ISSUE_267_LIVE_IGNORED_COUNT = 30
+ISSUE_267_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
+ISSUE_267_COMPLETE_COUNT = 2934
+ISSUE_267_COMPLETE_SHA256 = "9ee713ec4435cc1ef8c87ed54beae5c810c03460182789917a3e379c1f05d1a3"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -818,6 +842,33 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
+
+# First verify and hash-pin the live post-Issue-#267 active and ignored test
+# inventories across all 40 Cargo targets before peeling ValidatedOutputPath and
+# shared adversarial path matrix controls to recover the exact Issue #206 Phase
+# 4 inventory.
+issue_267_complete_actual = dict(actual)
+issue_267_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_267_ADDITIONS) == ISSUE_267_ADDITIONS_COUNT, "unexpected Issue #267 addition definition count"
+assert inventory_digest(ISSUE_267_ADDITIONS) == ISSUE_267_ADDITIONS_SHA256, "changed Issue #267 addition inventory"
+assert all(issue_267_complete_actual.get(identity) == "ok" for identity in ISSUE_267_ADDITIONS), "missing or failing Issue #267 active control"
+assert not (set(ISSUE_267_ADDITIONS) & (stage_n1_ignored | issue_267_live_ignored)), "Issue #267 active and ignored inventories overlap"
+
+assert len(issue_267_live_ignored) == ISSUE_206_P4_LIVE_IGNORED_COUNT == ISSUE_267_LIVE_IGNORED_COUNT, "unexpected live Issue #267 ignored control count"
+assert inventory_digest(issue_267_live_ignored) == ISSUE_267_LIVE_IGNORED_SHA256, "changed live Issue #267 ignored control inventory"
+
+assert len(issue_267_complete_actual) == ISSUE_206_P4_COMPLETE_COUNT + ISSUE_267_ADDITIONS_COUNT == ISSUE_267_COMPLETE_COUNT, "unexpected Issue #267 complete test count"
+assert inventory_digest(issue_267_complete_actual) == ISSUE_267_COMPLETE_SHA256, "changed Issue #267 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_267_complete_actual.items()
+    if identity not in ISSUE_267_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_267_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
 
 # First verify and hash-pin the live post-Issue-#206-Phase-4 (Target #3 Phase 4)
 # active and ignored test inventories across all 40 Cargo targets before peeling
@@ -2271,3 +2322,17 @@ for identity, classification in sorted(ISSUE_206_P4_IGNORED_ADDITIONS.items()):
 print(f"Issue #206 Phase 4 additions SHA-256: {inventory_digest(ISSUE_206_P4_ADDITIONS)}")
 print(f"Issue #206 Phase 4 live ignored controls SHA-256: {inventory_digest(issue_206_p4_live_ignored)}")
 print(f"Issue #206 Phase 4 live complete inventory SHA-256: {inventory_digest(issue_206_p4_complete_actual)}")
+
+assert not (set(issue_206_p4_complete_actual) & set(ISSUE_267_ADDITIONS)), "Issue #267 addition substitutes a predecessor identity"
+assert set(issue_267_complete_actual) == set(issue_206_p4_complete_actual) | set(ISSUE_267_ADDITIONS), "unexpected or missing Issue #267 complete-profile identity"
+print(
+    f"Issue #267 complete-profile reconciliation: {ISSUE_206_P4_COMPLETE_COUNT} exact Issue #206 Phase 4 predecessors + "
+    f"{ISSUE_267_ADDITIONS_COUNT} classified ValidatedOutputPath/matrix active additions = "
+    f"{ISSUE_267_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_267_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_267_ADDITIONS.items()):
+    print(f"Issue #267 control: {identity}; class={classification}")
+print(f"Issue #267 additions SHA-256: {inventory_digest(ISSUE_267_ADDITIONS)}")
+print(f"Issue #267 live ignored controls SHA-256: {inventory_digest(issue_267_live_ignored)}")
+print(f"Issue #267 live complete inventory SHA-256: {inventory_digest(issue_267_complete_actual)}")
