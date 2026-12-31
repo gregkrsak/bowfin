@@ -6451,3 +6451,272 @@ fn f268_cli_repairs_enforce_out_of_dir_manifest_builds_and_symlink_ancestor_guar
         assert!(valid_real_dir.join("out.c").is_file());
     }
 }
+
+// Regression suite for Issue #269 / Sarah [F-268-05]:
+// Verify that when bowfin executes from <outside_root>/ws (strictly outside
+// std::env::temp_dir()), a pre-existing absolute symbolic-link ancestor
+// pointing outside both current_dir() and temp_dir() into a clean-named
+// subdirectory under a Windows-reserved directory name (such as
+// <outside_root>/AUX/subdir, plus multi-hop indirect and boomerang variants)
+// fails closed with exit code 2 ("Windows reserved device name 'AUX'") across
+// bowfin build (--emit-c and --experimental-native --backend c with a poison
+// gcc sentinel proving external gcc is never invoked) and bowfin tie pack,
+// matching relative symlink behavior while preserving valid out-of-tree
+// portable directory symlinks.
+#[test]
+fn issue_269_cli_rejects_out_of_tree_absolute_symlink_ancestors_under_reserved_dirs() {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ISSUE_269_CLI_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root parent of compiler/");
+    let outside_base: PathBuf = workspace_root.join("target").join(format!(
+        "bowfin-issue-269-cli-{}-{}",
+        std::process::id(),
+        ISSUE_269_CLI_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&outside_base).unwrap();
+    let scratch = CliScratchDir(outside_base);
+
+    let tmp_dir = std::env::temp_dir();
+    let canon_tmp = fs::canonicalize(&tmp_dir).unwrap_or_else(|_| tmp_dir.clone());
+    let canon_root = fs::canonicalize(&scratch.0).unwrap_or_else(|_| scratch.0.clone());
+    assert!(
+        !scratch.0.starts_with(&tmp_dir) && !canon_root.starts_with(&canon_tmp),
+        "Issue #269 CLI scratch root must reside outside std::env::temp_dir()"
+    );
+
+    // On Windows, fs::canonicalize prepends the \\?\ extended-length verbatim
+    // prefix, which ValidatedOutputPath::new intentionally rejects upfront at
+    // the verbatim-namespace gate before inspecting individual path segments.
+    // Keep the Windows CLI root as the ordinary rooted drive path (scratch.0)
+    // while using canon_root on Unix so intermediate ancestor symlinks above
+    // target/ do not confound the fixture.
+    #[cfg(windows)]
+    let test_root = scratch.0.clone();
+    #[cfg(not(windows))]
+    let test_root = canon_root.clone();
+
+    let ws_dir = test_root.join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let ok_src =
+        "// Issue #269 CLI fixture\ntype Small = range 0..10;\nfn main() -> Small { return 1; }\n";
+    fs::write(ws_dir.join("ok.bow"), ok_src).unwrap();
+
+    let poison_marker = test_root.join("issue_269_poison_gcc_invoked");
+
+    #[cfg(windows)]
+    {
+        let poison_gcc = test_root.join("poison_gcc.cmd");
+        fs::write(
+            &poison_gcc,
+            format!(
+                "@echo off\r\necho invoked > \"{}\"\r\nexit /b 1\r\n",
+                poison_marker.display()
+            ),
+        )
+        .unwrap();
+
+        for bad_abs_out in [
+            test_root.join("AUX").join("subdir").join("out.exe"),
+            test_root.join("com1.dir").join("subdir").join("out.exe"),
+        ] {
+            let res = Command::new(bin)
+                .current_dir(&ws_dir)
+                .env("BOWFIN_GCC", &poison_gcc)
+                .args([
+                    "build",
+                    "ok.bow",
+                    "--function",
+                    "main",
+                    "--experimental-native",
+                    "--backend",
+                    "c",
+                    "--gcc",
+                    poison_gcc.to_str().unwrap(),
+                    "-o",
+                    bad_abs_out.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(res.status.code(), Some(2), "{}", bad_abs_out.display());
+            assert!(res.stdout.is_empty());
+            let stderr_text = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr_text.contains("Windows reserved device name"),
+                "{stderr_text}"
+            );
+            assert!(!stderr_text.as_bytes().contains(&0x60), "{stderr_text}");
+            assert!(!poison_marker.exists(), "external gcc must not be invoked");
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let poison_gcc = canon_root.join("poison_gcc.sh");
+        fs::write(
+            &poison_gcc,
+            format!(
+                "#!/bin/sh\necho invoked > '{}'\nexit 1\n",
+                poison_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&poison_gcc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let board_dir = ws_dir.join("board");
+        fs::create_dir_all(&board_dir).unwrap();
+        fs::write(
+            board_dir.join("tie.toml"),
+            "[tie]\nschema = 1\nname = \"feather-m4-can\"\nversion = \"0.1.0\"\ntriple = \"thumbv7em-none-eabihf\"\nchip = \"atsame51j19a\"\n[memory]\nflash_origin = 0x00004000\nflash_size = 507904\nsram_origin = 0x20000000\nsram_size = 196608\nuf2_family = 0x55114460\n",
+        )
+        .unwrap();
+        fs::write(board_dir.join("board.bow"), ok_src).unwrap();
+
+        // Sibling directories under canon_root (<root>/AUX/subdir and
+        // <root>/clean_ext/subdir) sit strictly outside both ws_dir
+        // (current_dir of child bowfin process) and std::env::temp_dir().
+        let aux_sub = canon_root.join("AUX").join("subdir");
+        let clean_sub = canon_root.join("clean_ext").join("subdir");
+        fs::create_dir_all(&aux_sub).unwrap();
+        fs::create_dir_all(&clean_sub).unwrap();
+        assert!(!aux_sub.starts_with(&ws_dir));
+        assert!(!aux_sub.starts_with(&canon_tmp));
+
+        // 1-hop absolute symlink (<ws>/abs_sub_alias -> <root>/AUX/subdir),
+        // matching 1-hop relative symlink (<ws>/rel_sub_alias -> ../AUX/subdir),
+        // 2-hop indirect symlink (<ws>/indirect_sub_alias -> ../hop_aux/subdir
+        // where <root>/hop_aux -> AUX), and 2-hop boomerang symlink
+        // (<ws>/boomerang_sub_alias -> <root>/AUX/hop_clean -> <root>/clean_ext/subdir).
+        symlink(&aux_sub, ws_dir.join("abs_sub_alias")).unwrap();
+        symlink(Path::new("../AUX/subdir"), ws_dir.join("rel_sub_alias")).unwrap();
+        symlink(Path::new("AUX"), canon_root.join("hop_aux")).unwrap();
+        symlink(
+            Path::new("../hop_aux/subdir"),
+            ws_dir.join("indirect_sub_alias"),
+        )
+        .unwrap();
+        let hop_clean = canon_root.join("AUX").join("hop_clean");
+        symlink(&clean_sub, &hop_clean).unwrap();
+        symlink(&hop_clean, ws_dir.join("boomerang_sub_alias")).unwrap();
+
+        for alias_name in [
+            "abs_sub_alias",
+            "rel_sub_alias",
+            "indirect_sub_alias",
+            "boomerang_sub_alias",
+        ] {
+            let emit_arg = format!("{alias_name}/out.c");
+            let emit_res = Command::new(bin)
+                .current_dir(&ws_dir)
+                .args([
+                    "build",
+                    "ok.bow",
+                    "--function",
+                    "main",
+                    "--experimental-native",
+                    "--emit-c",
+                    "-o",
+                    &emit_arg,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                emit_res.status.code(),
+                Some(2),
+                "case '{emit_arg}' unexpectedly exited {:?}: {}",
+                emit_res.status.code(),
+                String::from_utf8_lossy(&emit_res.stderr)
+            );
+            assert!(emit_res.stdout.is_empty(), "{emit_arg}");
+            let emit_stderr = String::from_utf8_lossy(&emit_res.stderr);
+            assert!(
+                emit_stderr.contains("Windows reserved device name 'AUX'"),
+                "case '{emit_arg}': unexpected stderr '{emit_stderr}'"
+            );
+            assert!(!emit_stderr.as_bytes().contains(&0x60), "{emit_stderr}");
+
+            let exec_arg = format!("{alias_name}/out_bin");
+            let exec_res = Command::new(bin)
+                .current_dir(&ws_dir)
+                .env("BOWFIN_GCC", &poison_gcc)
+                .args([
+                    "build",
+                    "ok.bow",
+                    "--function",
+                    "main",
+                    "--experimental-native",
+                    "--backend",
+                    "c",
+                    "--gcc",
+                    poison_gcc.to_str().unwrap(),
+                    "-o",
+                    &exec_arg,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(exec_res.status.code(), Some(2), "{exec_arg}");
+            assert!(exec_res.stdout.is_empty(), "{exec_arg}");
+            let exec_stderr = String::from_utf8_lossy(&exec_res.stderr);
+            assert!(
+                exec_stderr.contains("Windows reserved device name 'AUX'"),
+                "case '{exec_arg}': unexpected stderr '{exec_stderr}'"
+            );
+            assert!(!exec_stderr.as_bytes().contains(&0x60), "{exec_stderr}");
+            assert!(
+                !poison_marker.exists(),
+                "case '{exec_arg}' spawned external gcc despite reserved symlink ancestor"
+            );
+
+            let tie_arg = format!("{alias_name}/board.tie");
+            let tie_res = Command::new(bin)
+                .current_dir(&ws_dir)
+                .args(["tie", "pack", "board", "-o", &tie_arg])
+                .output()
+                .unwrap();
+            assert_eq!(tie_res.status.code(), Some(2), "{tie_arg}");
+            let tie_stderr = String::from_utf8_lossy(&tie_res.stderr);
+            assert!(
+                tie_stderr.contains("Windows reserved device name 'AUX'"),
+                "case '{tie_arg}': unexpected stderr '{tie_stderr}'"
+            );
+            assert!(!tie_stderr.as_bytes().contains(&0x60), "{tie_stderr}");
+        }
+
+        assert!(!aux_sub.join("out.c").exists());
+        assert!(!aux_sub.join("out_bin").exists());
+        assert!(!aux_sub.join("board.tie").exists());
+
+        // Positive control: out-of-workspace, out-of-temp_dir absolute symlink
+        // targeting a clean portable subdirectory succeeds cleanly.
+        symlink(&clean_sub, ws_dir.join("abs_clean_sub_alias")).unwrap();
+        let clean_res = Command::new(bin)
+            .current_dir(&ws_dir)
+            .args([
+                "build",
+                "ok.bow",
+                "--function",
+                "main",
+                "--experimental-native",
+                "--emit-c",
+                "-o",
+                "abs_clean_sub_alias/out.c",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            clean_res.status.code(),
+            Some(0),
+            "clean out-of-tree absolute symlink failed: {}",
+            String::from_utf8_lossy(&clean_res.stderr)
+        );
+        assert!(clean_sub.join("out.c").is_file());
+    }
+}

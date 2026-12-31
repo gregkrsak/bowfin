@@ -180,14 +180,20 @@ pub fn validate_portable_path_component(component: &str, label: &str) -> Result<
 /// ancestor symbolic-link target or canonicalized ancestor directory.
 ///
 /// Relative link targets have every normal segment validated directly. Absolute
-/// link targets and OS-canonicalized paths strip any matching host temp-root or
-/// current-working-directory base prefix first so OS-owned system prefixes above
-/// the workspace or temp directory (such as macOS /var/folders/... or Windows
-/// fs::canonicalize \\?\C:\... prefixes) remain valid while every directory
-/// component inside the workspace, temp sandbox, or target leaf is enforced.
+/// link targets and OS-canonicalized paths strip the longest shared leading
+/// component prefix against host reference bases (current_dir and temp_dir, in
+/// both raw and canonicalized form) and then validate every divergent
+/// Component::Normal segment in the remaining tail (backing up across any
+/// Component::ParentDir traversal inside explicit link targets). This preserves
+/// OS-owned system or home prefixes above the workspace and temp root (such as
+/// macOS /var/folders/... or Windows fs::canonicalize \\?\C:\... prefixes) while
+/// enforcing portable filename and Windows-reserved device rules across all
+/// intermediate and leaf segments of out-of-workspace, out-of-temp_dir targets
+/// (such as <root>/AUX/subdir referenced from <root>/ws).
 fn validate_resolved_symlink_target_path(
     target: &Path,
     allow_os_canonical_verbatim_disk: bool,
+    validate_leaf_even_if_base_prefix: bool,
     label: &str,
 ) -> Result<(), String> {
     let Some(raw_str) = target.to_str() else {
@@ -252,9 +258,13 @@ fn validate_resolved_symlink_target_path(
     }
 
     // For absolute link targets and canonicalized paths, collect candidate host
-    // base prefixes (current_dir and temp_dir, raw and canonicalized) and strip
-    // the longest matching prefix so every component beneath the workspace or
-    // temp root is validated without policing unrelated OS root prefixes.
+    // base prefixes (current_dir and temp_dir, in both raw and canonicalized
+    // form) and determine the longest common leading component prefix shared
+    // with target. Every divergent Component::Normal segment after that shared
+    // ancestor prefix—both intermediate directories and the leaf directory—is
+    // validated through validate_portable_path_component, closing out-of-tree
+    // absolute symlinks (such as <root>/AUX/subdir from <root>/ws or disjoint
+    // /opt/AUX/subdir) without policing pre-existing OS root/home prefixes.
     let mut host_bases: Vec<PathBuf> = Vec::with_capacity(4);
     if let Ok(cwd) = std::env::current_dir() {
         if let Ok(canon_cwd) = fs::canonicalize(&cwd) {
@@ -267,30 +277,63 @@ fn validate_resolved_symlink_target_path(
         host_bases.push(canon_tmp);
     }
     host_bases.push(tmp);
-    host_bases.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
 
-    let mut stripped_any_base = false;
+    let target_comps: Vec<Component<'_>> = target.components().collect();
+    let mut best_shared_len: usize = 0;
     for base in &host_bases {
-        if let Ok(rel_tail) = target.strip_prefix(base) {
-            stripped_any_base = true;
-            for comp in rel_tail.components() {
-                if let Component::Normal(os_seg) = comp {
-                    let seg = os_seg.to_str().ok_or_else(|| {
-                        format!(
-                            "{label}: symbolic-link target '{}' contains non-UTF-8 component",
-                            sanitize_for_diagnostic(raw_str)
-                        )
-                    })?;
-                    validate_portable_path_component(seg, label)?;
-                }
-            }
-            break;
+        let shared_len = target_comps
+            .iter()
+            .zip(base.components())
+            .take_while(|(lhs, rhs)| *lhs == rhs)
+            .count();
+        if shared_len > best_shared_len {
+            best_shared_len = shared_len;
         }
     }
 
-    // Always validate the target's leaf basename even when an absolute symlink
-    // points outside current_dir and temp_dir.
-    if (!stripped_any_base || target.parent().is_some()) && target.file_name().is_some() {
+    // If an explicit uncanonicalized absolute link target contains '..' segments
+    // after the shared host-base prefix (for example, /root/ws/../AUX/subdir),
+    // back start_idx up by the deepest net upward ParentDir climb so every
+    // traversed workspace segment and divergent target segment is validated.
+    let mut depth: isize = 0;
+    let mut min_depth: isize = 0;
+    for comp in &target_comps[best_shared_len..] {
+        match comp {
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < min_depth {
+                    min_depth = depth;
+                }
+            }
+            Component::Normal(_) => {
+                depth += 1;
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    let start_idx = if min_depth < 0 {
+        best_shared_len.saturating_sub((-min_depth) as usize)
+    } else {
+        best_shared_len
+    };
+
+    for comp in &target_comps[start_idx..] {
+        if let Component::Normal(os_seg) = comp {
+            let seg = os_seg.to_str().ok_or_else(|| {
+                format!(
+                    "{label}: symbolic-link target '{}' contains non-UTF-8 component",
+                    sanitize_for_diagnostic(raw_str)
+                )
+            })?;
+            validate_portable_path_component(seg, label)?;
+        }
+    }
+
+    // When target itself equals or is an ancestor prefix of a host base (so
+    // start_idx == target_comps.len(), such as an explicit symlink directly
+    // targeting a directory named AUX that happens to be an ancestor of
+    // current_dir), still validate target's own leaf basename when requested.
+    if validate_leaf_even_if_base_prefix && start_idx >= target_comps.len() {
         if let Some(leaf_os) = target.file_name() {
             let leaf = leaf_os.to_str().ok_or_else(|| {
                 format!(
@@ -310,11 +353,12 @@ fn validate_resolved_symlink_target_path(
 ///    directory (failing closed immediately on dangling symlinks, cyclic links,
 ///    or symlinks to files/devices before any external toolchain runs).
 /// 2. Walk the fs::read_link hop chain (bounded by [MAX_ANCESTOR_SYMLINK_HOPS])
-///    and validate every hop's target components for Windows-reserved device
-///    names and non-portable characters.
+///    and validate every hop's divergent target components (plus any intermediate
+///    resolved parent directory along multi-hop links) for Windows-reserved
+///    device names and non-portable characters.
 /// 3. Validate the fully canonicalized ancestor directory delta so multi-hop
-///    indirect symlinks (such as alias_dir -> hop_dir/sub where hop_dir -> AUX)
-///    cannot bypass portable component enforcement.
+///    indirect symlinks (such as alias_dir -> ../hop_dir/sub where hop_dir -> AUX
+///    outside current_dir and temp_dir) cannot bypass portable component checks.
 fn inspect_ancestor_symlink(
     ancestor: &Path,
     safe_display: &str,
@@ -344,7 +388,7 @@ fn inspect_ancestor_symlink(
                 sanitize_for_diagnostic(&err.to_string())
             )
         })?;
-        validate_resolved_symlink_target_path(&link_target, false, label)?;
+        validate_resolved_symlink_target_path(&link_target, false, true, label)?;
 
         let next_path = if link_target.is_absolute() {
             link_target
@@ -355,6 +399,12 @@ fn inspect_ancestor_symlink(
                 .unwrap_or_else(|| Path::new("."))
                 .join(&link_target)
         };
+
+        if let Some(next_parent) = next_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(canon_parent) = fs::canonicalize(next_parent) {
+                validate_resolved_symlink_target_path(&canon_parent, true, false, label)?;
+            }
+        }
 
         match fs::symlink_metadata(&next_path) {
             Ok(next_meta) if next_meta.file_type().is_symlink() => {
@@ -370,7 +420,7 @@ fn inspect_ancestor_symlink(
     }
 
     if let Ok(canon_anc) = fs::canonicalize(ancestor) {
-        validate_resolved_symlink_target_path(&canon_anc, true, label)?;
+        validate_resolved_symlink_target_path(&canon_anc, true, true, label)?;
     }
 
     Ok(())
@@ -1026,8 +1076,8 @@ mod tests {
 
     use super::{
         is_windows_reserved_device_stem, sanitize_for_diagnostic, validate_portable_path_component,
-        ValidatedOutputPath, ADVERSARIAL_OUTPUT_PATH_MATRIX, MAX_OUTPUT_PATH_BYTES,
-        WINDOWS_RESERVED_DEVICE_STEMS,
+        validate_resolved_symlink_target_path, ValidatedOutputPath, ADVERSARIAL_OUTPUT_PATH_MATRIX,
+        MAX_OUTPUT_PATH_BYTES, WINDOWS_RESERVED_DEVICE_STEMS,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1294,5 +1344,196 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    // Regression suite for Issue #269 / Sarah [F-268-05]:
+    // Verify that explicit absolute symbolic-link targets and canonicalized
+    // symlink targets located strictly outside both std::env::current_dir() and
+    // std::env::temp_dir() validate every intermediate divergent Component::Normal
+    // segment (such as <root>/AUX/subdir, <root>/COM1/nested/clean,
+    // <root>/bad.dir./subdir, and multi-hop indirect/boomerang aliases), failing
+    // closed without regressing valid out-of-tree portable directories or OS
+    // canonical prefixes.
+    #[test]
+    fn issue_269_out_of_tree_absolute_symlink_ancestors_validate_intermediate_segments() {
+        let cwd = std::env::current_dir().unwrap();
+        let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        let tmp = std::env::temp_dir();
+        let canon_tmp = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+
+        // 1. Cross-platform direct unit checks on validate_resolved_symlink_target_path
+        //    using sibling-of-current_dir and root-anchored paths strictly outside
+        //    both current_dir() and temp_dir().
+        let sibling_root = cwd
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join("bowfin_issue_269_synthetic_outside");
+        assert!(!sibling_root.starts_with(&cwd));
+        assert!(!sibling_root.starts_with(&canon_cwd));
+        assert!(!sibling_root.starts_with(&tmp));
+        assert!(!sibling_root.starts_with(&canon_tmp));
+
+        for (bad_target, expected_substr) in [
+            (
+                sibling_root.join("AUX").join("subdir"),
+                "Windows reserved device name 'AUX'",
+            ),
+            (
+                sibling_root.join("com1.ext").join("deep").join("clean"),
+                "Windows reserved device name 'COM1'",
+            ),
+            (
+                sibling_root.join("trailing_dot.").join("subdir"),
+                "ends with a trailing space or dot",
+            ),
+            (
+                sibling_root.join("trailing_space ").join("subdir"),
+                "ends with a trailing space or dot",
+            ),
+            (
+                sibling_root.join("bad*wild").join("subdir"),
+                "contains forbidden character '*'",
+            ),
+        ] {
+            for is_canon in [false, true] {
+                let err = validate_resolved_symlink_target_path(
+                    &bad_target,
+                    is_canon,
+                    true,
+                    "issue-269-unit",
+                )
+                .expect_err("out-of-tree reserved/non-portable intermediate segment must fail");
+                assert!(
+                    err.contains(expected_substr),
+                    "target '{}': expected '{expected_substr}' in '{err}'",
+                    bad_target.display()
+                );
+                assert!(!err.as_bytes().contains(&0x60), "{err}");
+                assert!(!err.chars().any(char::is_control), "{err:?}");
+            }
+        }
+
+        let clean_outside = sibling_root.join("portable_ext").join("subdir");
+        assert!(validate_resolved_symlink_target_path(
+            &clean_outside,
+            false,
+            true,
+            "issue-269-unit"
+        )
+        .is_ok());
+        assert!(validate_resolved_symlink_target_path(
+            &clean_outside,
+            true,
+            true,
+            "issue-269-unit"
+        )
+        .is_ok());
+
+        // 2. End-to-end POSIX filesystem symlink tests rooted in the workspace
+        //    target/ directory (sibling of compiler/, strictly outside both
+        //    current_dir() and std::env::temp_dir()).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace root parent of compiler/");
+            let outside_root = workspace_root.join("target").join(format!(
+                "bowfin-issue-269-unit-{}-{}",
+                std::process::id(),
+                TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&outside_root).unwrap();
+            let canon_outside = fs::canonicalize(&outside_root).unwrap();
+
+            // Prove the scratch tree is genuinely outside both current_dir()
+            // and temp_dir() (raw and canonicalized) so pre-fix host_bases
+            // strip_prefix would have left stripped_any_base == false.
+            assert!(!outside_root.starts_with(&cwd));
+            assert!(!canon_outside.starts_with(&canon_cwd));
+            assert!(!outside_root.starts_with(&tmp));
+            assert!(!canon_outside.starts_with(&canon_tmp));
+
+            let ws_dir = canon_outside.join("ws");
+            let aux_sub = canon_outside.join("AUX").join("subdir");
+            let lpt9_sub = canon_outside.join("lpt9.dir").join("nested").join("leaf");
+            let dot_sub = canon_outside.join("bad_dot.").join("subdir");
+            let clean_sub = canon_outside.join("clean_outside").join("subdir");
+            fs::create_dir_all(&ws_dir).unwrap();
+            fs::create_dir_all(&aux_sub).unwrap();
+            fs::create_dir_all(&lpt9_sub).unwrap();
+            fs::create_dir_all(&dot_sub).unwrap();
+            fs::create_dir_all(&clean_sub).unwrap();
+
+            // Direct 1-hop absolute symlinks into clean-named subdirectories
+            // beneath reserved or non-portable intermediate directories.
+            let abs_aux_sub_link = ws_dir.join("abs_sub_alias");
+            symlink(&aux_sub, &abs_aux_sub_link).unwrap();
+            let err_aux = ValidatedOutputPath::new(&abs_aux_sub_link.join("out.c"), "issue-269-fs")
+                .expect_err("out-of-tree absolute symlink under AUX/subdir must fail closed");
+            assert!(
+                err_aux.contains("Windows reserved device name 'AUX'"),
+                "{err_aux}"
+            );
+            assert!(!err_aux.as_bytes().contains(&0x60), "{err_aux}");
+
+            let abs_lpt9_link = ws_dir.join("abs_lpt9_sub_alias");
+            symlink(&lpt9_sub, &abs_lpt9_link).unwrap();
+            let err_lpt9 = ValidatedOutputPath::new(&abs_lpt9_link.join("out.elf"), "issue-269-fs")
+                .expect_err("out-of-tree absolute symlink under lpt9.dir must fail closed");
+            assert!(
+                err_lpt9.contains("Windows reserved device name 'LPT9'"),
+                "{err_lpt9}"
+            );
+
+            let abs_dot_link = ws_dir.join("abs_dot_sub_alias");
+            symlink(&dot_sub, &abs_dot_link).unwrap();
+            let err_dot = ValidatedOutputPath::new(&abs_dot_link.join("out.c"), "issue-269-fs")
+                .expect_err("out-of-tree absolute symlink under bad_dot. must fail closed");
+            assert!(
+                err_dot.contains("ends with a trailing space or dot"),
+                "{err_dot}"
+            );
+
+            // Multi-hop indirect symlink: ws/indirect_alias -> ../hop_to_aux/subdir
+            // where <outside_root>/hop_to_aux -> AUX.
+            let hop_to_aux = canon_outside.join("hop_to_aux");
+            symlink(Path::new("AUX"), &hop_to_aux).unwrap();
+            let indirect_alias = ws_dir.join("indirect_sub_alias");
+            symlink(Path::new("../hop_to_aux/subdir"), &indirect_alias).unwrap();
+            let err_indirect =
+                ValidatedOutputPath::new(&indirect_alias.join("out.c"), "issue-269-fs")
+                    .expect_err("multi-hop indirect out-of-tree symlink through AUX must fail");
+            assert!(
+                err_indirect.contains("Windows reserved device name 'AUX'"),
+                "{err_indirect}"
+            );
+
+            // Multi-hop boomerang symlink: ws/boomerang_alias -> <outside_root>/AUX/back_hop
+            // where <outside_root>/AUX/back_hop -> <outside_root>/clean_outside/subdir.
+            let back_hop = canon_outside.join("AUX").join("back_hop");
+            symlink(&clean_sub, &back_hop).unwrap();
+            let boomerang_alias = ws_dir.join("boomerang_alias");
+            symlink(&back_hop, &boomerang_alias).unwrap();
+            let err_boomerang =
+                ValidatedOutputPath::new(&boomerang_alias.join("out.c"), "issue-269-fs")
+                    .expect_err("boomerang symlink traversing AUX must fail closed");
+            assert!(
+                err_boomerang.contains("Windows reserved device name 'AUX'"),
+                "{err_boomerang}"
+            );
+
+            // Positive control: out-of-tree absolute symlink targeting a clean
+            // portable subdirectory succeeds cleanly.
+            let abs_clean_link = ws_dir.join("abs_clean_sub_alias");
+            symlink(&clean_sub, &abs_clean_link).unwrap();
+            assert!(
+                ValidatedOutputPath::new(&abs_clean_link.join("out.c"), "issue-269-fs").is_ok(),
+                "out-of-tree absolute symlink to clean portable directory must remain valid"
+            );
+
+            let _ = fs::remove_dir_all(&outside_root);
+        }
     }
 }
