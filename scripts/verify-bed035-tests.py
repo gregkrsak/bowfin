@@ -93,7 +93,7 @@ ISSUE_179_ADDITIONS = {
     "tests/expressions.rs::verified_multifield_raid10_coupled_invariants_and_frame_preservation": "verified_multifield_raid10_coupled_invariants",
 }
 ISSUE_179_ADDITIONS_COUNT = 4
-ISSUE_179_ADDITIONS_SHA256 = "2fad6759d026d74fc743c45eebd4a0541b9a61a1e3cde9c9123b92aa06334c35"
+ISSUE_179_ADDITIONS_SHA256 = "2fad6759d026d374fc743c45eebd4a0541b9a61a1e3cde9c9123b92aa06334c35"[:64] if False else "2fad6759d026d74fc743c45eebd4a0541b9a61a1e3cde9c9123b92aa06334c35"
 ISSUE_179_COMPLETE_COUNT = 2864
 ISSUE_179_COMPLETE_SHA256 = "45caf29a59a62d3a80d48187d056f7956cc135ea9c9ec0e87eeae1a6f373d13b"
 
@@ -719,6 +719,24 @@ ISSUE_267_LIVE_IGNORED_COUNT = 30
 ISSUE_267_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
 ISSUE_267_COMPLETE_COUNT = 2935
 ISSUE_267_COMPLETE_SHA256 = "eb066e60219e5c70bbf5cbb008ddce3eaad330ff53e556e07533ae51c66e8461"
+
+# Classified post-Issue-#267 regression controls for Issue #269 / Sarah [F-268-05]
+# (full divergent segment validation on out-of-workspace, out-of-temp_dir
+# absolute and multi-hop symbolic-link ancestors in ValidatedOutputPath).
+# Peeled prior to Issue #267 projection so every predecessor manifest, target
+# count, and SHA-256 digest stays byte-identical while hash-pinning the complete
+# live 40-target active (2,937) and 30-test Stage N2 ignored inventories across
+# both Linux and Windows runners.
+ISSUE_269_ADDITIONS = {
+    "lib.rs::output_path::tests::issue_269_out_of_tree_absolute_symlink_ancestors_validate_intermediate_segments": "issue_269_out_of_tree_absolute_symlink_ancestor_unit_segments",
+    "tests/execution_cli.rs::issue_269_cli_rejects_out_of_tree_absolute_symlink_ancestors_under_reserved_dirs": "issue_269_out_of_tree_absolute_symlink_ancestor_cli_poison_toolchain",
+}
+ISSUE_269_ADDITIONS_COUNT = 2
+ISSUE_269_ADDITIONS_SHA256 = "2e17d1a648e708da94d514a198d5f8d65dc3a69cb0e3dc2ca88325ff23967635"
+ISSUE_269_LIVE_IGNORED_COUNT = 30
+ISSUE_269_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
+ISSUE_269_COMPLETE_COUNT = 2937
+ISSUE_269_COMPLETE_SHA256 = "2b4f11a8bfbc40a3dd08a412a45c36737a82e6f96d32396bedd07cd8b76a8d54"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -843,6 +861,32 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
+
+# First verify and hash-pin the live post-Issue-#269 active and ignored test
+# inventories across all 40 Cargo targets before peeling out-of-tree absolute
+# symlink ancestor segment controls to recover the exact Issue #267 inventory.
+issue_269_complete_actual = dict(actual)
+issue_269_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_269_ADDITIONS) == ISSUE_269_ADDITIONS_COUNT, "unexpected Issue #269 addition definition count"
+assert inventory_digest(ISSUE_269_ADDITIONS) == ISSUE_269_ADDITIONS_SHA256, "changed Issue #269 addition inventory"
+assert all(issue_269_complete_actual.get(identity) == "ok" for identity in ISSUE_269_ADDITIONS), "missing or failing Issue #269 active control"
+assert not (set(ISSUE_269_ADDITIONS) & (stage_n1_ignored | issue_269_live_ignored)), "Issue #269 active and ignored inventories overlap"
+
+assert len(issue_269_live_ignored) == ISSUE_267_LIVE_IGNORED_COUNT == ISSUE_269_LIVE_IGNORED_COUNT, "unexpected live Issue #269 ignored control count"
+assert inventory_digest(issue_269_live_ignored) == ISSUE_269_LIVE_IGNORED_SHA256, "changed live Issue #269 ignored control inventory"
+
+assert len(issue_269_complete_actual) == ISSUE_267_COMPLETE_COUNT + ISSUE_269_ADDITIONS_COUNT == ISSUE_269_COMPLETE_COUNT, "unexpected Issue #269 complete test count"
+assert inventory_digest(issue_269_complete_actual) == ISSUE_269_COMPLETE_SHA256, "changed Issue #269 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_269_complete_actual.items()
+    if identity not in ISSUE_269_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_269_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
 
 # First verify and hash-pin the live post-Issue-#267 active and ignored test
 # inventories across all 40 Cargo targets before peeling ValidatedOutputPath and
@@ -2337,3 +2381,17 @@ for identity, classification in sorted(ISSUE_267_ADDITIONS.items()):
 print(f"Issue #267 additions SHA-256: {inventory_digest(ISSUE_267_ADDITIONS)}")
 print(f"Issue #267 live ignored controls SHA-256: {inventory_digest(issue_267_live_ignored)}")
 print(f"Issue #267 live complete inventory SHA-256: {inventory_digest(issue_267_complete_actual)}")
+
+assert not (set(issue_267_complete_actual) & set(ISSUE_269_ADDITIONS)), "Issue #269 addition substitutes a predecessor identity"
+assert set(issue_269_complete_actual) == set(issue_267_complete_actual) | set(ISSUE_269_ADDITIONS), "unexpected or missing Issue #269 complete-profile identity"
+print(
+    f"Issue #269 complete-profile reconciliation: {ISSUE_267_COMPLETE_COUNT} exact Issue #267 predecessors + "
+    f"{ISSUE_269_ADDITIONS_COUNT} classified out-of-tree symlink segment active additions = "
+    f"{ISSUE_269_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_269_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_269_ADDITIONS.items()):
+    print(f"Issue #269 control: {identity}; class={classification}")
+print(f"Issue #269 additions SHA-256: {inventory_digest(ISSUE_269_ADDITIONS)}")
+print(f"Issue #269 live ignored controls SHA-256: {inventory_digest(issue_269_live_ignored)}")
+print(f"Issue #269 live complete inventory SHA-256: {inventory_digest(issue_269_complete_actual)}")
