@@ -866,7 +866,7 @@ fn validate_record_range_fields(
             format!("unsupported empty record state in {context}"),
             "verified state records require at least one canonical named-range field",
         ));
-    };
+    }
     let mut ranges = Vec::with_capacity(record.fields.len());
     for &field_id in &record.fields {
         let Some(field) = program
