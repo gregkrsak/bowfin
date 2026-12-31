@@ -1770,3 +1770,646 @@ fn o270_01_cli_rejects_multi_segment_indirect_boomerang_symlink_transit() {
         assert!(dag_a0.join("dag_out.c").is_file());
     }
 }
+
+// Issue #278 ([F-273-2]) CLI regression: bowfin tie pack, bowfin tie verify, and
+// bowfin check/verify/build --manifest enforce AdmissionLimits::MAX across every
+// bundled .bow entry inside a Board Tie (.tie) archive, rejecting oversized
+// identifiers (> 256 bytes), excessive parser traversal depth (> 32), and token
+// exhaustion (> 4,096 tokens) with exit code 2 and zero-backtick diagnostics.
+#[test]
+fn issue_278_cli_tie_pack_verify_and_manifest_enforce_bounded_admission_limits() {
+    use std::fs;
+    use std::process::Command;
+
+    use bowfin_compiler::hash::sha3_256_hex;
+    use bowfin_compiler::tie::zip::encode_deterministic_stored_zip;
+
+    let scratch = CliScratchDir::new("issue278-cli-tie-limits");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+    let valid_tie_toml = "[tie]\n\
+schema = 1\n\
+name = \"feather-m4-can\"\n\
+version = \"0.1.0\"\n\
+triple = \"thumbv7em-none-eabihf\"\n\
+chip = \"atsame51j19a\"\n\
+[memory]\n\
+flash_origin = 0x00004000\n\
+flash_size = 507904\n\
+sram_origin = 0x20000000\n\
+sram_size = 196608\n\
+uf2_family = 0x55114460\n";
+
+    let over_ident = format!(
+        "// 300-byte identifier.\nfunction {}() -> bool {{ return true; }}\n",
+        "x".repeat(300)
+    );
+    let over_depth = format!(
+        "// 35-deep unary negation.\nfunction f() -> bool {{ return {}true; }}\n",
+        "!".repeat(35)
+    );
+    let mut over_tokens = String::from("// Over 4,096 tokens.\nfunction f() -> bool {\n");
+    for i in 0..1100 {
+        over_tokens.push_str(&format!("    let b_{i} = true;\n"));
+    }
+    over_tokens.push_str("    return b_0;\n}\n");
+
+    let cases: &[(&str, &str, &str)] = &[
+        ("ident", &over_ident, "identifier bytes"),
+        ("depth", &over_depth, "parser traversal depth"),
+        ("tokens", &over_tokens, "token storage"),
+    ];
+
+    for &(tag, payload, expected_limit) in cases {
+        // 1. bowfin tie pack rejects the bundled .bow file and writes zero output.
+        let bdir = scratch.0.join(format!("board_{tag}"));
+        fs::create_dir_all(&bdir).unwrap();
+        fs::write(bdir.join("tie.toml"), valid_tie_toml).unwrap();
+        fs::write(bdir.join("driver.bow"), payload).unwrap();
+        let pack_out = scratch.0.join(format!("never_{tag}.tie"));
+
+        let pack_res = Command::new(bin)
+            .args([
+                "tie",
+                "pack",
+                bdir.to_str().unwrap(),
+                "-o",
+                pack_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(pack_res.status.code(), Some(2), "{tag} pack status");
+        assert!(pack_res.stdout.is_empty());
+        assert!(!pack_out.exists(), "{tag}: failed pack must not create .tie");
+        let pack_stderr = String::from_utf8(pack_res.stderr).unwrap();
+        assert!(pack_stderr.contains(expected_limit), "{pack_stderr}");
+        assert!(!pack_stderr.chars().any(|c| c != '\n' && c.is_control()), "{pack_stderr:?}");
+        assert!(!pack_stderr.as_bytes().contains(&0x60), "{pack_stderr}");
+
+        // 2. bowfin tie verify and bowfin check/verify/build --manifest reject a forged .tie.
+        let forged_zip = encode_deterministic_stored_zip(
+            &[
+                ("tie.toml".to_owned(), valid_tie_toml.as_bytes().to_vec()),
+                ("driver.bow".to_owned(), payload.as_bytes().to_vec()),
+            ],
+            "forged.tie",
+        )
+        .unwrap();
+        let proj_dir = scratch.0.join(format!("proj_{tag}"));
+        fs::create_dir_all(proj_dir.join("src")).unwrap();
+        fs::create_dir_all(proj_dir.join("boards")).unwrap();
+        let forged_tie_path = proj_dir.join("boards").join("forged.tie");
+        fs::write(&forged_tie_path, &forged_zip).unwrap();
+
+        let ver_res = Command::new(bin)
+            .args(["tie", "verify", forged_tie_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(ver_res.status.code(), Some(2), "{tag} verify status");
+        assert!(ver_res.stdout.is_empty());
+        let ver_stderr = String::from_utf8(ver_res.stderr).unwrap();
+        assert!(ver_stderr.contains(expected_limit), "{ver_stderr}");
+        assert!(!ver_stderr.as_bytes().contains(&0x60), "{ver_stderr}");
+
+        fs::write(
+            proj_dir.join("src").join("main.bow"),
+            "// App.\ntype Code = range 0..10;\nfunction main() -> Code { return 1; }\n",
+        )
+        .unwrap();
+        let sha = sha3_256_hex(&forged_zip);
+        let manifest_path = proj_dir.join("bowfin.toml");
+        fs::write(
+            &manifest_path,
+            format!(
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.bow\"\n\
+                 [target]\ntriple = \"thumbv7em-none-eabihf\"\ntie = \"boards/forged.tie\"\n\
+                 sha3_256 = \"{sha}\"\ntrusted = true\n"
+            ),
+        )
+        .unwrap();
+
+        for cmd_args in [
+            vec!["check", "--manifest", manifest_path.to_str().unwrap()],
+            vec!["verify", "--manifest", manifest_path.to_str().unwrap()],
+            vec![
+                "build",
+                "--manifest",
+                manifest_path.to_str().unwrap(),
+                "--emit-c",
+            ],
+        ] {
+            let mres = Command::new(bin).args(&cmd_args).output().unwrap();
+            assert_eq!(mres.status.code(), Some(2), "{tag} {cmd_args:?}");
+            assert!(mres.stdout.is_empty());
+            let mstderr = String::from_utf8(mres.stderr).unwrap();
+            assert!(mstderr.contains(expected_limit), "{mstderr}");
+            assert!(!mstderr.as_bytes().contains(&0x60), "{mstderr}");
+        }
+    }
+}
+
+// Issues #279 ([F-273-3]) and #280 ([F-273-4]) CLI regressions:
+// 1. Forged .tie archive with 0x60 backtick in entry name and 1-bit CRC-32 mismatch
+//    escapes 0x60 on stderr during bowfin tie verify.
+// 2. Backtick and (on Unix) ANSI 0x1B / C1 U+009B filesystem paths escape all
+//    control and 0x60 bytes on stderr during bowfin tie pack.
+// 3. Non-ASCII Unicode case-folding collision pairs (S/long-s, Mu/micro,
+//    Final_Sigma file & directory, and Capital/Small Sharp S) fail closed across
+//    bowfin tie verify (all OSes) and bowfin tie pack (case-sensitive Unix).
+#[test]
+fn issue_279_280_cli_tie_sanitizes_backticks_ansi_and_rejects_unicode_case_collisions() {
+    use std::fs;
+    use std::process::Command;
+
+    use bowfin_compiler::tie::zip::{encode_deterministic_stored_zip, ZIP_FLAG_UTF8_PATH};
+
+    let scratch = CliScratchDir::new("issue279-280-cli");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+    let valid_tie_toml = "[tie]\n\
+schema = 1\n\
+name = \"feather-m4-can\"\n\
+version = \"0.1.0\"\n\
+triple = \"thumbv7em-none-eabihf\"\n\
+chip = \"atsame51j19a\"\n\
+[memory]\n\
+flash_origin = 0x00004000\n\
+flash_size = 507904\n\
+sram_origin = 0x20000000\n\
+sram_size = 196608\n\
+uf2_family = 0x55114460\n";
+
+    // 1. Forged .tie with 0x60 in entry name + 1-bit CRC-32 flip.
+    let bt_entry = "chip\x60bad.bow";
+    let mut forged_crc = encode_deterministic_stored_zip(
+        &[
+            (bt_entry.to_owned(), b"// payload\n".to_vec()),
+            ("tie.toml".to_owned(), valid_tie_toml.as_bytes().to_vec()),
+        ],
+        "forged.tie",
+    )
+    .unwrap();
+    forged_crc[30 + bt_entry.len()] ^= 0x01;
+    let forged_crc_file = scratch.0.join("forged\x60crc.tie");
+    fs::write(&forged_crc_file, &forged_crc).unwrap();
+
+    let crc_out = Command::new(bin)
+        .args(["tie", "verify", forged_crc_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(crc_out.status.code(), Some(2));
+    assert!(crc_out.stdout.is_empty());
+    let crc_stderr = String::from_utf8(crc_out.stderr).unwrap();
+    assert!(crc_stderr.contains("CRC-32 mismatch"), "{crc_stderr}");
+    assert!(crc_stderr.contains("chip\\x60bad.bow"), "{crc_stderr}");
+    assert!(crc_stderr.contains("forged\\x60crc.tie"), "{crc_stderr}");
+    assert!(
+        !crc_stderr.chars().any(|c| c != '\n' && c.is_control()),
+        "{crc_stderr:?}"
+    );
+    assert!(!crc_stderr.as_bytes().contains(&0x60), "{crc_stderr}");
+
+    // 2. Cross-platform dotfile with 0x60 backtick in board directory on bowfin tie pack.
+    let bt_board = scratch.0.join("board\x60src");
+    fs::create_dir_all(&bt_board).unwrap();
+    fs::write(bt_board.join("tie.toml"), valid_tie_toml).unwrap();
+    fs::write(bt_board.join(".dot\x60evil.bow"), b"// hidden\n").unwrap();
+    let never_bt_out = scratch.0.join("never_bt.tie");
+    let bt_pack = Command::new(bin)
+        .args([
+            "tie",
+            "pack",
+            bt_board.to_str().unwrap(),
+            "-o",
+            never_bt_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bt_pack.status.code(), Some(2));
+    let bt_stderr = String::from_utf8(bt_pack.stderr).unwrap();
+    assert!(bt_stderr.contains("\\x60"), "{bt_stderr}");
+    assert!(
+        !bt_stderr.chars().any(|c| c != '\n' && c.is_control()),
+        "{bt_stderr:?}"
+    );
+    assert!(!bt_stderr.as_bytes().contains(&0x60), "{bt_stderr}");
+    assert!(!never_bt_out.exists());
+
+    // 3. Forged .tie archives carrying Unicode case-folding collisions fail bowfin tie verify
+    //    on all host OSes (Linux and Windows).
+    let valid_bow = "// ok\ntype P = range 0..7;\nfunction p() -> P { return 1; }\n";
+    let unicode_pairs: &[(&str, &str)] = &[
+        ("S.bow", "\u{017f}.bow"),
+        ("\u{039c}.bow", "\u{00b5}.bow"),
+        ("\u{0391}\u{03a3}_x.bow", "\u{0391}\u{03c3}_x.bow"),
+        ("\u{0391}\u{03a3}/a.bow", "\u{0391}\u{03c3}/b.bow"),
+        ("\u{1e9e}.bow", "\u{00df}.bow"),
+    ];
+    for (idx, &(left, right)) in unicode_pairs.iter().enumerate() {
+        let (first, second) = if left.as_bytes() < right.as_bytes() {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let p1 = format!("a{}", "x".repeat(first.len() - 1));
+        let p2 = format!("z{}", "y".repeat(second.len() - 1));
+        let mut forged = encode_deterministic_stored_zip(
+            &[
+                (p1.clone(), valid_bow.as_bytes().to_vec()),
+                (p2.clone(), valid_bow.as_bytes().to_vec()),
+            ],
+            "forged.tie",
+        )
+        .unwrap();
+        let cd0 = usize::try_from(u32::from_le_bytes(
+            forged[forged.len() - 6..forged.len() - 2]
+                .try_into()
+                .unwrap(),
+        ))
+        .unwrap();
+        let lh0 = 0usize;
+        let lh1 = 30 + p1.len() + valid_bow.len();
+        let cd1 = cd0 + 46 + p1.len();
+
+        forged[lh0 + 30..lh0 + 30 + first.len()].copy_from_slice(first.as_bytes());
+        forged[cd0 + 46..cd0 + 46 + first.len()].copy_from_slice(first.as_bytes());
+        let f1: u16 = if first.is_ascii() {
+            0
+        } else {
+            ZIP_FLAG_UTF8_PATH
+        };
+        forged[lh0 + 6..lh0 + 8].copy_from_slice(&f1.to_le_bytes());
+        forged[cd0 + 8..cd0 + 10].copy_from_slice(&f1.to_le_bytes());
+
+        forged[lh1 + 30..lh1 + 30 + second.len()].copy_from_slice(second.as_bytes());
+        forged[cd1 + 46..cd1 + 46 + second.len()].copy_from_slice(second.as_bytes());
+        let f2: u16 = if second.is_ascii() {
+            0
+        } else {
+            ZIP_FLAG_UTF8_PATH
+        };
+        forged[lh1 + 6..lh1 + 8].copy_from_slice(&f2.to_le_bytes());
+        forged[cd1 + 8..cd1 + 10].copy_from_slice(&f2.to_le_bytes());
+
+        let fpath = scratch.0.join(format!("unicode_forged_{idx}.tie"));
+        fs::write(&fpath, &forged).unwrap();
+        let vres = Command::new(bin)
+            .args(["tie", "verify", fpath.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(vres.status.code(), Some(2));
+        let vstderr = String::from_utf8(vres.stderr).unwrap();
+        assert!(vstderr.contains("case-colliding"), "{vstderr}");
+        assert!(!vstderr.as_bytes().contains(&0x60), "{vstderr}");
+    }
+
+    // 4. Unix CLI checks: raw ANSI 0x1B + 0x60 symlink rejection and on-disk Unicode pack.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = scratch.0.join("outside.bow");
+        fs::write(&outside, valid_bow).unwrap();
+        let ansi_dir = scratch.0.join("board_ansi");
+        fs::create_dir_all(&ansi_dir).unwrap();
+        fs::write(ansi_dir.join("tie.toml"), valid_tie_toml).unwrap();
+        symlink(&outside, ansi_dir.join("evil\x1b[31m\x60spoof.bow")).unwrap();
+
+        let ansi_out = scratch.0.join("never_ansi.tie");
+        let ares = Command::new(bin)
+            .args([
+                "tie",
+                "pack",
+                ansi_dir.to_str().unwrap(),
+                "-o",
+                ansi_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(ares.status.code(), Some(2));
+        let astderr = String::from_utf8(ares.stderr).unwrap();
+        assert!(astderr.contains("symlink"), "{astderr}");
+        assert!(astderr.contains("\\u{1b}"), "{astderr}");
+        assert!(astderr.contains("\\x60"), "{astderr}");
+        assert!(
+            !astderr.chars().any(|c| c != '\n' && c.is_control()),
+            "{astderr:?}"
+        );
+        assert!(!astderr.as_bytes().contains(&0x60), "{astderr}");
+        assert!(!ansi_out.exists());
+
+        for (idx, &(f1, f2)) in unicode_pairs.iter().enumerate() {
+            let udir = scratch.0.join(format!("upack_{idx}"));
+            fs::create_dir_all(&udir).unwrap();
+            fs::write(udir.join("tie.toml"), valid_tie_toml).unwrap();
+            let p1 = udir.join(f1);
+            let p2 = udir.join(f2);
+            if let Some(par) = p1.parent() {
+                fs::create_dir_all(par).unwrap();
+            }
+            if let Some(par) = p2.parent() {
+                fs::create_dir_all(par).unwrap();
+            }
+            fs::write(&p1, valid_bow).unwrap();
+            fs::write(&p2, valid_bow).unwrap();
+            let uout = scratch.0.join(format!("unever_{idx}.tie"));
+            let ures = Command::new(bin)
+                .args([
+                    "tie",
+                    "pack",
+                    udir.to_str().unwrap(),
+                    "-o",
+                    uout.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(ures.status.code(), Some(2));
+            let ustderr = String::from_utf8(ures.stderr).unwrap();
+            assert!(ustderr.contains("case-colliding"), "{ustderr}");
+            assert!(!ustderr.as_bytes().contains(&0x60), "{ustderr}");
+            assert!(!uout.exists());
+        }
+    }
+}
+
+// Issue #281 ([F-273-5]) CLI regression: bowfin tie pack rejects bidirectional
+// nesting between board_dir and --chip-dir as well as output paths under
+// non-existent subdirectories inside board_dir or --chip-dir upfront with exit
+// code 2 and zero partial files.
+#[test]
+fn issue_281_cli_tie_pack_rejects_bidirectional_chip_dir_nesting_and_nonexistent_output_subdirs() {
+    use std::fs;
+    use std::process::Command;
+
+    let scratch = CliScratchDir::new("issue281-cli-tie-nesting");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+    let valid_tie_toml = "[tie]\n\
+schema = 1\n\
+name = \"feather-m4-can\"\n\
+version = \"0.1.0\"\n\
+triple = \"thumbv7em-none-eabihf\"\n\
+chip = \"atsame51j19a\"\n\
+[memory]\n\
+flash_origin = 0x00004000\n\
+flash_size = 507904\n\
+sram_origin = 0x20000000\n\
+sram_size = 196608\n\
+uf2_family = 0x55114460\n";
+    let valid_bow = "// clock\ntype D = range 1..10;\nfunction d() -> D { return 1; }\n";
+
+    // 1. --chip-dir nested inside board_dir.
+    let board_nested = scratch.0.join("board_nested");
+    let mcu_sub = board_nested.join("mcu");
+    fs::create_dir_all(&mcu_sub).unwrap();
+    fs::write(board_nested.join("tie.toml"), valid_tie_toml).unwrap();
+    fs::write(mcu_sub.join("clock.bow"), valid_bow).unwrap();
+    let nested_out_1 = scratch.0.join("nested1.tie");
+
+    let res1 = Command::new(bin)
+        .args([
+            "tie",
+            "pack",
+            board_nested.to_str().unwrap(),
+            "--chip-dir",
+            mcu_sub.to_str().unwrap(),
+            "-o",
+            nested_out_1.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res1.status.code(), Some(2));
+    let err1 = String::from_utf8(res1.stderr).unwrap();
+    assert!(
+        err1.contains("must not overlap or nest inside one another"),
+        "{err1}"
+    );
+    assert!(!err1.as_bytes().contains(&0x60), "{err1}");
+    assert!(!nested_out_1.exists());
+
+    // 2. board_dir nested inside --chip-dir.
+    let chip_outer = scratch.0.join("chip_outer");
+    let inner_board = chip_outer.join("boards").join("feather");
+    fs::create_dir_all(&inner_board).unwrap();
+    fs::write(chip_outer.join("clock.bow"), valid_bow).unwrap();
+    fs::write(inner_board.join("tie.toml"), valid_tie_toml).unwrap();
+    let nested_out_2 = scratch.0.join("nested2.tie");
+
+    let res2 = Command::new(bin)
+        .args([
+            "tie",
+            "pack",
+            inner_board.to_str().unwrap(),
+            "--chip-dir",
+            chip_outer.to_str().unwrap(),
+            "-o",
+            nested_out_2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res2.status.code(), Some(2));
+    let err2 = String::from_utf8(res2.stderr).unwrap();
+    assert!(
+        err2.contains("must not overlap or nest inside one another"),
+        "{err2}"
+    );
+    assert!(!err2.as_bytes().contains(&0x60), "{err2}");
+    assert!(!nested_out_2.exists());
+
+    // 3. Non-existent output subdirectory inside board_dir and inside --chip-dir.
+    let separate_chip = scratch.0.join("separate_chip");
+    fs::create_dir_all(&separate_chip).unwrap();
+    fs::write(separate_chip.join("clock.bow"), valid_bow).unwrap();
+
+    let bad_board_sub_out = board_nested.join("nonexistent_sub").join("out.tie");
+    let res3 = Command::new(bin)
+        .args([
+            "tie",
+            "pack",
+            board_nested.to_str().unwrap(),
+            "--chip-dir",
+            separate_chip.to_str().unwrap(),
+            "-o",
+            bad_board_sub_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res3.status.code(), Some(2));
+    let err3 = String::from_utf8(res3.stderr).unwrap();
+    assert!(
+        err3.contains("must not collide with or reside inside board source directory"),
+        "{err3}"
+    );
+    assert!(!err3.as_bytes().contains(&0x60), "{err3}");
+
+    let bad_chip_sub_out = separate_chip.join("nonexistent_sub").join("out.tie");
+    let res4 = Command::new(bin)
+        .args([
+            "tie",
+            "pack",
+            board_nested.to_str().unwrap(),
+            "--chip-dir",
+            separate_chip.to_str().unwrap(),
+            "-o",
+            bad_chip_sub_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res4.status.code(), Some(2));
+    let err4 = String::from_utf8(res4.stderr).unwrap();
+    assert!(
+        err4.contains("must not collide with or reside inside --chip-dir"),
+        "{err4}"
+    );
+    assert!(!err4.as_bytes().contains(&0x60), "{err4}");
+}
+
+// Issue #283 ([OBS-273-1]) CLI regression: explicit --manifest <path> requires
+// a lowercase .toml file extension across bowfin check, bowfin verify, and
+// bowfin build (failing closed with exit code 2 and zero-backtick diagnostics on
+// weird_name.txt, main.bow, uppercase .TOML, .toml dotfile, and trailing slash),
+// while multi-board .toml profile filenames (feather.toml, matrix.toml) succeed
+// via --manifest and implicit CWD discovery strictly requires bowfin.toml.
+#[test]
+fn issue_283_cli_manifest_requires_toml_extension_and_accepts_profile_manifests() {
+    use std::fs;
+    use std::process::Command;
+
+    let scratch = CliScratchDir::new("issue283-cli-manifest-toml");
+    let bin = env!("CARGO_BIN_EXE_bowfin");
+
+    let proj_dir = scratch.0.join("proj");
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    let app_bow = "\
+// Multi-board profile app with proven verified contract.\n\
+type Duty = range 0..100;\n\
+record Channel { level: Duty }\n\
+verified function dim(ch: &mut Channel, step: Duty)\n\
+    requires step <= ch.level\n\
+    ensures ch.level == old(ch.level) - step\n\
+{\n\
+    ch.level -= step;\n\
+}\n\
+function main() -> Duty { return 42; }\n";
+    let main_bow = proj_dir.join("src").join("main.bow");
+    fs::write(&main_bow, app_bow).unwrap();
+
+    let manifest_toml = "\
+[project]\n\
+name = \"profile-app\"\n\
+version = \"0.1.0\"\n\
+entry = \"src/main.bow\"\n\
+[target]\n\
+triple = \"thumbv7em-none-eabihf\"\n";
+
+    // 1. Positive controls: feather.toml and matrix.toml succeed via explicit --manifest
+    //    across check, verify --require-proof, and build --emit-c.
+    for profile_name in ["feather.toml", "matrix.toml"] {
+        let ppath = proj_dir.join(profile_name);
+        fs::write(&ppath, manifest_toml).unwrap();
+
+        let chk = Command::new(bin)
+            .args(["check", "--manifest", ppath.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(
+            chk.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&chk.stderr)
+        );
+
+        let ver = Command::new(bin)
+            .args([
+                "verify",
+                "--require-proof",
+                "--manifest",
+                ppath.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            ver.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&ver.stderr)
+        );
+
+        let out_c = scratch.0.join(format!("{profile_name}.c"));
+        let bld = Command::new(bin)
+            .args([
+                "build",
+                "--manifest",
+                ppath.to_str().unwrap(),
+                "--emit-c",
+                "-o",
+                out_c.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            bld.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&bld.stderr)
+        );
+        assert!(out_c.is_file());
+    }
+
+    // 2. Implicit CWD discovery strictly requires bowfin.toml (even when feather.toml
+    //    and matrix.toml exist in proj_dir, running without --manifest fails closed
+    //    until bowfin.toml is present, then succeeds once bowfin.toml is written).
+    for sub in ["check", "verify", "build"] {
+        let no_default = Command::new(bin)
+            .current_dir(&proj_dir)
+            .arg(sub)
+            .output()
+            .unwrap();
+        assert_eq!(no_default.status.code(), Some(2), "CWD {sub} without bowfin.toml");
+    }
+    fs::write(proj_dir.join("bowfin.toml"), manifest_toml).unwrap();
+    let auto_chk = Command::new(bin)
+        .current_dir(&proj_dir)
+        .arg("check")
+        .output()
+        .unwrap();
+    assert_eq!(auto_chk.status.code(), Some(0));
+
+    // 3. Negative controls: weird_name.txt (containing valid manifest TOML on disk),
+    //    main.bow, uppercase .TOML, bare .toml dotfile, trailing slash, and backtick
+    //    filename all fail closed with exit code 2 and zero-backtick diagnostics.
+    let weird_txt = proj_dir.join("weird_name.txt");
+    fs::write(&weird_txt, manifest_toml).unwrap();
+    let bad_candidates = [
+        weird_txt.to_string_lossy().into_owned(),
+        main_bow.to_string_lossy().into_owned(),
+        proj_dir.join("BOWFIN.TOML").to_string_lossy().into_owned(),
+        proj_dir.join(".toml").to_string_lossy().into_owned(),
+        format!("{}/", proj_dir.join("bowfin.toml").display()),
+        "evil\x60manifest.txt".to_owned(),
+    ];
+
+    for bad_arg in &bad_candidates {
+        for cmd_args in [
+            vec!["check", "--manifest", bad_arg.as_str()],
+            vec!["verify", "--manifest", bad_arg.as_str()],
+            vec!["build", "--manifest", bad_arg.as_str(), "--emit-c"],
+        ] {
+            let res = Command::new(bin).args(&cmd_args).output().unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(2),
+                "expected exit 2 for {cmd_args:?}, stderr={}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert!(res.stdout.is_empty());
+            let stderr = String::from_utf8(res.stderr).unwrap();
+            assert!(
+                stderr.contains("must use the lowercase .toml extension"),
+                "{cmd_args:?}: '{stderr}'"
+            );
+            assert!(
+                !stderr.chars().any(|c| c != '\n' && c.is_control()),
+                "{stderr:?}"
+            );
+            assert!(!stderr.as_bytes().contains(&0x60), "{stderr}");
+        }
+    }
+}
