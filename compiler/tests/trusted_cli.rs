@@ -117,3 +117,158 @@ fn invalid_profile_configuration_is_class_two_and_limits_are_terminal_class_one(
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
 }
+
+// End-to-end CLI regression for Issue #277 ([F-273-1]): verify that bowfin audit
+// reports armed on error compensation calls (and companion-argument helper calls)
+// as structurally reachable when 0 or return propagation sites survive, and emits
+// each source on error edge once across multiple or return sites.
+#[test]
+fn f273_1_cli_bowfin_audit_reports_on_error_compensation_once_across_zero_and_multiple_propagates()
+{
+    let dir = std::env::temp_dir().join(format!("bowfin_f273_1_audit_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let zero_prop_path = dir.join("t1_escape.bow");
+    std::fs::write(
+        &zero_prop_path,
+        "\
+// Reproducer for Issue #277 Part A: on error with 0 or return sites.
+linear record Guard { x: Reading }
+function comp(g: Guard) effects io {
+    let Guard { x } = g;
+    match sensor_open() { Ok(s) => { return; } Error(e) => { return; } }
+}
+function main() effects io {
+    let g = Guard { x: 0 };
+    on error comp(g);
+    let Guard { x } = g;
+}
+",
+    )
+    .unwrap();
+
+    let zero_out = Command::new(env!("CARGO_BIN_EXE_bowfin"))
+        .args([
+            "audit",
+            zero_prop_path.to_str().unwrap(),
+            "--function",
+            "main",
+            "--profile",
+            "sensor-demo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        zero_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&zero_out.stderr)
+    );
+    assert!(zero_out.stderr.is_empty());
+    let zero_stdout = String::from_utf8(zero_out.stdout).unwrap();
+    assert!(!zero_stdout.contains('\x60'), "{zero_stdout}");
+    let open_row = zero_stdout
+        .lines()
+        .find(|line| line.contains("binding=SensorOpenV1"))
+        .expect("SensorOpenV1 row");
+    assert!(
+        open_row.contains("granted=true; structurally-used=true"),
+        "{open_row}"
+    );
+    assert_eq!(
+        zero_stdout
+            .lines()
+            .filter(|line| line.contains("reachable edge: caller=1 callee=Source(FunctionId(0))"))
+            .count(),
+        1,
+        "{zero_stdout}"
+    );
+    assert!(
+        zero_stdout.contains("reachable edge: caller=0 callee=Trusted("),
+        "{zero_stdout}"
+    );
+    assert!(
+        zero_stdout.contains("trusted site: operation="),
+        "{zero_stdout}"
+    );
+    assert!(
+        zero_stdout.contains("possible cleanup: function=0"),
+        "{zero_stdout}"
+    );
+
+    let multi_prop_path = dir.join("t1_multi_propagate.bow");
+    std::fs::write(
+        &multi_prop_path,
+        "\
+// Reproducer for Issue #277 Part B: on error live across 2 or return sites.
+linear record Guard { x: Reading }
+function mk_tag() -> Reading { return 7; }
+function step() -> Result<success: bool, failure: bool> { return Ok(true); }
+function comp_tagged(g: Guard, tag: Reading) effects io {
+    let Guard { x } = g;
+    match sensor_open() { Ok(s) => { return; } Error(e) => { return; } }
+}
+function flow() -> Result<success: bool, failure: bool> effects io {
+    let g = Guard { x: 0 };
+    on error comp_tagged(g, mk_tag());
+    let a = step() or return;
+    let b = step() or return;
+    let Guard { x } = g;
+    return Ok(a);
+}
+function main() effects io {
+    match flow() { Ok(v) => { return; } Error(e) => { return; } }
+}
+",
+    )
+    .unwrap();
+
+    let multi_out = Command::new(env!("CARGO_BIN_EXE_bowfin"))
+        .args([
+            "audit",
+            multi_prop_path.to_str().unwrap(),
+            "--function",
+            "main",
+            "--profile",
+            "sensor-demo",
+            "--max-admission-storage",
+            "1073741824",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        multi_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&multi_out.stderr)
+    );
+    assert!(multi_out.stderr.is_empty());
+    let multi_stdout = String::from_utf8(multi_out.stdout).unwrap();
+    assert!(!multi_stdout.contains('\x60'), "{multi_stdout}");
+    let multi_open_row = multi_stdout
+        .lines()
+        .find(|line| line.contains("binding=SensorOpenV1"))
+        .expect("SensorOpenV1 row");
+    assert!(
+        multi_open_row.contains("granted=true; structurally-used=true"),
+        "{multi_open_row}"
+    );
+    assert_eq!(
+        multi_stdout
+            .lines()
+            .filter(|line| line.contains("reachable edge: caller=3 callee=Source(FunctionId(2))"))
+            .count(),
+        1,
+        "{multi_stdout}"
+    );
+    assert_eq!(
+        multi_stdout
+            .lines()
+            .filter(|line| line.contains("reachable edge: caller=3 callee=Source(FunctionId(0))"))
+            .count(),
+        1,
+        "{multi_stdout}"
+    );
+
+    let _ = std::fs::remove_file(&zero_prop_path);
+    let _ = std::fs::remove_file(&multi_prop_path);
+    let _ = std::fs::remove_dir(&dir);
+}

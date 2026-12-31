@@ -330,3 +330,150 @@ fn independent_resource_cleanup_realization_and_protected_holder_mutations_rejec
         integrity(&e);
     }
 }
+
+// Falsify Issue #277 ([F-273-1]) correspondence boundaries: tampering with a MIR
+// ForwardError block to hold a non-CallNoValue statement or an unmatched
+// CallNoValue statement, or injecting TrustedCall / ResultConstruct / IfValue
+// into an HIR ValueStatement::OnError companion argument, must fail closed in
+// Approved::derive with PlanError::Integrity.
+#[test]
+fn f273_1_tampered_forward_error_and_on_error_arguments_fail_closed() {
+    let source = "\
+linear record Guard { x: Reading }
+function step_io() -> Result<success: bool, failure: bool> { return Ok(true); }
+function comp(g: Guard, tag: Reading) {
+    let Guard { x } = g;
+}
+function run_flow() -> Result<success: bool, failure: bool> {
+    let g = Guard { x: 0 };
+    on error comp(g, 1);
+    let a = step_io() or return;
+    let Guard { x } = g;
+    return Ok(a);
+}
+function demo() {
+    match run_flow() {
+        Ok(v) => { return; }
+        Error(e) => { return; }
+    }
+}
+";
+    let base =
+        prepare_execution_with_profile(source, AdmissionLimits::default(), &selection()).unwrap();
+    assert!(trusted::approval::Approved::derive(&base.program, &base.mir, base.limits).is_ok());
+
+    let forward_op = base.mir.functions()[2]
+        .blocks()
+        .find_map(|(_, b)| match b.terminator() {
+            mir::Terminator::ForwardError { operation } => Some(*operation),
+            _ => None,
+        })
+        .expect("ForwardError operation");
+
+    // 1. Non-CallNoValue statement inside a block terminated by ForwardError fails closed.
+    let mut non_call_mir = base.mir.clone();
+    let ok_block = non_call_mir.test_functions_mut()[2]
+        .test_blocks_mut()
+        .iter_mut()
+        .find(|b| {
+            b.statements()
+                .iter()
+                .any(|s| matches!(s, mir::Statement::BindResult { .. }))
+        })
+        .expect("BindResult block");
+    *ok_block.test_terminator_mut() = mir::Terminator::ForwardError {
+        operation: forward_op,
+    };
+    assert_eq!(
+        trusted::approval::Approved::derive(&base.program, &non_call_mir, base.limits),
+        Err(hir::resources::PlanError::Integrity(
+            "non-compensation statement in ForwardError block"
+        ))
+    );
+
+    // 2. Unmatched CallNoValue inside ForwardError (when HIR OnError span differs) fails closed.
+    let mut mismatched_hir = base.program.clone();
+    if let hir::Function::Ordinary(vf) = &mut mismatched_hir.functions[2] {
+        for stmt in &mut vf.body {
+            if let hir::ValueStatement::OnError { span, .. } = stmt {
+                span.start += 1;
+            }
+        }
+    }
+    assert_eq!(
+        trusted::approval::Approved::derive(&mismatched_hir, &base.mir, base.limits),
+        Err(hir::resources::PlanError::Integrity(
+            "unmatched ForwardError compensation statement"
+        ))
+    );
+
+    // 3. Forged TrustedCall, ResultConstruct, or IfValue inside HIR OnError argument fails closed.
+    let zero_pro_src = "\
+linear record Guard { x: Reading }
+function comp(g: Guard, tag: Reading) {
+    let Guard { x } = g;
+}
+function demo() {
+    let g = Guard { x: 0 };
+    on error comp(g, 1);
+    let Guard { x } = g;
+}
+";
+    let zero_base =
+        prepare_execution_with_profile(zero_pro_src, AdmissionLimits::default(), &selection())
+            .unwrap();
+    let open_op = zero_base.trusted.as_ref().unwrap().catalog.operations[0].id;
+    let open_res = zero_base.trusted.as_ref().unwrap().catalog.operations[0]
+        .result
+        .unwrap();
+    for kind_idx in 0..3 {
+        let mut bad_hir = zero_base.program.clone();
+        if let hir::Function::Ordinary(vf) = &mut bad_hir.functions[1] {
+            for stmt in &mut vf.body {
+                if let hir::ValueStatement::OnError { arguments, .. } = stmt {
+                    let span = arguments[1].span;
+                    arguments[1] = match kind_idx {
+                        0 => hir::TypedExpr {
+                            kind: hir::ExprKind::TrustedCall {
+                                operation: open_op,
+                                arguments: Vec::new(),
+                            },
+                            ty: hir::ExprType::Result(open_res),
+                            span,
+                        },
+                        1 => hir::TypedExpr {
+                            kind: hir::ExprKind::ResultConstruct {
+                                result: open_res,
+                                tag: hir::ResultTag::Error,
+                                payload: Box::new(arguments[1].clone()),
+                                variant_span: span,
+                            },
+                            ty: hir::ExprType::Result(open_res),
+                            span,
+                        },
+                        _ => hir::TypedExpr {
+                            kind: hir::ExprKind::IfValue {
+                                condition: Box::new(hir::TypedExpr {
+                                    kind: hir::ExprKind::BoolLiteral(true),
+                                    ty: hir::ExprType::Bool,
+                                    span,
+                                }),
+                                then_value: Box::new(arguments[1].clone()),
+                                else_value: Box::new(arguments[1].clone()),
+                            },
+                            ty: arguments[1].ty,
+                            span,
+                        },
+                    };
+                }
+            }
+        }
+        assert!(
+            matches!(
+                trusted::approval::Approved::derive(&bad_hir, &zero_base.mir, zero_base.limits),
+                Err(hir::resources::PlanError::Integrity(_))
+            ),
+            "kind_idx={kind_idx}"
+        );
+    }
+}
