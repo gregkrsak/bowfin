@@ -866,7 +866,7 @@ fn validate_record_range_fields(
             format!("unsupported empty record state in {context}"),
             "verified state records require at least one canonical named-range field",
         ));
-    }
+    };
     let mut ranges = Vec::with_capacity(record.fields.len());
     for &field_id in &record.fields {
         let Some(field) = program
@@ -901,10 +901,12 @@ fn validate_record_range_fields(
 
 // Verify that coupled multi-field sum clauses in requires are pairwise disjoint
 // (identical field sets merge into one group; partially overlapping non-identical
-// field sets fail closed via unsupported so integer feasibility has zero LP gap).
-fn coupled_groups_are_disjoint(requires: &[RequiresClause]) -> bool {
+// field sets fail closed by returning the 0-based index of the first overlapping
+// conjunct so integer feasibility has zero LP gap and multi-line diagnostics
+// anchor directly at the offending conjunct span).
+fn coupled_groups_are_disjoint(requires: &[RequiresClause]) -> Result<(), usize> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    for clause in requires {
+    for (index, clause) in requires.iter().enumerate() {
         let fields = match clause {
             RequiresClause::GroupAtLeastLiteral { fields, .. }
             | RequiresClause::GroupAtMostLiteral { fields, .. }
@@ -922,11 +924,11 @@ fn coupled_groups_are_disjoint(requires: &[RequiresClause]) -> bool {
             .iter()
             .any(|existing| existing.iter().any(|idx| sorted.contains(idx)))
         {
-            return false;
+            return Err(index);
         }
         groups.push(sorted);
     }
-    true
+    Ok(())
 }
 
 // Recognize the authorized single-field and multi-field depletion, replenishment,
@@ -943,13 +945,16 @@ fn proof_spec(program: &Program, function: &VerifiedFunction) -> VerificationRes
     let mut req_terms = Vec::new();
     flatten_conjuncts(&function.requires, &mut req_terms);
     let mut requires = Vec::with_capacity(req_terms.len());
-    for term in req_terms {
+    for &term in &req_terms {
         let clause = parse_requires_clause(term, function, record_fields)
-            .ok_or_else(|| unsupported(&function.requires, "requires expression"))?;
+            .ok_or_else(|| unsupported(term, "requires expression"))?;
         requires.push(clause);
     }
-    if !coupled_groups_are_disjoint(&requires) {
-        return Err(unsupported(&function.requires, "requires expression"));
+    if let Err(offending_index) = coupled_groups_are_disjoint(&requires) {
+        return Err(unsupported(
+            req_terms[offending_index],
+            "requires expression",
+        ));
     }
 
     let mut ens_terms = Vec::new();
@@ -957,7 +962,7 @@ fn proof_spec(program: &Program, function: &VerifiedFunction) -> VerificationRes
     let mut ensures = Vec::with_capacity(ens_terms.len());
     for term in ens_terms {
         let clause = parse_ensures_clause(term, function, record_fields)
-            .ok_or_else(|| unsupported(&function.ensures, "ensures expression"))?;
+            .ok_or_else(|| unsupported(term, "ensures expression"))?;
         ensures.push(clause);
     }
 
@@ -3346,5 +3351,142 @@ dual_eq(&mut cell, 1);
         assert!(conflict_err
             .message
             .contains("inconsistent postcondition equalities for harness state update"));
+    }
+
+    // Verify Issue #282 ([F-273-6]): unsupported-conjunct diagnostics in
+    // multi-clause requires and ensures contracts (including partially
+    // overlapping coupled multi-field groups rejected by
+    // coupled_groups_are_disjoint) anchor directly at the offending conjunct
+    // term.span rather than the outer conjunction root span, while single-clause
+    // contracts preserve exact outer-clause span equality.
+    #[test]
+    fn f273_6_multiline_requires_and_ensures_anchor_at_offending_conjunct_span() {
+        // 1. Multi-line ensures: conjunct 1 on line 6 is valid, conjunct 2 on line 7 is unsupported.
+        let multiline_ensures_src = "\
+// Conjunct 1 on line 6 is valid; conjunct 2 on line 7 is unsupported.
+type Pct = range 0..100;
+record Pair { a: Pct, b: Pct }
+verified function bad_ensures(p: &mutable Pair, amount: Pct)
+    requires amount <= p.a
+    ensures p.a == old(p.a) - amount
+         && p.b == old(p.a)
+{
+    p.a -= amount;
+}
+";
+        let ens_prog = crate::compile_source(multiline_ensures_src).unwrap();
+        let ens_diags = verify(&ens_prog);
+        assert_eq!(ens_diags.len(), 1);
+        assert_eq!(ens_diags[0].span.line, 7);
+        assert_eq!(ens_diags[0].span.column, 13);
+        let ens_rendered = ens_diags[0].render("multiline_ensures.bow", multiline_ensures_src);
+        assert!(
+            ens_rendered.contains("--> multiline_ensures.bow:7:13"),
+            "{ens_rendered}"
+        );
+        assert!(
+            ens_rendered.contains("7 |          && p.b == old(p.a)"),
+            "{ens_rendered}"
+        );
+        assert!(
+            !ens_rendered.contains("6 |     ensures p.a == old(p.a) - amount"),
+            "{ens_rendered}"
+        );
+
+        // 2. Multi-line requires: conjunct 1 on line 5 is valid, conjunct 2 on line 6 is unsupported.
+        let multiline_requires_src = "\
+// Conjunct 1 on line 5 is valid; conjunct 2 on line 6 is unsupported.
+type Pct = range 0..100;
+record Pair { a: Pct, b: Pct }
+verified function bad_requires(p: &mutable Pair, amount: Pct)
+    requires amount <= p.a
+          && p.a == p.b
+    ensures p.a == old(p.a) - amount
+{
+    p.a -= amount;
+}
+";
+        let req_prog = crate::compile_source(multiline_requires_src).unwrap();
+        let req_diags = verify(&req_prog);
+        assert_eq!(req_diags.len(), 1);
+        assert_eq!(req_diags[0].span.line, 6);
+        assert_eq!(req_diags[0].span.column, 14);
+        let req_rendered = req_diags[0].render("multiline_requires.bow", multiline_requires_src);
+        assert!(
+            req_rendered.contains("--> multiline_requires.bow:6:14"),
+            "{req_rendered}"
+        );
+        assert!(
+            req_rendered.contains("6 |           && p.a == p.b"),
+            "{req_rendered}"
+        );
+        assert!(
+            !req_rendered.contains("5 |     requires amount <= p.a"),
+            "{req_rendered}"
+        );
+
+        // 3. Multi-line requires with non-disjoint coupled groups: conjunct 1 on line 5
+        //    couples {a, b}, conjunct 2 on line 6 bounds a, and conjunct 3 on line 7
+        //    partially overlaps via {b, c}; diagnostic must anchor at line 7.
+        let overlapping_groups_src = "\
+// Coupled group {a, b} on line 5 is overlapped by {b, c} on line 7.
+type Pct = range 0..100;
+record Triple { a: Pct, b: Pct, c: Pct }
+verified function bad_overlap(t: &mutable Triple, amount: Pct)
+    requires 1 <= t.a + t.b
+          && amount <= t.a
+          && 1 <= t.b + t.c
+    ensures t.a == old(t.a) - amount
+{
+    t.a -= amount;
+}
+";
+        let ov_prog = crate::compile_source(overlapping_groups_src).unwrap();
+        let ov_diags = verify(&ov_prog);
+        assert_eq!(ov_diags.len(), 1);
+        assert_eq!(ov_diags[0].span.line, 7);
+        assert_eq!(ov_diags[0].span.column, 14);
+        let ov_rendered = ov_diags[0].render("overlapping_groups.bow", overlapping_groups_src);
+        assert!(
+            ov_rendered.contains("--> overlapping_groups.bow:7:14"),
+            "{ov_rendered}"
+        );
+        assert!(
+            ov_rendered.contains("7 |           && 1 <= t.b + t.c"),
+            "{ov_rendered}"
+        );
+
+        // 4. Single-conjunct contracts preserve exact function.requires.span /
+        //    function.ensures.span equality.
+        let single_req_src = "\
+type Pct = range 0..100;
+record Pair { a: Pct, b: Pct }
+verified function single_bad_req(p: &mutable Pair, amount: Pct)
+    requires p.a == p.b
+    ensures p.a == old(p.a) - amount
+{
+    p.a -= amount;
+}
+";
+        let single_req_prog = crate::compile_source(single_req_src).unwrap();
+        let single_req_fn = single_req_prog.functions[0].as_verified().unwrap();
+        assert_eq!(
+            verify(&single_req_prog)[0].span,
+            single_req_fn.requires.span
+        );
+
+        let single_ens_src = "\
+type Pct = range 0..100;
+record Pair { a: Pct, b: Pct }
+verified function single_bad_ens(p: &mutable Pair, amount: Pct)
+    requires amount <= p.a
+    ensures p.b == old(p.a)
+{
+    p.a -= amount;
+}
+";
+        let single_ens_prog = crate::compile_source(single_ens_src).unwrap();
+        let single_ens_fn = single_ens_prog.functions[0].as_verified().unwrap();
+        assert_eq!(verify(&single_ens_prog)[0].span, single_ens_fn.ensures.span);
     }
 }
