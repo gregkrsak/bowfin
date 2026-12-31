@@ -2297,20 +2297,71 @@ mod tests {
                 }
             }
         }
+    }
 
-        // [F-268-01] Lexical derivation must not collide with an existing same-named
-        // subdirectory in CWD prior to proj.project_root.join(derived).
-        let scratch_cwd_collision =
-            std::env::temp_dir().join(format!("bowfin-f268-01-derive-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(scratch_cwd_collision.join("examples"));
-        assert_eq!(
-            derive_default_build_output(
-                "examples",
-                NativeOutputMode::Executable(NativeBackend::C),
-                NativeTarget::X86_64UnknownLinuxGnu
-            ),
-            Ok(PathBuf::from("examples"))
-        );
-        let _ = std::fs::remove_dir_all(&scratch_cwd_collision);
+    // Regression suite for [F-268-01] / Sarah [O-268-01] (PR #268 comment 8239557207):
+    // Verify that derive_default_build_output stays strictly lexical and ignores
+    // real, pre-existing subdirectories in Cargo's unit-test working directory
+    // (such as "tests" and "tie" in the compiler crate root) without mutating
+    // process-global current_dir(), so out-of-directory bowfin.toml builds join
+    // project_root before ValidatedOutputPath inspects filesystem metadata.
+    #[test]
+    fn derive_default_build_output_stays_lexical_ignoring_cwd_directories() {
+        use std::path::Path;
+
+        for existing_cwd_dir in ["tests", "tie"] {
+            assert!(
+                Path::new(existing_cwd_dir).is_dir(),
+                "expected tracked directory '{existing_cwd_dir}' to exist in Cargo unit-test CWD"
+            );
+
+            for input_form in [
+                existing_cwd_dir.to_owned(),
+                format!("{existing_cwd_dir}.bow"),
+                format!("out_of_dir_proj/{existing_cwd_dir}.bow"),
+            ] {
+                assert_eq!(
+                    derive_default_build_output(
+                        &input_form,
+                        NativeOutputMode::Executable(NativeBackend::C),
+                        NativeTarget::X86_64UnknownLinuxGnu
+                    ),
+                    Ok(PathBuf::from(existing_cwd_dir)),
+                    "lexical derivation for '{input_form}' must ignore existing CWD directory '{existing_cwd_dir}'"
+                );
+                assert_eq!(
+                    derive_default_build_output(
+                        &input_form,
+                        NativeOutputMode::Executable(NativeBackend::Llvm),
+                        NativeTarget::X86_64PcWindowsGnu
+                    ),
+                    Ok(PathBuf::from(format!("{existing_cwd_dir}.exe")))
+                );
+                assert_eq!(
+                    derive_default_build_output(
+                        &input_form,
+                        NativeOutputMode::Executable(NativeBackend::Llvm),
+                        NativeTarget::Thumbv7emNoneEabihf
+                    ),
+                    Ok(PathBuf::from(format!("{existing_cwd_dir}.elf")))
+                );
+                assert_eq!(
+                    derive_default_build_output(
+                        &input_form,
+                        NativeOutputMode::EmitC17,
+                        NativeTarget::X86_64UnknownLinuxGnu
+                    ),
+                    Ok(PathBuf::from(format!("{existing_cwd_dir}.c")))
+                );
+                assert_eq!(
+                    derive_default_build_output(
+                        &input_form,
+                        NativeOutputMode::EmitLlvmIr,
+                        NativeTarget::X86_64UnknownLinuxGnu
+                    ),
+                    Ok(PathBuf::from(format!("{existing_cwd_dir}.ll")))
+                );
+            }
+        }
     }
 }
