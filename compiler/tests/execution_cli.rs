@@ -6490,18 +6490,29 @@ fn issue_269_cli_rejects_out_of_tree_absolute_symlink_ancestors_under_reserved_d
         "Issue #269 CLI scratch root must reside outside std::env::temp_dir()"
     );
 
-    let ws_dir = canon_root.join("ws");
+    // On Windows, fs::canonicalize prepends the \\?\ extended-length verbatim
+    // prefix, which ValidatedOutputPath::new intentionally rejects upfront at
+    // the verbatim-namespace gate before inspecting individual path segments.
+    // Keep the Windows CLI root as the ordinary rooted drive path (scratch.0)
+    // while using canon_root on Unix so intermediate ancestor symlinks above
+    // target/ do not confound the fixture.
+    #[cfg(windows)]
+    let test_root = scratch.0.clone();
+    #[cfg(not(windows))]
+    let test_root = canon_root.clone();
+
+    let ws_dir = test_root.join("ws");
     fs::create_dir_all(&ws_dir).unwrap();
 
     let ok_src =
         "// Issue #269 CLI fixture\ntype Small = range 0..10;\nfn main() -> Small { return 1; }\n";
     fs::write(ws_dir.join("ok.bow"), ok_src).unwrap();
 
-    let poison_marker = canon_root.join("issue_269_poison_gcc_invoked");
+    let poison_marker = test_root.join("issue_269_poison_gcc_invoked");
 
     #[cfg(windows)]
     {
-        let poison_gcc = canon_root.join("poison_gcc.cmd");
+        let poison_gcc = test_root.join("poison_gcc.cmd");
         fs::write(
             &poison_gcc,
             format!(
@@ -6512,8 +6523,8 @@ fn issue_269_cli_rejects_out_of_tree_absolute_symlink_ancestors_under_reserved_d
         .unwrap();
 
         for bad_abs_out in [
-            canon_root.join("AUX").join("subdir").join("out.exe"),
-            canon_root.join("com1.dir").join("subdir").join("out.exe"),
+            test_root.join("AUX").join("subdir").join("out.exe"),
+            test_root.join("com1.dir").join("subdir").join("out.exe"),
         ] {
             let res = Command::new(bin)
                 .current_dir(&ws_dir)
