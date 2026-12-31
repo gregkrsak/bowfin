@@ -2293,3 +2293,102 @@ drain(&mutable battery, 10);
 
     let _ = fs::remove_dir(&dir);
 }
+
+// End-to-end CLI regression for Issue #282 ([F-273-6]): verify that bowfin verify
+// points rendered diagnostics directly at the offending conjunct line and column
+// across multi-line ensures, multi-line requires, and multi-line non-disjoint
+// coupled-group requires contracts.
+#[test]
+fn f273_6_cli_verify_multiline_requires_and_ensures_point_at_offending_conjunct() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("bowfin_f273_6_multiline_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "multiline_ensures.bow",
+            "// Conjunct 1 on line 6 is valid; conjunct 2 on line 7 is unsupported.
+type Pct = range 0..100;
+record Pair { a: Pct, b: Pct }
+verified function bad_ensures(p: &mutable Pair, amount: Pct)
+    requires amount <= p.a
+    ensures p.a == old(p.a) - amount
+         && p.b == old(p.a)
+{
+    p.a -= amount;
+}
+",
+            ":7:13",
+            "7 |          && p.b == old(p.a)",
+            "6 |     ensures p.a == old(p.a) - amount",
+        ),
+        (
+            "multiline_requires.bow",
+            "// Conjunct 1 on line 5 is valid; conjunct 2 on line 6 is unsupported.
+type Pct = range 0..100;
+record Pair { a: Pct, b: Pct }
+verified function bad_requires(p: &mutable Pair, amount: Pct)
+    requires amount <= p.a
+          && p.a == p.b
+    ensures p.a == old(p.a) - amount
+{
+    p.a -= amount;
+}
+",
+            ":6:14",
+            "6 |           && p.a == p.b",
+            "5 |     requires amount <= p.a",
+        ),
+        (
+            "multiline_overlap_requires.bow",
+            "// Coupled group {a, b} on line 5 is overlapped by {b, c} on line 7.
+type Pct = range 0..100;
+record Triple { a: Pct, b: Pct, c: Pct }
+verified function bad_overlap(t: &mutable Triple, amount: Pct)
+    requires 1 <= t.a + t.b
+          && amount <= t.a
+          && 1 <= t.b + t.c
+    ensures t.a == old(t.a) - amount
+{
+    t.a -= amount;
+}
+",
+            ":7:14",
+            "7 |           && 1 <= t.b + t.c",
+            "5 |     requires 1 <= t.a + t.b",
+        ),
+    ];
+
+    for &(filename, src, expected_loc, expected_line, forbidden_line) in cases {
+        let path = dir.join(filename);
+        fs::write(&path, src).unwrap();
+        let path_str = path.to_str().unwrap();
+        let out = run(&["verify", path_str]);
+        assert_eq!(out.status.code(), Some(1), "{filename}");
+        assert!(out.stdout.is_empty(), "{filename}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("well-typed expression is not yet supported by the prototype verifier"),
+            "{filename}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("{path_str}{expected_loc}")),
+            "{filename}: expected {path_str}{expected_loc} in:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(expected_line),
+            "{filename}: expected '{expected_line}' in:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains(forbidden_line),
+            "{filename}: unexpected first-line snippet '{forbidden_line}' in:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains('\x60'),
+            "{filename}: stderr contained Markdown backtick:\n{stderr}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    let _ = fs::remove_dir(&dir);
+}
