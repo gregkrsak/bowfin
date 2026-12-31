@@ -2156,7 +2156,7 @@ entry = \"src/main.bow\"\n";
 
     // Issue #278 ([F-273-2]) regression: verify_board_tie_bytes, pack_board_tie_directory,
     // and load_and_verify_bowfin_project enforce AdmissionLimits::MAX across every
-        // bundled .bow entry (rejecting oversized identifiers > 256 bytes, parser
+    // bundled .bow entry (rejecting oversized identifiers > 256 bytes, parser
     // traversal depth > 32, token count >= 4,096, and source size > 1 MiB) and
     // run MIR structural validation unconditionally in release and debug builds.
     #[test]
