@@ -285,6 +285,18 @@ pub struct CheckedExecutable {
     trusted: Option<crate::trusted::approval::Approved>,
 }
 impl CheckedExecutable {
+    /// Read-only crate-internal view of canonical checked HIR for Tier-1 Board Tie
+    /// contract verification after bounded admission completes.
+    pub(crate) fn program(&self) -> &hir::Program {
+        &self.program
+    }
+
+    /// Read-only crate-internal view of lowered ordinary MIR for explicit release
+    /// and debug structural validation gates.
+    pub(crate) fn mir(&self) -> &mir::MirProgram {
+        &self.mir
+    }
+
     /// Static rooted authority, requiring no binding invocation or source lookup.
     pub fn render_authority(&self, limits: ExecutionLimits) -> Result<String, ExecutionError> {
         audit::render(self, limits, 0)
