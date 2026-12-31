@@ -2297,20 +2297,107 @@ mod tests {
                 }
             }
         }
+    }
 
-        // [F-268-01] Lexical derivation must not collide with an existing same-named
-        // subdirectory in CWD prior to proj.project_root.join(derived).
-        let scratch_cwd_collision =
-            std::env::temp_dir().join(format!("bowfin-f268-01-derive-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(scratch_cwd_collision.join("examples"));
-        assert_eq!(
-            derive_default_build_output(
-                "examples",
-                NativeOutputMode::Executable(NativeBackend::C),
-                NativeTarget::X86_64UnknownLinuxGnu
-            ),
-            Ok(PathBuf::from("examples"))
-        );
-        let _ = std::fs::remove_dir_all(&scratch_cwd_collision);
+    // Regression suite for [F-268-01] / Sarah [O-268-01] / [F-271-04]:
+    // Verify across all 12 (NativeOutputMode, NativeTarget) combinations in
+    // NativeTarget::ALL (11 valid lexical Ok derivations plus 1 freestanding
+    // SharedObject Err(2) rejection on Thumbv7emNoneEabihf) that
+    // derive_default_build_output stays strictly lexical and ignores real,
+    // pre-existing subdirectories ("tests" and "tie") in Cargo's compiler
+    // working directory without mutating process-global current_dir(), while
+    // ValidatedOutputPath::new fails closed with the directory-collision
+    // diagnostic against those existing directories.
+    #[test]
+    fn derive_default_build_output_stays_lexical_ignoring_cwd_directories() {
+        use std::path::Path;
+
+        use bowfin_compiler::output_path::ValidatedOutputPath;
+
+        assert_eq!(NativeTarget::ALL.len(), 3);
+        let all_modes = [
+            NativeOutputMode::EmitLlvmIr,
+            NativeOutputMode::EmitC17,
+            NativeOutputMode::Executable(NativeBackend::Llvm),
+            NativeOutputMode::SharedObject(NativeBackend::Llvm),
+        ];
+
+        for existing_cwd_dir in ["tests", "tie"] {
+            assert!(
+                Path::new(existing_cwd_dir).is_dir(),
+                "expected tracked directory '{existing_cwd_dir}' to exist in Cargo unit-test CWD"
+            );
+
+            let collision_err =
+                ValidatedOutputPath::new(Path::new(existing_cwd_dir), "bowfin build")
+                    .expect_err("ValidatedOutputPath::new must reject existing CWD directory");
+            assert!(
+                collision_err.contains("is an existing directory, not a regular file"),
+                "expected directory-collision diagnostic for '{existing_cwd_dir}', got '{collision_err}'"
+            );
+            assert!(!collision_err.as_bytes().contains(&0x60), "{collision_err}");
+
+            for input_form in [
+                existing_cwd_dir.to_owned(),
+                format!("{existing_cwd_dir}.bow"),
+                format!("out_of_dir_proj/{existing_cwd_dir}.bow"),
+            ] {
+                let mut ok_count = 0usize;
+                let mut err_count = 0usize;
+
+                for target in NativeTarget::ALL {
+                    for mode in all_modes {
+                        let actual = derive_default_build_output(&input_form, mode, target);
+                        let expected = match (mode, target) {
+                            (NativeOutputMode::EmitLlvmIr, _) => {
+                                Ok(PathBuf::from(format!("{existing_cwd_dir}.ll")))
+                            }
+                            (NativeOutputMode::EmitC17, _) => {
+                                Ok(PathBuf::from(format!("{existing_cwd_dir}.c")))
+                            }
+                            (
+                                NativeOutputMode::Executable(_),
+                                NativeTarget::X86_64UnknownLinuxGnu,
+                            ) => Ok(PathBuf::from(existing_cwd_dir)),
+                            (NativeOutputMode::Executable(_), NativeTarget::X86_64PcWindowsGnu) => {
+                                Ok(PathBuf::from(format!("{existing_cwd_dir}.exe")))
+                            }
+                            (
+                                NativeOutputMode::Executable(_),
+                                NativeTarget::Thumbv7emNoneEabihf,
+                            ) => Ok(PathBuf::from(format!("{existing_cwd_dir}.elf"))),
+                            (
+                                NativeOutputMode::SharedObject(_),
+                                NativeTarget::X86_64UnknownLinuxGnu,
+                            ) => Ok(PathBuf::from(format!("lib{existing_cwd_dir}.so"))),
+                            (
+                                NativeOutputMode::SharedObject(_),
+                                NativeTarget::X86_64PcWindowsGnu,
+                            ) => Ok(PathBuf::from(format!("{existing_cwd_dir}.dll"))),
+                            (
+                                NativeOutputMode::SharedObject(_),
+                                NativeTarget::Thumbv7emNoneEabihf,
+                            ) => Err(2),
+                        };
+
+                        if expected.is_ok() {
+                            ok_count += 1;
+                        } else {
+                            err_count += 1;
+                        }
+
+                        assert_eq!(
+                            actual,
+                            expected,
+                            "input='{input_form}' target={} mode={mode:?}",
+                            target.triple()
+                        );
+                    }
+                }
+
+                assert_eq!(ok_count, 11);
+                assert_eq!(err_count, 1);
+            }
+        }
     }
 }

@@ -176,24 +176,82 @@ pub fn validate_portable_path_component(component: &str, label: &str) -> Result<
     Ok(())
 }
 
-/// Validate portable component hygiene across the segments introduced by an
-/// ancestor symbolic-link target or canonicalized ancestor directory.
-///
-/// Relative link targets have every normal segment validated directly. Absolute
-/// link targets and OS-canonicalized paths strip the longest shared leading
-/// component prefix against host reference bases (current_dir and temp_dir, in
-/// both raw and canonicalized form) and then validate every divergent
-/// Component::Normal segment in the remaining tail (backing up across any
-/// Component::ParentDir traversal inside explicit link targets). This preserves
-/// OS-owned system or home prefixes above the workspace and temp root (such as
-/// macOS /var/folders/... or Windows fs::canonicalize \\?\C:\... prefixes) while
-/// enforcing portable filename and Windows-reserved device rules across all
-/// intermediate and leaf segments of out-of-workspace, out-of-temp_dir targets
-/// (such as <root>/AUX/subdir referenced from <root>/ws).
+/// Collect candidate host reference base prefixes (std::env::current_dir and
+/// std::env::temp_dir in both canonicalized and raw forms) so symbolic-link
+/// target validation can skip ambient OS-owned root, home, and system temporary
+/// ancestor prefixes strictly above a clean workspace or temporary directory
+/// consistently across Linux, macOS, and Windows.
+fn collect_host_reference_bases() -> Vec<PathBuf> {
+    let is_normalized_base = |p: &Path| {
+        p.is_absolute()
+            && p.components().all(|c| {
+                matches!(
+                    c,
+                    Component::Prefix(_) | Component::RootDir | Component::Normal(_)
+                )
+            })
+    };
+    let mut host_bases: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Ok(canon_cwd) = fs::canonicalize(&cwd) {
+            host_bases.push(canon_cwd);
+        }
+        if is_normalized_base(&cwd) {
+            host_bases.push(cwd);
+        }
+    }
+    let tmp = std::env::temp_dir();
+    if let Ok(canon_tmp) = fs::canonicalize(&tmp) {
+        host_bases.push(canon_tmp);
+    }
+    if is_normalized_base(&tmp) {
+        host_bases.push(tmp);
+    }
+    host_bases
+}
+
+/// Unit-test entry point collecting fresh host reference bases before delegating
+/// to [validate_resolved_symlink_target_path_with_bases].
+#[cfg(test)]
 fn validate_resolved_symlink_target_path(
     target: &Path,
     allow_os_canonical_verbatim_disk: bool,
     validate_leaf_even_if_base_prefix: bool,
+    label: &str,
+) -> Result<(), String> {
+    let host_bases = collect_host_reference_bases();
+    validate_resolved_symlink_target_path_with_bases(
+        target,
+        allow_os_canonical_verbatim_disk,
+        validate_leaf_even_if_base_prefix,
+        &host_bases,
+        label,
+    )
+}
+
+/// Validate portable component hygiene across the segments introduced by an
+/// ancestor symbolic-link target or canonicalized transit directory against
+/// pre-collected host reference bases.
+///
+/// Relative link targets have every Component::Normal segment validated directly.
+/// Absolute link targets and OS-canonicalized paths find the longest leading
+/// component prefix shared with any base in host_bases (current_dir and temp_dir
+/// in both canonicalized and raw forms) and validate every divergent
+/// Component::Normal segment after that shared prefix, backing up across any net
+/// upward Component::ParentDir traversal. When validate_leaf_even_if_base_prefix
+/// is true (used for active symbolic-link targets and transited prefixes),
+/// validation also includes the shared boundary directory itself
+/// (best_shared_len - 1 - climb_back), ensuring that an explicit or indirect
+/// boomerang symbolic link entering or transiting a reserved host_bases
+/// directory (such as TMPDIR=/root/AUX, current_dir=/root/AUX, or climbing out
+/// of current_dir=/root/AUX/nested_ws into /root/AUX) fails closed while
+/// keeping ambient OS ancestor directories strictly above a clean workspace or
+/// temporary base unpoliced.
+fn validate_resolved_symlink_target_path_with_bases(
+    target: &Path,
+    allow_os_canonical_verbatim_disk: bool,
+    validate_leaf_even_if_base_prefix: bool,
+    host_bases: &[PathBuf],
     label: &str,
 ) -> Result<(), String> {
     let Some(raw_str) = target.to_str() else {
@@ -257,30 +315,11 @@ fn validate_resolved_symlink_target_path(
         return Ok(());
     }
 
-    // For absolute link targets and canonicalized paths, collect candidate host
-    // base prefixes (current_dir and temp_dir, in both raw and canonicalized
-    // form) and determine the longest common leading component prefix shared
-    // with target. Every divergent Component::Normal segment after that shared
-    // ancestor prefix—both intermediate directories and the leaf directory—is
-    // validated through validate_portable_path_component, closing out-of-tree
-    // absolute symlinks (such as <root>/AUX/subdir from <root>/ws or disjoint
-    // /opt/AUX/subdir) without policing pre-existing OS root/home prefixes.
-    let mut host_bases: Vec<PathBuf> = Vec::with_capacity(4);
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Ok(canon_cwd) = fs::canonicalize(&cwd) {
-            host_bases.push(canon_cwd);
-        }
-        host_bases.push(cwd);
-    }
-    let tmp = std::env::temp_dir();
-    if let Ok(canon_tmp) = fs::canonicalize(&tmp) {
-        host_bases.push(canon_tmp);
-    }
-    host_bases.push(tmp);
-
+    // For absolute link targets and canonicalized paths, determine the longest
+    // common leading component prefix shared between target and host_bases.
     let target_comps: Vec<Component<'_>> = target.components().collect();
     let mut best_shared_len: usize = 0;
-    for base in &host_bases {
+    for base in host_bases {
         let shared_len = target_comps
             .iter()
             .zip(base.components())
@@ -291,10 +330,11 @@ fn validate_resolved_symlink_target_path(
         }
     }
 
-    // If an explicit uncanonicalized absolute link target contains '..' segments
-    // after the shared host-base prefix (for example, /root/ws/../AUX/subdir),
-    // back start_idx up by the deepest net upward ParentDir climb so every
-    // traversed workspace segment and divergent target segment is validated.
+    // Account for any explicit '..' climb after best_shared_len, and when
+    // validate_leaf_even_if_base_prefix is true, include the shared boundary
+    // directory itself (best_shared_len - 1 - climb_back) so transiting or
+    // entering a reserved host_bases directory (such as <root>/AUX) fails closed
+    // while ambient ancestors strictly above that clean boundary remain untouched.
     let mut depth: isize = 0;
     let mut min_depth: isize = 0;
     for comp in &target_comps[best_shared_len..] {
@@ -311,11 +351,13 @@ fn validate_resolved_symlink_target_path(
             Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
     }
-    let start_idx = if min_depth < 0 {
-        best_shared_len.saturating_sub((-min_depth) as usize)
+    let climb_back = if min_depth < 0 {
+        (-min_depth) as usize
     } else {
-        best_shared_len
+        0
     };
+    let backup = climb_back + usize::from(validate_leaf_even_if_base_prefix);
+    let start_idx = best_shared_len.saturating_sub(backup);
 
     for comp in &target_comps[start_idx..] {
         if let Component::Normal(os_seg) = comp {
@@ -329,101 +371,267 @@ fn validate_resolved_symlink_target_path(
         }
     }
 
-    // When target itself equals or is an ancestor prefix of a host base (so
-    // start_idx == target_comps.len(), such as an explicit symlink directly
-    // targeting a directory named AUX that happens to be an ancestor of
-    // current_dir), still validate target's own leaf basename when requested.
-    if validate_leaf_even_if_base_prefix && start_idx >= target_comps.len() {
-        if let Some(leaf_os) = target.file_name() {
-            let leaf = leaf_os.to_str().ok_or_else(|| {
-                format!(
-                    "{label}: symbolic-link target '{}' contains non-UTF-8 component",
-                    sanitize_for_diagnostic(raw_str)
-                )
-            })?;
-            validate_portable_path_component(leaf, label)?;
-        }
-    }
+    Ok(())
+}
 
+/// Validate the basename of a directory reached via an upward Component::ParentDir
+/// climb during step-by-step symbolic-link traversal. Root directories without a
+/// normal file_name (such as '/' or 'C:') have no normal component to validate.
+fn validate_climbed_directory_basename(dir: &Path, label: &str) -> Result<(), String> {
+    if let Some(os_leaf) = dir.file_name() {
+        let leaf = os_leaf.to_str().ok_or_else(|| {
+            format!(
+                "{label}: symbolic-link target '{}' transits non-UTF-8 directory",
+                sanitize_for_diagnostic(&dir.to_string_lossy())
+            )
+        })?;
+        validate_portable_path_component(leaf, label)?;
+    }
     Ok(())
 }
 
 /// Inspect an existing symbolic-link ancestor component along an output path:
-/// 1. Verify via fs::metadata that the symbolic link resolves to an existing
-///    directory (failing closed immediately on dangling symlinks, cyclic links,
-///    or symlinks to files/devices before any external toolchain runs).
-/// 2. Walk the fs::read_link hop chain (bounded by [MAX_ANCESTOR_SYMLINK_HOPS])
-///    and validate every hop's divergent target components (plus any intermediate
-///    resolved parent directory along multi-hop links) for Windows-reserved
-///    device names and non-portable characters.
-/// 3. Validate the fully canonicalized ancestor directory delta so multi-hop
-///    indirect symlinks (such as alias_dir -> ../hop_dir/sub where hop_dir -> AUX
-///    outside current_dir and temp_dir) cannot bypass portable component checks.
+/// 1. Resolve the symbolic link step by step in OS left-to-right order under a
+///    shared [MAX_ANCESTOR_SYMLINK_HOPS] budget via
+///    [inspect_ancestor_symlink_with_budget], failing closed on dangling links,
+///    non-directory targets, cyclic links, or chains exceeding 40 symbolic-link
+///    dereferences.
+/// 2. Validate the basename of every directory actively targeted or transited by
+///    each symbolic-link hop (including upward '..' climbs into host_bases
+///    ancestors and explicit absolute targets entering or boomeranging through
+///    a host_bases directory) while leaving ambient OS ancestor directories
+///    strictly above a clean workspace or temporary base unpoliced.
+/// 3. Rebase each hop onto the already-validated canonical parent directory as
+///    proper-prefix symbolic links are resolved so multi-segment symlink DAGs
+///    expand in linear OS-hop count without exponential re-expansion.
 fn inspect_ancestor_symlink(
     ancestor: &Path,
     safe_display: &str,
     label: &str,
 ) -> Result<(), String> {
-    let safe_anc = sanitize_for_diagnostic(&ancestor.to_string_lossy());
-    match fs::metadata(ancestor) {
-        Ok(resolved_meta) => {
-            if !resolved_meta.is_dir() {
-                return Err(format!(
-                    "{label}: parent component '{safe_anc}' of output path '{safe_display}' is not a directory"
-                ));
-            }
-        }
-        Err(_) => {
+    let top_safe_anc = sanitize_for_diagnostic(&ancestor.to_string_lossy());
+    let host_bases = collect_host_reference_bases();
+    let mut remaining_hops: usize = MAX_ANCESTOR_SYMLINK_HOPS;
+    let resolved_dir = inspect_ancestor_symlink_with_budget(
+        ancestor,
+        &top_safe_anc,
+        safe_display,
+        label,
+        &host_bases,
+        &mut remaining_hops,
+    )?;
+    validate_resolved_symlink_target_path_with_bases(&resolved_dir, true, true, &host_bases, label)
+}
+
+/// Step-by-step left-to-right symbolic-link directory resolver sharing a single
+/// total symbolic-link hop budget across leaf hops and interior proper-prefix
+/// symbolic links, returning the validated canonicalized destination [PathBuf].
+fn inspect_ancestor_symlink_with_budget(
+    ancestor: &Path,
+    top_safe_anc: &str,
+    safe_display: &str,
+    label: &str,
+    host_bases: &[PathBuf],
+    remaining_hops: &mut usize,
+) -> Result<PathBuf, String> {
+    let mut current_link = ancestor.to_path_buf();
+
+    loop {
+        if *remaining_hops == 0 {
             return Err(format!(
-                "{label}: parent component '{safe_anc}' of output path '{safe_display}' is a dangling or broken symbolic link, not a directory"
+                "{label}: parent component '{top_safe_anc}' of output path '{safe_display}' exceeds symbolic-link hop limit"
             ));
         }
-    }
+        *remaining_hops -= 1;
 
-    let mut current_link = ancestor.to_path_buf();
-    for hop in 0..MAX_ANCESTOR_SYMLINK_HOPS {
         let link_target = fs::read_link(&current_link).map_err(|err| {
             format!(
-                "{label}: could not read symbolic link '{safe_anc}' on output path '{safe_display}': {}",
+                "{label}: could not read symbolic link '{top_safe_anc}' on output path '{safe_display}': {}",
                 sanitize_for_diagnostic(&err.to_string())
             )
         })?;
-        validate_resolved_symlink_target_path(&link_target, false, true, label)?;
+        validate_resolved_symlink_target_path_with_bases(
+            &link_target,
+            false,
+            true,
+            host_bases,
+            label,
+        )?;
 
-        let next_path = if link_target.is_absolute() {
-            link_target
-        } else {
-            current_link
+        let target_comps: Vec<Component<'_>> = link_target.components().collect();
+        if target_comps.is_empty() {
+            return Err(format!(
+                "{label}: parent component '{top_safe_anc}' of output path '{safe_display}' is a dangling or broken symbolic link, not a directory"
+            ));
+        }
+
+        // Establish the canonical starting directory cursor and the slice of
+        // components actively traversed by this symbolic-link hop:
+        // - For relative targets, start at current_link's canonicalized parent
+        //   directory (verifying that starting base boundary so relative links
+        //   originating directly inside a reserved CWD such as <root>/AUX fail
+        //   closed while ambient ancestors strictly above a clean workspace stay
+        //   unpoliced) and walk every component of link_target.
+        // - For absolute targets, anchor at the longest existing non-symlink
+        //   shared prefix with host_bases (so ambient OS prefixes strictly above
+        //   a clean workspace or system temp root, including macOS /var ->
+        //   private/var, are canonicalized once without re-auditing ambient
+        //   ancestors, while a reserved boundary directory at anchor_len - 1 is
+        //   validated) and walk all remaining trailing components.
+        let (mut cursor, walk_start): (PathBuf, usize) = if link_target.is_relative() {
+            let raw_base = current_link
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .join(&link_target)
+                .unwrap_or_else(|| Path::new("."));
+            let canon_base = fs::canonicalize(raw_base).map_err(|_| {
+                format!(
+                    "{label}: parent component '{top_safe_anc}' of output path '{safe_display}' is a dangling or broken symbolic link, not a directory"
+                )
+            })?;
+            let base_meta = fs::metadata(&canon_base).map_err(|_| {
+                format!(
+                    "{label}: parent component '{top_safe_anc}' of output path '{safe_display}' is a dangling or broken symbolic link, not a directory"
+                )
+            })?;
+            if !base_meta.is_dir() {
+                return Err(format!(
+                    "{label}: parent component '{top_safe_anc}' of output path '{safe_display}' is not a directory"
+                ));
+            }
+            validate_resolved_symlink_target_path_with_bases(
+                &canon_base,
+                true,
+                true,
+                host_bases,
+                label,
+            )?;
+            (canon_base, 0)
+        } else {
+            let root_len = target_comps
+                .iter()
+                .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+                .count();
+            let mut best_shared_len: usize = 0;
+            for base in host_bases {
+                let shared_len = target_comps
+                    .iter()
+                    .zip(base.components())
+                    .take_while(|(lhs, rhs)| *lhs == rhs)
+                    .count();
+                if shared_len > best_shared_len {
+                    best_shared_len = shared_len;
+                }
+            }
+            let mut anchor_len = best_shared_len.max(root_len);
+            while anchor_len > root_len {
+                let probe: PathBuf = target_comps[..anchor_len]
+                    .iter()
+                    .map(|c| c.as_os_str())
+                    .collect();
+                match fs::symlink_metadata(&probe) {
+                    Ok(meta) if !meta.file_type().is_symlink() => break,
+                    _ => anchor_len -= 1,
+                }
+            }
+            let anchor_path: PathBuf = target_comps[..anchor_len]
+                .iter()
+                .map(|c| c.as_os_str())
+                .collect();
+            let canon_anchor = fs::canonicalize(&anchor_path).map_err(|_| {
+                format!(
+                    "{label}: parent component '{top_safe_anc}' of output path '{safe_display}' is a dangling or broken symbolic link, not a directory"
+                )
+            })?;
+            let anchor_meta = fs::metadata(&canon_anchor).map_err(|_| {
+                format!(
+                    "{label}: parent component '{top_safe_anc}' of output path '{safe_display}' is a dangling or broken symbolic link, not a directory"
+                )
+            })?;
+            if !anchor_meta.is_dir() {
+                return Err(format!(
+                    "{label}: parent component '{top_safe_anc}' of output path '{safe_display}' is not a directory"
+                ));
+            }
+            validate_resolved_symlink_target_path_with_bases(
+                &canon_anchor,
+                true,
+                true,
+                host_bases,
+                label,
+            )?;
+            (canon_anchor, anchor_len)
         };
 
-        if let Some(next_parent) = next_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(canon_parent) = fs::canonicalize(next_parent) {
-                validate_resolved_symlink_target_path(&canon_parent, true, false, label)?;
-            }
+        let walk_comps = &target_comps[walk_start..];
+        if walk_comps.is_empty() {
+            return Ok(cursor);
         }
 
-        match fs::symlink_metadata(&next_path) {
-            Ok(next_meta) if next_meta.file_type().is_symlink() => {
-                if hop + 1 == MAX_ANCESTOR_SYMLINK_HOPS {
-                    return Err(format!(
-                        "{label}: parent component '{safe_anc}' of output path '{safe_display}' exceeds symbolic-link hop limit"
-                    ));
+        let mut next_leaf_symlink: Option<PathBuf> = None;
+        for (idx, comp) in walk_comps.iter().enumerate() {
+            let is_last = idx + 1 == walk_comps.len();
+            match comp {
+                Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    if let Some(parent) = cursor.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            cursor = parent.to_path_buf();
+                        }
+                    }
+                    validate_climbed_directory_basename(&cursor, label)?;
                 }
-                current_link = next_path;
+                Component::Normal(os_seg) => {
+                    let seg = os_seg.to_str().ok_or_else(|| {
+                        format!(
+                            "{label}: symbolic-link target '{}' contains non-UTF-8 component",
+                            sanitize_for_diagnostic(&link_target.to_string_lossy())
+                        )
+                    })?;
+                    validate_portable_path_component(seg, label)?;
+
+                    let candidate_step = cursor.join(os_seg);
+                    let step_meta = fs::symlink_metadata(&candidate_step).map_err(|_| {
+                        format!(
+                            "{label}: parent component '{top_safe_anc}' of output path '{safe_display}' is a dangling or broken symbolic link, not a directory"
+                        )
+                    })?;
+                    let ft = step_meta.file_type();
+                    if ft.is_symlink() {
+                        if is_last {
+                            // Rebase current_link onto the already-canonicalized
+                            // cursor directory before continuing to the next leaf
+                            // hop so proper-prefix symlinks are never re-expanded.
+                            next_leaf_symlink = Some(candidate_step);
+                        } else {
+                            cursor = inspect_ancestor_symlink_with_budget(
+                                &candidate_step,
+                                top_safe_anc,
+                                safe_display,
+                                label,
+                                host_bases,
+                                remaining_hops,
+                            )?;
+                        }
+                    } else if ft.is_dir() {
+                        cursor = candidate_step;
+                    } else {
+                        return Err(format!(
+                            "{label}: parent component '{top_safe_anc}' of output path '{safe_display}' is not a directory"
+                        ));
+                    }
+                }
             }
-            _ => break,
+        }
+
+        if let Some(leaf_link) = next_leaf_symlink {
+            current_link = leaf_link;
+        } else {
+            validate_resolved_symlink_target_path_with_bases(
+                &cursor, true, true, host_bases, label,
+            )?;
+            return Ok(cursor);
         }
     }
-
-    if let Ok(canon_anc) = fs::canonicalize(ancestor) {
-        validate_resolved_symlink_target_path(&canon_anc, true, true, label)?;
-    }
-
-    Ok(())
 }
 
 /// Validated cross-platform destination file path witness.
@@ -579,10 +787,13 @@ impl ValidatedOutputPath {
     /// symbolic-link parents whose targets resolve through non-portable or
     /// Windows-reserved directory names.
     fn ensure_ancestors_allowed(&self, safe_display: &str, label: &str) -> Result<(), String> {
-        for ancestor in self.path.ancestors().skip(1) {
-            if ancestor.as_os_str().is_empty() {
-                break;
-            }
+        let ancestors: Vec<&Path> = self
+            .path
+            .ancestors()
+            .skip(1)
+            .take_while(|anc| !anc.as_os_str().is_empty())
+            .collect();
+        for ancestor in ancestors.into_iter().rev() {
             if let Ok(anc_sym_meta) = fs::symlink_metadata(ancestor) {
                 let ft = anc_sym_meta.file_type();
                 if ft.is_symlink() {
@@ -1075,8 +1286,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        is_windows_reserved_device_stem, sanitize_for_diagnostic, validate_portable_path_component,
-        validate_resolved_symlink_target_path, ValidatedOutputPath, ADVERSARIAL_OUTPUT_PATH_MATRIX,
+        inspect_ancestor_symlink_with_budget, is_windows_reserved_device_stem,
+        sanitize_for_diagnostic, validate_portable_path_component,
+        validate_resolved_symlink_target_path, validate_resolved_symlink_target_path_with_bases,
+        ValidatedOutputPath, ADVERSARIAL_OUTPUT_PATH_MATRIX, MAX_ANCESTOR_SYMLINK_HOPS,
         MAX_OUTPUT_PATH_BYTES, WINDOWS_RESERVED_DEVICE_STEMS,
     };
 
@@ -1532,6 +1745,453 @@ mod tests {
                 ValidatedOutputPath::new(&abs_clean_link.join("out.c"), "issue-269-fs").is_ok(),
                 "out-of-tree absolute symlink to clean portable directory must remain valid"
             );
+
+            let _ = fs::remove_dir_all(&outside_root);
+        }
+    }
+
+    // Regression suite for Sarah [O-270-01] (PR #270 comment 8245633434):
+    // Verify progressive component-prefix canonicalization and proper-prefix
+    // symlink inspection in inspect_ancestor_symlink so multi-segment indirect
+    // boomerang symlink chains that transit through a Windows-reserved or
+    // non-portable directory and exit back into a clean portable directory
+    // (such as ind_hop_a -> AUX, AUX/escape_back_clean -> <root>/portable_out,
+    // and ws/indirect_boomerang_clean -> ../ind_hop_a/escape_back_clean/subdir)
+    // fail closed without regressing OS base prefixes or clean indirect chains.
+    #[test]
+    fn o270_01_multi_segment_indirect_boomerang_symlink_transit_fails_closed() {
+        let cwd = std::env::current_dir().unwrap();
+
+        // Cross-platform intermediate canonical-prefix checks: ancestor prefixes
+        // of current_dir() pass when validate_leaf_even_if_base_prefix is false,
+        // while a divergent intermediate sibling directory named AUX fails closed.
+        for anc in cwd.ancestors() {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            assert!(
+                validate_resolved_symlink_target_path(anc, true, false, "o270-01-unit").is_ok(),
+                "host-base ancestor '{}' must remain valid",
+                anc.display()
+            );
+        }
+
+        let divergent_aux_prefix = cwd
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join("bowfin_o270_01_outside")
+            .join("AUX");
+        let prefix_err = validate_resolved_symlink_target_path(
+            &divergent_aux_prefix,
+            true,
+            false,
+            "o270-01-unit",
+        )
+        .expect_err("divergent intermediate AUX prefix must fail closed");
+        assert!(
+            prefix_err.contains("Windows reserved device name 'AUX'"),
+            "{prefix_err}"
+        );
+        assert!(!prefix_err.as_bytes().contains(&0x60), "{prefix_err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+            let tmp = std::env::temp_dir();
+            let canon_tmp = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+
+            let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace root parent of compiler/");
+            let outside_root = workspace_root.join("target").join(format!(
+                "bowfin-o270-01-unit-{}-{}",
+                std::process::id(),
+                TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&outside_root).unwrap();
+            let canon_outside = fs::canonicalize(&outside_root).unwrap();
+            assert!(!canon_outside.starts_with(&canon_cwd));
+            assert!(!canon_outside.starts_with(&canon_tmp));
+
+            let ws_dir = canon_outside.join("ws");
+            let aux_dir = canon_outside.join("AUX");
+            let portable_out = canon_outside.join("portable_out");
+            let portable_sub = portable_out.join("subdir");
+            let clean_mid = canon_outside.join("clean_mid");
+            fs::create_dir_all(&ws_dir).unwrap();
+            fs::create_dir_all(&aux_dir).unwrap();
+            fs::create_dir_all(&portable_sub).unwrap();
+            fs::create_dir_all(&clean_mid).unwrap();
+
+            // 1. Exact [O-270-01] multi-segment indirect boomerang chain:
+            //    <root>/ind_hop_a -> AUX
+            //    <root>/AUX/escape_back_clean -> <root>/portable_out
+            //    <root>/ws/indirect_boomerang_clean -> ../ind_hop_a/escape_back_clean/subdir
+            symlink(Path::new("AUX"), canon_outside.join("ind_hop_a")).unwrap();
+            symlink(&portable_out, aux_dir.join("escape_back_clean")).unwrap();
+            let indirect_boomerang = ws_dir.join("indirect_boomerang_clean");
+            symlink(
+                Path::new("../ind_hop_a/escape_back_clean/subdir"),
+                &indirect_boomerang,
+            )
+            .unwrap();
+            let err_ib = ValidatedOutputPath::new(&indirect_boomerang.join("ib.c"), "o270-01-fs")
+                .expect_err("multi-segment indirect boomerang through AUX must fail closed");
+            assert!(
+                err_ib.contains("Windows reserved device name 'AUX'"),
+                "{err_ib}"
+            );
+            assert!(!err_ib.as_bytes().contains(&0x60), "{err_ib}");
+
+            // 2. Nested proper-prefix symlink boomerang chain:
+            //    <root>/ind_hop_b -> <root>/AUX/escape_back_clean (-> <root>/portable_out)
+            //    <root>/ws/nested_boomerang_clean -> ../ind_hop_b/subdir
+            symlink(
+                aux_dir.join("escape_back_clean"),
+                canon_outside.join("ind_hop_b"),
+            )
+            .unwrap();
+            let nested_boomerang = ws_dir.join("nested_boomerang_clean");
+            symlink(Path::new("../ind_hop_b/subdir"), &nested_boomerang).unwrap();
+            let err_nb = ValidatedOutputPath::new(&nested_boomerang.join("ib.c"), "o270-01-fs")
+                .expect_err("nested proper-prefix boomerang through AUX must fail closed");
+            assert!(
+                err_nb.contains("Windows reserved device name 'AUX'"),
+                "{err_nb}"
+            );
+            assert!(!err_nb.as_bytes().contains(&0x60), "{err_nb}");
+
+            // 3. ParentDir ('..') indirect boomerang chain:
+            //    <root>/ws/dotdot_boomerang_clean -> ../ind_hop_a/../portable_out/subdir
+            let dotdot_boomerang = ws_dir.join("dotdot_boomerang_clean");
+            symlink(
+                Path::new("../ind_hop_a/../portable_out/subdir"),
+                &dotdot_boomerang,
+            )
+            .unwrap();
+            let err_db = ValidatedOutputPath::new(&dotdot_boomerang.join("ib.c"), "o270-01-fs")
+                .expect_err("ParentDir indirect boomerang through AUX must fail closed");
+            assert!(
+                err_db.contains("Windows reserved device name 'AUX'"),
+                "{err_db}"
+            );
+            assert!(!err_db.as_bytes().contains(&0x60), "{err_db}");
+
+            // 4. Double-boomerang chain bouncing back through <root>:
+            //    <root>/AUX/back_to_root -> <root>
+            //    <root>/ind_hop_c -> <root>/AUX/back_to_root
+            //    <root>/ws/root_boomerang_clean -> ../ind_hop_c/portable_out/subdir
+            symlink(&canon_outside, aux_dir.join("back_to_root")).unwrap();
+            symlink(
+                aux_dir.join("back_to_root"),
+                canon_outside.join("ind_hop_c"),
+            )
+            .unwrap();
+            let root_boomerang = ws_dir.join("root_boomerang_clean");
+            symlink(
+                Path::new("../ind_hop_c/portable_out/subdir"),
+                &root_boomerang,
+            )
+            .unwrap();
+            let err_rb = ValidatedOutputPath::new(&root_boomerang.join("ib.c"), "o270-01-fs")
+                .expect_err("double-boomerang through AUX and <root> must fail closed");
+            assert!(
+                err_rb.contains("Windows reserved device name 'AUX'"),
+                "{err_rb}"
+            );
+            assert!(!err_rb.as_bytes().contains(&0x60), "{err_rb}");
+
+            // 5. [F-271-01] Direct host_bases simulation across TMPDIR=<root>/AUX,
+            //    current_dir=<root>/AUX, and current_dir=<root>/AUX/nested_ws for
+            //    both 1-hop absolute boomerang and 2-hop indirect boomerang links,
+            //    plus ambient non-portable parent positive controls.
+            symlink(&aux_dir, canon_outside.join("ind_hop_abs")).unwrap();
+            let via_aux_abs = ws_dir.join("indirect_via_aux_abs");
+            symlink(
+                Path::new("../ind_hop_abs/escape_back_clean/subdir"),
+                &via_aux_abs,
+            )
+            .unwrap();
+            let abs_boomerang = ws_dir.join("abs_boomerang");
+            symlink(
+                aux_dir.join("escape_back_clean").join("subdir"),
+                &abs_boomerang,
+            )
+            .unwrap();
+            let from_aux_cwd_2hop = aux_dir.join("indirect_from_aux_cwd_abs");
+            symlink(
+                Path::new("../ind_hop_abs/escape_back_clean/subdir"),
+                &from_aux_cwd_2hop,
+            )
+            .unwrap();
+            let from_aux_cwd_1hop_rel = aux_dir.join("rel_from_aux_cwd");
+            symlink(
+                Path::new("escape_back_clean/subdir"),
+                &from_aux_cwd_1hop_rel,
+            )
+            .unwrap();
+            let nested_under_aux = aux_dir.join("nested_ws");
+            fs::create_dir_all(&nested_under_aux).unwrap();
+            let from_nested_2hop = nested_under_aux.join("indirect_from_nested_abs");
+            symlink(
+                Path::new("../../ind_hop_abs/escape_back_clean/subdir"),
+                &from_nested_2hop,
+            )
+            .unwrap();
+            let from_nested_1hop_rel = nested_under_aux.join("rel_climb_from_nested");
+            symlink(
+                Path::new("../escape_back_clean/subdir"),
+                &from_nested_1hop_rel,
+            )
+            .unwrap();
+            let from_nested_1hop_abs = nested_under_aux.join("abs_from_nested");
+            symlink(
+                aux_dir.join("escape_back_clean").join("subdir"),
+                &from_nested_1hop_abs,
+            )
+            .unwrap();
+
+            let clean_tmp = canon_outside.join("clean_tmp");
+            fs::create_dir_all(&clean_tmp).unwrap();
+
+            // Simulate the 3 [F-271-01] host_bases configurations without mutating
+            // process-global current_dir() inside multi-threaded unit tests.
+            let case12_bases = vec![ws_dir.clone(), aux_dir.clone()];
+            let case3_bases = vec![aux_dir.clone(), clean_tmp.clone()];
+            let case4_bases = vec![nested_under_aux.clone(), clean_tmp.clone()];
+
+            for (case_label, bases, link_node) in [
+                ("case1-tmpdir-aux-2hop-abs", &case12_bases, &via_aux_abs),
+                (
+                    "case1-tmpdir-aux-2hop-rel",
+                    &case12_bases,
+                    &indirect_boomerang,
+                ),
+                ("case2-tmpdir-aux-1hop-abs", &case12_bases, &abs_boomerang),
+                ("case3-cwd-aux-2hop", &case3_bases, &from_aux_cwd_2hop),
+                (
+                    "case3-cwd-aux-1hop-rel",
+                    &case3_bases,
+                    &from_aux_cwd_1hop_rel,
+                ),
+                ("case3-cwd-aux-1hop-abs", &case3_bases, &abs_boomerang),
+                ("case4-cwd-nested-2hop", &case4_bases, &from_nested_2hop),
+                (
+                    "case4-cwd-nested-1hop-rel",
+                    &case4_bases,
+                    &from_nested_1hop_rel,
+                ),
+                (
+                    "case4-cwd-nested-1hop-abs",
+                    &case4_bases,
+                    &from_nested_1hop_abs,
+                ),
+            ] {
+                let mut budget = MAX_ANCESTOR_SYMLINK_HOPS;
+                let err = inspect_ancestor_symlink_with_budget(
+                    link_node,
+                    case_label,
+                    case_label,
+                    "f271-01-unit",
+                    bases,
+                    &mut budget,
+                )
+                .expect_err(case_label);
+                assert!(
+                    err.contains("Windows reserved device name 'AUX'"),
+                    "{case_label}: expected AUX diagnostic, got '{err}'"
+                );
+                assert!(!err.as_bytes().contains(&0x60), "{err}");
+            }
+
+            // Also verify direct target check when <root>/AUX is in host_bases
+            // and trailing clean components remain on an absolute boomerang path.
+            let abs_boom_err = validate_resolved_symlink_target_path_with_bases(
+                &aux_dir.join("escape_back_clean").join("subdir"),
+                false,
+                true,
+                &case12_bases,
+                "f271-01-unit",
+            )
+            .expect_err("1-hop absolute boomerang through TMPDIR=AUX must fail closed");
+            assert!(
+                abs_boom_err.contains("Windows reserved device name 'AUX'"),
+                "{abs_boom_err}"
+            );
+
+            // Ambient non-portable parent directory strictly above a clean
+            // workspace (<root>/jane.doe./project/ws with ../sub_out and
+            // <root>/jane.doe./project/sub_out) must remain permitted.
+            let ambient_bad_parent = canon_outside.join("jane.doe.");
+            let ambient_project = ambient_bad_parent.join("project");
+            let ambient_ws = ambient_project.join("ws");
+            let ambient_sub_out = ambient_project.join("sub_out");
+            fs::create_dir_all(&ambient_ws).unwrap();
+            fs::create_dir_all(&ambient_sub_out).unwrap();
+
+            let ambient_rel_link = ambient_ws.join("clean_rel_link");
+            symlink(Path::new("../sub_out"), &ambient_rel_link).unwrap();
+            let ambient_abs_link = ambient_ws.join("clean_abs_link");
+            symlink(&ambient_sub_out, &ambient_abs_link).unwrap();
+
+            let ambient_bases = vec![ambient_ws.clone(), clean_tmp.clone()];
+            for (ok_label, link_node) in [
+                ("ambient-rel-link", &ambient_rel_link),
+                ("ambient-abs-link", &ambient_abs_link),
+            ] {
+                let mut budget = MAX_ANCESTOR_SYMLINK_HOPS;
+                let resolved = inspect_ancestor_symlink_with_budget(
+                    link_node,
+                    ok_label,
+                    ok_label,
+                    "f271-01-ambient",
+                    &ambient_bases,
+                    &mut budget,
+                )
+                .unwrap_or_else(|e| panic!("{ok_label} unexpectedly failed: {e}"));
+                assert_eq!(resolved, ambient_sub_out);
+                assert!(validate_resolved_symlink_target_path_with_bases(
+                    &resolved,
+                    true,
+                    true,
+                    &ambient_bases,
+                    "f271-01-ambient",
+                )
+                .is_ok());
+            }
+
+            // 6. Positive control: equivalent multi-segment indirect boomerang
+            //    chain transiting exclusively clean portable directories succeeds.
+            symlink(Path::new("clean_mid"), canon_outside.join("clean_hop_a")).unwrap();
+            symlink(&portable_out, clean_mid.join("escape_back_clean")).unwrap();
+            let clean_boomerang = ws_dir.join("clean_indirect_boomerang");
+            symlink(
+                Path::new("../clean_hop_a/escape_back_clean/subdir"),
+                &clean_boomerang,
+            )
+            .unwrap();
+            assert!(
+                ValidatedOutputPath::new(&clean_boomerang.join("ib.c"), "o270-01-fs").is_ok(),
+                "clean multi-segment indirect boomerang chain must remain allowed"
+            );
+
+            let _ = fs::remove_dir_all(&outside_root);
+        }
+    }
+
+    // Regression suite for Sarah [F-271-03] (PR #271 comment 8248805526):
+    // Verify that rebasing current_link onto the canonicalized parent directory
+    // after resolving proper-prefix symbolic links prevents exponential O(2^k)
+    // hop-budget inflation on clean multi-segment relative-leaf symlink DAGs
+    // (tested at depth k = 8, 24 actual OS symlink hops <= 40, where un-rebased
+    // proper-prefix recursion previously consumed 5 * 2^8 - 3 = 1,277 hops),
+    // while preserving deterministic fail-closed hop-limit enforcement on
+    // genuine > 40-hop linear chains and symbolic-link cycles.
+    #[test]
+    fn f271_03_multi_segment_relative_leaf_symlink_dag_avoids_exponential_hop_inflation() {
+        // Cross-platform budget sanity check.
+        assert_eq!(MAX_ANCESTOR_SYMLINK_HOPS, 40);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let cwd = std::env::current_dir().unwrap();
+            let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+            let tmp = std::env::temp_dir();
+            let canon_tmp = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+
+            let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace root parent of compiler/");
+            let outside_root = workspace_root.join("target").join(format!(
+                "bowfin-f271-03-unit-{}-{}",
+                std::process::id(),
+                TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&outside_root).unwrap();
+            let canon_outside = fs::canonicalize(&outside_root).unwrap();
+            assert!(!canon_outside.starts_with(&canon_cwd));
+            assert!(!canon_outside.starts_with(&canon_tmp));
+
+            // 1. Clean multi-segment relative-leaf symlink DAG of depth k = 8
+            //    (>= 6): a0/c -> d, a0/d -> ., and a_i -> a_{i-1}/c for i = 1..=8.
+            //    OS path resolution traverses exactly 3 * 8 = 24 symlink hops
+            //    (portable below macOS 32, Linux 40, and Windows 63 kernel limits).
+            let dag_dir = canon_outside.join("dag");
+            let a0 = dag_dir.join("a0");
+            fs::create_dir_all(&a0).unwrap();
+            symlink(Path::new("d"), a0.join("c")).unwrap();
+            symlink(Path::new("."), a0.join("d")).unwrap();
+            for depth in 1..=8usize {
+                let target_rel = format!("a{}/c", depth - 1);
+                let link_path = dag_dir.join(format!("a{depth}"));
+                symlink(Path::new(&target_rel), &link_path).unwrap();
+            }
+
+            let dag_a8 = dag_dir.join("a8");
+            let host_bases = super::collect_host_reference_bases();
+            let mut budget = MAX_ANCESTOR_SYMLINK_HOPS;
+            let resolved_dag = inspect_ancestor_symlink_with_budget(
+                &dag_a8,
+                "dag_a8",
+                "dag_a8/out.c",
+                "f271-03-dag",
+                &host_bases,
+                &mut budget,
+            )
+            .expect("clean k=8 (24-hop) relative-leaf symlink DAG must succeed");
+            assert_eq!(resolved_dag, a0);
+            assert_eq!(
+                MAX_ANCESTOR_SYMLINK_HOPS - budget,
+                24,
+                "k=8 DAG must consume exactly 3 * 8 = 24 symlink hops"
+            );
+            assert!(
+                ValidatedOutputPath::new(&dag_a8.join("out.c"), "f271-03-dag").is_ok(),
+                "ValidatedOutputPath::new must accept clean k=8 symlink DAG"
+            );
+
+            // 2. Genuine 41-hop linear symlink chain (hop_41 -> hop_40 -> ... -> hop_0)
+            //    must fail closed with the hop-limit diagnostic.
+            let chain_dir = canon_outside.join("chain");
+            let hop_0 = chain_dir.join("hop_0");
+            fs::create_dir_all(&hop_0).unwrap();
+            for i in 1..=41usize {
+                let prev_name = format!("hop_{}", i - 1);
+                symlink(Path::new(&prev_name), chain_dir.join(format!("hop_{i}"))).unwrap();
+            }
+            let hop_41_err =
+                ValidatedOutputPath::new(&chain_dir.join("hop_41").join("out.c"), "f271-03-chain")
+                    .expect_err("41-hop linear symlink chain must fail closed");
+            assert!(
+                hop_41_err.contains("exceeds symbolic-link hop limit"),
+                "expected hop-limit diagnostic on 41-hop chain, got '{hop_41_err}'"
+            );
+            assert!(!hop_41_err.as_bytes().contains(&0x60), "{hop_41_err}");
+
+            // 3. Mutual 2-node symlink cycle and self-cycle must fail closed with
+            //    the hop-limit diagnostic.
+            let cycle_dir = canon_outside.join("cycles");
+            fs::create_dir_all(&cycle_dir).unwrap();
+            symlink(Path::new("cyc_b"), cycle_dir.join("cyc_a")).unwrap();
+            symlink(Path::new("cyc_a"), cycle_dir.join("cyc_b")).unwrap();
+            symlink(Path::new("self_cyc"), cycle_dir.join("self_cyc")).unwrap();
+
+            for cyc_name in ["cyc_a", "self_cyc"] {
+                let cyc_err = ValidatedOutputPath::new(
+                    &cycle_dir.join(cyc_name).join("out.c"),
+                    "f271-03-cyc",
+                )
+                .expect_err("cyclic ancestor symlink must fail closed");
+                assert!(
+                    cyc_err.contains("exceeds symbolic-link hop limit"),
+                    "expected hop-limit diagnostic on cycle '{cyc_name}', got '{cyc_err}'"
+                );
+                assert!(!cyc_err.as_bytes().contains(&0x60), "{cyc_err}");
+            }
 
             let _ = fs::remove_dir_all(&outside_root);
         }
