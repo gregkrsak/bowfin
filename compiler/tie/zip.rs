@@ -27,9 +27,9 @@
 //! concrete types with zero generic bounds. Zero Markdown backticks appear
 //! anywhere in source, comments, or diagnostics.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::toml::sanitize_for_diagnostic;
+use crate::output_path::{sanitize_for_diagnostic, validate_portable_path_component};
 
 /// Hard upper bound on total .tie archive byte size (16 MiB).
 pub const MAX_TIE_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
@@ -199,8 +199,72 @@ pub fn validate_tie_archive_path(path: &str, label: &str) -> Result<(), String> 
                 sanitize_for_diagnostic(path)
             ));
         }
+        validate_portable_path_component(segment, label)?;
     }
     Ok(())
+}
+
+/// Concrete collision tracker rejecting exact duplicates, full-path case
+/// collisions, directory-segment case collisions (such as Drivers/a.bow versus
+/// drivers/b.bow), and file-versus-directory prefix collisions inside .tie
+/// archives across case-sensitive and case-insensitive host filesystems.
+#[derive(Default)]
+struct ArchivePathCollisionSet {
+    exact_files: BTreeSet<String>,
+    lower_files: BTreeMap<String, String>,
+    lower_dirs: BTreeMap<String, String>,
+}
+
+impl ArchivePathCollisionSet {
+    fn record_entry(&mut self, archive_path: &str, label: &str) -> Result<(), String> {
+        let safe_path = sanitize_for_diagnostic(archive_path);
+        if !self.exact_files.insert(archive_path.to_owned()) {
+            return Err(format!(
+                "{label}: duplicate archive entry path '{safe_path}'"
+            ));
+        }
+
+        for (byte_idx, ch) in archive_path.char_indices() {
+            if ch == '/' {
+                let dir_exact = &archive_path[..byte_idx];
+                let dir_lower = dir_exact.to_lowercase();
+                if let Some(existing_file) = self.lower_files.get(&dir_lower) {
+                    return Err(format!(
+                        "{label}: case-colliding archive entry path '{safe_path}' conflicts with file '{}'",
+                        sanitize_for_diagnostic(existing_file)
+                    ));
+                }
+                match self.lower_dirs.get(&dir_lower) {
+                    Some(prev_dir_exact) if prev_dir_exact != dir_exact => {
+                        return Err(format!(
+                            "{label}: case-colliding archive directory segment '{}' in '{safe_path}' conflicts with '{}'",
+                            sanitize_for_diagnostic(dir_exact),
+                            sanitize_for_diagnostic(prev_dir_exact)
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.lower_dirs.insert(dir_lower, dir_exact.to_owned());
+                    }
+                }
+            }
+        }
+
+        let file_lower = archive_path.to_lowercase();
+        if let Some(existing_dir) = self.lower_dirs.get(&file_lower) {
+            return Err(format!(
+                "{label}: case-colliding archive entry path '{safe_path}' conflicts with directory '{}'",
+                sanitize_for_diagnostic(existing_dir)
+            ));
+        }
+        if let Some(existing_file) = self.lower_files.insert(file_lower, archive_path.to_owned()) {
+            return Err(format!(
+                "{label}: case-colliding archive entry path '{safe_path}' conflicts with '{}'",
+                sanitize_for_diagnostic(&existing_file)
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Read a 16-bit little-endian unsigned integer from bytes at offset.
@@ -251,21 +315,9 @@ pub fn encode_deterministic_stored_zip(
     }
     sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
-    let mut lower_seen: BTreeSet<String> = BTreeSet::new();
-    for idx in 0..sorted.len() {
-        if idx > 0 && sorted[idx - 1].0 == sorted[idx].0 {
-            return Err(format!(
-                "{label}: duplicate archive entry path '{}'",
-                sorted[idx].0
-            ));
-        }
-        let lowered = sorted[idx].0.to_ascii_lowercase();
-        if !lower_seen.insert(lowered) {
-            return Err(format!(
-                "{label}: case-colliding archive entry path '{}'",
-                sorted[idx].0
-            ));
-        }
+    let mut collisions = ArchivePathCollisionSet::default();
+    for (entry_path, _) in &sorted {
+        collisions.record_entry(entry_path, label)?;
     }
 
     // Pre-calculate exact output size and enforce MAX_TIE_ARCHIVE_BYTES before allocating.
@@ -463,7 +515,7 @@ pub fn decode_deterministic_stored_zip(
 
     // 1. Parse and validate all Central Directory File Headers against exact canonical values.
     let mut central_entries: Vec<CentralEntryMeta> = Vec::with_capacity(entry_count);
-    let mut lower_seen: BTreeSet<String> = BTreeSet::new();
+    let mut collisions = ArchivePathCollisionSet::default();
     let mut cursor = cd_offset_usize;
 
     for idx in 0..entry_count {
@@ -583,21 +635,19 @@ pub fn decode_deterministic_stored_zip(
         if let Some(prev) = central_entries.last() {
             if prev.path == path_str {
                 return Err(format!(
-                    "{label}: duplicate archive entry path '{path_str}'"
+                    "{label}: duplicate archive entry path '{}'",
+                    sanitize_for_diagnostic(path_str)
                 ));
             }
             if prev.path.as_bytes() > path_str.as_bytes() {
                 return Err(format!(
-                    "{label}: non-deterministic entry order ('{}' precedes '{path_str}'; entries must be sorted lexicographically)",
-                    prev.path
+                    "{label}: non-deterministic entry order ('{}' precedes '{}'; entries must be sorted lexicographically)",
+                    sanitize_for_diagnostic(&prev.path),
+                    sanitize_for_diagnostic(path_str)
                 ));
             }
         }
-        if !lower_seen.insert(path_str.to_ascii_lowercase()) {
-            return Err(format!(
-                "{label}: case-colliding archive entry path '{path_str}'"
-            ));
-        }
+        collisions.record_entry(path_str, label)?;
 
         central_entries.push(CentralEntryMeta {
             path: path_str.to_owned(),
@@ -1053,5 +1103,132 @@ mod tests {
             err.contains("general-purpose flags") && !err.contains('\x60'),
             "{err}"
         );
+    }
+
+    // Issue #267 regression: verify validate_tie_archive_path,
+    // encode_deterministic_stored_zip, and decode_deterministic_stored_zip
+    // reject every row of ADVERSARIAL_OUTPUT_PATH_MATRIX (both raw and .bow-
+    // suffixed) as well as case-colliding directory prefixes and file-versus-
+    // directory prefix collisions across case-sensitive filesystems.
+    #[test]
+    fn issue_267_zip_entry_paths_enforce_shared_adversarial_matrix_and_segment_case_collisions() {
+        use crate::output_path::ADVERSARIAL_OUTPUT_PATH_MATRIX;
+
+        for case in ADVERSARIAL_OUTPUT_PATH_MATRIX {
+            let trimmed_tail = case.rel_path.trim_end_matches([' ', '.']);
+            let tail_pad = &case.rel_path[trimmed_tail.len()..];
+            let bow_variant = format!("{trimmed_tail}.bow{tail_pad}");
+            for candidate in [case.rel_path.to_owned(), bow_variant] {
+                let err = validate_tie_archive_path(&candidate, "matrix.tie").expect_err(case.id);
+                assert!(!err.chars().any(char::is_control), "{err:?}");
+                assert!(!err.as_bytes().contains(&0x60), "{err}");
+
+                let enc_err = encode_deterministic_stored_zip(
+                    &[(
+                        candidate.clone(),
+                        b"// payload
+"
+                        .to_vec(),
+                    )],
+                    "matrix.tie",
+                )
+                .expect_err(case.id);
+                assert!(!enc_err.chars().any(char::is_control), "{enc_err:?}");
+                assert!(!enc_err.as_bytes().contains(&0x60), "{enc_err}");
+
+                // Craft a raw canonical STORED ZIP whose sole entry name matches
+                // candidate's byte length and overwrite the filename bytes in
+                // both Local and Central headers to prove the decoder also
+                // rejects forged in-memory archives directly.
+                let placeholder_name = "a".repeat(candidate.len());
+                if let Ok(mut forged) = encode_deterministic_stored_zip(
+                    &[(placeholder_name.clone(), b"x".to_vec())],
+                    "forged.tie",
+                ) {
+                    let cd_off = usize::try_from(u32::from_le_bytes(
+                        forged[forged.len() - 6..forged.len() - 2]
+                            .try_into()
+                            .unwrap(),
+                    ))
+                    .unwrap();
+                    let nlen = candidate.len();
+                    forged[30..30 + nlen].copy_from_slice(candidate.as_bytes());
+                    forged[cd_off + 46..cd_off + 46 + nlen].copy_from_slice(candidate.as_bytes());
+                    if !candidate.is_ascii() {
+                        forged[6..8].copy_from_slice(&ZIP_FLAG_UTF8_PATH.to_le_bytes());
+                        forged[cd_off + 8..cd_off + 10]
+                            .copy_from_slice(&ZIP_FLAG_UTF8_PATH.to_le_bytes());
+                    }
+                    let dec_err =
+                        decode_deterministic_stored_zip(&forged, "forged.tie").expect_err(case.id);
+                    assert!(!dec_err.chars().any(char::is_control), "{dec_err:?}");
+                    assert!(!dec_err.as_bytes().contains(&0x60), "{dec_err}");
+                }
+            }
+        }
+
+        // Case-colliding directory prefixes ("Drivers/a.bow" vs "drivers/b.bow")
+        // and file-versus-directory prefix collisions ("chip.bow" vs "CHIP.BOW/sub.bow")
+        // must fail closed in both encoder and forged-archive decoder.
+        for bad_pair in [
+            ("Drivers/gpio.bow", "drivers/spi.bow"),
+            ("chip/Clock/pll.bow", "chip/clock/osc.bow"),
+            ("chip.bow", "CHIP.BOW/inner.bow"),
+            ("sub.bow", "sub.bow/inner.bow"),
+        ] {
+            let err = encode_deterministic_stored_zip(
+                &[
+                    (
+                        bad_pair.0.to_owned(),
+                        b"// 1
+"
+                        .to_vec(),
+                    ),
+                    (
+                        bad_pair.1.to_owned(),
+                        b"// 2
+"
+                        .to_vec(),
+                    ),
+                ],
+                "collision.tie",
+            )
+            .expect_err("case-colliding segment or file/dir prefix must fail closed");
+            assert!(err.contains("case-colliding"), "{err}");
+            assert!(!err.as_bytes().contains(&0x60));
+        }
+
+        // Forged binary ZIP containing "Drivers/a.bow" and "drivers/b.bow" in sorted order
+        // must also fail closed inside decode_deterministic_stored_zip.
+        let mut forged_dir_case = encode_deterministic_stored_zip(
+            &[
+                (
+                    "Driv1rs/a.bow".to_owned(),
+                    b"// 1
+"
+                    .to_vec(),
+                ),
+                (
+                    "drivers/b.bow".to_owned(),
+                    b"// 2
+"
+                    .to_vec(),
+                ),
+            ],
+            "base.tie",
+        )
+        .unwrap();
+        let cd0 = usize::try_from(u32::from_le_bytes(
+            forged_dir_case[forged_dir_case.len() - 6..forged_dir_case.len() - 2]
+                .try_into()
+                .unwrap(),
+        ))
+        .unwrap();
+        forged_dir_case[30 + 4] = b'e';
+        forged_dir_case[cd0 + 46 + 4] = b'e';
+        let dec_dir_err =
+            decode_deterministic_stored_zip(&forged_dir_case, "forged_dir.tie").unwrap_err();
+        assert!(dec_dir_err.contains("case-colliding"), "{dec_dir_err}");
+        assert!(!dec_dir_err.as_bytes().contains(&0x60));
     }
 }

@@ -38,22 +38,9 @@ pub const MAX_TOML_KEYS_PER_TABLE: usize = 128;
 /// Maximum decoded UTF-8 byte length of a single string literal value (64 KiB).
 pub const MAX_TOML_STRING_BYTES: usize = 64 * 1024;
 
-/// Render an arbitrary string safely for single-line terminal diagnostics by
-/// escaping any Unicode control character (C0 U+0000..=U+001F, DEL U+007F, and
-/// C1 U+0080..=U+009F) via char::escape_default while preserving printable UTF-8.
-pub fn sanitize_for_diagnostic(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_control() {
-            for esc_ch in ch.escape_default() {
-                out.push(esc_ch);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
+/// Re-export canonical diagnostic sanitizer escaping Unicode control characters
+/// and literal Markdown backtick bytes (0x60) for plain-text terminal rendering.
+pub use crate::output_path::sanitize_for_diagnostic;
 
 /// Parsed typed value from a key = value assignment in the minimal TOML subset.
 #[derive(Clone, Debug, PartialEq, Eq)]
