@@ -271,6 +271,34 @@ O270_O268_POLISH_LIVE_IGNORED_COUNT = 30
 O270_O268_POLISH_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
 O270_O268_POLISH_COMPLETE_COUNT = 2941
 O270_O268_POLISH_COMPLETE_SHA256 = "f8367f042288cd2d7f8c96dc9d691b143596ccd85275cb0965d9d8d40cde712f"
+
+# Classified Slice 1 Board Tie audit remediation and .toml manifest controls for
+# Issues #278 ([F-273-2] bounded AdmissionLimits::MAX + release MIR validation),
+# #279 ([F-273-3] zip/tie diagnostic control and 0x60 sanitization),
+# #280 ([F-273-4] context-free Unicode case-folding archive collision set),
+# #281 ([F-273-5] bidirectional --chip-dir overlap and deepest-ancestor output containment),
+# and #283 ([OBS-273-1] explicit --manifest lowercase .toml extension enforcement).
+# Peeled prior to O-270-01/O-268-01 projection so all 2,941 predecessor active
+# tests and 30 Stage N2 ignored controls remain byte-identical across 40 targets.
+ISSUE_278_283_TIE_AUDIT_ADDITIONS = {
+    "lib.rs::tie::tests::issue_278_verify_board_tie_bytes_enforces_bounded_admission_limits_and_mir_validation": "issue_278_tie_bounded_admission_and_mir_validation_unit",
+    "lib.rs::tie::tests::issue_279_280_tie_filesystem_diagnostics_sanitize_control_and_backtick_bytes": "issue_279_280_tie_filesystem_diagnostic_sanitization_and_unicode_pack_unit",
+    "lib.rs::tie::tests::issue_281_pack_board_tie_rejects_bidirectional_chip_dir_nesting_and_nonexistent_output_subdirs": "issue_281_tie_bidirectional_chip_dir_nesting_and_output_containment_unit",
+    "lib.rs::tie::tests::issue_283_load_and_verify_bowfin_project_requires_toml_extension_and_accepts_profile_manifests": "issue_283_tie_manifest_toml_extension_and_profile_unit",
+    "lib.rs::tie::zip::tests::issue_279_zip_diagnostics_escape_backticks_and_control_bytes_across_local_headers_and_crc": "issue_279_zip_local_header_and_crc_diagnostic_sanitization_unit",
+    "lib.rs::tie::zip::tests::issue_280_archive_path_collision_set_rejects_unicode_case_folding_collisions": "issue_280_zip_unicode_case_folding_collision_unit",
+    "main.rs::tests::issue_283_cli_require_manifest_toml_path_enforces_lowercase_toml_extension": "issue_283_cli_require_manifest_toml_path_unit",
+    "tests/execution_cli.rs::issue_278_cli_tie_pack_verify_and_manifest_enforce_bounded_admission_limits": "issue_278_cli_tie_bounded_admission_limits_e2e",
+    "tests/execution_cli.rs::issue_279_280_cli_tie_sanitizes_backticks_ansi_and_rejects_unicode_case_collisions": "issue_279_280_cli_tie_diagnostic_sanitization_and_unicode_collisions_e2e",
+    "tests/execution_cli.rs::issue_281_cli_tie_pack_rejects_bidirectional_chip_dir_nesting_and_nonexistent_output_subdirs": "issue_281_cli_tie_bidirectional_nesting_and_containment_e2e",
+    "tests/execution_cli.rs::issue_283_cli_manifest_requires_toml_extension_and_accepts_profile_manifests": "issue_283_cli_manifest_toml_extension_and_profiles_e2e",
+}
+ISSUE_278_283_TIE_AUDIT_ADDITIONS_COUNT = 11
+ISSUE_278_283_TIE_AUDIT_ADDITIONS_SHA256 = "df54d1557465afc36b60f931ab4b0ee007d1155d5283d4554568bfd3c38de5a9"
+ISSUE_278_283_TIE_AUDIT_LIVE_IGNORED_COUNT = 30
+ISSUE_278_283_TIE_AUDIT_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
+ISSUE_278_283_TIE_AUDIT_COMPLETE_COUNT = 2952
+ISSUE_278_283_TIE_AUDIT_COMPLETE_SHA256 = "115148ca519aa4469476352b93f2bf84faca4ad322429984b7d444ca2d07952c"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -396,9 +424,35 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-[O-270-01]/[O-268-01] active and
-# ignored test inventories across all 40 Cargo targets before peeling those 4
-# controls to recover the exact Issue #269 inventory.
+# First verify and hash-pin the live post-Issues-#278..#283 Board Tie audit
+# remediation active and ignored test inventories across all 40 Cargo targets
+# before peeling those 11 controls to recover the exact O-270-01/O-268-01 inventory.
+issue_278_283_tie_audit_complete_actual = dict(actual)
+issue_278_283_tie_audit_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_278_283_TIE_AUDIT_ADDITIONS) == ISSUE_278_283_TIE_AUDIT_ADDITIONS_COUNT, "unexpected Issues #278-#283 addition definition count"
+assert inventory_digest(ISSUE_278_283_TIE_AUDIT_ADDITIONS) == ISSUE_278_283_TIE_AUDIT_ADDITIONS_SHA256, "changed Issues #278-#283 addition inventory"
+assert all(issue_278_283_tie_audit_complete_actual.get(identity) == "ok" for identity in ISSUE_278_283_TIE_AUDIT_ADDITIONS), "missing or failing Issues #278-#283 active control"
+assert not (set(ISSUE_278_283_TIE_AUDIT_ADDITIONS) & (stage_n1_ignored | issue_278_283_tie_audit_live_ignored)), "Issues #278-#283 active and ignored inventories overlap"
+
+assert len(issue_278_283_tie_audit_live_ignored) == O270_O268_POLISH_LIVE_IGNORED_COUNT == ISSUE_278_283_TIE_AUDIT_LIVE_IGNORED_COUNT, "unexpected live Issues #278-#283 ignored control count"
+assert inventory_digest(issue_278_283_tie_audit_live_ignored) == ISSUE_278_283_TIE_AUDIT_LIVE_IGNORED_SHA256, "changed live Issues #278-#283 ignored control inventory"
+
+assert len(issue_278_283_tie_audit_complete_actual) == O270_O268_POLISH_COMPLETE_COUNT + ISSUE_278_283_TIE_AUDIT_ADDITIONS_COUNT == ISSUE_278_283_TIE_AUDIT_COMPLETE_COUNT, "unexpected Issues #278-#283 complete test count"
+assert inventory_digest(issue_278_283_tie_audit_complete_actual) == ISSUE_278_283_TIE_AUDIT_COMPLETE_SHA256, "changed Issues #278-#283 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_278_283_tie_audit_complete_actual.items()
+    if identity not in ISSUE_278_283_TIE_AUDIT_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_278_283_TIE_AUDIT_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+
+# Verify and hash-pin the post-[O-270-01]/[O-268-01] active and ignored test
+# inventories across all 40 Cargo targets before peeling those 4 controls to
+# recover the exact Issue #269 inventory.
 o270_o268_polish_complete_actual = dict(actual)
 o270_o268_polish_live_ignored = set(stage_n2a_ignored)
 assert len(O270_O268_POLISH_ADDITIONS) == O270_O268_POLISH_ADDITIONS_COUNT, "unexpected O-270-01/O-268-01 addition definition count"
@@ -1969,3 +2023,17 @@ for identity, classification in sorted(O270_O268_POLISH_ADDITIONS.items()):
 print(f"O-270-01/O-268-01 additions SHA-256: {inventory_digest(O270_O268_POLISH_ADDITIONS)}")
 print(f"O-270-01/O-268-01 live ignored controls SHA-256: {inventory_digest(o270_o268_polish_live_ignored)}")
 print(f"O-270-01/O-268-01 live complete inventory SHA-256: {inventory_digest(o270_o268_polish_complete_actual)}")
+
+assert not (set(o270_o268_polish_complete_actual) & set(ISSUE_278_283_TIE_AUDIT_ADDITIONS)), "Issues #278-#283 addition substitutes a predecessor identity"
+assert set(issue_278_283_tie_audit_complete_actual) == set(o270_o268_polish_complete_actual) | set(ISSUE_278_283_TIE_AUDIT_ADDITIONS), "unexpected or missing Issues #278-#283 complete-profile identity"
+print(
+    f"Issues #278/#279/#280/#281/#283 complete-profile reconciliation: {O270_O268_POLISH_COMPLETE_COUNT} exact O-270-01/O-268-01 predecessors + "
+    f"{ISSUE_278_283_TIE_AUDIT_ADDITIONS_COUNT} classified Board Tie audit remediation & .toml manifest active additions = "
+    f"{ISSUE_278_283_TIE_AUDIT_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_278_283_TIE_AUDIT_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_278_283_TIE_AUDIT_ADDITIONS.items()):
+    print(f"Issues #278-#283 control: {identity}; class={classification}")
+print(f"Issues #278-#283 additions SHA-256: {inventory_digest(ISSUE_278_283_TIE_AUDIT_ADDITIONS)}")
+print(f"Issues #278-#283 live ignored controls SHA-256: {inventory_digest(issue_278_283_tie_audit_live_ignored)}")
+print(f"Issues #278-#283 live complete inventory SHA-256: {inventory_digest(issue_278_283_tie_audit_complete_actual)}")
