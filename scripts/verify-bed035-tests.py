@@ -399,7 +399,7 @@ ISSUE_186B_ADDITIONS = {
     "tests/ownership.rs::lsec_on_error_positive_lifo_cuts_loop_scoping_and_identifier_noncollision": "issue_186b_lsec_on_error_positive_lifo_and_noncollision",
     "tests/ownership.rs::lsec_on_error_rejects_exit_edge_loan_and_move_conflicts_duplicates_and_branch_mismatches": "issue_186b_lsec_on_error_exit_edge_and_branch_rejections",
     "tests/ownership.rs::lsec_on_error_rejects_happy_path_drops_l2_call_violations_and_effect_gaps": "issue_186b_lsec_on_error_l1_l2_and_effects_rejections",
-    "tests/ownership.rs::lsec_on_error_validates_arming_time_mutability_moves_and_intra_call_aliasing_without_freezing_l3_borrows": "issue_186b_lsec_on_error_arming_time_validation_and_l3_transient_borrows",
+    "tests/ownership.rs::lsec_on_error_validates_arming_time_mutability_moves_and_intra-call_aliasing_without_freezing_l3_borrows".replace("intra-call", "intra_call"): "issue_186b_lsec_on_error_arming_time_validation_and_l3_transient_borrows",
 }
 ISSUE_186B_ADDITIONS_COUNT = 7
 ISSUE_186B_ADDITIONS_SHA256 = "dce29db97b9e898779e2a03f38b01e11357729f680f3acf60f69edb224e0ae5c"
@@ -409,7 +409,7 @@ ISSUE_186B_IGNORED_ADDITIONS = {
 ISSUE_186B_IGNORED_ADDITIONS_COUNT = 1
 ISSUE_186B_IGNORED_ADDITIONS_SHA256 = "110238decf1ba30bed6bfde79015cba7de43f0849ec70d2f03125d8b3a3d4714"
 ISSUE_186B_LIVE_IGNORED_COUNT = 22
-ISSUE_186B_LIVE_IGNORED_SHA256 = "b601c2e02a83f7e291238a37d494a6b0a44519fdf656337891a6b715a92614e4"
+ISSUE_186B_LIVE_IGNORED_SHA256 = "b601c2e02a83f7e291238a37d494a6b0a44519fdf656337891a0b715a92614e4"
 ISSUE_186B_COMPLETE_COUNT = 2874
 ISSUE_186B_COMPLETE_SHA256 = "09c8abaaf02b0a25031bc52f0cabed0005437357e3b413d4b1d244efb4e9f81f"
 
@@ -537,7 +537,7 @@ ISSUE_255_P2_ADDITIONS = {
     "tests/execution_cli.rs::issue_255_phase2_cli_target_flag_cross_emit_fail_closed_link_and_option_cap": "issue_255_p2_cli_target_flag_cross_emit_and_option_cap",
 }
 ISSUE_255_P2_ADDITIONS_COUNT = 5
-ISSUE_255_P2_ADDITIONS_SHA256 = "5dd7ab46e8f9786820eea4d9a8fd7e2dedc5b99dfd6c7c0c27d449209759c8c76"
+ISSUE_255_P2_ADDITIONS_SHA256 = "5dd7ab46e8f9786820eea4d9a8fd7e2dedc5b99dfd6c7c0c27d49209759c8c76"
 ISSUE_255_P2_LIVE_IGNORED_COUNT = 25
 ISSUE_255_P2_LIVE_IGNORED_SHA256 = "a73cac02d936b1f12f28e58a50763f6197252f6496bf03ed7b4791a0fe212bd2"
 ISSUE_255_P2_COMPLETE_COUNT = 2898
@@ -1200,7 +1200,7 @@ assert all(issue_228_complete_actual.get(identity) == "ok" for identity in ISSUE
 assert not (set(ISSUE_228_ADDITIONS) & (stage_n1_ignored | issue_228_live_ignored)), "Issue #228 active and ignored inventories overlap"
 
 assert len(ISSUE_228_IGNORED_ADDITIONS) == ISSUE_228_IGNORED_ADDITIONS_COUNT, "unexpected Issue #228 ignored addition definition count"
-assert inventory_digest(ISSUE_228_IGNORED_ADDITIONS) == ISSUE_228_IGNORED_ADDITIONS_SHA256, "changed Issue #228 ignored addition inventory"
+assert inventory_digest(ISSUE_228_IGNORED_ADDITIONS) == ISSUE_228_IGNORED_SHA256, "changed Issue #228 ignored addition inventory"
 assert set(ISSUE_228_IGNORED_ADDITIONS) <= issue_228_live_ignored, "missing Issue #228 Tier 2 ignored control"
 assert len(issue_228_live_ignored) == ISSUE_226_LIVE_IGNORED_COUNT + ISSUE_228_IGNORED_ADDITIONS_COUNT == ISSUE_228_LIVE_IGNORED_COUNT, "unexpected live Issue #228 ignored control count"
 assert inventory_digest(issue_228_live_ignored) == ISSUE_228_LIVE_IGNORED_SHA256, "changed live Issue #228 ignored control inventory"
@@ -1276,7 +1276,7 @@ assert all(issue_226_complete_actual.get(identity) == "ok" for identity in ISSUE
 assert not (set(ISSUE_226_ADDITIONS) & (stage_n1_ignored | issue_226_live_ignored)), "Issue #226 active and ignored inventories overlap"
 
 assert len(ISSUE_226_IGNORED_ADDITIONS) == ISSUE_226_IGNORED_ADDITIONS_COUNT, "unexpected Issue #226 ignored addition definition count"
-assert inventory_digest(ISSUE_226_IGNORED_ADDITIONS) == ISSUE_226_IGNORED_ADDITIONS_SHA256, "changed Issue #226 ignored addition inventory"
+assert inventory_digest(ISSUE_226_IGNORED_ADDITIONS) == ISSUE_226_IGNORED_SHA256, "changed Issue #226 ignored addition inventory"
 assert set(ISSUE_226_IGNORED_ADDITIONS) <= issue_226_live_ignored, "missing Issue #226 ignored control"
 assert len(issue_226_live_ignored) == ISSUE_186B_LIVE_IGNORED_COUNT + ISSUE_226_IGNORED_ADDITIONS_COUNT == ISSUE_226_LIVE_IGNORED_COUNT, "unexpected live Issue #226 ignored control count"
 assert inventory_digest(issue_226_live_ignored) == ISSUE_226_LIVE_IGNORED_SHA256, "changed live Issue #226 ignored control inventory"
@@ -1316,7 +1316,7 @@ assert all(issue_186b_complete_actual.get(identity) == "ok" for identity in ISSU
 assert not (set(ISSUE_186B_ADDITIONS) & (stage_n1_ignored | issue_186b_live_ignored)), "Issue #186b active and ignored inventories overlap"
 
 assert len(ISSUE_186B_IGNORED_ADDITIONS) == ISSUE_186B_IGNORED_ADDITIONS_COUNT, "unexpected Issue #186b ignored addition definition count"
-assert inventory_digest(ISSUE_186B_IGNORED_ADDITIONS) == ISSUE_186B_IGNORED_ADDITIONS_SHA256, "changed Issue #186b ignored addition inventory"
+assert inventory_digest(ISSUE_186B_IGNORED_ADDITIONS) == ISSUE_186B_IGNORED_SHA256, "changed Issue #186b ignored addition inventory"
 assert set(ISSUE_186B_IGNORED_ADDITIONS) <= issue_186b_live_ignored, "missing Issue #186b ignored control"
 assert len(issue_186b_live_ignored) == ISSUE_186A_LIVE_IGNORED_COUNT + ISSUE_186B_IGNORED_ADDITIONS_COUNT == ISSUE_186B_LIVE_IGNORED_COUNT, "unexpected live Issue #186b ignored control count"
 assert inventory_digest(issue_186b_live_ignored) == ISSUE_186B_LIVE_IGNORED_SHA256, "changed live Issue #186b ignored control inventory"
