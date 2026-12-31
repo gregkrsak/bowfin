@@ -737,6 +737,29 @@ ISSUE_269_LIVE_IGNORED_COUNT = 30
 ISSUE_269_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
 ISSUE_269_COMPLETE_COUNT = 2937
 ISSUE_269_COMPLETE_SHA256 = "2b4f11a8bfbc40a3dd08a412a45c36737a82e6f96d32396bedd07cd8b76a8d54"
+
+# Classified post-Issue-#269 regression controls for Sarah review observations
+# [O-270-01] (progressive component-prefix canonicalization and divergent
+# proper-prefix symlink inspection in inspect_ancestor_symlink closing
+# multi-segment indirect boomerang symlink transit through Windows-reserved
+# directories) and [O-268-01] (standalone unit verification that
+# derive_default_build_output stays strictly lexical against real existing
+# subdirectories in Cargo's unit-test working directory).
+# Peeled prior to Issue #269 projection so every predecessor manifest, target
+# count, and SHA-256 digest stays byte-identical while hash-pinning the complete
+# live 40-target active (2,940) and 30-test Stage N2 ignored inventories across
+# both Linux and Windows runners.
+O270_O268_POLISH_ADDITIONS = {
+    "lib.rs::output_path::tests::o270_01_multi_segment_indirect_boomerang_symlink_transit_fails_closed": "o270_01_multi_segment_indirect_boomerang_unit_transit",
+    "main.rs::tests::derive_default_build_output_stays_lexical_ignoring_cwd_directories": "o268_01_derive_default_build_output_lexical_cwd_dir_unit",
+    "tests/execution_cli.rs::o270_01_cli_rejects_multi_segment_indirect_boomerang_symlink_transit": "o270_01_multi_segment_indirect_boomerang_cli_poison_toolchain",
+}
+O270_O268_POLISH_ADDITIONS_COUNT = 3
+O270_O268_POLISH_ADDITIONS_SHA256 = "c55cd935c3d6ac4fde9816760ff2832c1bd71d197a03e6c10f6b69686626ba4d"
+O270_O268_POLISH_LIVE_IGNORED_COUNT = 30
+O270_O268_POLISH_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
+O270_O268_POLISH_COMPLETE_COUNT = 2940
+O270_O268_POLISH_COMPLETE_SHA256 = "bc7cca02082c7fbdd81651e6c493b622e3a8c25a8fe66a69fca9906790979d8d"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -862,9 +885,35 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Issue-#269 active and ignored test
-# inventories across all 40 Cargo targets before peeling out-of-tree absolute
-# symlink ancestor segment controls to recover the exact Issue #267 inventory.
+# First verify and hash-pin the live post-[O-270-01]/[O-268-01] active and
+# ignored test inventories across all 40 Cargo targets before peeling those 3
+# controls to recover the exact Issue #269 inventory.
+o270_o268_polish_complete_actual = dict(actual)
+o270_o268_polish_live_ignored = set(stage_n2a_ignored)
+assert len(O270_O268_POLISH_ADDITIONS) == O270_O268_POLISH_ADDITIONS_COUNT, "unexpected O-270-01/O-268-01 addition definition count"
+assert inventory_digest(O270_O268_POLISH_ADDITIONS) == O270_O268_POLISH_ADDITIONS_SHA256, "changed O-270-01/O-268-01 addition inventory"
+assert all(o270_o268_polish_complete_actual.get(identity) == "ok" for identity in O270_O268_POLISH_ADDITIONS), "missing or failing O-270-01/O-268-01 active control"
+assert not (set(O270_O268_POLISH_ADDITIONS) & (stage_n1_ignored | o270_o268_polish_live_ignored)), "O-270-01/O-268-01 active and ignored inventories overlap"
+
+assert len(o270_o268_polish_live_ignored) == ISSUE_269_LIVE_IGNORED_COUNT == O270_O268_POLISH_LIVE_IGNORED_COUNT, "unexpected live O-270-01/O-268-01 ignored control count"
+assert inventory_digest(o270_o268_polish_live_ignored) == O270_O268_POLISH_LIVE_IGNORED_SHA256, "changed live O-270-01/O-268-01 ignored control inventory"
+
+assert len(o270_o268_polish_complete_actual) == ISSUE_269_COMPLETE_COUNT + O270_O268_POLISH_ADDITIONS_COUNT == O270_O268_POLISH_COMPLETE_COUNT, "unexpected O-270-01/O-268-01 complete test count"
+assert inventory_digest(o270_o268_polish_complete_actual) == O270_O268_POLISH_COMPLETE_SHA256, "changed O-270-01/O-268-01 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in o270_o268_polish_complete_actual.items()
+    if identity not in O270_O268_POLISH_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in O270_O268_POLISH_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
+
+# Verify and hash-pin the post-Issue-#269 active and ignored test inventories
+# across all 40 Cargo targets before peeling out-of-tree absolute symlink
+# ancestor segment controls to recover the exact Issue #267 inventory.
 issue_269_complete_actual = dict(actual)
 issue_269_live_ignored = set(stage_n2a_ignored)
 assert len(ISSUE_269_ADDITIONS) == ISSUE_269_ADDITIONS_COUNT, "unexpected Issue #269 addition definition count"
@@ -2395,3 +2444,17 @@ for identity, classification in sorted(ISSUE_269_ADDITIONS.items()):
 print(f"Issue #269 additions SHA-256: {inventory_digest(ISSUE_269_ADDITIONS)}")
 print(f"Issue #269 live ignored controls SHA-256: {inventory_digest(issue_269_live_ignored)}")
 print(f"Issue #269 live complete inventory SHA-256: {inventory_digest(issue_269_complete_actual)}")
+
+assert not (set(issue_269_complete_actual) & set(O270_O268_POLISH_ADDITIONS)), "O-270-01/O-268-01 addition substitutes a predecessor identity"
+assert set(o270_o268_polish_complete_actual) == set(issue_269_complete_actual) | set(O270_O268_POLISH_ADDITIONS), "unexpected or missing O-270-01/O-268-01 complete-profile identity"
+print(
+    f"O-270-01/O-268-01 complete-profile reconciliation: {ISSUE_269_COMPLETE_COUNT} exact Issue #269 predecessors + "
+    f"{O270_O268_POLISH_ADDITIONS_COUNT} classified observation-cleanup active additions = "
+    f"{O270_O268_POLISH_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{O270_O268_POLISH_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(O270_O268_POLISH_ADDITIONS.items()):
+    print(f"O-270-01/O-268-01 control: {identity}; class={classification}")
+print(f"O-270-01/O-268-01 additions SHA-256: {inventory_digest(O270_O268_POLISH_ADDITIONS)}")
+print(f"O-270-01/O-268-01 live ignored controls SHA-256: {inventory_digest(o270_o268_polish_live_ignored)}")
+print(f"O-270-01/O-268-01 live complete inventory SHA-256: {inventory_digest(o270_o268_polish_complete_actual)}")
