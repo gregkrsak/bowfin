@@ -389,7 +389,24 @@ fn value_statements(
                         .result_payload(inner, hir::ResultTag::Error)
                         .expect("resolved Result");
                     if Some(failure) != program.result_payload(outer, hir::ResultTag::Error) {
-                        return Err(Diagnostic::semantic(syntax.phrase, "or return failure payload type mismatch", format!("inner Result #{} and enclosing Result #{} require exact failure identity: {} versus {}",inner.0,outer.0,display_type(program,ExprType::from(failure)),program.result_payload(outer,hir::ResultTag::Error).map(|ty|display_type(program,ExprType::from(ty))).unwrap_or_else(||"invalid canonical failure identity".into()))).into());
+                        // Render both Result signatures through their resolved
+                        // success and failure payload types rather than exposing
+                        // zero-based ResultTypeId arena indices.
+                        let inner_display = display_type(program, ExprType::Result(inner));
+                        let outer_display = display_type(program, ExprType::Result(outer));
+                        let inner_failure = display_type(program, ExprType::from(failure));
+                        let outer_failure = program
+                            .result_payload(outer, hir::ResultTag::Error)
+                            .map(|ty| display_type(program, ExprType::from(ty)))
+                            .unwrap_or_else(|| "invalid canonical failure identity".into());
+                        return Err(Diagnostic::semantic(
+                            syntax.phrase,
+                            "or return failure payload type mismatch",
+                            format!(
+                                "propagated {inner_display} and enclosing return type {outer_display} require exact failure identity: {inner_failure} versus {outer_failure}"
+                            ),
+                        )
+                        .into());
                     }
                     Some(hir::Propagation {
                         span: *span,
@@ -476,11 +493,17 @@ fn value_statements(
                     )
                     .into());
                 }
+                // Label the compiler-internal scrutinee carrier slot with the
+                // validated record type name so it respects identifier-length
+                // admission limits and never introduces a synthetic _destructure
+                // local identifier. Ownership diagnostics report destructuring
+                // transfers via Transfer::RecordDestructure(*record).
+                let carrier_name = program.record(*record).name.clone();
                 program.locals.push(hir::Local {
                     mutable: false,
                     id: *scrutinee_local,
                     function: *function,
-                    name: "_destructure".into(),
+                    name: carrier_name,
                     ty: ValueType::Record(*record),
                     span: *span,
                 });
@@ -1071,16 +1094,35 @@ fn contract(expression: &TypedExpr, name: &str) -> TypeResult<()> {
     Ok(())
 }
 fn display_type(program: &Program, ty: ExprType) -> String {
-    match ty {
-        ExprType::Result(id) => format!("Result type #{}", id.0),
-        ExprType::Bool => "Bool".into(),
-        ExprType::IntegerLiteral => "IntegerLiteral".into(),
-        ExprType::Range(id) => format!("range {}", program.range(id).name),
-        ExprType::Record(id) => format!("record {}", program.record(id).name),
-        ExprType::Resource(_) => "resource Sensor".into(),
-        ExprType::SharedRef(ty) => format!("&{}", display_referent(program, ty)),
-        ExprType::MutableRef(ty) => format!("&mut {}", display_referent(program, ty)),
+    // Bound recursion depth defensively against malformed synthetic Result
+    // tables while formatting canonical Result<success: ..., failure: ...>
+    // payloads up to and beyond MAX_RESULT_DEPTH.
+    fn render(program: &Program, ty: ExprType, depth: usize) -> String {
+        match ty {
+            ExprType::Result(id) => {
+                if depth > 64 {
+                    return "Result<...>".into();
+                }
+                let success = program
+                    .result_payload(id, hir::ResultTag::Ok)
+                    .map(|payload| render(program, ExprType::from(payload), depth + 1))
+                    .unwrap_or_else(|| "unknown".into());
+                let failure = program
+                    .result_payload(id, hir::ResultTag::Error)
+                    .map(|payload| render(program, ExprType::from(payload), depth + 1))
+                    .unwrap_or_else(|| "unknown".into());
+                format!("Result<success: {success}, failure: {failure}>")
+            }
+            ExprType::Bool => "Bool".into(),
+            ExprType::IntegerLiteral => "IntegerLiteral".into(),
+            ExprType::Range(id) => format!("range {}", program.range(id).name),
+            ExprType::Record(id) => format!("record {}", program.record(id).name),
+            ExprType::Resource(_) => "resource Sensor".into(),
+            ExprType::SharedRef(ty) => format!("&{}", display_referent(program, ty)),
+            ExprType::MutableRef(ty) => format!("&mut {}", display_referent(program, ty)),
+        }
     }
+    render(program, ty, 0)
 }
 fn display_referent(program: &Program, ty: hir::ReferentType) -> String {
     match ty {
@@ -1701,5 +1743,91 @@ mod tests {
             assert_eq!(value.ty, ExprType::Range(p.ranges()[index].id));
         }
         assert_ne!(p.ranges()[0].id, p.ranges()[1].id);
+    }
+
+    // Focused unit regression for Issue #289 ([F-274-6]): verify that
+    // display_type and or return failure-mismatch diagnostics format Result
+    // types through their resolved success and failure payload types (including
+    // nested Result payloads) rather than leaking zero-based ResultTypeId indices.
+    #[test]
+    fn issue_289_display_type_and_or_return_render_resolved_result_payloads() {
+        let header = "
+type Val = range 0..10;
+type InnerErr = range 1..5;
+type OuterErr = range 10..20;
+record Packet { code: Val }
+function mk_val(v: Val) -> Val { return v; }
+function mk_outer_err(e: OuterErr) -> OuterErr { return e; }
+function make_inner() -> Result<success: Val, failure: InnerErr> {
+    return Ok(mk_val(1));
+}
+function make_nested() -> Result<success: Result<success: Packet, failure: InnerErr>, failure: OuterErr> {
+    return Error(mk_outer_err(10));
+}
+";
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "return_type_mismatch",
+                "function bad() -> bool { return make_inner(); }",
+                "return type mismatch",
+                "expected Bool, found Result<success: range Val, failure: range InnerErr>",
+            ),
+            (
+                "if_condition_mismatch",
+                "function bad() -> Val { if make_inner() { return 1; } return 0; }",
+                "if condition must have type Bool",
+                "found Result<success: range Val, failure: range InnerErr>",
+            ),
+            (
+                "while_condition_mismatch",
+                "function bad() -> Val { while make_inner() { return 1; } return 0; }",
+                "while condition must have type Bool",
+                "found Result<success: range Val, failure: range InnerErr>",
+            ),
+            (
+                "nested_result_return_mismatch",
+                "function bad() -> bool { return make_nested(); }",
+                "return type mismatch",
+                "expected Bool, found Result<success: Result<success: record Packet, failure: range InnerErr>, failure: range OuterErr>",
+            ),
+            (
+                "or_return_failure_payload_mismatch",
+                "function bad() -> Result<success: Val, failure: OuterErr> {
+    let v = make_inner() or return;
+    return Ok(v);
+}",
+                "or return failure payload type mismatch",
+                "propagated Result<success: range Val, failure: range InnerErr> and enclosing return type Result<success: range Val, failure: range OuterErr> require exact failure identity: range InnerErr versus range OuterErr",
+            ),
+        ];
+
+        for &(label, body, expected_msg, expected_req) in cases {
+            let src = format!(
+                "{header}
+{body}
+"
+            );
+            let resolved = resolve::resolve(&parse_source(&src).unwrap()).unwrap();
+            let errors = check(resolved).expect_err(label);
+            let rendered = errors
+                .iter()
+                .map(|d| format!("{} | {}", d.message, d.required))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !rendered.contains('\x60'),
+                "{label}: backtick in {rendered}"
+            );
+            assert!(
+                !rendered.contains("Result type #") && !rendered.contains("Result #"),
+                "{label}: leaked raw ResultTypeId arena index in {rendered}"
+            );
+            assert_eq!(errors[0].message, expected_msg, "{label}");
+            assert!(
+                errors[0].required.starts_with(expected_req),
+                "{label}: got {}",
+                errors[0].required
+            );
+        }
     }
 }
