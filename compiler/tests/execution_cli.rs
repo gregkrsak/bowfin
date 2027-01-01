@@ -3080,6 +3080,238 @@ fn stage_n2_cm4f_f264_over_16k_diagnostic_three_way_and_toolchain_audits() {
     .contains("SHT_SYMTAB"));
 }
 
+// End-to-end CLI regression suite for Issues #284 ([F-274-1]) and #290
+// ([OBS-274-1]) verifying that under default CLI admission limits (128 MiB, no
+// --max-admission-storage override):
+// 1. Both the 14-line (1 Sensor + 9 Copy Reading locals) and 34-line (1 Sensor
+//    + 29 Copy Reading locals) --profile sensor-demo programs succeed across
+//    bowfin run, bowfin audit, and bowfin build --experimental-native --emit-c.
+// 2. Multi-function Result-using Bowfin files past 317 tokens (~170 lines,
+//    > 410 tokens) succeed across bowfin check, bowfin run, and bowfin build
+//    --experimental-native --emit-c, while tightening --max-admission-storage
+//    still fails closed deterministically with zero Markdown backtick bytes.
+#[test]
+fn issue_284_290_cli_default_budget_sensor_demo_and_multi_function_result_programs() {
+    let dir = std::env::temp_dir().join(format!("bowfin-slice2-exec-cli-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    for (label, copy_count, expected_lines) in [
+        ("sensor_14_lines", 9usize, 14usize),
+        ("sensor_34_lines", 29usize, 34usize),
+    ] {
+        let mut src = String::from(
+            "// Minimal sensor-demo reproducer for cleanup effect witness storage over-count
+function sample_sum() -> Result<success: Reading, failure: SensorError> effects io {
+    let s = sensor_open() or return;
+    let v0 = sensor_read(&s) or return;
+",
+        );
+        for idx in 1..copy_count {
+            let prev = idx - 1;
+            src.push_str(&format!(
+                "    let v{idx} = v{prev} + 0;
+"
+            ));
+        }
+        let last = copy_count - 1;
+        src.push_str(&format!(
+            "    return Ok(v{last});
+}}
+"
+        ));
+        assert_eq!(src.lines().count(), expected_lines, "{label}");
+
+        let bow_path = dir.join(format!("{label}.bow"));
+        let c_path = dir.join(format!("{label}.c"));
+        fs::write(&bow_path, &src).unwrap();
+        let bow_str = bow_path.to_str().unwrap();
+        let c_str = c_path.to_str().unwrap();
+
+        let run_out = run(&[
+            "run",
+            bow_str,
+            "--function",
+            "sample_sum",
+            "--profile",
+            "sensor-demo",
+        ]);
+        assert!(
+            run_out.status.success(),
+            "{label} run failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout),
+            "Ok(Reading(42))
+"
+        );
+
+        let audit_out = run(&[
+            "audit",
+            bow_str,
+            "--function",
+            "sample_sum",
+            "--profile",
+            "sensor-demo",
+        ]);
+        assert!(
+            audit_out.status.success(),
+            "{label} audit failed: {}",
+            String::from_utf8_lossy(&audit_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&audit_out.stdout).contains("sample_sum"));
+
+        let build_out = run(&[
+            "build",
+            bow_str,
+            "--function",
+            "sample_sum",
+            "--experimental-native",
+            "--emit-c",
+            "--profile",
+            "sensor-demo",
+            "-o",
+            c_str,
+        ]);
+        assert!(
+            build_out.status.success(),
+            "{label} build --emit-c failed: {}",
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+        assert!(c_path.is_file(), "{label} emitted C file missing");
+        let _ = fs::remove_file(&bow_path);
+        let _ = fs::remove_file(&c_path);
+    }
+
+    // Issue #290: ~170-line (> 410-token) multi-function Result program at
+    // default CLI admission limits (zero --max-admission-storage flags).
+    let mut result_src = String::from(
+        "// Multi-function Result CLI fixture exceeding 317 tokens.
+type Amount = range 0..500;
+type Step = range 0..50 of Amount;
+type ErrCode = range 1..20;
+
+function mk_err_cli(e: ErrCode) -> ErrCode { return e; }
+
+function checked_add(base: Amount, delta: Step, allow: bool) -> Result<success: Amount, failure: ErrCode> {
+    if !allow {
+        return Error(mk_err_cli(5));
+    }
+    let a0 = base + delta;
+    let a1 = a0 + 2;
+    return Ok(a1);
+}
+
+function stage_alpha(seed: Amount) -> Result<success: Amount, failure: ErrCode> {
+    let first = checked_add(seed, 3, true) or return;
+    let second = checked_add(first, 4, true) or return;
+    return Ok(second);
+}
+
+function stage_beta(seed: Amount) -> Result<success: Amount, failure: ErrCode> {
+    let res = stage_alpha(seed);
+    match res {
+        Ok(v) => {
+            let bumped = v + 5;
+            return checked_add(bumped, 1, true);
+        }
+        Error(e) => {
+            return Error(e);
+        }
+    }
+}
+
+",
+    );
+    for idx in 0..8 {
+        result_src.push_str(&format!(
+            "// Pure helper stage {idx}
+function bump_{idx}(x: Amount) -> Amount {{
+    let next = x + 1;
+    return next;
+}}
+
+"
+        ));
+    }
+    result_src.push_str(
+        "function main_result_cli() -> Result<success: Amount, failure: ErrCode> {
+    let s0 = bump_0(20);
+    let s1 = bump_1(s0);
+    let v = stage_beta(s1) or return;
+    let s2 = bump_2(v);
+    return Ok(s2);
+}
+",
+    );
+    while result_src.lines().count() < 170 {
+        result_src.push_str(
+            "// Padding Engineering Comment Line
+",
+        );
+    }
+
+    let res_bow = dir.join("multi_fn_result_default_limits.bow");
+    let res_c = dir.join("multi_fn_result_default_limits.c");
+    fs::write(&res_bow, &result_src).unwrap();
+    let res_bow_str = res_bow.to_str().unwrap();
+    let res_c_str = res_c.to_str().unwrap();
+
+    let check_out = run(&["check", res_bow_str]);
+    assert!(
+        check_out.status.success(),
+        "Result CLI check failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    let res_run_out = run(&["run", res_bow_str, "--function", "main_result_cli"]);
+    assert!(
+        res_run_out.status.success(),
+        "Result CLI run failed: {}",
+        String::from_utf8_lossy(&res_run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&res_run_out.stdout),
+        "Ok(Amount(42))
+"
+    );
+
+    let res_build_out = run(&[
+        "build",
+        res_bow_str,
+        "--function",
+        "main_result_cli",
+        "--experimental-native",
+        "--emit-c",
+        "-o",
+        res_c_str,
+    ]);
+    assert!(
+        res_build_out.status.success(),
+        "Result CLI build --emit-c failed: {}",
+        String::from_utf8_lossy(&res_build_out.stderr)
+    );
+    assert!(res_c.is_file());
+
+    // Fail-closed CLI control: explicit tiny --max-admission-storage still rejects cleanly.
+    let fail_out = run(&[
+        "run",
+        res_bow_str,
+        "--function",
+        "main_result_cli",
+        "--max-admission-storage",
+        "1048576",
+    ]);
+    assert_eq!(fail_out.status.code(), Some(1));
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(!fail_stderr.contains('\x60'));
+    assert!(fail_stderr.contains("configured tool limit exhausted"));
+
+    let _ = fs::remove_file(&res_bow);
+    let _ = fs::remove_file(&res_c);
+    let _ = fs::remove_dir(&dir);
+}
+
 // Pull in Target #3 (ARM Cortex-M4F) Phase 3 and Phase 4 CLI integration tests
 // and ValidatedOutputPath CLI integration regressions as part of the canonical
 // tests/execution_cli.rs integration test target.
