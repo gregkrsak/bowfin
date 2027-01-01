@@ -423,16 +423,6 @@ impl CheckedExecutable {
                 "private execution domain correspondence",
             ));
         }
-        if !self.approval.cleanup_sites.is_empty() {
-            let holders = self.program.locals.len()
-                + self.program.parameters.len()
-                + usize::from(self.program.trusted.is_some());
-            let nodes = c.resource_nodes.get() + self.program.functions.len() + holders;
-            c.reserve_cleanup_effects(nodes, crate::effects::custody::holder_bound(&self.program))?;
-            if self.approval.cleanup_sites.len() > nodes.saturating_mul(holders) {
-                return Err(ExecutionError::integrity("cleanup effect witness shape"));
-            }
-        }
         let plans = if self.program.resources.leaves.is_empty() {
             Vec::new()
         } else {
@@ -451,6 +441,16 @@ impl CheckedExecutable {
             .resources
             .summaries(&self.program, &plans)
             .map_err(ExecutionError::from)?;
+        if !self.approval.cleanup_sites.is_empty() {
+            let total_holders =
+                crate::effects::custody::total_holder_bound(&self.program, &summaries);
+            let max_holders = crate::effects::custody::holder_bound(&self.program, &summaries);
+            let site_nodes = crate::effects::custody::site_bound(&self.program, &summaries);
+            c.reserve_cleanup_effects(site_nodes, max_holders)?;
+            if self.approval.cleanup_sites.len() > site_nodes.saturating_mul(total_holders) {
+                return Err(ExecutionError::integrity("cleanup effect witness shape"));
+            }
+        }
         validate::cleanup_site_shape(&self.program, &self.approval.cleanup_sites, &summaries)?;
         if self.cleanup_effects != summaries {
             return Err(ExecutionError::integrity(
@@ -467,15 +467,15 @@ impl CheckedExecutable {
                 "canonical Result variant plan/effect correspondence",
             ));
         }
-        if !self.program.result_types().is_empty() {
-            c.reserve_outcomes(
-                self.program.locals.len()
-                    + self.program.parameters.len()
-                    + self.program.result_types().len()
-                    + self.program.functions.len(),
-            )?;
-        }
-        if self.outcomes.len() > self.limits.tokens.saturating_mul(self.limits.tokens)
+        let outcome_bounds = if !self.program.result_types().is_empty() {
+            let bounds = crate::ownership::outcomes::reservation_bounds(&self.program);
+            c.reserve_outcomes(bounds)?;
+            Some(bounds)
+        } else {
+            None
+        };
+        if self.outcomes.len() > outcome_bounds.map_or(0, |b| b.witness_bound)
+            || self.outcomes.len() > self.limits.tokens.saturating_mul(self.limits.tokens)
             || self.outcomes != self.approval.outcomes
         {
             return Err(ExecutionError::integrity(
