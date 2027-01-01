@@ -1766,3 +1766,304 @@ fn reference_write_final_gate_rejects_a_different_live_id_even_with_identical_li
         .is_err());
     assert_reference_write_atomic(&c, &before);
 }
+
+// Focused unit regression for Issue #285 ([F-274-2]): verify that
+// Checker::arm_on_error validates the newly armed compensation together with
+// all currently active compensations in strict LIFO order, rejecting all five
+// cross-handler borrow-versus-move and double-move conflict patterns at the
+// conflicting on error statement (even when the newer handler is later de-armed
+// before an or return or when no or return follows), while preserving sequential
+// LIFO re-borrows, sequential de-arming, and L3 transient straight-line borrows.
+#[test]
+fn issue_285_arm_on_error_rejects_conflicting_active_lifo_compensation_stacks() {
+    use crate::{compile_source, FrontendError};
+
+    let header = "
+type Val = range 0..100;
+type ErrCode = range 1..10;
+record Boxed { x: Val }
+linear record Guard { id: Val }
+
+function drop_guard(g: Guard) {
+    let Guard { id: _id } = g;
+}
+function drop_with_ref(view: &Boxed, g: Guard) {
+    let Guard { id } = g;
+    let _sum = view.x + id;
+}
+function drop_with_mut_ref(view: &mutable Boxed, g: Guard) {
+    let Guard { id } = g;
+    view.x = id;
+}
+function drop_with_move(b: Boxed, g: Guard) {
+    let Guard { id } = g;
+    let _sum = b.x + id;
+}
+function drop_watching_guard(other: &Guard, g: Guard) {
+    let Guard { id } = g;
+    let _sum = other.id + id;
+}
+function mk_val(v: Val) -> Val {
+    return v;
+}
+function fallible_ok() -> Result<success: Val, failure: ErrCode> {
+    return Ok(mk_val(1));
+}
+";
+
+    // Each tuple records (label, function body, conflicting target, earlier target).
+    // All five conflict patterns from Issue #285 are tested both when g2 is
+    // immediately de-armed with no or return and when followed by an or return.
+    let conflict_cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "case1_named_shared_borrow_in_older_handler_and_move_in_newer_dearmed",
+            "function bad() {
+    let b = Boxed { x: 1 };
+    let view = &b;
+    let g1 = Guard { id: 1 };
+    on error drop_with_ref(view, g1);
+    let g2 = Guard { id: 2 };
+    on error drop_with_move(b, g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}",
+            "g2",
+            "g1",
+        ),
+        (
+            "case1b_named_shared_borrow_in_older_handler_and_move_in_newer_before_or_return",
+            "function bad() -> Result<success: Val, failure: ErrCode> {
+    let b = Boxed { x: 1 };
+    let view = &b;
+    let g1 = Guard { id: 1 };
+    on error drop_with_ref(view, g1);
+    let g2 = Guard { id: 2 };
+    on error drop_with_move(b, g2);
+    drop_guard(g2);
+    let v = fallible_ok() or return;
+    drop_guard(g1);
+    return Ok(v);
+}",
+            "g2",
+            "g1",
+        ),
+        (
+            "case2_inline_shared_borrow_in_older_handler_and_lifo_move_in_newer",
+            "function bad() {
+    let b = Boxed { x: 1 };
+    let g1 = Guard { id: 1 };
+    on error drop_with_ref(&b, g1);
+    let g2 = Guard { id: 2 };
+    on error drop_with_move(b, g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}",
+            "g2",
+            "g1",
+        ),
+        (
+            "case3_double_move_of_same_non_copy_local_across_two_active_handlers",
+            "function bad() {
+    let b = Boxed { x: 1 };
+    let g1 = Guard { id: 1 };
+    on error drop_with_move(b, g1);
+    let g2 = Guard { id: 2 };
+    on error drop_with_move(b, g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}",
+            "g2",
+            "g1",
+        ),
+        (
+            "case4_double_move_of_same_mutable_reference_handle_across_two_active_handlers",
+            "function bad() {
+    let mutable b = Boxed { x: 1 };
+    let r = &mutable b;
+    let g1 = Guard { id: 1 };
+    on error drop_with_mut_ref(r, g1);
+    let g2 = Guard { id: 2 };
+    on error drop_with_mut_ref(r, g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}",
+            "g2",
+            "g1",
+        ),
+        (
+            "case5_older_handler_borrows_newer_linear_guard_consumed_first_in_lifo_order",
+            "function bad() {
+    let g1 = Guard { id: 1 };
+    let g2 = Guard { id: 2 };
+    on error drop_watching_guard(&g2, g1);
+    on error drop_guard(g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}",
+            "g2",
+            "g1",
+        ),
+    ];
+
+    for &(label, body, target_name, earlier_name) in conflict_cases {
+        let src = format!("{header}
+{body}
+");
+        let second_on_error_line = src
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, line)| line.trim_start().starts_with("on error ").then_some(idx + 1))
+            .nth(1)
+            .expect("second on error line");
+
+        let err = compile_source(&src).expect_err(label);
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains('\x60') && !rendered.contains('*'),
+            "{label}: unexpected Markdown formatting in diagnostic: {rendered}"
+        );
+        let FrontendError::Ownership(diags) = err else {
+            panic!("{label}: expected ownership error, got {rendered}");
+        };
+        assert_eq!(diags.len(), 1, "{label}");
+        assert_eq!(
+            diags[0].span.line, second_on_error_line,
+            "{label}: diagnostic must anchor at conflicting second on error statement"
+        );
+        let expected_prefix = format!(
+            "invalid on error compensation for {target_name}: conflicts with active on error compensation for {earlier_name}:"
+        );
+        // Case 1 attaches to an active named handle loan at the candidate call site
+        // directly ("cannot move b while it is shared-borrowed") or via the cross-handler
+        // LIFO simulation prefix; accept either exact ownership rejection anchored at g2.
+        assert!(
+            diags[0].message.contains(&expected_prefix)
+                || diags[0].message.contains(&format!(
+                    "invalid on error compensation for {target_name}: cannot move b while it is shared-borrowed"
+                )),
+            "{label}: unexpected diagnostic message: {}",
+            diags[0].message
+        );
+    }
+
+    // Positive controls:
+    // 1. Sequential LIFO shared borrows and sequential LIFO inline &mutable
+    //    re-borrows across two active handlers remain valid.
+    // 2. De-arming g1 before arming g2 allows g2 to move b by value.
+    // 3. Uncaptured L3 transient straight-line &mutable borrows expiring before
+    //    or return remain valid alongside stacked compensations.
+    let positive_src = format!(
+        "{header}
+function valid_lifo_reborrows_and_dearming() -> Result<success: Val, failure: ErrCode> {{
+    let mutable b = Boxed {{ x: 5 }};
+    let transient = &mutable b;
+    let g1 = Guard {{ id: 1 }};
+    on error drop_with_mut_ref(&mutable b, g1);
+    let g2 = Guard {{ id: 2 }};
+    on error drop_with_mut_ref(&mutable b, g2);
+    transient.x = 9;
+    let step = fallible_ok() or return;
+    drop_guard(g2);
+    drop_guard(g1);
+
+    let b2 = Boxed {{ x: 7 }};
+    let g3 = Guard {{ id: 3 }};
+    on error drop_with_ref(&b2, g3);
+    drop_guard(g3);
+    let g4 = Guard {{ id: 4 }};
+    on error drop_with_move(b2, g4);
+    drop_guard(g4);
+    return Ok(step);
+}}
+"
+    );
+    compile_source(&positive_src).expect("sequential LIFO re-borrows and de-arming must pass");
+}
+
+// Focused unit regression for Issue #288 ([F-274-5]): verify that reusing a
+// record after let Record { ... } = value reports record-destructuring transfer
+// provenance naming the record type rather than leaking an internal _destructure
+// carrier local, and never collides with a user-declared _destructure local.
+#[test]
+fn issue_288_record_destructure_use_after_move_names_record_and_isolates_user_destructure_local() {
+    use crate::{compile_source, FrontendError};
+
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "plain_record_use_after_destructure",
+            "
+type Val = range 0..10;
+record Pair { a: Val, b: Val }
+function consume(p: Pair) -> Val { return p.a; }
+function bad(p: Pair) -> Val {
+    let Pair { a, b } = p;
+    return a + b + consume(p);
+}
+",
+            "p was previously moved by record destructuring of Pair at line 6, column 25",
+        ),
+        (
+            "linear_record_with_user_defined_destructure_local_in_scope",
+            "
+type Val = range 0..10;
+linear record Token { id: Val }
+function bad(t: Token, other: Token) -> Val {
+    let _destructure = other;
+    let Token { id } = t;
+    let Token { id: _other_id } = _destructure;
+    let Token { id: second } = t;
+    return id + second;
+}
+",
+            "t was previously moved by record destructuring of Token at line 6, column 24",
+        ),
+    ];
+
+    for &(label, src, expected_known) in cases {
+        let err = compile_source(src).expect_err(label);
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains('\x60') && !rendered.contains('*'),
+            "{label}: unexpected Markdown formatting: {rendered}"
+        );
+        assert!(
+            !rendered.contains("into local _destructure"),
+            "{label}: leaked internal _destructure local name: {rendered}"
+        );
+        let FrontendError::Ownership(diags) = err else {
+            panic!("{label}: expected ownership error, got {rendered}");
+        };
+        assert_eq!(diags.len(), 1, "{label}");
+        assert_eq!(
+            diags[0].required,
+            "a non-Copy value cannot be reused after record destructuring; use its unpacked field bindings",
+            "{label}"
+        );
+        assert!(
+            diags[0].known.iter().any(|k| k == expected_known),
+            "{label}: expected '{expected_known}' in {:?}",
+            diags[0].known
+        );
+    }
+
+    // Control: an actual ordinary user binding named _destructure still reports
+    // "into local _destructure" honestly when the user moved into that variable.
+    let ordinary_user_local = "
+type Val = range 0..10;
+record Pair { a: Val }
+function consume(p: Pair) -> Val { return p.a; }
+function user_move(p: Pair) -> Val {
+    let _destructure = p;
+    return _destructure.a + consume(p);
+}
+";
+    let FrontendError::Ownership(user_diags) =
+        compile_source(ordinary_user_local).expect_err("ordinary move into _destructure")
+    else {
+        panic!("expected ownership error on ordinary user _destructure move");
+    };
+    assert!(user_diags[0]
+        .known
+        .iter()
+        .any(|k| k.contains("p was previously moved into local _destructure")));
+}

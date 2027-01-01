@@ -2392,3 +2392,294 @@ verified function bad_overlap(t: &mutable Triple, amount: Pct)
 
     let _ = fs::remove_dir(&dir);
 }
+
+// End-to-end CLI regression suite for Slice 2 Issues #285, #286, #287, #288,
+// and #289 verifying that bowfin check rejects all five cross-handler LIFO
+// on error conflicts while admitting sequential LIFO re-borrows, omits false
+// borrow-conflict provenance on unresolved Result outcomes, produces identical
+// conditional Result diagnostics regardless of branch arm order, reports record
+// destructuring moves without leaking _destructure, renders resolved Result
+// payload types without arena indices, and emits zero Markdown backtick bytes.
+#[test]
+fn issue_285_286_287_288_289_cli_slice2_ownership_and_type_diagnostics() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("bowfin-slice2-cli-diags-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    let on_error_header = "
+type Val = range 0..100;
+type ErrCode = range 1..10;
+record Boxed { x: Val }
+linear record Guard { id: Val }
+function drop_guard(g: Guard) { let Guard { id: _id } = g; }
+function drop_ref(v: &Boxed, g: Guard) { let Guard { id } = g; let _s = v.x + id; }
+function drop_mut(v: &mutable Boxed, g: Guard) { let Guard { id } = g; v.x = id; }
+function drop_move(b: Boxed, g: Guard) { let Guard { id } = g; let _s = b.x + id; }
+function drop_watch(other: &Guard, g: Guard) { let Guard { id } = g; let _s = other.id + id; }
+";
+
+    let negative_cases: Vec<(&str, String, &[&str], &[&str])> = vec![
+        (
+            "issue285_case1_named_view_and_move.bow",
+            format!(
+                "{on_error_header}
+function bad() {{
+    let b = Boxed {{ x: 1 }};
+    let view = &b;
+    let g1 = Guard {{ id: 1 }};
+    on error drop_ref(view, g1);
+    let g2 = Guard {{ id: 2 }};
+    on error drop_move(b, g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}}
+"
+            ),
+            &["invalid on error compensation for g2"],
+            &[],
+        ),
+        (
+            "issue285_case2_inline_ref_and_move.bow",
+            format!(
+                "{on_error_header}
+function bad() {{
+    let b = Boxed {{ x: 1 }};
+    let g1 = Guard {{ id: 1 }};
+    on error drop_ref(&b, g1);
+    let g2 = Guard {{ id: 2 }};
+    on error drop_move(b, g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}}
+"
+            ),
+            &["invalid on error compensation for g2: conflicts with active on error compensation for g1"],
+            &[],
+        ),
+        (
+            "issue285_case3_double_move_boxed.bow",
+            format!(
+                "{on_error_header}
+function bad() {{
+    let b = Boxed {{ x: 1 }};
+    let g1 = Guard {{ id: 1 }};
+    on error drop_move(b, g1);
+    let g2 = Guard {{ id: 2 }};
+    on error drop_move(b, g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}}
+"
+            ),
+            &["invalid on error compensation for g2: conflicts with active on error compensation for g1"],
+            &[],
+        ),
+        (
+            "issue285_case4_double_move_mut_handle.bow",
+            format!(
+                "{on_error_header}
+function bad() {{
+    let mutable b = Boxed {{ x: 1 }};
+    let r = &mutable b;
+    let g1 = Guard {{ id: 1 }};
+    on error drop_mut(r, g1);
+    let g2 = Guard {{ id: 2 }};
+    on error drop_mut(r, g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}}
+"
+            ),
+            &["invalid on error compensation for g2: conflicts with active on error compensation for g1"],
+            &[],
+        ),
+        (
+            "issue285_case5_borrow_newer_guard.bow",
+            format!(
+                "{on_error_header}
+function bad() {{
+    let g1 = Guard {{ id: 1 }};
+    let g2 = Guard {{ id: 2 }};
+    on error drop_watch(&g2, g1);
+    on error drop_guard(g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}}
+"
+            ),
+            &["invalid on error compensation for g2: conflicts with active on error compensation for g1"],
+            &[],
+        ),
+        (
+            "issue286_unresolved_result_no_borrow_note.bow",
+            "
+type Val = range 0..10;
+type ErrCode = range 1..5;
+function mk_val(v: Val) -> Val { return v; }
+function fallible() -> Result<success: Val, failure: ErrCode> { return Ok(mk_val(1)); }
+function bad() { let r = fallible(); }
+"
+            .to_owned(),
+            &[
+                "unresolved Result outcome r at structured exit",
+                "Result outcome r was introduced at line",
+            ],
+            &["conflicting borrow"],
+        ),
+        (
+            "issue287_conditional_then_arm_order.bow",
+            "
+type Val = range 0..10;
+type ErrCode = range 1..5;
+function mk_val(v: Val) -> Val { return v; }
+function fallible() -> Result<success: Val, failure: ErrCode> { return Ok(mk_val(1)); }
+function sink(res: Result<success: Val, failure: ErrCode>) -> bool {
+    match res { Ok(_v) => { return true; } Error(_e) => { return false; } }
+}
+function bad(f1: bool, f2: bool) {
+    let r = fallible();
+    if f1 { let _u = f2 && sink(r); } else {}
+}
+"
+            .to_owned(),
+            &[
+                "conditionally unresolved Result outcome r at structured exit",
+                "Result outcome r was introduced at line",
+                "conditional handling diverged at line",
+            ],
+            &["conflicting borrow"],
+        ),
+        (
+            "issue287_conditional_else_arm_order.bow",
+            "
+type Val = range 0..10;
+type ErrCode = range 1..5;
+function mk_val(v: Val) -> Val { return v; }
+function fallible() -> Result<success: Val, failure: ErrCode> { return Ok(mk_val(1)); }
+function sink(res: Result<success: Val, failure: ErrCode>) -> bool {
+    match res { Ok(_v) => { return true; } Error(_e) => { return false; } }
+}
+function bad(f1: bool, f2: bool) {
+    let r = fallible();
+    if f1 {} else { let _u = f2 && sink(r); }
+}
+"
+            .to_owned(),
+            &[
+                "conditionally unresolved Result outcome r at structured exit",
+                "Result outcome r was introduced at line",
+                "conditional handling diverged at line",
+            ],
+            &["conflicting borrow"],
+        ),
+        (
+            "issue288_destructure_with_user_destructure_local.bow",
+            "
+type Val = range 0..10;
+linear record Pair { a: Val, b: Val }
+function bad(p: Pair, other: Pair) -> Val {
+    let _destructure = other;
+    let Pair { a: oa, b: ob } = _destructure;
+    let Pair { a, b } = p;
+    let Pair { a: a2, b: b2 } = p;
+    return oa + ob + a + b + a2 + b2;
+}
+"
+            .to_owned(),
+            &[
+                "p was previously moved by record destructuring of Pair",
+                "a non-Copy value cannot be reused after record destructuring; use its unpacked field bindings",
+            ],
+            &["into local _destructure"],
+        ),
+        (
+            "issue289_return_and_condition_display_type.bow",
+            "
+type Val = range 0..10;
+type ErrCode = range 1..5;
+function mk_val(v: Val) -> Val { return v; }
+function fallible() -> Result<success: Val, failure: ErrCode> { return Ok(mk_val(1)); }
+function bad() -> bool { return fallible(); }
+"
+            .to_owned(),
+            &["expected Bool, found Result<success: range Val, failure: range ErrCode>"],
+            &["Result type #", "Result #"],
+        ),
+        (
+            "issue289_or_return_failure_mismatch.bow",
+            "
+type Val = range 0..10;
+type InnerErr = range 1..5;
+type OuterErr = range 10..20;
+function mk_val(v: Val) -> Val { return v; }
+function fallible() -> Result<success: Val, failure: InnerErr> { return Ok(mk_val(1)); }
+function bad() -> Result<success: Val, failure: OuterErr> {
+    let v = fallible() or return;
+    return Ok(v);
+}
+"
+            .to_owned(),
+            &[
+                "propagated Result<success: range Val, failure: range InnerErr> and enclosing return type Result<success: range Val, failure: range OuterErr> require exact failure identity: range InnerErr versus range OuterErr",
+            ],
+            &["Result type #", "Result #"],
+        ),
+    ];
+
+    for (filename, src, must_contain, must_exclude) in &negative_cases {
+        let path = dir.join(filename);
+        fs::write(&path, src).unwrap();
+        let out = run(&["check", path.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1), "{filename}");
+        assert!(out.stdout.is_empty(), "{filename}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !stderr.contains('\x60'),
+            "{filename}: unexpected Markdown backtick in stderr:
+{stderr}"
+        );
+        for needle in *must_contain {
+            assert!(
+                stderr.contains(needle),
+                "{filename}: expected '{needle}' in stderr:
+{stderr}"
+            );
+        }
+        for forbidden in *must_exclude {
+            assert!(
+                !stderr.contains(forbidden),
+                "{filename}: forbidden '{forbidden}' appeared in stderr:
+{stderr}"
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    // Positive CLI control for Issue #285: sequential LIFO re-borrows pass check.
+    let ok_path = dir.join("issue285_valid_sequential_reborrow.bow");
+    fs::write(
+        &ok_path,
+        format!(
+            "{on_error_header}
+function ok_stack() {{
+    let mutable b = Boxed {{ x: 2 }};
+    let g1 = Guard {{ id: 1 }};
+    on error drop_mut(&mutable b, g1);
+    let g2 = Guard {{ id: 2 }};
+    on error drop_mut(&mutable b, g2);
+    drop_guard(g2);
+    drop_guard(g1);
+}}
+"
+        ),
+    )
+    .unwrap();
+    let ok_out = run(&["check", ok_path.to_str().unwrap()]);
+    assert!(
+        ok_out.status.success(),
+        "valid LIFO re-borrow failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let _ = fs::remove_file(&ok_path);
+    let _ = fs::remove_dir(&dir);
+}

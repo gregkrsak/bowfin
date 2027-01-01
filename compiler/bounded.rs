@@ -229,8 +229,13 @@ impl Context {
         holders: usize,
         retained: usize,
     ) -> Result<(), ResourceFailure> {
+        // Preserve the complete lexer/HIR frontend node count n for the shared
+        // frontend base and quartic work envelopes, while bounding the extra
+        // cleanup witness map storage by the actual HIR cleanup-site bound
+        // (nodes) multiplied by actual cleanup-effect-bearing holders.
         let n = nodes.max(self.envelope_nodes.get()).max(1);
-        let entries = n.checked_mul(holders);
+        let site_nodes = nodes.max(1);
+        let entries = site_nodes.checked_mul(holders);
         let factor = self.limits.traversal_depth.checked_mul(16);
         let extra = entries
             .and_then(|e| {
@@ -283,25 +288,47 @@ impl Context {
         Ok(())
     }
 
-    // Reserve the additional finite Result DAG, checker snapshots, and retained
-    // event products before ownership analysis. The existing envelope covers the
-    // syntax and HIR; this reservation explicitly covers outcome-only machinery.
-    pub(crate) fn reserve_outcomes(&self, holders: usize) -> Result<(), ResourceFailure> {
-        let n = self.envelope_nodes.get().max(holders).max(1);
-        let storage = n
-            .checked_mul(n)
-            .and_then(|v| v.checked_mul(512))
-            .and_then(|v| {
-                self.limits
-                    .traversal_depth
-                    .checked_mul(holders)
-                    .and_then(|h| h.checked_mul(128))
-                    .and_then(|h| v.checked_add(h))
-            });
-        let base = (self.limits.traversal_depth * 16 + 32)
-            .checked_mul(n)
+    // Reserve the additional finite Result variant plans, nested Checker.outcomes
+    // snapshot maps, and retained immutable witness vectors before ownership
+    // analysis. Storage scales proportionally with actual Result-bearing
+    // parameters/locals, canonical Result types, and bounded witness operations
+    // rather than squaring the entire file's lexer token count.
+    pub(crate) fn reserve_outcomes(
+        &self,
+        bounds: crate::ownership::outcomes::OutcomeBounds,
+    ) -> Result<(), ResourceFailure> {
+        let n = self
+            .envelope_nodes
+            .get()
+            .max(bounds.total_holders)
+            .max(bounds.result_types)
+            .max(1);
+        let witness_bound = bounds.witness_bound.max(1);
+        let snapshot_maps = self
+            .limits
+            .traversal_depth
+            .checked_mul(4)
+            .and_then(|d| d.checked_mul(bounds.max_function_holders.checked_add(1)?))
+            .and_then(|entries| entries.checked_mul(128));
+        let witness_bytes = witness_bound.checked_mul(256);
+        let variant_table_bytes = bounds.result_types.checked_mul(512);
+        let storage = snapshot_maps
+            .and_then(|s| witness_bytes.and_then(|w| s.checked_add(w)))
+            .and_then(|s| variant_table_bytes.and_then(|t| s.checked_add(t)))
+            .and_then(|s| s.checked_add(4096));
+        let base = self
+            .limits
+            .traversal_depth
+            .checked_mul(16)
+            .and_then(|d| d.checked_add(32))
+            .and_then(|d| d.checked_mul(n))
             .and_then(|v| v.checked_mul(self.limits.identifier_bytes + 512))
-            .and_then(|v| v.checked_add(self.envelope_source.get() * 8));
+            .and_then(|v| {
+                self.envelope_source
+                    .get()
+                    .checked_mul(8)
+                    .and_then(|s| v.checked_add(s))
+            });
         if base
             .and_then(|b| {
                 storage
@@ -335,7 +362,7 @@ impl Context {
             ));
         }
         self.outcome_extra.set(storage.unwrap());
-        self.outcome_limit.set(n.checked_mul(n).unwrap());
+        self.outcome_limit.set(witness_bound);
         Ok(())
     }
     pub(crate) fn resource_node(&self, span: Span) -> Result<(), ResourceFailure> {

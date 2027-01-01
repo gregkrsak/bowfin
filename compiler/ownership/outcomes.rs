@@ -9,6 +9,186 @@ pub(super) struct Outcome {
     pub(super) conditional: Option<Span>,
 }
 
+// Domain-proportional bounds governing Result outcome storage reservation and
+// immutable witness-count ceilings across ownership analysis and validation:
+// - max_function_holders: peak Result-typed parameters and locals in any
+//   ordinary function, bounding live Checker.outcomes map entries per snapshot.
+// - total_holders: total Result-typed parameters and locals across the program.
+// - result_types: count of canonical ResultTypeId entries in the program.
+// - witness_bound: deterministic upper bound on immutable Witness entries
+//   emitted across one syntax-directed ownership pass over all ordinary functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutcomeBounds {
+    pub(crate) max_function_holders: usize,
+    pub(crate) total_holders: usize,
+    pub(crate) result_types: usize,
+    pub(crate) witness_bound: usize,
+}
+
+pub(crate) fn reservation_bounds(program: &Program) -> OutcomeBounds {
+    let is_result_param = |id: ParameterId| {
+        program
+            .parameters()
+            .get(id.0)
+            .is_some_and(|p| matches!(p.ty, ParameterType::Value(ValueType::Result(_))))
+    };
+    let is_result_local = |id: LocalId| {
+        program
+            .locals()
+            .get(id.0)
+            .is_some_and(|l| matches!(l.ty, ValueType::Result(_)))
+    };
+
+    fn expr_witness_bound(program: &Program, expr: &TypedExpr) -> usize {
+        match &expr.kind {
+            ExprKind::ResultConstruct { payload, .. } => {
+                1usize.saturating_add(expr_witness_bound(program, payload))
+            }
+            ExprKind::Local(id) => usize::from(
+                program
+                    .locals()
+                    .get(id.0)
+                    .is_some_and(|l| matches!(l.ty, ValueType::Result(_))),
+            ),
+            ExprKind::Parameter(id) => usize::from(
+                program
+                    .parameters()
+                    .get(id.0)
+                    .is_some_and(|p| matches!(p.ty, ParameterType::Value(ValueType::Result(_)))),
+            ),
+            ExprKind::RecordConstruct { fields, .. } => fields
+                .iter()
+                .map(|entry| expr_witness_bound(program, &entry.value))
+                .fold(0usize, usize::saturating_add),
+            ExprKind::IfValue {
+                condition,
+                then_value,
+                else_value,
+            } => expr_witness_bound(program, condition)
+                .saturating_add(expr_witness_bound(program, then_value))
+                .saturating_add(expr_witness_bound(program, else_value)),
+            ExprKind::Call { arguments, .. } | ExprKind::TrustedCall { arguments, .. } => arguments
+                .iter()
+                .map(|arg| expr_witness_bound(program, arg))
+                .fold(0usize, usize::saturating_add),
+            ExprKind::Unary { operand, .. } => expr_witness_bound(program, operand),
+            ExprKind::Binary { left, right, .. } => {
+                expr_witness_bound(program, left).saturating_add(expr_witness_bound(program, right))
+            }
+            _ => 0,
+        }
+    }
+
+    fn stmt_witness_bound(program: &Program, stmts: &[ValueStatement]) -> usize {
+        let mut count = 0usize;
+        for stmt in stmts {
+            match stmt {
+                ValueStatement::Let {
+                    initializer,
+                    propagation,
+                    ..
+                } => {
+                    // Propagating locals emit one Action::Propagate plus one
+                    // simulated error-edge Action::Exit; Result-typed Let
+                    // bindings emit Action::Initialize counted in total_holders.
+                    if propagation.is_some() {
+                        count = count.saturating_add(2);
+                    }
+                    count = count.saturating_add(expr_witness_bound(program, initializer));
+                }
+                ValueStatement::Match {
+                    scrutinee, arms, ..
+                } => {
+                    // Emits one Action::Match plus up to two arm-fallthrough
+                    // Action::Exit witnesses; nested Result arm bindings are
+                    // counted in total_holders.
+                    count = count
+                        .saturating_add(3)
+                        .saturating_add(expr_witness_bound(program, scrutinee));
+                    for arm in arms {
+                        count = count.saturating_add(stmt_witness_bound(program, &arm.body));
+                    }
+                }
+                ValueStatement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    count = count
+                        .saturating_add(2)
+                        .saturating_add(expr_witness_bound(program, condition))
+                        .saturating_add(stmt_witness_bound(program, then_body))
+                        .saturating_add(stmt_witness_bound(program, else_body));
+                }
+                ValueStatement::While {
+                    condition, body, ..
+                } => {
+                    count = count
+                        .saturating_add(1)
+                        .saturating_add(expr_witness_bound(program, condition))
+                        .saturating_add(stmt_witness_bound(program, body));
+                }
+                ValueStatement::Return { value, .. } => {
+                    count = count
+                        .saturating_add(1)
+                        .saturating_add(expr_witness_bound(program, value));
+                }
+                ValueStatement::ReturnNoValue { .. }
+                | ValueStatement::Break { .. }
+                | ValueStatement::Continue { .. } => {
+                    count = count.saturating_add(1);
+                }
+                ValueStatement::RecordDestructure { initializer, .. } => {
+                    count = count.saturating_add(expr_witness_bound(program, initializer));
+                }
+                ValueStatement::Assign { value, .. }
+                | ValueStatement::CopyFieldAssign { value, .. }
+                | ValueStatement::CopyReferenceFieldAssign { value, .. }
+                | ValueStatement::DerefAssign { value, .. } => {
+                    count = count.saturating_add(expr_witness_bound(program, value));
+                }
+                ValueStatement::CallNoValue { arguments, .. }
+                | ValueStatement::OnError { arguments, .. } => {
+                    for arg in arguments {
+                        count = count.saturating_add(expr_witness_bound(program, arg));
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    let mut max_function_holders = 0usize;
+    let mut total_holders = 0usize;
+    let mut ops = 0usize;
+    for function in program.functions().iter().filter_map(|f| f.as_ordinary()) {
+        let param_holders = function
+            .parameters
+            .iter()
+            .filter(|&&id| is_result_param(id))
+            .count();
+        let local_holders = program
+            .locals()
+            .iter()
+            .filter(|l| l.function == function.id && is_result_local(l.id))
+            .count();
+        let fn_holders = param_holders.saturating_add(local_holders);
+        max_function_holders = max_function_holders.max(fn_holders);
+        total_holders = total_holders.saturating_add(fn_holders);
+        // Include one function-fallthrough Action::Exit check plus all body witnesses.
+        ops = ops
+            .saturating_add(1)
+            .saturating_add(stmt_witness_bound(program, &function.body));
+    }
+    OutcomeBounds {
+        max_function_holders,
+        total_holders,
+        result_types: program.result_types().len(),
+        witness_bound: total_holders.saturating_add(ops).max(1),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Witness {
     function: FunctionId,
@@ -131,12 +311,38 @@ impl Checker<'_> {
         span: Span,
     ) -> OwnershipResult {
         if let Some((place, outcome)) = self.outcomes.iter().find(|(p, _)| exits(**p)) {
-            return Err(self.diagnostic(
+            // Report the unresolved Result binding's actual introduction span
+            // and any branch or short-circuit conditional handling divergence
+            // directly, rather than routing outcome.origin through
+            // Checker::diagnostic's borrow-conflict note formatter.
+            let (name, _) = self.metadata(*place);
+            let mut known = vec![format!(
+                "Result outcome {name} was introduced at line {}, column {}",
+                outcome.origin.line, outcome.origin.column
+            )];
+            if let Some(conditional) = outcome.conditional {
+                known.push(format!(
+                    "conditional handling diverged at line {}, column {}",
+                    conditional.line, conditional.column
+                ));
+            }
+            return Err(Diagnostic {
+                message: format!(
+                    "{}unresolved Result outcome {name} at structured exit",
+                    if outcome.conditional.is_some() {
+                        "conditionally "
+                    } else {
+                        ""
+                    }
+                ),
                 span,
-                format!("{}unresolved Result outcome {} at structured exit", if outcome.conditional.is_some() { "conditionally " } else { "" }, self.metadata(*place).0),
-                "on every successful path, exhaustively match the Result, return it as the complete exact Result, or transfer it to an exact Result receiver; cleanup and conditional Move unavailability do not acknowledge an outcome",
-                Some(outcome.origin),
-            ));
+                required: "on every successful path, exhaustively match the Result, return it as the complete exact Result, or transfer it to an exact Result receiver; cleanup and conditional Move unavailability do not acknowledge an outcome".into(),
+                known,
+                conclusion:
+                    "ownership checking stopped; this program has not been established valid"
+                        .into(),
+            }
+            .into());
         }
         self.witness(span, Action::Exit)
     }
@@ -590,6 +796,152 @@ function holder() {
             assert!(probe
                 .arm_on_error(bad_target, bad_callee, &bad_args, span)
                 .is_err());
+        }
+    }
+
+    // Focused unit regression for Issues #286 ([F-274-3]) and #287 ([F-274-4]):
+    // 1. Unresolved Result outcome diagnostics at structured exits emit accurate
+    //    Result introduction and conditional divergence provenance notes with
+    //    zero borrow-conflict wording.
+    // 2. Branch and short-circuit outcome joins merge Outcome.conditional
+    //    commutatively so swapping equivalent if/else, match, or IfValue arms
+    //    never drops conditional divergence provenance.
+    #[test]
+    fn issue_286_287_outcome_exit_provenance_and_commutative_branch_joins() {
+        use crate::{compile_source, FrontendError};
+
+        // Issue #286: unconditional unresolved Result outcome with zero borrows.
+        let uncond_src = "
+type Val = range 0..10;
+type ErrCode = range 1..5;
+function mk_val(v: Val) -> Val { return v; }
+function fallible() -> Result<success: Val, failure: ErrCode> {
+    return Ok(mk_val(1));
+}
+function drop_unresolved() {
+    let r = fallible();
+}
+";
+        let uncond_err = compile_source(uncond_src).expect_err("unresolved Result must fail");
+        let uncond_text = uncond_err.to_string();
+        assert!(!uncond_text.contains('\x60'));
+        assert!(
+            !uncond_text.contains("conflicting borrow"),
+            "false borrow note in: {uncond_text}"
+        );
+        let FrontendError::Ownership(uncond_diags) = uncond_err else {
+            panic!("expected ownership diagnostic, got {uncond_text}");
+        };
+        assert_eq!(uncond_diags.len(), 1);
+        assert_eq!(
+            uncond_diags[0].message,
+            "unresolved Result outcome r at structured exit"
+        );
+        assert_eq!(
+            uncond_diags[0].known,
+            vec!["Result outcome r was introduced at line 9, column 13".to_owned()]
+        );
+
+        // Issue #287: swapped arm orderings across if/else, match, and IfValue
+        // when one arm conditionally consumes r via short-circuit (f2 && sink(r))
+        // and the sibling arm leaves r untouched.
+        let common_defs = "
+type Val = range 0..10;
+type ErrCode = range 1..5;
+function mk_val(v: Val) -> Val { return v; }
+function fallible() -> Result<success: Val, failure: ErrCode> {
+    return Ok(mk_val(1));
+}
+function sink(res: Result<success: Val, failure: ErrCode>) -> bool {
+    match res {
+        Ok(_v) => { return true; }
+        Error(_e) => { return false; }
+    }
+}
+";
+        let symmetric_pairs: &[(&str, &str, &str)] = &[
+            (
+                "if_else_arm_order",
+                "function probe(f1: bool, f2: bool) {
+    let r = fallible();
+    if f1 {
+        let _used = f2 && sink(r);
+    } else {
+    }
+}",
+                "function probe(f1: bool, f2: bool) {
+    let r = fallible();
+    if f1 {
+    } else {
+        let _used = f2 && sink(r);
+    }
+}",
+            ),
+            (
+                "match_arm_order",
+                "function probe(gate: Result<success: Val, failure: ErrCode>, f2: bool) {
+    let r = fallible();
+    match gate {
+        Ok(_v) => { let _used = f2 && sink(r); }
+        Error(_e) => {}
+    }
+}",
+                "function probe(gate: Result<success: Val, failure: ErrCode>, f2: bool) {
+    let r = fallible();
+    match gate {
+        Ok(_v) => {}
+        Error(_e) => { let _used = f2 && sink(r); }
+    }
+}",
+            ),
+            (
+                "if_value_arm_order",
+                "function probe(f1: bool, f2: bool) {
+    let r = fallible();
+    let _picked = if f1 { f2 && sink(r) } else { false };
+}",
+                "function probe(f1: bool, f2: bool) {
+    let r = fallible();
+    let _picked = if f1 { false } else { f2 && sink(r) };
+}",
+            ),
+        ];
+
+        for &(label, first_order, swapped_order) in symmetric_pairs {
+            for (variant, snippet) in [("then_first", first_order), ("else_first", swapped_order)] {
+                let src = format!(
+                    "{common_defs}
+{snippet}
+"
+                );
+                let err = compile_source(&src).expect_err(label);
+                let text = err.to_string();
+                assert!(!text.contains('\x60'));
+                assert!(
+                    !text.contains("conflicting borrow"),
+                    "{label}/{variant}: false borrow note in {text}"
+                );
+                let FrontendError::Ownership(diags) = err else {
+                    panic!("{label}/{variant}: expected ownership error, got {text}");
+                };
+                assert_eq!(diags.len(), 1, "{label}/{variant}");
+                assert_eq!(
+                    diags[0].message,
+                    "conditionally unresolved Result outcome r at structured exit",
+                    "{label}/{variant}: arm order changed conditional classification"
+                );
+                assert_eq!(diags[0].known.len(), 2, "{label}/{variant}");
+                assert!(
+                    diags[0].known[0].starts_with("Result outcome r was introduced at line "),
+                    "{label}/{variant}: {:?}",
+                    diags[0].known
+                );
+                assert!(
+                    diags[0].known[1].starts_with("conditional handling diverged at line "),
+                    "{label}/{variant}: {:?}",
+                    diags[0].known
+                );
+            }
         }
     }
 }
