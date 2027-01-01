@@ -214,7 +214,53 @@ impl Approved {
             approved.roots.push(root.id);
         }
         for function in mir.functions() {
+            let hir_function = program
+                .functions()
+                .get(function.function().0)
+                .filter(|entry| entry.id() == function.function())
+                .and_then(hir::Function::as_ordinary)
+                .ok_or(PlanError::Integrity(
+                    "MIR function lacks matching ordinary HIR function",
+                ))?;
             for (block_id, block) in function.blocks() {
+                // ForwardError blocks materialize exclusively for local or return
+                // error edges and contain cloned CallNoValue statements lowered from
+                // active HIR ValueStatement::OnError handlers. Validate that every
+                // statement in a ForwardError block matches an HIR OnError site in
+                // this function, then defer recording OnError structural edges to
+                // the canonical HIR pass below so each source on error site is
+                // recorded once regardless of whether 0, 1, or K Propagate error
+                // blocks exist in MIR.
+                if matches!(block.terminator(), mir::Terminator::ForwardError { .. }) {
+                    for statement in block.statements() {
+                        match statement {
+                            mir::Statement::CallNoValue {
+                                function: comp_fn,
+                                arguments: comp_args,
+                                span: comp_span,
+                            } => {
+                                if !hir_has_matching_on_error(
+                                    &hir_function.body,
+                                    *comp_fn,
+                                    comp_args,
+                                    *comp_span,
+                                    1,
+                                    limits.traversal_depth,
+                                )? {
+                                    return Err(PlanError::Integrity(
+                                        "unmatched ForwardError compensation statement",
+                                    ));
+                                }
+                            }
+                            _ => {
+                                return Err(PlanError::Integrity(
+                                    "non-compensation statement in ForwardError block",
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for (index, statement) in block.statements().iter().enumerate() {
                     let mut collector = Collector {
                         program,
@@ -270,6 +316,20 @@ impl Approved {
                     _ => {}
                 }
             }
+            // Record every canonical HIR ValueStatement::OnError call site (and any
+            // calls inside its infallible companion argument expressions) once per
+            // source statement so structural reachability includes armed handlers
+            // even when 0 Propagate sites survive and never duplicates identical
+            // on error edges across multiple Propagate sites.
+            let mut on_error_collector = Collector {
+                program,
+                approved: &mut approved,
+                function,
+                block: BasicBlockId(0),
+                statement: 0,
+                limits,
+            };
+            on_error_collector.on_error_statements(&hir_function.body, 1)?;
         }
         approved.shape(limits)?;
         for function in mir.functions() {
@@ -566,4 +626,175 @@ impl Collector<'_> {
         }
         Ok(())
     }
+
+    // Walk ordinary HIR statements in lexical source order under the configured
+    // traversal depth ceiling, recording each ValueStatement::OnError target call
+    // and any ordinary calls inside its infallible companion arguments once.
+    fn on_error_statements(
+        &mut self,
+        statements: &[hir::ValueStatement],
+        depth: usize,
+    ) -> Result<(), PlanError> {
+        if depth > self.limits.traversal_depth {
+            return Err(PlanError::Limit("trusted invocation traversal depth"));
+        }
+        for statement in statements {
+            match statement {
+                hir::ValueStatement::OnError {
+                    function,
+                    arguments,
+                    span,
+                    ..
+                } => {
+                    self.edge(Callee::Source(*function), *span)?;
+                    for arg in arguments {
+                        self.on_error_argument(arg, 1)?;
+                    }
+                }
+                hir::ValueStatement::Match { arms, .. } => {
+                    for arm in arms {
+                        self.on_error_statements(&arm.body, depth + 1)?;
+                    }
+                }
+                hir::ValueStatement::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.on_error_statements(then_body, depth + 1)?;
+                    self.on_error_statements(else_body, depth + 1)?;
+                }
+                hir::ValueStatement::While { body, .. } => {
+                    self.on_error_statements(body, depth + 1)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    // Traverse an infallible HIR companion argument expression of an on error
+    // compensation statement, recording structural source-call edges and failing
+    // closed on fallible trusted operations, Result constructors, or residual
+    // conditional value expressions.
+    fn on_error_argument(&mut self, e: &TypedExpr, depth: usize) -> Result<(), PlanError> {
+        if depth > self.limits.traversal_depth {
+            return Err(PlanError::Limit("trusted invocation traversal depth"));
+        }
+        match &e.kind {
+            ExprKind::Call {
+                function,
+                arguments,
+            } => {
+                self.edge(Callee::Source(*function), e.span)?;
+                for arg in arguments {
+                    self.on_error_argument(arg, depth + 1)?;
+                }
+            }
+            ExprKind::TrustedCall { .. } => {
+                return Err(PlanError::Integrity(
+                    "fallible trusted invocation inside on error argument",
+                ));
+            }
+            ExprKind::ResultConstruct { .. } => {
+                return Err(PlanError::Integrity(
+                    "Result construction inside on error argument",
+                ));
+            }
+            ExprKind::IfValue { .. } => {
+                return Err(PlanError::Integrity(
+                    "residual conditional expression inside on error argument",
+                ));
+            }
+            ExprKind::RecordConstruct { fields, .. } => {
+                for field in fields {
+                    self.on_error_argument(&field.value, depth + 1)?;
+                }
+            }
+            ExprKind::Unary { operand, .. } => {
+                self.on_error_argument(operand, depth + 1)?;
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.on_error_argument(left, depth + 1)?;
+                self.on_error_argument(right, depth + 1)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+// Verify without heap allocation that a CallNoValue statement materialized inside a
+// MIR ForwardError propagation block corresponds to an exact canonical HIR
+// ValueStatement::OnError site in the enclosing ordinary function body.
+fn hir_has_matching_on_error(
+    statements: &[hir::ValueStatement],
+    callee: FunctionId,
+    arguments: &[TypedExpr],
+    span: Span,
+    depth: usize,
+    max_depth: usize,
+) -> Result<bool, PlanError> {
+    if depth > max_depth {
+        return Err(PlanError::Limit("trusted invocation traversal depth"));
+    }
+    for statement in statements {
+        match statement {
+            hir::ValueStatement::OnError {
+                function,
+                arguments: hir_arguments,
+                span: hir_span,
+                ..
+            } => {
+                if *function == callee && *hir_span == span && hir_arguments.as_slice() == arguments
+                {
+                    return Ok(true);
+                }
+            }
+            hir::ValueStatement::Match { arms, .. } => {
+                for arm in arms {
+                    if hir_has_matching_on_error(
+                        &arm.body,
+                        callee,
+                        arguments,
+                        span,
+                        depth + 1,
+                        max_depth,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+            }
+            hir::ValueStatement::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if hir_has_matching_on_error(
+                    then_body,
+                    callee,
+                    arguments,
+                    span,
+                    depth + 1,
+                    max_depth,
+                )? || hir_has_matching_on_error(
+                    else_body,
+                    callee,
+                    arguments,
+                    span,
+                    depth + 1,
+                    max_depth,
+                )? {
+                    return Ok(true);
+                }
+            }
+            hir::ValueStatement::While { body, .. } => {
+                if hir_has_matching_on_error(body, callee, arguments, span, depth + 1, max_depth)? {
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }

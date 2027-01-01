@@ -415,14 +415,30 @@ fn well_typed_richer_expressions_reach_only_the_verifier_support_boundary() {
             "unexpected consecutive spaces in rendered required line: {:?}",
             required_line
         );
+        // Issue #282 ([F-273-6]): multi-conjunct && contracts anchor unsupported
+        // diagnostics at the offending conjunct span (here the trailing true leaf),
+        // while single-conjunct contracts preserve the full clause root span.
+        let vf = program.functions()[0].as_verified().unwrap();
         let expr_span = if role == "requires expression" {
-            program.functions()[0].as_verified().unwrap().requires.span
+            match &vf.requires.kind {
+                hir::ExprKind::Binary {
+                    op: hir::BinaryOp::And,
+                    right,
+                    ..
+                } => right.span,
+                _ => vf.requires.span,
+            }
         } else if role == "ensures expression" {
-            program.functions()[0].as_verified().unwrap().ensures.span
+            match &vf.ensures.kind {
+                hir::ExprKind::Binary {
+                    op: hir::BinaryOp::And,
+                    right,
+                    ..
+                } => right.span,
+                _ => vf.ensures.span,
+            }
         } else {
-            program.functions()[0].as_verified().unwrap().body[0]
-                .operand
-                .span
+            vf.body[0].operand.span
         };
         assert_eq!(error.span, expr_span);
         assert!(error
