@@ -203,12 +203,13 @@ fn run() -> Result<(), i32> {
     let path = if let Some(explicit_bow) = path {
         explicit_bow
     } else if let Some(explicit_manifest) = manifest_path {
-        let loaded =
-            bowfin_compiler::tie::load_and_verify_bowfin_project(Path::new(&explicit_manifest))
-                .map_err(|msg| {
-                    eprintln!("error: {msg}");
-                    2
-                })?;
+        let explicit_manifest_path = Path::new(&explicit_manifest);
+        require_manifest_toml_path(explicit_manifest_path, &format!("{COMMAND} {command}"))?;
+        let loaded = bowfin_compiler::tie::load_and_verify_bowfin_project(explicit_manifest_path)
+            .map_err(|msg| {
+            eprintln!("error: {msg}");
+            2
+        })?;
         loaded.entry_path.to_string_lossy().into_owned()
     } else {
         match fs::symlink_metadata(bowfin_compiler::tie::BOWFIN_MANIFEST_FILENAME) {
@@ -616,6 +617,18 @@ fn require_bow_source_path(path: &str) -> Result<(), i32> {
         return Err(2);
     }
     Ok(())
+}
+
+// Enforce that every explicit --manifest CLI path carries an exact lowercase
+// .toml extension with a non-empty filename stem and no trailing directory
+// separator before reading the filesystem, failing closed with exit code 2 and
+// a sanitized diagnostic while still permitting multi-board .toml filenames
+// such as feather.toml or matrix.toml.
+fn require_manifest_toml_path(path: &Path, label: &str) -> Result<(), i32> {
+    bowfin_compiler::tie::require_toml_manifest_extension(path, label).map_err(|msg| {
+        eprintln!("error: {msg}");
+        2
+    })
 }
 
 // Parse an unsigned 32-bit integer CLI option value written either in pure
@@ -1421,6 +1434,7 @@ fn run_build(args: impl Iterator<Item = String>) -> Result<(), i32> {
     let loaded_project = if positional_path.is_some() {
         None
     } else if let Some(explicit_manifest) = &manifest_path {
+        require_manifest_toml_path(explicit_manifest, &format!("{COMMAND} build"))?;
         Some(
             bowfin_compiler::tie::load_and_verify_bowfin_project(explicit_manifest).map_err(
                 |msg| {
@@ -2398,6 +2412,50 @@ mod tests {
                 assert_eq!(ok_count, 11);
                 assert_eq!(err_count, 1);
             }
+        }
+    }
+
+    // Issue #283 ([OBS-273-1]) CLI unit regression: verify require_manifest_toml_path
+    // accepts canonical bowfin.toml and multi-board .toml profile filenames while
+    // rejecting non-.toml paths, bare .toml dotfiles, uppercase .TOML suffixes,
+    // and trailing directory separators with exit code 2.
+    #[test]
+    fn issue_283_cli_require_manifest_toml_path_enforces_lowercase_toml_extension() {
+        use super::require_manifest_toml_path;
+        use std::path::Path;
+
+        for valid in [
+            "bowfin.toml",
+            "feather.toml",
+            "matrix.toml",
+            "boards/feather.toml",
+            "./bowfin.toml",
+        ] {
+            assert_eq!(
+                require_manifest_toml_path(Path::new(valid), "bowfin check"),
+                Ok(()),
+                "expected '{valid}' to be accepted"
+            );
+        }
+
+        for invalid in [
+            "weird_name.txt",
+            "main.bow",
+            "bowfin.TOML",
+            "Feather.Toml",
+            "bowfin.toml.txt",
+            "bowfin",
+            ".toml",
+            "dir/.toml",
+            "bowfin.toml/",
+            "bowfin.toml\\",
+            "evil\x1b[31m\x60bad.txt",
+        ] {
+            assert_eq!(
+                require_manifest_toml_path(Path::new(invalid), "bowfin check"),
+                Err(2),
+                "expected '{invalid}' to fail closed with exit code 2"
+            );
         }
     }
 }

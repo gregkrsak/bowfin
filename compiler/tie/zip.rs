@@ -142,6 +142,8 @@ impl StoredZipArchive {
 /// empty segments, "." or ".." traversal components, NUL bytes, and Unicode
 /// control characters (C0, DEL, and C1).
 pub fn validate_tie_archive_path(path: &str, label: &str) -> Result<(), String> {
+    let label_owned = sanitize_for_diagnostic(label);
+    let label = label_owned.as_str();
     if path.is_empty() {
         return Err(format!("{label}: archive entry path must not be empty"));
     }
@@ -204,62 +206,86 @@ pub fn validate_tie_archive_path(path: &str, label: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Concrete collision tracker rejecting exact duplicates, full-path case
-/// collisions, directory-segment case collisions (such as Drivers/a.bow versus
-/// drivers/b.bow), and file-versus-directory prefix collisions inside .tie
-/// archives across case-sensitive and case-insensitive host filesystems.
+/// Perform context-free, idempotent Unicode case folding across an archive path
+/// or directory prefix using 100% Rust std with zero external crates.
+///
+/// Applying two per-scalar [char::to_uppercase] -> [char::to_lowercase] passes
+/// avoids context-sensitive str::to_lowercase rules (such as Greek Final_Sigma
+/// mapping U+03A3 'Σ' before '_' or '/' to U+03C2 while leaving U+03C3 'σ'
+/// distinct) and closes two-hop folding chains (such as U+1E9E -> U+00DF -> "ss")
+/// alongside one-way case mappings (U+017F long-s -> 's', U+00B5 micro sign ->
+/// U+03BC Greek mu, and Latin ligatures) that collide on Windows NTFS and macOS
+/// case-insensitive APFS/HFS+ volumes.
+fn fold_archive_path_case(raw: &str) -> String {
+    raw.chars()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Concrete collision tracker rejecting exact duplicates, full-path Unicode
+/// case-folding collisions, directory-segment Unicode case-folding collisions
+/// (such as Drivers/a.bow versus drivers/b.bow or Greek Final_Sigma prefixes),
+/// and file-versus-directory prefix collisions inside .tie archives across
+/// case-sensitive and case-insensitive host filesystems.
 #[derive(Default)]
 struct ArchivePathCollisionSet {
     exact_files: BTreeSet<String>,
-    lower_files: BTreeMap<String, String>,
-    lower_dirs: BTreeMap<String, String>,
+    folded_files: BTreeMap<String, String>,
+    folded_dirs: BTreeMap<String, String>,
 }
 
 impl ArchivePathCollisionSet {
     fn record_entry(&mut self, archive_path: &str, label: &str) -> Result<(), String> {
+        let safe_label = sanitize_for_diagnostic(label);
         let safe_path = sanitize_for_diagnostic(archive_path);
         if !self.exact_files.insert(archive_path.to_owned()) {
             return Err(format!(
-                "{label}: duplicate archive entry path '{safe_path}'"
+                "{safe_label}: duplicate archive entry path '{safe_path}'"
             ));
         }
 
         for (byte_idx, ch) in archive_path.char_indices() {
             if ch == '/' {
                 let dir_exact = &archive_path[..byte_idx];
-                let dir_lower = dir_exact.to_lowercase();
-                if let Some(existing_file) = self.lower_files.get(&dir_lower) {
+                let dir_folded = fold_archive_path_case(dir_exact);
+                if let Some(existing_file) = self.folded_files.get(&dir_folded) {
                     return Err(format!(
-                        "{label}: case-colliding archive entry path '{safe_path}' conflicts with file '{}'",
+                        "{safe_label}: case-colliding archive entry path '{safe_path}' conflicts with file '{}'",
                         sanitize_for_diagnostic(existing_file)
                     ));
                 }
-                match self.lower_dirs.get(&dir_lower) {
+                match self.folded_dirs.get(&dir_folded) {
                     Some(prev_dir_exact) if prev_dir_exact != dir_exact => {
                         return Err(format!(
-                            "{label}: case-colliding archive directory segment '{}' in '{safe_path}' conflicts with '{}'",
+                            "{safe_label}: case-colliding archive directory segment '{}' in '{safe_path}' conflicts with '{}'",
                             sanitize_for_diagnostic(dir_exact),
                             sanitize_for_diagnostic(prev_dir_exact)
                         ));
                     }
                     Some(_) => {}
                     None => {
-                        self.lower_dirs.insert(dir_lower, dir_exact.to_owned());
+                        self.folded_dirs.insert(dir_folded, dir_exact.to_owned());
                     }
                 }
             }
         }
 
-        let file_lower = archive_path.to_lowercase();
-        if let Some(existing_dir) = self.lower_dirs.get(&file_lower) {
+        let file_folded = fold_archive_path_case(archive_path);
+        if let Some(existing_dir) = self.folded_dirs.get(&file_folded) {
             return Err(format!(
-                "{label}: case-colliding archive entry path '{safe_path}' conflicts with directory '{}'",
+                "{safe_label}: case-colliding archive entry path '{safe_path}' conflicts with directory '{}'",
                 sanitize_for_diagnostic(existing_dir)
             ));
         }
-        if let Some(existing_file) = self.lower_files.insert(file_lower, archive_path.to_owned()) {
+        if let Some(existing_file) = self
+            .folded_files
+            .insert(file_folded, archive_path.to_owned())
+        {
             return Err(format!(
-                "{label}: case-colliding archive entry path '{safe_path}' conflicts with '{}'",
+                "{safe_label}: case-colliding archive entry path '{safe_path}' conflicts with '{}'",
                 sanitize_for_diagnostic(&existing_file)
             ));
         }
@@ -282,7 +308,7 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 /// Serialize a non-empty collection of (relative_path, payload_bytes) entries into
 /// a canonical, deterministic PKWARE STORED ZIP (.tie) byte vector.
 ///
-/// Entries are validated, deduplicated (both exact and ASCII case-insensitively),
+/// Entries are validated, deduplicated (both exact and Unicode case-insensitively),
 /// sorted lexicographically by normalized UTF-8 path bytes, stamped with the
 /// zeroed MS-DOS epoch timestamp 1980-01-01 00:00:00, and written without extra
 /// fields or comments so repeated runs across any OS emit byte-identical archives.
@@ -290,6 +316,8 @@ pub fn encode_deterministic_stored_zip(
     raw_entries: &[(String, Vec<u8>)],
     label: &str,
 ) -> Result<Vec<u8>, String> {
+    let label_owned = sanitize_for_diagnostic(label);
+    let label = label_owned.as_str();
     if raw_entries.is_empty() {
         return Err(format!(
             "{label}: .tie archive must contain at least one file entry"
@@ -307,7 +335,8 @@ pub fn encode_deterministic_stored_zip(
         validate_tie_archive_path(path, label)?;
         if data.len() > MAX_TIE_ENTRY_BYTES {
             return Err(format!(
-                "{label}: entry '{path}' ({} bytes) exceeds {MAX_TIE_ENTRY_BYTES}-byte entry ceiling",
+                "{label}: entry '{}' ({} bytes) exceeds {MAX_TIE_ENTRY_BYTES}-byte entry ceiling",
+                sanitize_for_diagnostic(path),
                 data.len()
             ));
         }
@@ -441,6 +470,8 @@ pub fn decode_deterministic_stored_zip(
     bytes: &[u8],
     label: &str,
 ) -> Result<StoredZipArchive, String> {
+    let label_owned = sanitize_for_diagnostic(label);
+    let label = label_owned.as_str();
     if bytes.len() > MAX_TIE_ARCHIVE_BYTES {
         return Err(format!(
             "{label}: .tie archive size ({} bytes) exceeds {MAX_TIE_ARCHIVE_BYTES}-byte ceiling",
@@ -672,29 +703,29 @@ pub fn decode_deterministic_stored_zip(
     let mut verified_entries: Vec<StoredZipEntry> = Vec::with_capacity(entry_count);
 
     for meta in &central_entries {
+        let safe_meta_path = sanitize_for_diagnostic(&meta.path);
         let recorded_offset = usize::try_from(meta.local_header_offset)
-            .map_err(|_| format!("{label}: local header offset overflow for '{}'", meta.path))?;
+            .map_err(|_| format!("{label}: local header offset overflow for '{safe_meta_path}'"))?;
         if recorded_offset != expected_local_offset {
             return Err(format!(
-                "{label}: non-contiguous local header offset for '{}' (recorded {recorded_offset}, expected {expected_local_offset}; slack or overlapping ranges are forbidden)",
-                meta.path
+                "{label}: non-contiguous local header offset for '{safe_meta_path}' (recorded {recorded_offset}, expected {expected_local_offset}; slack or overlapping ranges are forbidden)"
             ));
         }
         let fixed_end = expected_local_offset
             .checked_add(ZIP_LOCAL_HEADER_FIXED_BYTES)
-            .ok_or_else(|| format!("{label}: local header offset overflow for '{}'", meta.path))?;
+            .ok_or_else(|| {
+                format!("{label}: local header offset overflow for '{safe_meta_path}'")
+            })?;
         if fixed_end > cd_offset_usize {
             return Err(format!(
-                "{label}: local header for '{}' intrudes into central directory",
-                meta.path
+                "{label}: local header for '{safe_meta_path}' intrudes into central directory"
             ));
         }
 
         let local_sig = read_u32_le(bytes, expected_local_offset).unwrap();
         if local_sig != ZIP_LOCAL_FILE_HEADER_SIG {
             return Err(format!(
-                "{label}: invalid local file header signature 0x{local_sig:08x} for '{}'",
-                meta.path
+                "{label}: invalid local file header signature 0x{local_sig:08x} for '{safe_meta_path}'"
             ));
         }
         let local_ver = read_u16_le(bytes, expected_local_offset + 4).unwrap();
@@ -710,8 +741,7 @@ pub fn decode_deterministic_stored_zip(
 
         if local_extra_len != 0 {
             return Err(format!(
-                "{label}: non-deterministic local extra field ({local_extra_len} B) on '{}' is forbidden in .tie archives",
-                meta.path
+                "{label}: non-deterministic local extra field ({local_extra_len} B) on '{safe_meta_path}' is forbidden in .tie archives"
             ));
         }
         if local_ver != ZIP_VERSION_STORED_20
@@ -725,29 +755,26 @@ pub fn decode_deterministic_stored_zip(
             || local_name_len != meta.path.len()
         {
             return Err(format!(
-                "{label}: Local File Header does not match canonical Central Directory metadata for '{}'",
-                meta.path
+                "{label}: Local File Header does not match canonical Central Directory metadata for '{safe_meta_path}'"
             ));
         }
 
-        let name_end = fixed_end
-            .checked_add(local_name_len)
-            .ok_or_else(|| format!("{label}: local filename end overflow for '{}'", meta.path))?;
+        let name_end = fixed_end.checked_add(local_name_len).ok_or_else(|| {
+            format!("{label}: local filename end overflow for '{safe_meta_path}'")
+        })?;
         let payload_len = usize::try_from(meta.size).unwrap();
         let payload_end = name_end
             .checked_add(payload_len)
-            .ok_or_else(|| format!("{label}: local payload end overflow for '{}'", meta.path))?;
+            .ok_or_else(|| format!("{label}: local payload end overflow for '{safe_meta_path}'"))?;
         if payload_end > cd_offset_usize {
             return Err(format!(
-                "{label}: payload for '{}' extends into central directory",
-                meta.path
+                "{label}: payload for '{safe_meta_path}' extends into central directory"
             ));
         }
 
         if &bytes[fixed_end..name_end] != meta.path.as_bytes() {
             return Err(format!(
-                "{label}: Local File Header filename differs from Central Directory path '{}'",
-                meta.path
+                "{label}: Local File Header filename differs from Central Directory path '{safe_meta_path}'"
             ));
         }
 
@@ -755,8 +782,8 @@ pub fn decode_deterministic_stored_zip(
         let computed_crc = crc32_ieee(payload);
         if computed_crc != meta.crc32 {
             return Err(format!(
-                "{label}: CRC-32 mismatch on '{}' (header 0x{:08x}, computed 0x{computed_crc:08x})",
-                meta.path, meta.crc32
+                "{label}: CRC-32 mismatch on '{safe_meta_path}' (header 0x{:08x}, computed 0x{computed_crc:08x})",
+                meta.crc32
             ));
         }
 
@@ -1230,5 +1257,240 @@ mod tests {
             decode_deterministic_stored_zip(&forged_dir_case, "forged_dir.tie").unwrap_err();
         assert!(dec_dir_err.contains("case-colliding"), "{dec_dir_err}");
         assert!(!dec_dir_err.as_bytes().contains(&0x60));
+    }
+
+    // Issue #279 ([F-273-3]) regression: verify encode_deterministic_stored_zip
+    // and every Local-File-Header and CRC-32 error path inside
+    // decode_deterministic_stored_zip escape 0x60 Markdown backticks and C0/DEL/C1
+    // control characters in both archive entry names and caller-supplied labels.
+    #[test]
+    fn issue_279_zip_diagnostics_escape_backticks_and_control_bytes_across_local_headers_and_crc() {
+        let backtick_entry = "chip\x60bad.bow";
+        let evil_label = "evil\x1b[31m\x60label\u{009b}.tie";
+        let base = encode_deterministic_stored_zip(
+            &[(backtick_entry.to_owned(), b"// payload\n".to_vec())],
+            "base.tie",
+        )
+        .unwrap();
+        let cd0 = usize::try_from(u32::from_le_bytes(
+            base[base.len() - 6..base.len() - 2].try_into().unwrap(),
+        ))
+        .unwrap();
+        let nlen = backtick_entry.len();
+
+        // 1. 1-bit CRC-32 mismatch on entry containing 0x60 backtick + ANSI/backtick label.
+        let mut crc_forged = base.clone();
+        crc_forged[30 + nlen] ^= 0x01;
+        let crc_err = decode_deterministic_stored_zip(&crc_forged, evil_label).unwrap_err();
+        assert!(crc_err.contains("CRC-32 mismatch"), "{crc_err}");
+        assert!(crc_err.contains("chip\\x60bad.bow"), "{crc_err}");
+        assert!(!crc_err.chars().any(char::is_control), "{crc_err:?}");
+        assert!(!crc_err.as_bytes().contains(&0x60), "{crc_err}");
+
+        // 2. Non-contiguous local header offset.
+        let mut offset_forged = base.clone();
+        offset_forged[cd0 + 42..cd0 + 46].copy_from_slice(&4u32.to_le_bytes());
+        let off_err = decode_deterministic_stored_zip(&offset_forged, evil_label).unwrap_err();
+        assert!(
+            off_err.contains("non-contiguous local header offset"),
+            "{off_err}"
+        );
+        assert!(!off_err.chars().any(char::is_control), "{off_err:?}");
+        assert!(!off_err.as_bytes().contains(&0x60), "{off_err}");
+
+        // 3. Invalid local file header signature.
+        let mut sig_forged = base.clone();
+        sig_forged[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let sig_err = decode_deterministic_stored_zip(&sig_forged, evil_label).unwrap_err();
+        assert!(
+            sig_err.contains("invalid local file header signature"),
+            "{sig_err}"
+        );
+        assert!(!sig_err.chars().any(char::is_control), "{sig_err:?}");
+        assert!(!sig_err.as_bytes().contains(&0x60), "{sig_err}");
+
+        // 4. Non-zero local extra field length.
+        let mut extra_forged = base.clone();
+        extra_forged[28..30].copy_from_slice(&4u16.to_le_bytes());
+        let extra_err = decode_deterministic_stored_zip(&extra_forged, evil_label).unwrap_err();
+        assert!(
+            extra_err.contains("non-deterministic local extra field"),
+            "{extra_err}"
+        );
+        assert!(!extra_err.chars().any(char::is_control), "{extra_err:?}");
+        assert!(!extra_err.as_bytes().contains(&0x60), "{extra_err}");
+
+        // 5. Local header metadata mismatch (local version_needed != 20).
+        let mut meta_forged = base.clone();
+        meta_forged[4..6].copy_from_slice(&45u16.to_le_bytes());
+        let meta_err = decode_deterministic_stored_zip(&meta_forged, evil_label).unwrap_err();
+        assert!(
+            meta_err.contains("Local File Header does not match canonical Central Directory"),
+            "{meta_err}"
+        );
+        assert!(!meta_err.chars().any(char::is_control), "{meta_err:?}");
+        assert!(!meta_err.as_bytes().contains(&0x60), "{meta_err}");
+
+        // 6. Local header filename differs from Central Directory filename.
+        let mut name_forged = base.clone();
+        name_forged[30] = b'X';
+        let name_err = decode_deterministic_stored_zip(&name_forged, evil_label).unwrap_err();
+        assert!(
+            name_err.contains("Local File Header filename differs"),
+            "{name_err}"
+        );
+        assert!(!name_err.chars().any(char::is_control), "{name_err:?}");
+        assert!(!name_err.as_bytes().contains(&0x60), "{name_err}");
+
+        // 7. Oversize entry ceiling (> MAX_TIE_ENTRY_BYTES) in encode_deterministic_stored_zip.
+        let oversize_payload = vec![b'a'; super::MAX_TIE_ENTRY_BYTES + 1];
+        let enc_err = encode_deterministic_stored_zip(
+            &[(backtick_entry.to_owned(), oversize_payload)],
+            evil_label,
+        )
+        .unwrap_err();
+        assert!(enc_err.contains("entry ceiling"), "{enc_err}");
+        assert!(enc_err.contains("chip\\x60bad.bow"), "{enc_err}");
+        assert!(!enc_err.chars().any(char::is_control), "{enc_err:?}");
+        assert!(!enc_err.as_bytes().contains(&0x60), "{enc_err}");
+    }
+
+    // Issue #280 ([F-273-4]) regression: verify ArchivePathCollisionSet rejects
+    // context-sensitive and one-way non-ASCII Unicode case-folding collisions
+    // across both encode_deterministic_stored_zip and forged archives passed to
+    // decode_deterministic_stored_zip while still admitting distinct UTF-8 paths.
+    #[test]
+    fn issue_280_archive_path_collision_set_rejects_unicode_case_folding_collisions() {
+        // Positive control: distinct non-colliding Greek UTF-8 module names succeed.
+        let distinct_ok = encode_deterministic_stored_zip(
+            &[
+                ("tie.toml".to_owned(), b"[tie]\nschema = 1\n".to_vec()),
+                ("chip/\u{03b1}_clock.bow".to_owned(), b"// alpha\n".to_vec()),
+                ("chip/\u{03b2}_timer.bow".to_owned(), b"// beta\n".to_vec()),
+            ],
+            "distinct_utf8.tie",
+        )
+        .unwrap();
+        assert_eq!(
+            decode_deterministic_stored_zip(&distinct_ok, "distinct_utf8.tie")
+                .unwrap()
+                .entries
+                .len(),
+            3
+        );
+
+        let collision_pairs: &[(&str, &str, &str)] = &[
+            ("S.bow", "\u{017f}.bow", "Latin S vs long-s U+017F"),
+            (
+                "\u{039c}.bow",
+                "\u{00b5}.bow",
+                "Greek Capital Mu U+039C vs micro sign U+00B5",
+            ),
+            (
+                "\u{03bc}.bow",
+                "\u{00b5}.bow",
+                "Greek Small Mu U+03BC vs micro sign U+00B5",
+            ),
+            (
+                "\u{0391}\u{03a3}_x.bow",
+                "\u{0391}\u{03c3}_x.bow",
+                "Greek Final_Sigma file stem U+03A3 vs U+03C3",
+            ),
+            (
+                "\u{0391}\u{03c2}_x.bow",
+                "\u{0391}\u{03c3}_x.bow",
+                "Greek final sigma U+03C2 vs medial sigma U+03C3",
+            ),
+            (
+                "\u{0391}\u{03a3}/a.bow",
+                "\u{0391}\u{03c3}/b.bow",
+                "Greek Final_Sigma directory segment U+03A3 vs U+03C3",
+            ),
+            (
+                "\u{1e9e}.bow",
+                "\u{00df}.bow",
+                "German Capital Sharp S U+1E9E vs Small Sharp S U+00DF",
+            ),
+            (
+                "\u{1e9e}.bow",
+                "SS.bow",
+                "German Capital Sharp S U+1E9E vs ASCII SS",
+            ),
+        ];
+
+        for &(left, right, desc) in collision_pairs {
+            let enc_err = encode_deterministic_stored_zip(
+                &[
+                    (left.to_owned(), b"// 1\n".to_vec()),
+                    (right.to_owned(), b"// 2\n".to_vec()),
+                ],
+                "unicode_collision.tie",
+            )
+            .expect_err(desc);
+            assert!(
+                enc_err.contains("case-colliding"),
+                "{desc}: unexpected error '{enc_err}'"
+            );
+            assert!(!enc_err.chars().any(char::is_control), "{enc_err:?}");
+            assert!(!enc_err.as_bytes().contains(&0x60), "{enc_err}");
+
+            // Build a byte-valid forged STORED ZIP with sorted entries (first, second)
+            // by encoding same-length distinct placeholders and patching Local + Central
+            // filenames and UTF-8 general-purpose bit flags, proving the decoder rejects
+            // pre-built forged archives directly.
+            let (first, second) = if left.as_bytes() < right.as_bytes() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let p1 = format!("a{}", "x".repeat(first.len() - 1));
+            let p2 = format!("z{}", "y".repeat(second.len() - 1));
+            let mut forged = encode_deterministic_stored_zip(
+                &[
+                    (p1.clone(), b"// 1\n".to_vec()),
+                    (p2.clone(), b"// 2\n".to_vec()),
+                ],
+                "forged_base.tie",
+            )
+            .unwrap();
+            let cd0 = usize::try_from(u32::from_le_bytes(
+                forged[forged.len() - 6..forged.len() - 2]
+                    .try_into()
+                    .unwrap(),
+            ))
+            .unwrap();
+            let lh0 = 0usize;
+            let lh1 = 30 + p1.len() + b"// 1\n".len();
+            let cd1 = cd0 + 46 + p1.len();
+
+            forged[lh0 + 30..lh0 + 30 + first.len()].copy_from_slice(first.as_bytes());
+            forged[cd0 + 46..cd0 + 46 + first.len()].copy_from_slice(first.as_bytes());
+            let f1: u16 = if first.is_ascii() {
+                0
+            } else {
+                ZIP_FLAG_UTF8_PATH
+            };
+            forged[lh0 + 6..lh0 + 8].copy_from_slice(&f1.to_le_bytes());
+            forged[cd0 + 8..cd0 + 10].copy_from_slice(&f1.to_le_bytes());
+
+            forged[lh1 + 30..lh1 + 30 + second.len()].copy_from_slice(second.as_bytes());
+            forged[cd1 + 46..cd1 + 46 + second.len()].copy_from_slice(second.as_bytes());
+            let f2: u16 = if second.is_ascii() {
+                0
+            } else {
+                ZIP_FLAG_UTF8_PATH
+            };
+            forged[lh1 + 6..lh1 + 8].copy_from_slice(&f2.to_le_bytes());
+            forged[cd1 + 8..cd1 + 10].copy_from_slice(&f2.to_le_bytes());
+
+            let dec_err =
+                decode_deterministic_stored_zip(&forged, "forged_unicode.tie").expect_err(desc);
+            assert!(
+                dec_err.contains("case-colliding"),
+                "{desc}: decoder accepted or misreported forged collision: '{dec_err}'"
+            );
+            assert!(!dec_err.chars().any(char::is_control), "{dec_err:?}");
+            assert!(!dec_err.as_bytes().contains(&0x60), "{dec_err}");
+        }
     }
 }
