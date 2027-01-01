@@ -621,7 +621,7 @@ impl<'a> Initializers<'a> {
                     };
                     if arms.len() != 2 || arms[0].tag == arms[1].tag {
                         return Err(*span);
-                    };
+                    }
                     for arm in arms {
                         let local = program
                             .locals()
