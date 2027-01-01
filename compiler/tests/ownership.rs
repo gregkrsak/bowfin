@@ -1922,14 +1922,8 @@ function entry_destructure() -> Result<success: Amount, failure: ErrCode> {
     return run_destructure_demo(true);
 }
 ";
-    let limits = AdmissionLimits {
-        tokens: 2048,
-        frontend_work: 10_000_000_000_000_000,
-        working_storage: 1_073_741_824,
-        diagnostic_storage: 4_194_304,
-        ..AdmissionLimits::default()
-    };
-    let exec = prepare_execution(positive_src, limits).expect("prepare record destructuring demo");
+    let exec = prepare_execution(positive_src, AdmissionLimits::default())
+        .expect("prepare record destructuring demo under default 128 MiB admission limits");
     let entry = exec.entry("entry_destructure").unwrap();
     let out = execute(&exec, entry, ExecutionLimits::default()).unwrap();
     assert_eq!(exec.render_result(&out, 1024).unwrap(), "Ok(Amount(114))");
@@ -2004,6 +1998,20 @@ function entry_destructure() -> Result<success: Amount, failure: ErrCode> {
             text.contains(expected),
             "{label}: expected '{expected}' in '{text}'"
         );
+        if label == "use_after_destructure_move" {
+            let FrontendError::Ownership(diags) = &err else {
+                panic!("expected Ownership diagnostic for use_after_destructure_move");
+            };
+            assert!(
+                diags[0]
+                    .known
+                    .iter()
+                    .any(|k| k.contains("by record destructuring of S")),
+                "expected destructuring provenance in {:?}",
+                diags[0].known
+            );
+            assert!(!diags[0].known.iter().any(|k| k.contains("_destructure")));
+        }
         let _ = matches!(
             err,
             FrontendError::Parse(_)
