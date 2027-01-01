@@ -271,31 +271,6 @@ O270_O268_POLISH_LIVE_IGNORED_COUNT = 30
 O270_O268_POLISH_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
 O270_O268_POLISH_COMPLETE_COUNT = 2941
 O270_O268_POLISH_COMPLETE_SHA256 = "f8367f042288cd2d7f8c96dc9d691b143596ccd85275cb0965d9d8d40cde712f"
-
-# Classified Slice 1 audit-and-verify regression controls for Issue #277
-# ([F-273-1]: canonical HIR ValueStatement::OnError structural-edge recording
-# in Approved::derive across 0, 1, and K >= 2 Propagate error blocks without
-# omission or duplication, plus fail-closed ForwardError/argument integrity
-# guards) and Issue #282 ([F-273-6]: multi-line requires/ensures unsupported
-# and overlapping coupled-group conjunct diagnostics anchored at term.span).
-# Peeled prior to O-270-01/O-268-01 projection so every predecessor manifest,
-# target count, and SHA-256 digest stays byte-identical while hash-pinning the
-# complete live 40-target active (2,947) and 30-test Stage N2 ignored
-# inventories across both Linux and Windows runners.
-SLICE1_AUDIT_VERIFY_ADDITIONS = {
-    "lib.rs::execution::audit::tests::f273_1_on_error_multiple_propagate_sites_deduplicate_structural_edges": "f273_1_on_error_multi_propagate_edge_dedup_unit",
-    "lib.rs::execution::audit::tests::f273_1_on_error_zero_propagate_records_structural_edge_and_trusted_site": "f273_1_on_error_zero_propagate_reachability_unit",
-    "lib.rs::execution::trusted_authority_tests::f273_1_tampered_forward_error_and_on_error_arguments_fail_closed": "f273_1_forward_error_and_on_error_tamper_unit",
-    "lib.rs::verify::issue_226_coverage_tests::f273_6_multiline_requires_and_ensures_anchor_at_offending_conjunct_span": "f273_6_multiline_contract_conjunct_span_unit",
-    "tests/cli.rs::f273_6_cli_verify_multiline_requires_and_ensures_point_at_offending_conjunct": "f273_6_multiline_contract_conjunct_span_cli",
-    "tests/trusted_cli.rs::f273_1_cli_bowfin_audit_reports_on_error_compensation_once_across_zero_and_multiple_propagates": "f273_1_on_error_bowfin_audit_cli",
-}
-SLICE1_AUDIT_VERIFY_ADDITIONS_COUNT = 6
-SLICE1_AUDIT_VERIFY_ADDITIONS_SHA256 = "dd5bf2b80a8be7bd7990cb074ba979dff0a1d6e6d56c4d2b023fc56753bb5326"
-SLICE1_AUDIT_VERIFY_LIVE_IGNORED_COUNT = 30
-SLICE1_AUDIT_VERIFY_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
-SLICE1_AUDIT_VERIFY_COMPLETE_COUNT = 2947
-SLICE1_AUDIT_VERIFY_COMPLETE_SHA256 = "309ad6306e24bd487b03091e16b86cb006e422943dc1e5f42fc390b0e9ee20fc"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -421,33 +396,7 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
 
-# First verify and hash-pin the live post-Slice-1 (#277/#282) active and
-# ignored test inventories across all 40 Cargo targets before peeling those 6
-# controls to recover the exact O-270-01/O-268-01 inventory.
-slice1_audit_verify_complete_actual = dict(actual)
-slice1_audit_verify_live_ignored = set(stage_n2a_ignored)
-assert len(SLICE1_AUDIT_VERIFY_ADDITIONS) == SLICE1_AUDIT_VERIFY_ADDITIONS_COUNT, "unexpected Slice 1 (#277/#282) addition definition count"
-assert inventory_digest(SLICE1_AUDIT_VERIFY_ADDITIONS) == SLICE1_AUDIT_VERIFY_ADDITIONS_SHA256, "changed Slice 1 (#277/#282) addition inventory"
-assert all(slice1_audit_verify_complete_actual.get(identity) == "ok" for identity in SLICE1_AUDIT_VERIFY_ADDITIONS), "missing or failing Slice 1 (#277/#282) active control"
-assert not (set(SLICE1_AUDIT_VERIFY_ADDITIONS) & (stage_n1_ignored | slice1_audit_verify_live_ignored)), "Slice 1 (#277/#282) active and ignored inventories overlap"
-
-assert len(slice1_audit_verify_live_ignored) == O270_O268_POLISH_LIVE_IGNORED_COUNT == SLICE1_AUDIT_VERIFY_LIVE_IGNORED_COUNT, "unexpected live Slice 1 (#277/#282) ignored control count"
-assert inventory_digest(slice1_audit_verify_live_ignored) == SLICE1_AUDIT_VERIFY_LIVE_IGNORED_SHA256, "changed live Slice 1 (#277/#282) ignored control inventory"
-
-assert len(slice1_audit_verify_complete_actual) == O270_O268_POLISH_COMPLETE_COUNT + SLICE1_AUDIT_VERIFY_ADDITIONS_COUNT == SLICE1_AUDIT_VERIFY_COMPLETE_COUNT, "unexpected Slice 1 (#277/#282) complete test count"
-assert inventory_digest(slice1_audit_verify_complete_actual) == SLICE1_AUDIT_VERIFY_COMPLETE_SHA256, "changed Slice 1 (#277/#282) complete test inventory"
-
-actual = {
-    identity: outcome
-    for identity, outcome in slice1_audit_verify_complete_actual.items()
-    if identity not in SLICE1_AUDIT_VERIFY_ADDITIONS
-}
-groups = [
-    [(name, outcome) for name, outcome in group if target + "::" + name not in SLICE1_AUDIT_VERIFY_ADDITIONS]
-    for target, group in zip(targets, groups)
-]
-
-# Verify and hash-pin the post-[O-270-01]/[O-268-01] active and
+# First verify and hash-pin the live post-[O-270-01]/[O-268-01] active and
 # ignored test inventories across all 40 Cargo targets before peeling those 4
 # controls to recover the exact Issue #269 inventory.
 o270_o268_polish_complete_actual = dict(actual)
@@ -2020,17 +1969,3 @@ for identity, classification in sorted(O270_O268_POLISH_ADDITIONS.items()):
 print(f"O-270-01/O-268-01 additions SHA-256: {inventory_digest(O270_O268_POLISH_ADDITIONS)}")
 print(f"O-270-01/O-268-01 live ignored controls SHA-256: {inventory_digest(o270_o268_polish_live_ignored)}")
 print(f"O-270-01/O-268-01 live complete inventory SHA-256: {inventory_digest(o270_o268_polish_complete_actual)}")
-
-assert not (set(o270_o268_polish_complete_actual) & set(SLICE1_AUDIT_VERIFY_ADDITIONS)), "Slice 1 (#277/#282) addition substitutes a predecessor identity"
-assert set(slice1_audit_verify_complete_actual) == set(o270_o268_polish_complete_actual) | set(SLICE1_AUDIT_VERIFY_ADDITIONS), "unexpected or missing Slice 1 (#277/#282) complete-profile identity"
-print(
-    f"Slice 1 (#277/#282) complete-profile reconciliation: {O270_O268_POLISH_COMPLETE_COUNT} exact O-270-01/O-268-01 predecessors + "
-    f"{SLICE1_AUDIT_VERIFY_ADDITIONS_COUNT} classified audit/verify active additions = "
-    f"{SLICE1_AUDIT_VERIFY_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
-    f"{SLICE1_AUDIT_VERIFY_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
-)
-for identity, classification in sorted(SLICE1_AUDIT_VERIFY_ADDITIONS.items()):
-    print(f"Slice 1 (#277/#282) control: {identity}; class={classification}")
-print(f"Slice 1 (#277/#282) additions SHA-256: {inventory_digest(SLICE1_AUDIT_VERIFY_ADDITIONS)}")
-print(f"Slice 1 (#277/#282) live ignored controls SHA-256: {inventory_digest(slice1_audit_verify_live_ignored)}")
-print(f"Slice 1 (#277/#282) live complete inventory SHA-256: {inventory_digest(slice1_audit_verify_complete_actual)}")
