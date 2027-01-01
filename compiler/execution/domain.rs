@@ -99,7 +99,7 @@ impl Domain {
             Request::Primitive => Ok(Self::Primitive),
             #[cfg(test)]
             Request::Abort(requests) => {
-                Self::bounds(_program, _limits, requests.len())?;
+                Self::bounds(_program, _summaries, _limits, requests.len())?;
                 if requests.is_empty() {
                     return Err(ExecutionError::integrity("empty private abort scenario"));
                 }
@@ -134,7 +134,12 @@ impl Domain {
     pub(super) fn validate(&self, _executable: &CheckedExecutable) -> Result<(), ExecutionError> {
         #[cfg(test)]
         if let Self::Abort(templates) = self {
-            Self::bounds(&_executable.program, _executable.limits, templates.len())?;
+            Self::bounds(
+                &_executable.program,
+                &_executable.cleanup_effects,
+                _executable.limits,
+                templates.len(),
+            )?;
             if templates.is_empty() {
                 return Err(ExecutionError::integrity("empty private abort authority"));
             }
@@ -170,6 +175,7 @@ impl Domain {
     #[cfg(test)]
     fn bounds(
         program: &hir::Program,
+        summaries: &[crate::effects::EffectSet],
         limits: AdmissionLimits,
         count: usize,
     ) -> Result<(), ExecutionError> {
@@ -189,13 +195,10 @@ impl Domain {
         })?;
         let context = Context::new(limits);
         validate::program_shape(program, &context)?;
-        let nodes = context.resource_nodes.get()
-            + program.functions.len()
-            + program.locals.len()
-            + program.parameters.len();
+        let site_nodes = crate::effects::custody::site_bound(program, summaries);
         context.reserve_cleanup_effects_extra(
-            nodes,
-            crate::effects::custody::holder_bound(program),
+            site_nodes,
+            crate::effects::custody::holder_bound(program, summaries),
             extra,
         )?;
         Ok(())

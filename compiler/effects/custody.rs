@@ -216,22 +216,280 @@ impl Custody {
     }
 }
 
-pub(crate) fn holder_bound(program: &Program) -> usize {
+// Return whether a parameter or local of ty carries non-empty derived cleanup
+// effects and therefore enters Custody.live during Custody::initialize. Inert
+// Copy scalars, references, Result wrappers (whose active payload is unpacked
+// into its own Local binding on match or propagation), and zero-cleanup-effect
+// records never occupy Custody.live or produce cleanup witness sites.
+pub(crate) fn is_cleanup_holder_type(
+    program: &Program,
+    summaries: &[EffectSet],
+    ty: ValueType,
+) -> bool {
+    match ty {
+        ValueType::Record(record) => summaries
+            .get(record.0)
+            .is_some_and(|summary| *summary != EffectSet::EMPTY),
+        ValueType::Resource(id) => program.trusted.as_ref().is_some_and(|catalog| {
+            catalog.sensor == id && catalog.resource.effects != EffectSet::EMPTY
+        }),
+        _ => false,
+    }
+}
+
+// Count the Holder::Invocation slots available for fallible trusted completion
+// operations (such as sensor_finish) when a trusted catalog is active with
+// non-empty resource cleanup effects and granted completion and release rows.
+pub(crate) fn trusted_completion_holder_count(program: &Program) -> usize {
+    program.trusted.as_ref().map_or(0, |catalog| {
+        if catalog.resource.effects == EffectSet::EMPTY
+            || !catalog.granted(catalog.resource.release)
+        {
+            0
+        } else {
+            catalog
+                .operations
+                .iter()
+                .filter(|op| {
+                    op.class == crate::trusted::OperationClass::Completion && catalog.granted(op.id)
+                })
+                .count()
+        }
+    })
+}
+
+// Count cleanup-effect-bearing parameters and locals belonging to a single
+// non-primitive ordinary function, matching Custody::initialize one-for-one.
+fn function_cleanup_place_holders(
+    program: &Program,
+    summaries: &[EffectSet],
+    function: &crate::hir::ValueFunction,
+) -> usize {
+    if program
+        .resources
+        .operations
+        .iter()
+        .any(|op| op.function == function.id)
+    {
+        return 0;
+    }
+    let param_holders = function
+        .parameters
+        .iter()
+        .filter(|&&param_id| {
+            program
+                .parameters()
+                .get(param_id.0)
+                .is_some_and(|param| match param.ty {
+                    crate::hir::ParameterType::Value(ty) => {
+                        is_cleanup_holder_type(program, summaries, ty)
+                    }
+                    _ => false,
+                })
+        })
+        .count();
+    let local_holders = program
+        .locals()
+        .iter()
+        .filter(|local| {
+            local.function == function.id && is_cleanup_holder_type(program, summaries, local.ty)
+        })
+        .count();
+    param_holders + local_holders
+}
+
+// Compute the peak number of cleanup-effect-bearing holders in any single
+// non-primitive ordinary function, plus the trusted completion invocation slot
+// when active. Bounding per-function custody witnesses by actual cleanup
+// holders prevents inert Copy and reference locals from inflating reservations.
+pub(crate) fn holder_bound(program: &Program, summaries: &[EffectSet]) -> usize {
     program
         .functions()
         .iter()
         .filter_map(|f| f.as_ordinary())
-        .map(|f| {
-            f.parameters.len()
-                + program
-                    .locals()
-                    .iter()
-                    .filter(|l| l.function == f.id)
-                    .count()
-        })
+        .map(|f| function_cleanup_place_holders(program, summaries, f))
         .max()
         .unwrap_or(0)
-        + usize::from(program.trusted.is_some())
+        + trusted_completion_holder_count(program)
+}
+
+// Compute the total number of cleanup-effect-bearing holders across all
+// non-primitive ordinary functions in program, plus any active trusted
+// completion invocation slot.
+pub(crate) fn total_holder_bound(program: &Program, summaries: &[EffectSet]) -> usize {
+    program
+        .functions()
+        .iter()
+        .filter_map(|f| f.as_ordinary())
+        .map(|f| function_cleanup_place_holders(program, summaries, f))
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(trusted_completion_holder_count(program))
+}
+
+// Compute a deterministic HIR structural upper bound on distinct retirement and
+// completion-release witness positions across all non-primitive ordinary
+// functions. Only statements and expressions capable of emitting one of the
+// nine custody::Kind witness variants contribute:
+// - one Kind::Completion slot per non-primitive ordinary function;
+// - one Kind::Return slot per Return or propagating (or return) Let statement;
+// - one Kind::BareReturn, Kind::Break, or Kind::Continue slot per respective
+//   control-transfer statement;
+// - two Kind::Fallthrough slots per If or Match statement (one per branch end);
+// - one Kind::Iteration slot per While loop body end;
+// - one Kind::Replacement slot per Assign whose target local carries cleanup
+//   effects;
+// - one Kind::CompletionRelease slot per completion TrustedCall expression.
+// Inert non-propagating Let bindings, Copy field writes, dereference writes,
+// record destructurings, and ordinary calls emit zero cleanup witness sites.
+pub(crate) fn site_bound(program: &Program, summaries: &[EffectSet]) -> usize {
+    fn expr_completion_calls(program: &Program, expr: &crate::hir::TypedExpr) -> usize {
+        use crate::hir::ExprKind;
+        match &expr.kind {
+            ExprKind::TrustedCall {
+                operation,
+                arguments,
+            } => {
+                let is_completion = program
+                    .trusted
+                    .as_ref()
+                    .and_then(|c| c.operation(*operation))
+                    .is_some_and(|op| op.class == crate::trusted::OperationClass::Completion);
+                arguments
+                    .iter()
+                    .map(|arg| expr_completion_calls(program, arg))
+                    .fold(usize::from(is_completion), usize::saturating_add)
+            }
+            ExprKind::Call { arguments, .. } => arguments
+                .iter()
+                .map(|arg| expr_completion_calls(program, arg))
+                .fold(0usize, usize::saturating_add),
+            ExprKind::ResultConstruct { payload, .. }
+            | ExprKind::Unary {
+                operand: payload, ..
+            } => expr_completion_calls(program, payload),
+            ExprKind::RecordConstruct { fields, .. } => fields
+                .iter()
+                .map(|entry| expr_completion_calls(program, &entry.value))
+                .fold(0usize, usize::saturating_add),
+            ExprKind::IfValue {
+                condition,
+                then_value,
+                else_value,
+            } => expr_completion_calls(program, condition)
+                .saturating_add(expr_completion_calls(program, then_value))
+                .saturating_add(expr_completion_calls(program, else_value)),
+            ExprKind::Binary { left, right, .. } => expr_completion_calls(program, left)
+                .saturating_add(expr_completion_calls(program, right)),
+            _ => 0,
+        }
+    }
+
+    fn stmt_sites(
+        program: &Program,
+        summaries: &[EffectSet],
+        stmts: &[crate::hir::ValueStatement],
+    ) -> usize {
+        use crate::hir::ValueStatement;
+        let mut count = 0usize;
+        for stmt in stmts {
+            match stmt {
+                ValueStatement::Let {
+                    initializer,
+                    propagation,
+                    ..
+                } => {
+                    if propagation.is_some() {
+                        count = count.saturating_add(1);
+                    }
+                    count = count.saturating_add(expr_completion_calls(program, initializer));
+                }
+                ValueStatement::RecordDestructure { initializer, .. } => {
+                    count = count.saturating_add(expr_completion_calls(program, initializer));
+                }
+                ValueStatement::Assign { local, value, .. } => {
+                    if program
+                        .locals()
+                        .get(local.0)
+                        .is_some_and(|decl| is_cleanup_holder_type(program, summaries, decl.ty))
+                    {
+                        count = count.saturating_add(1);
+                    }
+                    count = count.saturating_add(expr_completion_calls(program, value));
+                }
+                ValueStatement::CopyFieldAssign { value, .. }
+                | ValueStatement::CopyReferenceFieldAssign { value, .. }
+                | ValueStatement::DerefAssign { value, .. } => {
+                    count = count.saturating_add(expr_completion_calls(program, value));
+                }
+                ValueStatement::Return { value, .. } => {
+                    count = count
+                        .saturating_add(1)
+                        .saturating_add(expr_completion_calls(program, value));
+                }
+                ValueStatement::CallNoValue { arguments, .. }
+                | ValueStatement::OnError { arguments, .. } => {
+                    for arg in arguments {
+                        count = count.saturating_add(expr_completion_calls(program, arg));
+                    }
+                }
+                ValueStatement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    count = count
+                        .saturating_add(2)
+                        .saturating_add(expr_completion_calls(program, condition))
+                        .saturating_add(stmt_sites(program, summaries, then_body))
+                        .saturating_add(stmt_sites(program, summaries, else_body));
+                }
+                ValueStatement::Match {
+                    scrutinee, arms, ..
+                } => {
+                    count = count
+                        .saturating_add(2)
+                        .saturating_add(expr_completion_calls(program, scrutinee));
+                    for arm in arms {
+                        count = count.saturating_add(stmt_sites(program, summaries, &arm.body));
+                    }
+                }
+                ValueStatement::While {
+                    condition, body, ..
+                } => {
+                    count = count
+                        .saturating_add(1)
+                        .saturating_add(expr_completion_calls(program, condition))
+                        .saturating_add(stmt_sites(program, summaries, body));
+                }
+                ValueStatement::ReturnNoValue { .. }
+                | ValueStatement::Break { .. }
+                | ValueStatement::Continue { .. } => {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
+    }
+
+    let mut sites = 0usize;
+    for function in program.functions().iter().filter_map(|f| f.as_ordinary()) {
+        if program
+            .resources
+            .operations
+            .iter()
+            .any(|op| op.function == function.id)
+        {
+            continue;
+        }
+        sites =
+            sites
+                .saturating_add(1)
+                .saturating_add(stmt_sites(program, summaries, &function.body));
+    }
+    sites
+        .saturating_add(total_holder_bound(program, summaries))
+        .max(1)
 }
 
 #[cfg(test)]
@@ -338,4 +596,140 @@ pub(crate) fn check(program: &Program, sites: &[Site]) -> Result<(), Vec<Diagnos
         )]);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod issue_284_tests {
+    use super::*;
+    use crate::bounded::AdmissionLimits;
+    use crate::execution::{
+        prepare_execution, prepare_execution_with_profile, ErrorKind, ExecutionLimits,
+        ExecutionSession,
+    };
+    use crate::trusted::{Grants, Scenario, Selection};
+
+    // Build Sarah's exact --profile sensor-demo reproducer holding one trusted
+    // Sensor resource alongside copy_count Copy Reading bindings (copy_count = 9
+    // yields the 14-line reproducer; copy_count = 29 yields the 34-line reproducer).
+    fn sensor_demo_with_copy_readings(copy_count: usize) -> String {
+        let mut out = String::from(
+            "// Minimal sensor-demo reproducer for cleanup effect witness storage over-count
+function sample_sum() -> Result<success: Reading, failure: SensorError> effects io {
+    let s = sensor_open() or return;
+    let v0 = sensor_read(&s) or return;
+",
+        );
+        for idx in 1..copy_count {
+            let prev = idx - 1;
+            out.push_str(&format!(
+                "    let v{idx} = v{prev} + 0;
+"
+            ));
+        }
+        let last = copy_count.saturating_sub(1);
+        out.push_str(&format!(
+            "    return Ok(v{last});
+}}
+"
+        ));
+        out
+    }
+
+    // Verify that custody::holder_bound, total_holder_bound, and site_bound
+    // count only actual cleanup-effect-bearing places and active trusted
+    // completion invocation slots (excluding Copy scalars, references, and
+    // zero-cleanup-effect records), admitting 14-line, 34-line, and 55-line
+    // sensor-demo programs at default 128 MiB limits while still failing closed
+    // when working_storage is configured below the true cleanup witness demand.
+    #[test]
+    fn issue_284_holder_and_site_bounds_exclude_inert_copy_and_reference_places() {
+        let selection =
+            Selection::sensor_demo(Scenario::Sample, Grants::ALL, &["sample_sum"]).unwrap();
+        for (copy_count, expected_lines) in
+            [(9usize, 14usize), (29usize, 34usize), (50usize, 55usize)]
+        {
+            let src = sensor_demo_with_copy_readings(copy_count);
+            assert_eq!(src.lines().count(), expected_lines);
+            let exec = prepare_execution_with_profile(&src, AdmissionLimits::default(), &selection)
+                .unwrap_or_else(|err| {
+                    panic!("copy_count={copy_count} failed default sensor-demo admission: {err:?}")
+                });
+
+            // Only one Sensor local enters Custody.live, plus one granted
+            // sensor_finish Holder::Invocation slot; all Copy Reading locals and
+            // propagating Result temporaries are excluded from cleanup holder bounds.
+            let summaries = vec![EffectSet::EMPTY; exec.program().records().len()];
+            assert_eq!(holder_bound(exec.program(), &summaries), 2);
+            assert_eq!(total_holder_bound(exec.program(), &summaries), 2);
+            // 1 function completion + 2 propagating Let (or return) + 1 Return
+            // + 2 total_holder_bound = 6 bounded cleanup witness sites regardless
+            // of how many inert Copy Let bindings are added.
+            assert_eq!(site_bound(exec.program(), &summaries), 6);
+
+            let entry = exec.entry("sample_sum").expect("sample_sum entry");
+            let mut session = ExecutionSession::new(&exec, entry, ExecutionLimits::default())
+                .expect("sensor-demo session");
+            let out = session.advance().expect("execute sensor-demo");
+            assert_eq!(exec.render_result(out, 256).unwrap(), "Ok(Reading(42))");
+        }
+
+        // Pure ordinary programs with many Copy and zero-effect record locals
+        // have zero cleanup holders regardless of local variable count.
+        let pure_src = "
+type Count = range 0..100;
+record Pair { a: Count, b: Count }
+function compute() -> Count {
+    let p1 = Pair { a: 1, b: 2 };
+    let p2 = Pair { a: 3, b: 4 };
+    let r1 = &p1;
+    let c1 = r1.a + p2.b;
+    let c2 = c1 + 5;
+    return c2;
+}
+";
+        let pure_exec =
+            prepare_execution(pure_src, AdmissionLimits::default()).expect("prepare pure program");
+        let pure_summaries = vec![EffectSet::EMPTY; pure_exec.program().records().len()];
+        assert_eq!(holder_bound(pure_exec.program(), &pure_summaries), 0);
+        assert_eq!(total_holder_bound(pure_exec.program(), &pure_summaries), 0);
+
+        // Fail-closed control: shrinking working_storage just above the frontend
+        // reservation still deterministically rejects sensor-demo cleanup witness
+        // storage without weakening bounded admission.
+        let tight_src = "function sample_sum() -> Result<success: Reading, failure: SensorError> effects io { let s = sensor_open() or return; let v = sensor_read(&s) or return; return Ok(v); }";
+        let mut low = 1usize;
+        let mut high = AdmissionLimits::default().working_storage;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let probe = prepare_execution_with_profile(
+                tight_src,
+                AdmissionLimits {
+                    working_storage: mid,
+                    ..AdmissionLimits::default()
+                },
+                &selection,
+            );
+            if matches!(
+                probe,
+                Err(ref e)
+                    if e.kind == ErrorKind::ConfiguredLimit("lexer storage reservation")
+                        || e.kind == ErrorKind::ConfiguredLimit("frontend storage reservation")
+            ) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let tight_limits = AdmissionLimits {
+            working_storage: low,
+            ..AdmissionLimits::default()
+        };
+        let tight_err = prepare_execution_with_profile(tight_src, tight_limits, &selection)
+            .err()
+            .expect("tight storage must fail closed on cleanup effect witness storage");
+        assert_eq!(
+            tight_err.kind,
+            ErrorKind::ConfiguredLimit("cleanup effect witness storage")
+        );
+    }
 }

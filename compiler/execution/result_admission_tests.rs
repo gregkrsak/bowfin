@@ -239,3 +239,147 @@ fn malformed_result_syntax_and_nominal_mismatches_remain_frontend_errors() {
         assert!(matches!(error.kind,ErrorKind::Frontend{phase,..} if phase==expected),"{source}: {error:?}");
     }
 }
+
+// Focused unit regression for Issue #290 ([OBS-274-1]): verify that
+// Context::reserve_outcomes bounds Result outcome storage proportionally to
+// actual Result-bearing locals/parameters, canonical Result types, and bounded
+// witness operations rather than squaring the entire file's lexer token count,
+// admitting multi-function ~165-line (> 400-token) Result programs under
+// AdmissionLimits::default() (128 MiB) while still failing closed cleanly when
+// working_storage is configured below the outcome storage reservation.
+#[test]
+fn issue_290_default_admission_admits_multi_function_result_programs_past_317_tokens_and_fails_closed(
+) {
+    let mut src = String::from(
+        "// Multi-function Result fixture exceeding the old 317-token quadratic cliff.
+type Amount = range 0..500;
+type Step = range 0..50 of Amount;
+type ErrCode = range 1..20;
+
+// Helper 1: validate and scale a positive step.
+function mk_err_adm(e: ErrCode) -> ErrCode { return e; }
+function checked_scale(base: Amount, delta: Step, allow: bool) -> Result<success: Amount, failure: ErrCode> {
+    if !allow {
+        return Error(mk_err_adm(3));
+    }
+    let a0 = base + delta;
+    let a1 = a0 + 1;
+    let a2 = a1 + 1;
+    return Ok(a2);
+}
+
+// Helper 2: run two propagated checks with arithmetic padding.
+function stage_one(seed: Amount) -> Result<success: Amount, failure: ErrCode> {
+    let first = checked_scale(seed, 4, true) or return;
+    let s0 = first + 2;
+    let s1 = s0 + 3;
+    let second = checked_scale(s1, 5, true) or return;
+    return Ok(second);
+}
+
+// Helper 3: exhaustively match an intermediate Result and re-wrap.
+function stage_two(seed: Amount) -> Result<success: Amount, failure: ErrCode> {
+    let mid = stage_one(seed);
+    match mid {
+        Ok(val) => {
+            let m0 = val + 6;
+            let m1 = m0 + 4;
+            return checked_scale(m1, 2, true);
+        }
+        Error(code) => {
+            return Error(code);
+        }
+    }
+}
+
+",
+    );
+    // Pad with realistic pure arithmetic helper functions and doc comments so
+    // total line count exceeds 160 lines and token count sits comfortably in
+    // 410..460 tokens (well above the 317-token quadratic cutoff while within
+    // the default 128 MiB general frontend token envelope).
+    for idx in 0..8 {
+        src.push_str(&format!(
+            "// Pure calibration stage {idx}
+function adjust_{idx}(x: Amount) -> Amount {{
+    let t = x + 1;
+    return t;
+}}
+
+"
+        ));
+    }
+    src.push_str(
+        "// Entry point combining Result stages and pure calibration helpers.
+function run_pipeline() -> Result<success: Amount, failure: ErrCode> {
+    let base = adjust_0(10);
+    let next = adjust_1(base);
+    let out = stage_two(next) or return;
+    let done = adjust_2(out);
+    return Ok(done);
+}
+",
+    );
+    while src.lines().count() < 165 {
+        src.push_str(
+            "// Additional Blank-Free Engineering Comment Line
+",
+        );
+    }
+
+    let token_count = crate::lexer::lex(&src).expect("lex fixture").len();
+    assert!(
+        token_count > 400 && token_count < 490,
+        "expected token_count in 401..489 (above 317 cliff), got {token_count}"
+    );
+    assert!(src.lines().count() >= 165);
+
+    let exec = prepare_execution(&src, AdmissionLimits::default())
+        .expect("multi-function Result program >317 tokens must pass default 128 MiB admission");
+    let bounds = crate::ownership::outcomes::reservation_bounds(&exec.program);
+    assert!(bounds.max_function_holders <= 4);
+    assert!(bounds.total_holders <= 12);
+    assert_eq!(bounds.result_types, 1);
+
+    let entry = exec.entry("run_pipeline").expect("run_pipeline entry");
+    let value = execute(&exec, entry, ExecutionLimits::default()).expect("execute pipeline");
+    assert_eq!(exec.render_result(&value, 256).unwrap(), "Ok(Amount(45))");
+
+    // Fail-closed control: setting working_storage just above reserve_frontend's
+    // base demand (266,240 * tokens + source_bytes * 8 + 512) passes frontend
+    // parsing/typechecking and deterministically triggers ConfiguredLimit on
+    // Result outcome storage reservation.
+    let mut low = 1usize;
+    let mut high = AdmissionLimits::default().working_storage;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let probe = prepare_execution(
+            &src,
+            AdmissionLimits {
+                working_storage: mid,
+                ..AdmissionLimits::default()
+            },
+        );
+        if matches!(
+            probe,
+            Err(ref e)
+                if e.kind == ErrorKind::ConfiguredLimit("lexer storage reservation")
+                    || e.kind == ErrorKind::ConfiguredLimit("frontend storage reservation")
+        ) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    let tight_limits = AdmissionLimits {
+        working_storage: low,
+        ..AdmissionLimits::default()
+    };
+    let tight_err = prepare_execution(&src, tight_limits)
+        .err()
+        .expect("tight outcome storage budget must fail closed");
+    assert_eq!(
+        tight_err.kind,
+        ErrorKind::ConfiguredLimit("Result outcome storage reservation")
+    );
+}
