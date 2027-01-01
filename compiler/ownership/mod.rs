@@ -357,6 +357,7 @@ fn ownership_kind(ty: ValueType) -> OwnershipKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transfer {
     Match,
+    RecordDestructure(RecordId),
     Propagate(LocalId),
     ResultPayload(hir::ResultTypeId, hir::ResultTag),
     Local(LocalId),
@@ -469,12 +470,10 @@ fn analyze_with(
     };
     if !summaries.is_empty() || program.trusted.is_some() {
         if let Some(context) = context {
-            let nodes = context.resource_nodes.get()
-                + program.functions.len()
-                + program.locals.len()
-                + program.parameters.len();
+            let site_nodes = crate::effects::custody::site_bound(program, &summaries);
+            let max_holders = crate::effects::custody::holder_bound(program, &summaries);
             context
-                .reserve_cleanup_effects(nodes, crate::effects::custody::holder_bound(program))
+                .reserve_cleanup_effects(site_nodes, max_holders)
                 .map_err(|e| {
                     effect_analysis_error(
                         match e.kind {
@@ -490,13 +489,8 @@ fn analyze_with(
         (!program.result_types().is_empty()).then(|| Rc::new(std::cell::RefCell::new(Vec::new())));
     if trail.is_some() {
         if let Some(c) = context {
-            c.reserve_outcomes(
-                program.locals.len()
-                    + program.parameters.len()
-                    + program.result_types().len()
-                    + program.functions.len(),
-            )
-            .map_err(|e| effect_analysis_error(PlanError::Limit(e.resource), Some(c)))?;
+            c.reserve_outcomes(outcomes::reservation_bounds(program))
+                .map_err(|e| effect_analysis_error(PlanError::Limit(e.resource), Some(c)))?;
         }
     }
     let summaries = Rc::new(summaries);
@@ -627,7 +621,7 @@ impl<'a> Initializers<'a> {
                     };
                     if arms.len() != 2 || arms[0].tag == arms[1].tag {
                         return Err(*span);
-                    }
+                    };
                     for arm in arms {
                         let local = program
                             .locals()
@@ -1118,15 +1112,17 @@ impl<'a> Checker<'a> {
                 }
             }
             ValueStatement::RecordDestructure {
-                scrutinee_local,
+                record,
                 initializer,
                 fields,
                 ..
             } => {
-                // Consume the whole record or linear record RHS into the private
-                // destructuring carrier, discharging its LinearObligation and any
-                // armed on error handler before introducing each unpacked field local.
-                self.expression(initializer, Transfer::Local(*scrutinee_local))?;
+                // Consume the whole record or linear record RHS using dedicated
+                // record-destructuring provenance so use-after-move diagnostics
+                // report the unpacked record type rather than the private
+                // scrutinee carrier local, discharging its LinearObligation and
+                // any armed on error handler before introducing unpacked fields.
+                self.expression(initializer, Transfer::RecordDestructure(*record))?;
                 for entry in fields {
                     let field_place = Place::Local(entry.local);
                     self.in_scope_places.insert(field_place);
@@ -2053,19 +2049,41 @@ impl<'a> Checker<'a> {
             ));
         }
         self.compensations = then_state.compensations.clone();
-        self.outcomes = then_state
+        // Merge unresolved Result outcomes commutatively across both incoming
+        // branches: if only one branch retains the outcome, mark divergence at
+        // the join span; if both branches retain it, preserve any pre-existing
+        // conditional divergence symmetrically regardless of branch order.
+        let outcome_places: BTreeSet<Place> = then_state
             .outcomes
-            .iter()
-            .chain(&else_state.outcomes)
-            .filter(|(p, _)| self.states.contains_key(p))
-            .map(|(p, o)| {
-                let mut fact = *o;
-                if !then_state.outcomes.contains_key(p) || !else_state.outcomes.contains_key(p) {
-                    fact.conditional = Some(span);
-                }
-                (*p, fact)
-            })
+            .keys()
+            .chain(else_state.outcomes.keys())
+            .copied()
+            .filter(|p| self.states.contains_key(p))
             .collect();
+        let mut merged_outcomes = BTreeMap::new();
+        for place in outcome_places {
+            let merged = match (
+                then_state.outcomes.get(&place),
+                else_state.outcomes.get(&place),
+            ) {
+                (Some(only), None) | (None, Some(only)) => Outcome {
+                    conditional: Some(span),
+                    ..*only
+                },
+                (Some(then_fact), Some(else_fact)) => Outcome {
+                    conditional: match (then_fact.conditional, else_fact.conditional) {
+                        (None, None) => None,
+                        (Some(c), None) | (None, Some(c)) => Some(c),
+                        (Some(a), Some(b)) if a == b => Some(a),
+                        (Some(_), Some(_)) => Some(span),
+                    },
+                    ..*then_fact
+                },
+                (None, None) => unreachable!("collected from branch outcome keys"),
+            };
+            merged_outcomes.insert(place, merged);
+        }
+        self.outcomes = merged_outcomes;
         then_state.validate_incoming_lineage(self, span)?;
         else_state.validate_incoming_lineage(self, span)?;
         then_state.assert_no_holds();
@@ -2300,7 +2318,14 @@ impl<'a> Checker<'a> {
                         ));
                     }
                     for (place, mut fact) in skip_outcomes {
-                        if !self.outcomes.contains_key(&place) {
+                        if let Some(after_right) = self.outcomes.get(&place) {
+                            fact.conditional = match (fact.conditional, after_right.conditional) {
+                                (None, None) => None,
+                                (Some(c), None) | (None, Some(c)) => Some(c),
+                                (Some(a), Some(b)) if a == b => Some(a),
+                                (Some(_), Some(_)) => Some(expression.span),
+                            };
+                        } else {
                             fact.conditional = Some(expression.span);
                         }
                         self.outcomes.insert(place, fact);
@@ -2952,31 +2977,52 @@ impl<'a> Checker<'a> {
             return Err(self.provenance_error(span));
         }
 
-        let mut uses = FutureUses::new();
+        let mut candidate_uses = FutureUses::new();
         for argument in arguments {
-            count_expression(argument, &mut uses);
+            count_expression(argument, &mut candidate_uses);
         }
-        let referenced_places: BTreeSet<Place> = uses.keys().copied().collect();
-        // Validate intrinsic mutability, unmoved companion availability, named
-        // reference provenance, and intra-call argument ownership and borrowing
-        // on an isolated fork whose active loans retain only handles referenced
-        // directly by this call. This rejects invalid on error calls even when
-        // target is statically de-armed before any subsequent or return, while
-        // creating zero straight-line loans on self and never conflicting with
-        // unrelated transient straight-line borrows that expire before or return (L3).
-        let referenced_handle_loans: BTreeSet<LoanId> = referenced_places
-            .iter()
+        let referenced_places: BTreeSet<Place> = candidate_uses.keys().copied().collect();
+        let candidate = ArmedCompensation {
+            target,
+            function,
+            arguments: arguments.to_vec(),
+            referenced_places,
+            arming_loop_scope: self.loop_scope.clone(),
+            span,
+        };
+
+        // Validate the newly armed handler together with all currently active
+        // armed compensations in strict LIFO error-unwind order on an isolated
+        // fork. Retain active loans for named reference handles captured by any
+        // handler in the active LIFO stack while excluding uncaptured transient
+        // straight-line loans (L3). This rejects cross-handler borrow conflicts
+        // and double-moves at arming time even when the newer handler is later
+        // de-armed before an or return or when no or return follows, while still
+        // admitting sequential LIFO re-borrows and transient straight-line borrows.
+        let mut schedule_uses = candidate_uses;
+        for earlier in self.compensations.iter().rev() {
+            for argument in &earlier.arguments {
+                count_expression(argument, &mut schedule_uses);
+            }
+        }
+        let referenced_handle_loans: BTreeSet<LoanId> = std::iter::once(&candidate)
+            .chain(self.compensations.iter())
+            .flat_map(|comp| comp.referenced_places.iter())
             .filter_map(|place| self.handles.get(place).copied())
             .collect();
         let mut fork = self.clone();
         fork.loans
             .retain(|id, _| referenced_handle_loans.contains(id));
-        fork.remaining = uses;
+        fork.remaining = schedule_uses;
         fork.recurrent.clear();
-        fork.compensations.clear();
         fork.replacement_target = None;
         fork.cleanup_custody = None;
         fork.outcome_trail = None;
+        fork.compensations.push(candidate.clone());
+
+        fork.loop_scope = candidate.arming_loop_scope.clone();
+        fork.compensations
+            .retain(|entry| entry.target != candidate.target);
         if let Err(mut diag) = fork.call_statement(function, arguments, span) {
             let (target_name, _) = self.metadata(target);
             diag.message = format!(
@@ -2985,15 +3031,32 @@ impl<'a> Checker<'a> {
             );
             return Err(diag);
         }
+        fork.expire();
 
-        self.compensations.push(ArmedCompensation {
-            target,
-            function,
-            arguments: arguments.to_vec(),
-            referenced_places,
-            arming_loop_scope: self.loop_scope.clone(),
-            span,
-        });
+        for earlier in self.compensations.iter().rev() {
+            fork.loop_scope = earlier.arming_loop_scope.clone();
+            fork.compensations
+                .retain(|entry| entry.target != earlier.target);
+            if let Err(mut diag) =
+                fork.call_statement(earlier.function, &earlier.arguments, earlier.span)
+            {
+                let (target_name, _) = self.metadata(target);
+                let (earlier_name, _) = self.metadata(earlier.target);
+                diag.span = span;
+                diag.message = format!(
+                    "invalid on error compensation for {target_name}: conflicts with active on error compensation for {earlier_name}: {}",
+                    diag.message
+                );
+                diag.known.push(format!(
+                    "active on error compensation for {earlier_name} was armed at line {}, column {}",
+                    earlier.span.line, earlier.span.column
+                ));
+                return Err(diag);
+            }
+            fork.expire();
+        }
+
+        self.compensations.push(candidate);
         Ok(())
     }
 
@@ -3355,6 +3418,10 @@ impl<'a> Checker<'a> {
         {
             let destination = match previous {
                 Transfer::Match => "by exhaustive Result match".into(),
+                Transfer::RecordDestructure(record_id) => format!(
+                    "by record destructuring of {}",
+                    self.program.record(*record_id).name
+                ),
                 Transfer::Propagate(local) => format!(
                     "by or return into success local {}",
                     self.program.local(*local).name
@@ -3376,12 +3443,17 @@ impl<'a> Checker<'a> {
                     self.program.function(*id).name()
                 ),
             };
+            let required = match previous {
+                Transfer::RecordDestructure(_) => {
+                    "a non-Copy value cannot be reused after record destructuring; use its unpacked field bindings"
+                }
+                _ => "a non-Copy value cannot be reused after transfer; use its new owner",
+            };
             return Err(
                 Diagnostic {
                     message: format!("use of moved value {name}"),
                     span,
-                    required: "a non-Copy value cannot be reused after transfer; use its new owner"
-                        .into(),
+                    required: required.into(),
                     known: vec![format!(
                         "{name} was previously moved {destination} at line {}, column {}",
                         earlier.line, earlier.column
