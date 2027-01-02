@@ -591,7 +591,7 @@ fn exclusive_reference_field_write_cli_preserves_proof_scope_and_final_gate_diag
 // 3. Passing --require-proof to check, repeating --require-proof, or omitting
 //    the input path after --require-proof fails closed with exit code 2.
 #[test]
-fn strict_require_proof_mode_enforces_at_least_one_proven_body_and_validates_flags() {
+fn strict_require_proof_mode_enforces_at_least_one_proven_body_and_valid_flags() {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2681,5 +2681,304 @@ function ok_stack() {{
         String::from_utf8_lossy(&ok_out.stderr)
     );
     let _ = fs::remove_file(&ok_path);
+    let _ = fs::remove_dir(&dir);
+}
+
+// End-to-end CLI regressions for Slice 3 frontend audit findings (#291, #292,
+// #293, #294, #295, and #297):
+// 1. Issue #291: parenthesized Result constructors ((Ok(x)), (Error(x)),
+//    (Err(x)), nested parentheses, call arguments, match scrutinees, and
+//    branches) pass bowfin check, bowfin verify (with verified companion), and
+//    bowfin run across ordinary and sensor-demo profile modes.
+// 2. Issue #292: bare '\r' (without '\n') fails closed both inside '//'
+//    comments (blocking Trojan-source comment smuggling) and outside comments,
+//    escaping '\r' visibly in diagnostic source rendering so raw 0x0D bytes
+//    never overwrite terminal line gutters, while CRLF ('\r\n') passes cleanly.
+// 3. Issue #293: UTF-8 BOM (U+FEFF), multi-byte UTF-8 scalars ('\u{2212}',
+//    '\u{03b1}'), backticks (0x60), ANSI escapes (0x1B), and UTF-8 '//'
+//    comments at EOF report full scalar codepoints, sanitize raw 0x60 and
+//    control bytes out of stderr, and align diagnostic carets by character
+//    columns rather than raw UTF-8 byte lengths.
+// 4. Issue #294: unclosed '{' blocks at EOF report the missing '}' delimiter,
+//    unary '-x' reports unsupported unary negation on general expressions, and
+//    syntax errors emit human-readable token descriptions with zero leaked Rust
+//    TokenKind Debug enum names.
+// 5. Issue #295: non-linear record declarations with nested record, bool,
+//    Result, or Sensor fields emit explicit nested-record or non-range
+//    diagnostics rather than misdiagnosing them as unknown range identifiers.
+// 6. Issue #297: multi-line ordinary and verified function signatures anchor
+//    resolution and type diagnostics at the exact offending type/parameter line
+//    and column rather than line 1 of the function header.
+#[test]
+fn issue_291_292_293_294_295_297_cli_slice3_frontend_audit_regressions() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("bowfin-slice3-cli-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    // --- Issue #291: positive CLI check, verify, and run on parenthesized Result constructors ---
+    let ok_291_path = dir.join("issue291_parenthesized_results.bow");
+    fs::write(
+        &ok_291_path,
+        "// Slice 3 Issue #291 CLI regression fixture.\n         type Pct = range 0..100;\n         function pct(v: Pct) -> Pct { return v; }\n         record Meter { level: Pct }\n         verified function add_level(m: &mutable Meter, delta: Pct)\n             requires m.level + delta <= 100\n             ensures m.level == old(m.level) + delta\n         {\n             m.level += delta;\n         }\n         function take_res(r: Result<success: Pct, failure: Pct>) -> Pct {\n             match (r) {\n                 Ok(v) => { return v; }\n                 Error(e) => { return e; }\n             }\n         }\n         function step(flag: bool, x: Pct) -> Result<success: Pct, failure: Pct> {\n             if flag {\n                 return ((Ok(x)));\n             } else {\n                 return (Err(pct(9)));\n             }\n         }\n         function wrap_ok(x: Pct) -> Result<success: Pct, failure: Pct> {\n             return (Ok(x));\n         }\n         function demo() -> Result<success: Pct, failure: Pct> {\n             let first = (wrap_ok(pct(30))) or return;\n             let second = take_res(((Error(pct(12)))));\n             let third = (step(true, take_res((Ok(first))))) or return;\n             match (wrap_ok(third + second)) {\n                 Ok(sum) => { return (Ok(sum)); }\n                 Err(code) => { return (Error(code)); }\n             }\n         }\n",
+    )
+    .unwrap();
+    let check_291 = run(&["check", ok_291_path.to_str().unwrap()]);
+    assert!(
+        check_291.status.success(),
+        "Issue #291 check failed: {}",
+        String::from_utf8_lossy(&check_291.stderr)
+    );
+    let verify_291 = run(&["verify", ok_291_path.to_str().unwrap()]);
+    assert!(
+        verify_291.status.success(),
+        "Issue #291 verify failed: {}",
+        String::from_utf8_lossy(&verify_291.stderr)
+    );
+    let run_291 = run(&["run", ok_291_path.to_str().unwrap(), "--function", "demo"]);
+    assert!(
+        run_291.status.success(),
+        "Issue #291 run failed: {}",
+        String::from_utf8_lossy(&run_291.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_291.stdout), "Ok(Pct(42))\n");
+    let _ = fs::remove_file(&ok_291_path);
+
+    // Issue #291 under --profile sensor-demo with linear Sensor payload.
+    let sensor_291_path = dir.join("issue291_sensor_parenthesized.bow");
+    fs::write(
+        &sensor_291_path,
+        "// Slice 3 Issue #291 sensor-demo parenthesized Result fixture.\n         function forward(s: Sensor) -> Result<success: Sensor, failure: SensorError> {\n             return ((Ok(s)));\n         }\n         function sample() -> Result<success: Reading, failure: SensorError> effects io {\n             let opened = sensor_open() or return;\n             let wrapped = forward(opened) or return;\n             let reading = sensor_read(&wrapped) or return;\n             let _done = sensor_finish(wrapped) or return;\n             return (Ok(reading));\n         }\n",
+    )
+    .unwrap();
+    let run_sensor_291 = run(&[
+        "run",
+        sensor_291_path.to_str().unwrap(),
+        "--function",
+        "sample",
+        "--profile",
+        "sensor-demo",
+        "--scenario",
+        "sample",
+        "--grants",
+        "all",
+    ]);
+    assert!(
+        run_sensor_291.status.success(),
+        "Issue #291 sensor-demo run failed: {}",
+        String::from_utf8_lossy(&run_sensor_291.stderr)
+    );
+    let _ = fs::remove_file(&sensor_291_path);
+
+    // Issue #292 positive CRLF control: standard Windows '\r\n' line endings pass cleanly.
+    let crlf_ok_path = dir.join("issue292_crlf_valid.bow");
+    fs::write(
+        &crlf_ok_path,
+        b"// valid CRLF comment\r\ntype Pct = range 0..100;\r\nfunction valid_crlf(x: Pct) -> Pct {\r\n    return x;\r\n}\r\n",
+    )
+    .unwrap();
+    let crlf_ok = run(&["check", crlf_ok_path.to_str().unwrap()]);
+    assert!(
+        crlf_ok.status.success(),
+        "valid CRLF file failed check: {}",
+        String::from_utf8_lossy(&crlf_ok.stderr)
+    );
+    let _ = fs::remove_file(&crlf_ok_path);
+
+    // --- Negative CLI rejection matrix across #292, #293, #294, #295, and #297 ---
+    // Named table-entry alias keeps the rejection fixture signature self-documenting.
+    type NegativeCliCase<'a> = (&'a str, Vec<u8>, &'a [&'a str], &'a [&'a str]);
+    let negative_cases: Vec<NegativeCliCase<'_>> = vec![
+        // Issue #292: bare CR inside '//' comment must fail closed (never swallow code).
+        (
+            "issue292_comment_bare_cr.bow",
+            b"// header comment\rfunction main() { let bad: bool = 123; }\n".to_vec(),
+            &[
+                "unexpected bare carriage return (U+000D) inside line comment; use LF or CRLF line endings",
+                ":1:18",
+                "\\rfunction main()",
+            ],
+            &["checked declarations"],
+        ),
+        // Issue #292: bare CR outside comments must fail closed and escape '\r' in source line.
+        (
+            "issue292_code_bare_cr.bow",
+            b"// header\nfunction f() {\r    let x = 1;\n}\n".to_vec(),
+            &[
+                "unexpected bare carriage return (U+000D); use LF or CRLF line endings",
+                ":2:15",
+                "2 | function f() {\\r    let x = 1;",
+            ],
+            &[],
+        ),
+        // Issue #293: UTF-8 BOM (U+FEFF) diagnosed explicitly with zero Latin-1 'ï' mojibake.
+        (
+            "issue293_utf8_bom.bow",
+            "\u{feff}// comment\nfunction main() {}\n".as_bytes().to_vec(),
+            &[
+                "unexpected UTF-8 byte order mark (U+FEFF); save the .bow file as UTF-8 without BOM",
+                ":1:1",
+            ],
+            &["unexpected character '\u{00ef}'"],
+        ),
+        // Issue #293: multi-byte Unicode minus (U+2212) reports full scalar, not 0xE2 ('â').
+        (
+            "issue293_unicode_minus.bow",
+            "// comment\ntype Pct = range 0..100;\nfunction f(x: Pct) -> Pct { return x \u{2212} 1; }\n"
+                .as_bytes()
+                .to_vec(),
+            &["unexpected character '\u{2212}' (U+2212)", ":3:38"],
+            &["unexpected character '\u{00e2}'"],
+        ),
+        // Issue #293: backtick (0x60) and raw ANSI ESC (0x1B) are sanitized out of stderr.
+        (
+            "issue293_backtick.bow",
+            b"// comment\nfunction \x60main\x60() {}\n".to_vec(),
+            &["unexpected character '\\x60' (U+0060)", "\\x60main\\x60"],
+            &[],
+        ),
+        (
+            "issue293_ansi_escape.bow",
+            b"// comment\nfunction main() { \x1b[31m }\n".to_vec(),
+            &["unexpected control character '\\u{1b}' (U+001B)", "\\u{1b}[31m"],
+            &[],
+        ),
+        // Issue #293 & #294: UTF-8 comment at EOF tracks char column (column 24, not byte 27)
+        // and reports unclosed '{' block rather than value-returning bare expression error.
+        (
+            "issue293_294_utf8_comment_eof.bow",
+            "function f() { // caf\u{00e9}\u{2615}".as_bytes().to_vec(),
+            &["unclosed '{'", ":1:24"],
+            &["value-returning Bowfin functions", ":1:27"],
+        ),
+        // Issue #294: unclosed no-value function block at EOF.
+        (
+            "issue294_unclosed_void_fn.bow",
+            b"// comment\nfunction init() {\n".to_vec(),
+            &["unclosed '{' block; expected '}' before end of file"],
+            &["value-returning Bowfin functions", "RBrace", "Eof"],
+        ),
+        // Issue #294: unary negation on identifier '-x' reports direct diagnostic with zero Ident(...).
+        (
+            "issue294_unary_minus_ident.bow",
+            b"// comment\ntype Val = range -10..10;\nfunction neg(x: Val) -> Val { return -x; }\n".to_vec(),
+            &["unary operator - is supported only on integer literals in this prototype; unary negation of general expressions is not yet supported"],
+            &["Ident(", "expected integer"],
+        ),
+        // Issue #294: missing semicolon reports human-readable token names with zero Semicolon/RBrace enum leaks.
+        (
+            "issue294_missing_semicolon.bow",
+            b"// comment\nfunction bad() { let x = true }\n".to_vec(),
+            &["expected ';', found '}'"],
+            &["Semicolon", "RBrace"],
+        ),
+        // Issue #295: non-linear nested record field reports nested record diagnostic, not unknown range type.
+        (
+            "issue295_nested_record.bow",
+            b"// comment\ntype Pct = range 0..100;\nrecord Inner { x: Pct }\nrecord Outer { inner: Inner }\n".to_vec(),
+            &["record Outer field inner cannot have nested record type Inner"],
+            &["unknown range type"],
+        ),
+        // Issue #295: non-linear record with bool or Result field reports non-range type diagnostic.
+        (
+            "issue295_bool_field.bow",
+            b"// comment\nrecord Outer { inner: bool }\n".to_vec(),
+            &["record Outer field inner cannot have non-range type bool"],
+            &["unknown range type", "Bool"],
+        ),
+        (
+            "issue295_result_field.bow",
+            b"// comment\ntype Pct = range 0..100;\nrecord Outer { inner: Result<success: Pct, failure: Pct> }\n".to_vec(),
+            &["record Outer field inner cannot have non-range type Result"],
+            &["unknown range type", "cannot be identifiers"],
+        ),
+        // Issue #297: multi-line ordinary function unknown return type anchors at line 6 column 8.
+        (
+            "issue297_multiline_ordinary_return.bow",
+            b"// comment\ntype Pct = range 0..100;\nfunction compute(\n    a: Pct,\n    b: Pct\n) ->\n       UnknownReturn\n{\n    return a;\n}\n".to_vec(),
+            &["unknown value type UnknownReturn", ":7:8", "7 |        UnknownReturn"],
+            &[":3:1"],
+        ),
+        // Issue #297: multi-line verified function unknown parameter range type anchors at line 7 column 8.
+        (
+            "issue297_multiline_verified_param.bow",
+            b"// comment\ntype Pct = range 0..100;\nrecord Bat { c: Pct }\nverified function chg(\n    b: &mutable Bat,\n    a:\n       UnknownRange\n)\nrequires a <= b.c\nensures b.c == old(b.c) - a\n{\n    b.c -= a;\n}\n".to_vec(),
+            &["unknown range type UnknownRange", ":7:8", "7 |        UnknownRange"],
+            &[":4:1"],
+        ),
+    ];
+
+    for (filename, raw_bytes, must_contain, must_exclude) in &negative_cases {
+        let path = dir.join(filename);
+        fs::write(&path, raw_bytes).unwrap();
+        let out = run(&["check", path.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1), "{filename}");
+        assert!(out.stdout.is_empty(), "{filename}");
+        assert!(
+            !out.stderr.contains(&0x60),
+            "{filename}: raw 0x60 backtick byte leaked to stderr"
+        );
+        assert!(
+            !out.stderr.contains(&0x1b),
+            "{filename}: raw 0x1B ANSI escape byte leaked to stderr"
+        );
+        assert!(
+            !out.stderr.contains(&b'\r'),
+            "{filename}: raw 0x0D carriage-return byte leaked to stderr"
+        );
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        for needle in *must_contain {
+            assert!(
+                stderr.contains(needle),
+                "{filename}: expected '{needle}' in stderr:\n{stderr}"
+            );
+        }
+        for forbidden in *must_exclude {
+            assert!(
+                !stderr.contains(forbidden),
+                "{filename}: forbidden '{forbidden}' appeared in stderr:\n{stderr}"
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    // Issue #295 under --profile sensor-demo: Sensor field inside non-linear record
+    // reports explicit non-range diagnostic via bowfin run.
+    let sensor_field_path = dir.join("issue295_sensor_field.bow");
+    fs::write(
+        &sensor_field_path,
+        "// comment\nrecord Bad { handle: Sensor }\nfunction demo() {}\n",
+    )
+    .unwrap();
+    let sensor_field_out = run(&[
+        "run",
+        sensor_field_path.to_str().unwrap(),
+        "--function",
+        "demo",
+        "--profile",
+        "sensor-demo",
+        "--scenario",
+        "sample",
+        "--grants",
+        "all",
+    ]);
+    assert_eq!(sensor_field_out.status.code(), Some(1));
+    assert!(!sensor_field_out.stderr.contains(&0x60));
+    let sensor_field_stderr = String::from_utf8(sensor_field_out.stderr).unwrap();
+    assert!(
+        sensor_field_stderr.contains("record Bad field handle cannot have non-range type Sensor"),
+        "{sensor_field_stderr}"
+    );
+    assert!(
+        !sensor_field_stderr.contains("unknown range type"),
+        "{sensor_field_stderr}"
+    );
+    let _ = fs::remove_file(&sensor_field_path);
     let _ = fs::remove_dir(&dir);
 }
