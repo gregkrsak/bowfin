@@ -1,5 +1,8 @@
 use std::fmt;
 
+use crate::diagnostics::is_invisible_or_bidi_format_scalar;
+use crate::output_path::sanitize_for_diagnostic;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub line: usize,
@@ -81,6 +84,138 @@ pub enum TokenKind {
     Eof,
 }
 
+impl TokenKind {
+    /// Return a human-readable plain-text description of an observed token for
+    /// parser diagnostics without leaking internal Rust enum names or Markdown
+    /// backtick characters.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Ident(name) => format!("identifier '{}'", sanitize_for_diagnostic(name)),
+            Self::Number(value) => format!("integer literal '{value}'"),
+            Self::Type => "keyword 'type'".into(),
+            Self::Range => "keyword 'range'".into(),
+            Self::Linear => "keyword 'linear'".into(),
+            Self::Record => "keyword 'record'".into(),
+            Self::Verified => "keyword 'verified'".into(),
+            Self::Fn => "keyword 'function'".into(),
+            Self::Return => "keyword 'return'".into(),
+            Self::While => "keyword 'while'".into(),
+            Self::Continue => "keyword 'continue'".into(),
+            Self::Break => "keyword 'break'".into(),
+            Self::If => "keyword 'if'".into(),
+            Self::Else => "keyword 'else'".into(),
+            Self::Bool => "type 'bool'".into(),
+            Self::Result => "type 'Result'".into(),
+            Self::Ok => "constructor 'Ok'".into(),
+            Self::Error => "constructor 'Error'".into(),
+            Self::Match => "keyword 'match'".into(),
+            Self::ReservedResult(name) => {
+                format!(
+                    "reserved Result-family spelling '{}'",
+                    sanitize_for_diagnostic(name)
+                )
+            }
+            Self::Less => "'<'".into(),
+            Self::Greater => "'>'".into(),
+            Self::GreaterEqual => "'>='".into(),
+            Self::FatArrow => "'=>'".into(),
+            Self::Arrow => "'->'".into(),
+            Self::Requires => "keyword 'requires'".into(),
+            Self::Ensures => "keyword 'ensures'".into(),
+            Self::Let => "keyword 'let'".into(),
+            Self::Mut => "keyword 'mutable'".into(),
+            Self::Old => "keyword 'old'".into(),
+            Self::True => "boolean literal 'true'".into(),
+            Self::False => "boolean literal 'false'".into(),
+            Self::Not => "'!'".into(),
+            Self::NotEqual => "'!='".into(),
+            Self::AndAnd => "'&&'".into(),
+            Self::OrOr => "'||'".into(),
+            Self::Equal => "'='".into(),
+            Self::EqualEqual => "'=='".into(),
+            Self::LessEqual => "'<='".into(),
+            Self::DotDot => "'..'".into(),
+            Self::MinusEqual => "'-='".into(),
+            Self::Minus => "'-'".into(),
+            Self::PlusEqual => "'+='".into(),
+            Self::Plus => "'+'".into(),
+            Self::LBrace => "'{'".into(),
+            Self::RBrace => "'}'".into(),
+            Self::LParen => "'('".into(),
+            Self::RParen => "')'".into(),
+            Self::Colon => "':'".into(),
+            Self::Comma => "','".into(),
+            Self::Semicolon => "';'".into(),
+            Self::Amp => "'&'".into(),
+            Self::Star => "'*'".into(),
+            Self::Dot => "'.'".into(),
+            Self::Eof => "end of file".into(),
+        }
+    }
+
+    /// Return a human-readable plain-text description of an expected token class
+    /// for parser expectation diagnostics without internal Rust enum names.
+    pub fn expected_description(&self) -> &'static str {
+        match self {
+            Self::Ident(_) => "identifier",
+            Self::Number(_) => "integer literal",
+            Self::Type => "keyword 'type'",
+            Self::Range => "keyword 'range'",
+            Self::Linear => "keyword 'linear'",
+            Self::Record => "keyword 'record'",
+            Self::Verified => "keyword 'verified'",
+            Self::Fn => "keyword 'function'",
+            Self::Return => "keyword 'return'",
+            Self::While => "keyword 'while'",
+            Self::Continue => "keyword 'continue'",
+            Self::Break => "keyword 'break'",
+            Self::If => "keyword 'if'",
+            Self::Else => "keyword 'else'",
+            Self::Bool => "type 'bool'",
+            Self::Result => "type 'Result'",
+            Self::Ok => "constructor 'Ok'",
+            Self::Error => "constructor 'Error'",
+            Self::Match => "keyword 'match'",
+            Self::ReservedResult(_) => "reserved Result-family keyword",
+            Self::Less => "'<'",
+            Self::Greater => "'>'",
+            Self::GreaterEqual => "'>='",
+            Self::FatArrow => "'=>'",
+            Self::Arrow => "'->'",
+            Self::Requires => "keyword 'requires'",
+            Self::Ensures => "keyword 'ensures'",
+            Self::Let => "keyword 'let'",
+            Self::Mut => "keyword 'mutable'",
+            Self::Old => "keyword 'old'",
+            Self::True => "boolean literal 'true'",
+            Self::False => "boolean literal 'false'",
+            Self::Not => "'!'",
+            Self::NotEqual => "'!='",
+            Self::AndAnd => "'&&'",
+            Self::OrOr => "'||'",
+            Self::Equal => "'='",
+            Self::EqualEqual => "'=='",
+            Self::LessEqual => "'<='",
+            Self::DotDot => "'..'",
+            Self::MinusEqual => "'-='",
+            Self::Minus => "'-'",
+            Self::PlusEqual => "'+='",
+            Self::Plus => "'+'",
+            Self::LBrace => "'{'",
+            Self::RBrace => "'}'",
+            Self::LParen => "'('",
+            Self::RParen => "')'",
+            Self::Colon => "':'",
+            Self::Comma => "','",
+            Self::Semicolon => "';'",
+            Self::Amp => "'&'",
+            Self::Star => "'*'",
+            Self::Dot => "'.'",
+            Self::Eof => "end of file",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
@@ -104,6 +239,34 @@ impl fmt::Display for LexError {
 }
 
 impl std::error::Error for LexError {}
+
+/// Format an unexpected Unicode scalar value decoded from source[i..] without
+/// casting UTF-8 lead bytes as Latin-1 or emitting raw Markdown backticks (0x60),
+/// C0/DEL/C1 control characters, or invisible bidirectional-override format bytes.
+fn format_unexpected_character_message(ch: char) -> String {
+    if ch == '\u{FEFF}' {
+        return "unexpected UTF-8 byte order mark (U+FEFF); save the .bow file as UTF-8 without BOM"
+            .into();
+    }
+    if ch == '\x60' {
+        return "unexpected character '\\x60' (U+0060)".into();
+    }
+    if ch.is_control() {
+        let escaped: String = ch.escape_default().collect();
+        return format!(
+            "unexpected control character '{escaped}' (U+{:04X})",
+            ch as u32
+        );
+    }
+    if is_invisible_or_bidi_format_scalar(ch) {
+        let escaped: String = ch.escape_unicode().collect();
+        return format!("unexpected character '{escaped}' (U+{:04X})", ch as u32);
+    }
+    if ch.is_ascii() {
+        return format!("unexpected character '{ch}'");
+    }
+    format!("unexpected character '{ch}' (U+{:04X})", ch as u32)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -183,19 +346,66 @@ pub(crate) fn lex_with_comments(
             }
         }
         match b {
-            b' ' | b'\t' | b'\r' => {
+            b' ' | b'\t' => {
                 i += 1;
                 column += 1;
+            }
+            // Accept canonical Windows CRLF line endings as a single line break
+            // while rejecting standalone bare carriage returns fail-closed so raw
+            // 0x0D bytes cannot desynchronize diagnostic columns or terminal output.
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                i += 2;
+                line += 1;
+                column = 1;
+            }
+            b'\r' => {
+                return Err(LexError {
+                    message:
+                        "unexpected bare carriage return (U+000D); use LF or CRLF line endings"
+                            .into(),
+                    span: Span {
+                        line,
+                        column,
+                        start: i,
+                        end: i + 1,
+                    },
+                });
             }
             b'\n' => {
                 i += 1;
                 line += 1;
                 column = 1;
             }
+            // Advance through '//' line comments one UTF-8 scalar value at a time
+            // so multi-byte characters increment column once per char rather than
+            // once per byte, stop cleanly before LF or CRLF terminators, and fail
+            // closed on any bare carriage return (0x0D not followed by 0x0A) so
+            // subsequent source code can never be smuggled inside a single-line comment.
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
                 has_comment = true;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
+                while i < bytes.len() {
+                    let ch = source[i..]
+                        .chars()
+                        .next()
+                        .expect("comment cursor always lies on a UTF-8 character boundary");
+                    if ch == '\n' {
+                        break;
+                    }
+                    if ch == '\r' {
+                        if bytes.get(i + 1) == Some(&b'\n') {
+                            break;
+                        }
+                        return Err(LexError {
+                            message: "unexpected bare carriage return (U+000D) inside line comment; use LF or CRLF line endings".into(),
+                            span: Span {
+                                line,
+                                column,
+                                start: i,
+                                end: i + 1,
+                            },
+                        });
+                    }
+                    i += ch.len_utf8();
                     column += 1;
                 }
             }
@@ -515,13 +725,21 @@ pub(crate) fn lex_with_comments(
                 &mut column,
             ),
             _ => {
+                // Decode the full Unicode scalar value from source[i..] so
+                // multi-byte UTF-8 characters (including leading UTF-8 BOM
+                // U+FEFF, mathematical minus U+2212, and non-ASCII letters)
+                // always produce char-boundary spans and sanitized messages.
+                let ch = source[i..]
+                    .chars()
+                    .next()
+                    .expect("lexer cursor always lies on a UTF-8 character boundary");
                 return Err(LexError {
-                    message: format!("unexpected character '{}'", b as char),
+                    message: format_unexpected_character_message(ch),
                     span: Span {
                         line,
                         column,
                         start: i,
-                        end: i + 1,
+                        end: i + ch.len_utf8(),
                     },
                 });
             }
@@ -658,5 +876,210 @@ mod tests {
         let err = lex("a # b").unwrap_err();
         assert_eq!(err.message, "unexpected character '#'");
         assert_eq!((err.span.start, err.span.end), (2, 3));
+    }
+
+    // Regression coverage for Issue #292: reject bare carriage returns (0x0D not
+    // immediately followed by 0x0A) both inside '//' line comments and in code
+    // while continuing to accept standard CRLF line endings everywhere.
+    #[test]
+    fn rejects_bare_carriage_return_inside_and_outside_comments_while_preserving_crlf() {
+        let comment_smuggle = "// header comment\rfunction main() { let bad: bool = 123; }\n";
+        let comment_err = lex(comment_smuggle).unwrap_err();
+        assert!(
+            comment_err
+                .message
+                .contains("bare carriage return (U+000D)"),
+            "{}",
+            comment_err.message
+        );
+        assert_eq!(
+            comment_err.span,
+            Span {
+                line: 1,
+                column: 18,
+                start: 17,
+                end: 18,
+            }
+        );
+
+        let outside_err = lex("function main() {\r    return;\n}\n").unwrap_err();
+        assert!(
+            outside_err
+                .message
+                .contains("bare carriage return (U+000D)"),
+            "{}",
+            outside_err.message
+        );
+        assert_eq!(
+            outside_err.span,
+            Span {
+                line: 1,
+                column: 18,
+                start: 17,
+                end: 18,
+            }
+        );
+
+        let crlf_tokens = lex("// header comment\r\nfunction main() {\r\n    return;\r\n}\r\n")
+            .expect("CRLF line endings must remain valid");
+        assert_eq!(crlf_tokens[0].kind, TokenKind::Fn);
+        assert_eq!(crlf_tokens[0].span.line, 2);
+        assert_eq!(crlf_tokens[0].span.column, 1);
+    }
+
+    // Regression coverage for Issue #293: decode full UTF-8 scalar values on
+    // unexpected bytes with valid char-boundary spans, escape backticks (0x60)
+    // and ANSI control characters, and track '//' comment columns per char.
+    #[test]
+    fn unexpected_utf8_scalars_keep_char_boundaries_sanitize_controls_and_count_comment_chars() {
+        let bom_source = "\u{FEFF}function main() {}\n";
+        let bom_err = lex(bom_source).unwrap_err();
+        assert!(
+            bom_err.message.contains("UTF-8 byte order mark (U+FEFF)"),
+            "{}",
+            bom_err.message
+        );
+        assert_eq!(
+            bom_err.span,
+            Span {
+                line: 1,
+                column: 1,
+                start: 0,
+                end: 3,
+            }
+        );
+        assert!(bom_source.is_char_boundary(bom_err.span.start));
+        assert!(bom_source.is_char_boundary(bom_err.span.end));
+
+        for (source, expected_glyph, expected_code) in [
+            ("a \u{2212} b", "\u{2212}", "U+2212"),
+            ("let \u{03B1} = 1;", "\u{03B1}", "U+03B1"),
+        ] {
+            let err = lex(source).unwrap_err();
+            assert!(err.message.contains(expected_glyph), "{}", err.message);
+            assert!(err.message.contains(expected_code), "{}", err.message);
+            assert!(source.is_char_boundary(err.span.start));
+            assert!(source.is_char_boundary(err.span.end));
+            assert_eq!(&source[err.span.start..err.span.end], expected_glyph);
+        }
+
+        let backtick_err = lex("function \x60main\x60() {}").unwrap_err();
+        assert!(!backtick_err.message.as_bytes().contains(&0x60));
+        assert!(
+            backtick_err.message.contains("\\x60") && backtick_err.message.contains("U+0060"),
+            "{}",
+            backtick_err.message
+        );
+
+        let ansi_err = lex("function \x1b[31mmain() {}").unwrap_err();
+        assert!(!ansi_err.message.as_bytes().contains(&0x1B));
+        assert!(
+            ansi_err.message.contains("\\u{1b}") && ansi_err.message.contains("U+001B"),
+            "{}",
+            ansi_err.message
+        );
+
+        let utf8_comment = "function f() { // caf\u{00E9}\u{2615}";
+        let tokens = lex(utf8_comment).unwrap();
+        let eof = tokens.last().unwrap();
+        assert_eq!(eof.kind, TokenKind::Eof);
+        assert_eq!(eof.span.line, 1);
+        assert_eq!(eof.span.column, utf8_comment.chars().count() + 1);
+    }
+
+    // Verify that TokenKind::describe and TokenKind::expected_description emit
+    // plain-English token descriptions with zero internal Rust enum names and
+    // zero Markdown backtick bytes (0x60) across every token variant.
+    #[test]
+    fn token_kind_descriptions_cover_all_variants_without_enum_names_or_backticks() {
+        let all_variants = [
+            TokenKind::Ident("sample_id".into()),
+            TokenKind::Number(42),
+            TokenKind::Type,
+            TokenKind::Range,
+            TokenKind::Linear,
+            TokenKind::Record,
+            TokenKind::Verified,
+            TokenKind::Fn,
+            TokenKind::Return,
+            TokenKind::While,
+            TokenKind::Continue,
+            TokenKind::Break,
+            TokenKind::If,
+            TokenKind::Else,
+            TokenKind::Bool,
+            TokenKind::Result,
+            TokenKind::Ok,
+            TokenKind::Error,
+            TokenKind::Match,
+            TokenKind::ReservedResult("err".into()),
+            TokenKind::Less,
+            TokenKind::Greater,
+            TokenKind::GreaterEqual,
+            TokenKind::FatArrow,
+            TokenKind::Arrow,
+            TokenKind::Requires,
+            TokenKind::Ensures,
+            TokenKind::Let,
+            TokenKind::Mut,
+            TokenKind::Old,
+            TokenKind::True,
+            TokenKind::False,
+            TokenKind::Not,
+            TokenKind::NotEqual,
+            TokenKind::AndAnd,
+            TokenKind::OrOr,
+            TokenKind::Equal,
+            TokenKind::EqualEqual,
+            TokenKind::LessEqual,
+            TokenKind::DotDot,
+            TokenKind::MinusEqual,
+            TokenKind::Minus,
+            TokenKind::PlusEqual,
+            TokenKind::Plus,
+            TokenKind::LBrace,
+            TokenKind::RBrace,
+            TokenKind::LParen,
+            TokenKind::RParen,
+            TokenKind::Colon,
+            TokenKind::Comma,
+            TokenKind::Semicolon,
+            TokenKind::Amp,
+            TokenKind::Star,
+            TokenKind::Dot,
+            TokenKind::Eof,
+        ];
+        let forbidden_enum_names = [
+            "Ident(",
+            "Number(",
+            "ReservedResult(",
+            "LBrace",
+            "RBrace",
+            "LParen",
+            "RParen",
+            "Semicolon",
+            "PlusEqual",
+            "MinusEqual",
+            "GreaterEqual",
+            "LessEqual",
+            "EqualEqual",
+            "NotEqual",
+            "FatArrow",
+            "DotDot",
+            "AndAnd",
+            "OrOr",
+        ];
+        for kind in &all_variants {
+            let observed = kind.describe();
+            let expected = kind.expected_description();
+            assert!(!observed.is_empty());
+            assert!(!expected.is_empty());
+            assert!(!observed.as_bytes().contains(&0x60), "{observed}");
+            assert!(!expected.as_bytes().contains(&0x60), "{expected}");
+            for forbidden in forbidden_enum_names {
+                assert!(!observed.contains(forbidden), "{observed}");
+                assert!(!expected.contains(forbidden), "{expected}");
+            }
+        }
     }
 }

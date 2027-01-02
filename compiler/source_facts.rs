@@ -123,7 +123,7 @@ mod tests {
         for (source, line, column, start, end) in [
             ("\n\n  type P = range 0..1;", 3, 3, 4, 8),
             ("\r\n\t type P = range 0..1;", 2, 3, 4, 8),
-            ("\r\tfn demo() {}", 1, 3, 2, 4),
+            ("\r\n\tfn demo() {}", 2, 2, 3, 5),
             ("\n function demo() {}", 2, 2, 2, 10),
         ] {
             let prepared = parse_source_with_facts(source).unwrap();
@@ -136,6 +136,10 @@ mod tests {
             assert_eq!(prepared.facts().first_code_token(), Some(expected));
             assert_eq!(lexer::lex(source).unwrap()[0].span, expected);
         }
+        assert!(matches!(
+            parse_source_with_facts("\r\tfn demo() {}"),
+            Err(FrontendError::Lex(_))
+        ));
     }
 
     #[test]
