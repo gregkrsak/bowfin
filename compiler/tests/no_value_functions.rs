@@ -293,7 +293,7 @@ fn bare_semicolon() {
 }
 #[test]
 fn call_semicolon() {
-    bad("fn f() { work() }", "Parse", "Semicolon");
+    bad("fn f() { work() }", "Parse", "expected ';'");
 }
 #[test]
 fn no_value_local() {
@@ -405,7 +405,11 @@ fn operator_statement() {
 }
 #[test]
 fn call_operator_statement() {
-    bad("fn f() { identity(true) == true; }", "Parse", "Semicolon");
+    bad(
+        "fn f() { identity(true) == true; }",
+        "Parse",
+        "expected ';'",
+    );
 }
 #[test]
 fn parenthesized_expression_statement() {
@@ -682,10 +686,12 @@ fn source_ast_hir_result_kind_and_distinct_forms_preserve_identity_and_spans() {
 #[test]
 fn public_ast_wrong_return_kinds_reject_before_ownership() {
     let mut a = parse_source("fn f() { return; }").unwrap();
+    let fn_span = ordinary_mut(&mut a, 0).span;
     ordinary_mut(&mut a, 0).return_type = Some(ast::ValueType {
         result_nodes: Vec::new(),
         name: "bool".into(),
         references: vec![],
+        span: fn_span,
     });
     let r = resolve::resolve(&a).unwrap();
     assert!(types::check(r).unwrap_err()[0]

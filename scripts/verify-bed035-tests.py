@@ -351,6 +351,39 @@ ISSUE_284_290_SLICE2_AUDIT_LIVE_IGNORED_COUNT = 30
 ISSUE_284_290_SLICE2_AUDIT_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
 ISSUE_284_290_SLICE2_AUDIT_COMPLETE_COUNT = 2966
 ISSUE_284_290_SLICE2_AUDIT_COMPLETE_SHA256 = "8c16e09cab8181917e0e699427545b0b04558956153aa52363555554b8d5ba7c"
+# Classified Slice 3 pre-v0.0.4 adversarial audit remediation regression
+# controls for Issues #291 ([F-275-1] parenthesized Result constructor sub-span
+# validation in HIR and execution validators), #292 ([F-275-2] fail-closed bare
+# carriage return rejection inside and outside '//' comments and LF-delimited
+# diagnostic line rendering), #293 ([F-275-3] full UTF-8 scalar decoding on
+# unexpected bytes, BOM diagnostic, UTF-8 '//' comment column counting, and
+# backtick/control/bidi diagnostic sanitization), #294 ([F-275-4] explicit EOF
+# unclosed-brace detection, direct unary-negation diagnostic, and human-readable
+# TokenKind descriptions), #295 ([F-275-5] explicit nested-record and non-range
+# built-in/resource record field diagnostics), and #297 ([F-275-6] multi-line
+# ordinary and verified signature span preservation). Peeled prior to Slice 2
+# (#284..#290) projection so all 2,966 predecessor active tests and 30 Stage N2
+# ignored controls remain byte-identical across all 40 Cargo targets.
+ISSUE_291_297_SLICE3_AUDIT_ADDITIONS = {
+    "lib.rs::diagnostics::tests::render_escapes_bare_cr_backticks_and_ansi_controls_with_aligned_caret": "issue_292_293_diagnostic_cr_backtick_and_ansi_sanitization_unit",
+    "lib.rs::hir::validate::multiple_fields::issue_291_parenthesized_result_constructors_pass_while_forged_variant_spans_reject": "issue_291_parenthesized_result_constructor_subspan_validation_unit",
+    "lib.rs::lexer::tests::rejects_bare_carriage_return_inside_and_outside_comments_while_preserving_crlf": "issue_292_bare_carriage_return_rejection_unit",
+    "lib.rs::lexer::tests::token_kind_descriptions_cover_all_variants_without_enum_names_or_backticks": "issue_294_token_kind_human_descriptions_unit",
+    "lib.rs::lexer::tests::unexpected_utf8_scalars_keep_char_boundaries_sanitize_controls_and_count_comment_chars": "issue_293_utf8_scalar_bom_sanitization_and_comment_columns_unit",
+    "lib.rs::parser::tests::issue_294_unary_negation_and_syntax_errors_use_human_token_descriptions": "issue_294_unary_negation_and_human_syntax_errors_unit",
+    "lib.rs::parser::tests::issue_294_unclosed_braces_report_missing_brace_across_ordinary_match_and_verified_blocks": "issue_294_unclosed_brace_eof_diagnostics_unit",
+    "tests/cli.rs::issue_291_292_293_294_295_297_cli_slice3_frontend_audit_regressions": "issue_291_292_293_294_295_297_cli_slice3_frontend_audit_e2e",
+    "tests/execution_cli.rs::issue_291_cli_build_emit_llvm_and_emit_c_parenthesized_result_constructors": "issue_291_cli_build_emit_llvm_and_emit_c_parenthesized_result_e2e",
+    "tests/resolution.rs::issue_295_records_diagnose_nested_record_and_non_range_fields_explicitly": "issue_295_nested_record_and_non_range_field_diagnostics_integration",
+    "tests/resolution.rs::issue_297_multiline_ordinary_and_verified_signatures_anchor_diagnostics_at_offending_tokens": "issue_297_multiline_signature_span_preservation_integration",
+    "tests/results.rs::issue_291_parenthesized_result_constructors_compile_and_execute_across_all_positions": "issue_291_parenthesized_result_constructors_all_positions_integration",
+}
+ISSUE_291_297_SLICE3_AUDIT_ADDITIONS_COUNT = 12
+ISSUE_291_297_SLICE3_AUDIT_ADDITIONS_SHA256 = "3f81dfa6d4a406c610284f6bd763df58ac2db1eeefec6ec72e8c4de8386dbe55"
+ISSUE_291_297_SLICE3_AUDIT_LIVE_IGNORED_COUNT = 30
+ISSUE_291_297_SLICE3_AUDIT_LIVE_IGNORED_SHA256 = "d8ab4c4bcf02ee4937e467694552d3ac61bc74830ca729145b7616b5553b147c"
+ISSUE_291_297_SLICE3_AUDIT_COMPLETE_COUNT = 2978
+ISSUE_291_297_SLICE3_AUDIT_COMPLETE_SHA256 = "2998507c277b16f2bc7c0b81f94793fc7dc9df00e4c34e3d1dc1595534208319"
 RETAINED_PRE_N1_CONFORMANCE = frozenset({
     "lib.rs::execution::machine::conformance::compare::tests::a_forged_projection_cannot_contradict_the_actual_primary_outcome",
     "lib.rs::execution::machine::conformance::compare::tests::fresh_selected_realms_preserve_one_identity_correspondence",
@@ -475,6 +508,33 @@ for target, group, ignored_group in zip(targets, groups, ignored_groups):
 
 assert len(stage_n1_ignored) == STAGE_N1_IGNORED_COUNT, "unexpected Stage N1 ignored control count"
 assert inventory_digest(stage_n1_ignored) == STAGE_N1_IGNORED_SHA256, "changed Stage N1 ignored control inventory"
+
+# First verify and hash-pin the live post-Issues-#291..#295,#297 Slice 3
+# frontend and IR lowering audit remediation active and ignored test inventories
+# across all 40 Cargo targets before peeling those 12 controls to recover the
+# exact Slice 2 (#284..#290) inventory.
+issue_291_297_slice3_audit_complete_actual = dict(actual)
+issue_291_297_slice3_audit_live_ignored = set(stage_n2a_ignored)
+assert len(ISSUE_291_297_SLICE3_AUDIT_ADDITIONS) == ISSUE_291_297_SLICE3_AUDIT_ADDITIONS_COUNT, "unexpected Issues #291-#297 addition definition count"
+assert inventory_digest(ISSUE_291_297_SLICE3_AUDIT_ADDITIONS) == ISSUE_291_297_SLICE3_AUDIT_ADDITIONS_SHA256, "changed Issues #291-#297 addition inventory"
+assert all(issue_291_297_slice3_audit_complete_actual.get(identity) == "ok" for identity in ISSUE_291_297_SLICE3_AUDIT_ADDITIONS), "missing or failing Issues #291-#297 active control"
+assert not (set(ISSUE_291_297_SLICE3_AUDIT_ADDITIONS) & (stage_n1_ignored | issue_291_297_slice3_audit_live_ignored)), "Issues #291-#297 active and ignored inventories overlap"
+
+assert len(issue_291_297_slice3_audit_live_ignored) == ISSUE_284_290_SLICE2_AUDIT_LIVE_IGNORED_COUNT == ISSUE_291_297_SLICE3_AUDIT_LIVE_IGNORED_COUNT, "unexpected live Issues #291-#297 ignored control count"
+assert inventory_digest(issue_291_297_slice3_audit_live_ignored) == ISSUE_291_297_SLICE3_AUDIT_LIVE_IGNORED_SHA256, "changed live Issues #291-#297 ignored control inventory"
+
+assert len(issue_291_297_slice3_audit_complete_actual) == ISSUE_284_290_SLICE2_AUDIT_COMPLETE_COUNT + ISSUE_291_297_SLICE3_AUDIT_ADDITIONS_COUNT == ISSUE_291_297_SLICE3_AUDIT_COMPLETE_COUNT, "unexpected Issues #291-#297 complete test count"
+assert inventory_digest(issue_291_297_slice3_audit_complete_actual) == ISSUE_291_297_SLICE3_AUDIT_COMPLETE_SHA256, "changed Issues #291-#297 complete test inventory"
+
+actual = {
+    identity: outcome
+    for identity, outcome in issue_291_297_slice3_audit_complete_actual.items()
+    if identity not in ISSUE_291_297_SLICE3_AUDIT_ADDITIONS
+}
+groups = [
+    [(name, outcome) for name, outcome in group if target + "::" + name not in ISSUE_291_297_SLICE3_AUDIT_ADDITIONS]
+    for target, group in zip(targets, groups)
+]
 
 # First verify and hash-pin the live post-Issues-#284..#290 Slice 2 ownership,
 # types, effects, and bounded outcome audit remediation active and ignored test
@@ -2170,3 +2230,17 @@ for identity, classification in sorted(ISSUE_284_290_SLICE2_AUDIT_ADDITIONS.item
 print(f"Issues #284-#290 additions SHA-256: {inventory_digest(ISSUE_284_290_SLICE2_AUDIT_ADDITIONS)}")
 print(f"Issues #284-#290 live ignored controls SHA-256: {inventory_digest(issue_284_290_slice2_audit_live_ignored)}")
 print(f"Issues #284-#290 live complete inventory SHA-256: {inventory_digest(issue_284_290_slice2_audit_complete_actual)}")
+
+assert not (set(issue_284_290_slice2_audit_complete_actual) & set(ISSUE_291_297_SLICE3_AUDIT_ADDITIONS)), "Issues #291-#297 addition substitutes a predecessor identity"
+assert set(issue_291_297_slice3_audit_complete_actual) == set(issue_284_290_slice2_audit_complete_actual) | set(ISSUE_291_297_SLICE3_AUDIT_ADDITIONS), "unexpected or missing Issues #291-#297 complete-profile identity"
+print(
+    f"Issues #291/#292/#293/#294/#295/#297 complete-profile reconciliation: {ISSUE_284_290_SLICE2_AUDIT_COMPLETE_COUNT} exact Issues #284-#290 predecessors + "
+    f"{ISSUE_291_297_SLICE3_AUDIT_ADDITIONS_COUNT} classified Slice 3 frontend/IR audit active additions = "
+    f"{ISSUE_291_297_SLICE3_AUDIT_COMPLETE_COUNT} passed across {ISSUE_228_EXPECTED_TARGETS} distinct Cargo targets; "
+    f"{ISSUE_291_297_SLICE3_AUDIT_LIVE_IGNORED_COUNT} pinned Stage N2 #[ignore] toolchain-backed differential controls"
+)
+for identity, classification in sorted(ISSUE_291_297_SLICE3_AUDIT_ADDITIONS.items()):
+    print(f"Issues #291-#297 control: {identity}; class={classification}")
+print(f"Issues #291-#297 additions SHA-256: {inventory_digest(ISSUE_291_297_SLICE3_AUDIT_ADDITIONS)}")
+print(f"Issues #291-#297 live ignored controls SHA-256: {inventory_digest(issue_291_297_slice3_audit_live_ignored)}")
+print(f"Issues #291-#297 live complete inventory SHA-256: {inventory_digest(issue_291_297_slice3_audit_complete_actual)}")

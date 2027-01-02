@@ -396,3 +396,85 @@ fn recurring_match_bindings_reenter_their_lexical_scope() {
     let source="type Count=range 0..3;fn three()->Count{return 3;}fn produce()->Result<success:bool,failure:bool>{return Ok(true);}fn demo()->Count{let mut count=three();while !(count==0){match produce(){Ok(value)=>{count=count-1;}Error(problem)=>{count=count-1;}}}return count;}";
     assert_eq!(run(source), "Count(0)");
 }
+
+// Regression coverage for Issue #291: parenthesized Ok(...), Error(...), and
+// Err(...) constructors (including nested parentheses) compile, validate, lower
+// to MIR, and execute identically across return, local binding, or-return
+// propagation, call argument, match scrutinee, conditional branch, and
+// sensor-demo profile positions.
+#[test]
+fn issue_291_parenthesized_result_constructors_compile_and_execute_across_all_positions() {
+    use bowfin_compiler::execution::{prepare_execution_with_profile, AdmissionLimits};
+    use bowfin_compiler::trusted::{Grants, Scenario, Selection};
+
+    let program_src = "type Pct = range 0..100;
+function pct(v: Pct) -> Pct { return v; }
+function unwrap_or_zero(res: Result<success: Pct, failure: Pct>) -> Pct {
+    match (res) {
+        Ok(v) => { return v; }
+        Error(e) => { return e; }
+    }
+}
+function make_branch(flag: bool, x: Pct) -> Result<success: Pct, failure: Pct> {
+    if flag {
+        return ((Ok(x)));
+    } else {
+        return (Error(pct(10)));
+    }
+}
+function choose_branch_return(
+    flag: bool,
+    existing: Result<success: Pct, failure: Pct>,
+    fallback: Pct
+) -> Result<success: Pct, failure: Pct> {
+    if flag {
+        return existing;
+    } else {
+        let _ignored = unwrap_or_zero(existing);
+        return (Ok(fallback));
+    }
+}
+function wrap_ok(x: Pct) -> Result<success: Pct, failure: Pct> {
+    return (Ok(x));
+}
+function propagate_parenthesized(x: Pct) -> Result<success: Pct, failure: Pct> {
+    let first = (wrap_ok(x)) or return;
+    let second = unwrap_or_zero(((Err(pct(5)))));
+    let third = unwrap_or_zero((Ok(first)));
+    let chosen = (choose_branch_return(false, (Error(pct(99))), third)) or return;
+    match (wrap_ok(chosen + second)) {
+        Ok(total) => { return (((Ok(total)))); }
+        Err(problem) => { return (Err(problem)); }
+    }
+}
+function demo() -> Result<success: Pct, failure: Pct> {
+    let branched = make_branch(true, 37) or return;
+    return propagate_parenthesized(branched);
+}
+";
+    let compiled = compile_source(program_src).expect("parenthesized Result program must compile");
+    let lowered = mir::lower(&compiled);
+    for func in lowered.functions() {
+        func.validate().expect("lowered MIR must validate");
+    }
+    assert_eq!(run(program_src), "Ok(Pct(42))");
+
+    let fail_branch_src = program_src.replace("make_branch(true, 37)", "make_branch(false, 37)");
+    assert_eq!(run(&fail_branch_src), "Error(Pct(10))");
+
+    let sensor_src =
+        "function wrap_sensor(sensor: Sensor) -> Result<success: Sensor, failure: SensorError> {
+    return ((Ok(sensor)));
+}
+function demo() -> Result<success: Reading, failure: SensorError> effects io {
+    let raw = sensor_open() or return;
+    let sensor = wrap_sensor(raw) or return;
+    let sample = sensor_read(&sensor) or return;
+    let _receipt = sensor_finish(sensor) or return;
+    return (Ok(sample));
+}
+";
+    let selection = Selection::sensor_demo(Scenario::Sample, Grants::ALL, &["demo"]).unwrap();
+    prepare_execution_with_profile(sensor_src, AdmissionLimits::default(), &selection)
+        .expect("parenthesized Result constructor with Sensor payload must admit");
+}

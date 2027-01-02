@@ -108,10 +108,14 @@ pub(super) fn expression(
             payload,
             variant_span,
         } => {
+            // Enforce non-empty bounded sub-span containment so parenthesized
+            // Result constructors ((Ok(x)), (Error(x)), (Err(x))) pass execution
+            // admission while forged empty or out-of-bounds variant spans fail closed.
             if !ordinary
                 || e.ty != ExprType::Result(*result)
                 || p.result_payload(*result, *tag).map(ExprType::from) != Some(payload.ty)
-                || variant_span.start != e.span.start
+                || variant_span.start < e.span.start
+                || variant_span.start >= variant_span.end
                 || variant_span.end > e.span.end
             {
                 return Err(bad());

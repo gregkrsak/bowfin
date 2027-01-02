@@ -595,10 +595,17 @@ impl Program {
                 let invalid = |message| {
                     Box::new(Diagnostic::semantic(expression.span, message, "Result construction requires one canonical active payload and exact origins"))
                 };
+                // Parenthesizing a Result constructor widens expression.span to
+                // the enclosing '(' .. ')' delimiters while variant_span retains
+                // the inner Ok, Error, or Err keyword span. Enforce non-empty
+                // bounded sub-span containment so parenthesized Result
+                // constructors pass validation while forged empty or
+                // out-of-bounds variant spans fail closed.
                 if !ordinary
                     || expression.ty != ExprType::Result(*result)
                     || self.result_payload(*result, *tag).map(ExprType::from) != Some(payload.ty)
-                    || variant_span.start != expression.span.start
+                    || variant_span.start < expression.span.start
+                    || variant_span.start >= variant_span.end
                     || variant_span.end > expression.span.end
                 {
                     return Err(invalid("invalid canonical Result constructor"));
@@ -2322,6 +2329,98 @@ mod multiple_fields {
                 }
             };
             assert!(broken.validate_record_expressions().is_err());
+        }
+    }
+
+    // Regression and falsification coverage for Issue #291: parenthesized Result
+    // constructors widen expression.span while keeping variant_span strictly
+    // contained inside expression.span. Verify that valid nested parenthesized
+    // Result constructors pass both HIR validation and execution validation,
+    // while forged empty, inverted, or out-of-bounds variant_span values fail
+    // closed in both validators.
+    #[test]
+    fn issue_291_parenthesized_result_constructors_pass_while_forged_variant_spans_reject() {
+        use crate::bounded::AdmissionLimits;
+        use crate::lexer::Span;
+
+        let source = "type Pct = range 0..100;
+                      function demo(x: Pct) -> Result<success: Pct, failure: bool> {
+                          return (((Ok(x))));
+                      }
+";
+        let program = crate::compile_source(source).expect("parenthesized Ok(x) must compile");
+        program
+            .validate_record_expressions()
+            .expect("parenthesized Ok(x) must pass HIR validation");
+        crate::execution::prepare_ordinary_synthetic(program.clone(), AdmissionLimits::default())
+            .expect("parenthesized Ok(x) must pass execution validation");
+
+        let Function::Ordinary(func) = &program.functions[0] else {
+            panic!("expected ordinary function");
+        };
+        let ValueStatement::Return { value, .. } = &func.body[0] else {
+            panic!("expected return statement");
+        };
+        let ExprKind::ResultConstruct { variant_span, .. } = value.kind else {
+            panic!("expected ResultConstruct");
+        };
+        assert!(value.span.start < variant_span.start);
+        assert!(variant_span.start < variant_span.end);
+        assert!(variant_span.end < value.span.end);
+
+        let forged_spans = [
+            // Starts before outer '('
+            Span {
+                start: value.span.start.saturating_sub(1),
+                end: variant_span.end,
+                ..variant_span
+            },
+            // Empty zero-width span inside expression.span
+            Span {
+                start: variant_span.start,
+                end: variant_span.start,
+                ..variant_span
+            },
+            // Inverted start > end inside expression.span
+            Span {
+                start: variant_span.end,
+                end: variant_span.start,
+                ..variant_span
+            },
+            // Extends past outer ')'
+            Span {
+                start: variant_span.start,
+                end: value.span.end + 1,
+                ..variant_span
+            },
+        ];
+
+        for bad_variant_span in forged_spans {
+            let mut mutated = program.clone();
+            let Function::Ordinary(f_mut) = &mut mutated.functions[0] else {
+                panic!();
+            };
+            let ValueStatement::Return { value: v_mut, .. } = &mut f_mut.body[0] else {
+                panic!();
+            };
+            let ExprKind::ResultConstruct {
+                variant_span: vs_mut,
+                ..
+            } = &mut v_mut.kind
+            else {
+                panic!();
+            };
+            *vs_mut = bad_variant_span;
+
+            assert!(
+                mutated.validate_record_expressions().is_err(),
+                "HIR validator must reject forged variant_span {bad_variant_span:?}"
+            );
+            assert!(
+                crate::execution::prepare_ordinary_synthetic(mutated, AdmissionLimits::default())
+                    .is_err(),
+                "execution validator must reject forged variant_span {bad_variant_span:?}"
+            );
         }
     }
 }

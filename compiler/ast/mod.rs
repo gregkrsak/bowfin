@@ -114,7 +114,8 @@ pub struct ValueParameter {
     pub ty: ValueType,
     pub span: Span,
 }
-/// Flat source reference prefixes preserve even unsupported nested signatures.
+/// Flat source reference prefixes preserve even unsupported nested signatures,
+/// and span records the exact source coordinates of the type annotation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueType {
     pub name: String,
@@ -122,11 +123,23 @@ pub struct ValueType {
     /// Flat postorder syntax avoids recursive type allocation and destruction.
     /// Empty for predecessor named types; the last node is the Result root.
     pub result_nodes: Vec<ResultTypeSyntax>,
+    /// Full source span of this type annotation from any leading '&' through
+    /// its closing identifier or '>' delimiter.
+    pub span: Span,
 }
+/// Individual postorder node inside a Result<success: ..., failure: ...> type
+/// annotation, retaining the exact source span of each payload or nested Result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultTypeSyntax {
-    Owned(String),
-    Result { success: usize, failure: usize },
+    Owned {
+        name: String,
+        span: Span,
+    },
+    Result {
+        success: usize,
+        failure: usize,
+        span: Span,
+    },
 }
 
 /// The two semantic variants. Both accepted failure spellings normalize here.
@@ -262,16 +275,21 @@ impl ValueStatement {
     }
 }
 
-// Straight-line verified function declaration carrying unresolved source contracts
-// and zero or more compound state-field assignment steps.
+// Straight-line verified function declaration carrying unresolved source
+// contracts, exact parameter and type token spans, and zero or more compound
+// state-field assignment steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedFunction {
     pub name: String,
     pub span: Span,
     pub state_param: String,
+    pub state_param_span: Span,
     pub state_type: String,
+    pub state_type_span: Span,
     pub amount_param: String,
+    pub amount_param_span: Span,
     pub amount_type: String,
+    pub amount_type_span: Span,
     pub requires: Expr,
     pub ensures: Expr,
     pub body: Vec<VerifiedAssign>,

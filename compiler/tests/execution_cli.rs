@@ -3312,6 +3312,97 @@ function bump_{idx}(x: Amount) -> Amount {{
     let _ = fs::remove_dir(&dir);
 }
 
+// Regression coverage for Issue #291 across bowfin build (--emit-llvm and
+// --emit-c): parenthesized Ok(...), Error(...), and Err(...) constructors
+// (including nested parentheses, call arguments, match scrutinees, conditional
+// branches, and --profile sensor-demo linear Sensor payloads) pass execution
+// validation and lower cleanly to both Direct LLVM IR and Restricted C17.
+#[test]
+fn issue_291_cli_build_emit_llvm_and_emit_c_parenthesized_result_constructors() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "bowfin-issue-291-build-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    let ord_bow = dir.join("parenthesized_results_build.bow");
+    let ord_ll = dir.join("parenthesized_results_build.ll");
+    let ord_c = dir.join("parenthesized_results_build.c");
+    fs::write(
+        &ord_bow,
+        "// Issue #291 native build emission fixture.\n         type Pct = range 0..100;\n         function pct(v: Pct) -> Pct { return v; }\n         function extract(r: Result<success: Pct, failure: Pct>) -> Pct {\n             match (r) {\n                 Ok(v) => { return v; }\n                 Error(e) => { return e; }\n             }\n         }\n         function branch_wrap(flag: bool, x: Pct) -> Result<success: Pct, failure: Pct> {\n             if flag {\n                 return ((Ok(x)));\n             } else {\n                 return (Error(pct(4)));\n             }\n         }\n         function wrap_ok(x: Pct) -> Result<success: Pct, failure: Pct> {\n             return (Ok(x));\n         }\n         function entry() -> Result<success: Pct, failure: Pct> {\n             let base = (wrap_ok(pct(25))) or return;\n             let bonus = extract(((Err(pct(17)))));\n             let checked = (branch_wrap(true, extract((Ok(base))))) or return;\n             return (((Ok(checked + bonus))));\n         }\n",
+    )
+    .unwrap();
+
+    for (flag, out_path) in [("--emit-llvm", &ord_ll), ("--emit-c", &ord_c)] {
+        let out = run(&[
+            "build",
+            ord_bow.to_str().unwrap(),
+            "--function",
+            "entry",
+            "--experimental-native",
+            flag,
+            "-o",
+            out_path.to_str().unwrap(),
+        ]);
+        assert!(
+            out.status.success(),
+            "Issue #291 ordinary build {flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out_path.is_file(), "expected emitted file for {flag}");
+        let _ = fs::remove_file(out_path);
+    }
+    let _ = fs::remove_file(&ord_bow);
+
+    let sensor_bow = dir.join("parenthesized_sensor_build.bow");
+    let sensor_ll = dir.join("parenthesized_sensor_build.ll");
+    let sensor_c = dir.join("parenthesized_sensor_build.c");
+    fs::write(
+        &sensor_bow,
+        "// Issue #291 sensor-demo native build emission fixture.\n         function relay(s: Sensor) -> Result<success: Sensor, failure: SensorError> {\n             return ((Ok(s)));\n         }\n         function monitor() -> Result<success: Reading, failure: SensorError> effects io {\n             let s0 = sensor_open() or return;\n             let s1 = relay(s0) or return;\n             let r = sensor_read(&s1) or return;\n             let _done = sensor_finish(s1) or return;\n             return (Ok(r));\n         }\n",
+    )
+    .unwrap();
+
+    for (flag, out_path) in [("--emit-llvm", &sensor_ll), ("--emit-c", &sensor_c)] {
+        let out = run(&[
+            "build",
+            sensor_bow.to_str().unwrap(),
+            "--function",
+            "monitor",
+            "--experimental-native",
+            "--profile",
+            "sensor-demo",
+            "--scenario",
+            "sample",
+            "--grants",
+            "all",
+            flag,
+            "-o",
+            out_path.to_str().unwrap(),
+        ]);
+        assert!(
+            out.status.success(),
+            "Issue #291 sensor-demo build {flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out_path.is_file(),
+            "expected sensor-demo emitted file for {flag}"
+        );
+        let _ = fs::remove_file(out_path);
+    }
+    let _ = fs::remove_file(&sensor_bow);
+    let _ = fs::remove_dir(&dir);
+}
+
 // Pull in Target #3 (ARM Cortex-M4F) Phase 3 and Phase 4 CLI integration tests
 // and ValidatedOutputPath CLI integration regressions as part of the canonical
 // tests/execution_cli.rs integration test target.
