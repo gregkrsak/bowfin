@@ -285,10 +285,10 @@ accepted!(branch_local_alias_does_not_escape,"fn f(flag: bool,b: Battery) -> Bat
 rejected!(
     malformed_dotted_read,
     "Parse",
-    "expected identifier",
+    "expected identifier, found ';'",
     "fn f(v: &Battery) -> Percent {return v.;}"
 );
-rejected!(unsupported_verified_shared_state,"Parse","Mut","verified fn bad(v: &Battery,p: Percent) requires p <= v.charge ensures v.charge == old(v.charge) - p {v.charge -= p;}");
+rejected!(unsupported_verified_shared_state,"Parse","expected keyword 'mutable'","verified fn bad(v: &Battery,p: Percent) requires p <= v.charge ensures v.charge == old(v.charge) - p {v.charge -= p;}");
 #[test]
 fn harness_reference_roots_remain_outside_supported_literal_state() {
     let source = format!(

@@ -558,7 +558,7 @@ fn public_ast_cannot_hide_conditional_value_beneath_construction() {
 fn declaration_boundary_does_not_authorize_record_or_bool_fields() {
     let source="type Percent = range 0..100; record Battery { charge: Percent } record Outer { inner: Battery }";
     assert!(
-        matches!(compile_source(source),Err(FrontendError::Resolve(e)) if e[0].message.contains("unknown range type Battery"))
+        matches!(compile_source(source),Err(FrontendError::Resolve(e)) if e[0].message.contains("record Outer field inner cannot have nested record type Battery"))
     );
     assert!(matches!(
         compile_source("record Bad { value: bool }"),
@@ -676,7 +676,7 @@ fn construction_missing_initializer_at_eof_has_targeted_parse_diagnostic() {
 fn nonempty_malformed_constructor_initializer_keeps_its_expression_diagnostic() {
     parse_diagnostic_at(
         "fn f(p: Percent) -> Battery {\n    return Battery { charge: p - ; };\n}",
-        "unsupported or malformed expression: Semicolon",
+        "unsupported or malformed expression: ';'",
         "- ;",
         2,
     );

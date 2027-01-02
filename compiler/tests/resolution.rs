@@ -264,3 +264,265 @@ fn public_collection_views_and_id_lookups_expose_the_same_entities() {
         assert_eq!(program.binding(binding.id), binding);
     }
 }
+
+// Regression coverage for Issue #295: non-linear and linear record declarations
+// referencing another declared record or a non-range built-in/resource type
+// (bool, Result, Sensor) report explicit nested-record or non-range diagnostics
+// rather than misdiagnosing them as unknown range identifiers.
+#[test]
+fn issue_295_records_diagnose_nested_record_and_non_range_fields_explicitly() {
+    use bowfin_compiler::execution::{prepare_execution_with_profile, AdmissionLimits, ErrorKind};
+    use bowfin_compiler::trusted::{Grants, Scenario, Selection};
+
+    let nested_non_linear = "type Pct = range 0..100;
+record Inner { x: Pct }
+record Outer { inner: Inner }
+";
+    let Err(FrontendError::Resolve(diags)) = compile_source(nested_non_linear) else {
+        panic!("expected resolution failure on nested non-linear record field");
+    };
+    assert_eq!(
+        diags[0].message,
+        "record Outer field inner cannot have nested record type Inner"
+    );
+    assert!(!diags[0].message.contains("unknown range type"));
+    assert_eq!(
+        &nested_non_linear[diags[0].span.start..diags[0].span.end],
+        "inner: Inner"
+    );
+
+    let self_cycle = "record Node { next: Node }
+";
+    let Err(FrontendError::Resolve(cycle_diags)) = compile_source(self_cycle) else {
+        panic!("expected resolution failure on self-referential record");
+    };
+    assert_eq!(
+        cycle_diags[0].message,
+        "record Node field next cannot have nested record type Node"
+    );
+
+    // Source-parsed bool and Result record fields report explicit non-range diagnostics.
+    for (source, expected_msg) in [
+        (
+            "record Bad { value: bool }",
+            "record Bad field value cannot have non-range type bool",
+        ),
+        (
+            "linear record Bad { value: bool }",
+            "linear record Bad field value cannot have non-range type bool",
+        ),
+        (
+            "type Pct = range 0..100; record Bad { value: Result<success: Pct, failure: Pct> }",
+            "record Bad field value cannot have non-range type Result",
+        ),
+        (
+            "linear record Bad { value: Result }",
+            "linear record Bad field value cannot have non-range type Result",
+        ),
+    ] {
+        let Err(FrontendError::Parse(parse_err)) = compile_source(source) else {
+            panic!("expected Parse failure on built-in non-range record field: {source}");
+        };
+        assert_eq!(parse_err.message, expected_msg);
+    }
+
+    // Profile resource Sensor in both ordinary and linear record declarations.
+    let selection = Selection::sensor_demo(Scenario::Sample, Grants::ALL, &["demo"]).unwrap();
+    for (source, expected_msg) in [
+        (
+            "record Bad { handle: Sensor }
+function demo() {}
+",
+            "record Bad field handle cannot have non-range type Sensor",
+        ),
+        (
+            "linear record Bad { handle: Sensor }
+function demo() {}
+",
+            "linear record Bad field handle cannot have non-range type Sensor",
+        ),
+    ] {
+        let err = prepare_execution_with_profile(source, AdmissionLimits::default(), &selection)
+            .err()
+            .expect("Sensor field inside record must fail closed");
+        assert_eq!(
+            err.kind,
+            ErrorKind::Frontend {
+                phase: "resolve",
+                message: expected_msg.into(),
+            }
+        );
+    }
+
+    // Public AST callers constructing bool or Result record field types directly.
+    for is_linear in [false, true] {
+        for builtin_ty in ["bool", "Result"] {
+            let mut ast = parse_source("record Bad { field_a: Placeholder }").unwrap();
+            ast.records[0].is_linear = is_linear;
+            ast.records[0].fields[0].ty = builtin_ty.into();
+            let diags = resolve::resolve(&ast).expect_err("non-range built-in field must reject");
+            let prefix = if is_linear { "linear record" } else { "record" };
+            assert_eq!(
+                diags[0].message,
+                format!("{prefix} Bad field field_a cannot have non-range type {builtin_ty}")
+            );
+        }
+    }
+}
+
+// Regression coverage for Issue #297: multi-line ordinary function signatures
+// (return types, parameter types, nested Result payloads, and reference return
+// types) and multi-line verified function signatures (state parameter, state
+// record type, amount parameter, and amount range type) preserve exact token
+// spans instead of anchoring diagnostics at line 1 of the function header.
+#[test]
+fn issue_297_multiline_ordinary_and_verified_signatures_anchor_diagnostics_at_offending_tokens() {
+    let assert_resolve_span =
+        |source: &str, expected_msg: &str, expected_slice: &str, expected_line: usize| {
+            let Err(FrontendError::Resolve(diags)) = compile_source(source) else {
+                panic!(
+                    "expected Resolve error for:
+{source}"
+                );
+            };
+            assert!(
+                diags[0].message.contains(expected_msg),
+                "expected '{expected_msg}', got '{}'",
+                diags[0].message
+            );
+            assert_eq!(
+                diags[0].span.line, expected_line,
+                "wrong line for '{expected_slice}' in:
+{source}"
+            );
+            assert_eq!(
+                &source[diags[0].span.start..diags[0].span.end],
+                expected_slice
+            );
+        };
+
+    // 1. Multi-line ordinary function unknown return type.
+    assert_resolve_span(
+        "type Pct = range 0..100;
+         function compute(
+             x: Pct
+         ) ->
+             UnknownReturn
+         {
+             return x;
+         }
+",
+        "unknown value type UnknownReturn",
+        "UnknownReturn",
+        5,
+    );
+
+    // 2. Multi-line ordinary function unknown parameter type on a separate line from parameter name.
+    assert_resolve_span(
+        "function compute(
+             first:
+                 UnknownParam
+         )
+         {
+         }
+",
+        "unknown value type UnknownParam",
+        "UnknownParam",
+        3,
+    );
+
+    // 3. Multi-line nested Result return type with unknown inner payload.
+    assert_resolve_span(
+        "type Pct = range 0..100;
+         function compute() -> Result<
+             success: Pct,
+             failure: Result<
+                 success: bool,
+                 failure: MissingPayload
+             >
+         > {
+             return Ok(1);
+         }
+",
+        "unknown value type MissingPayload",
+        "MissingPayload",
+        6,
+    );
+
+    // 4. Multi-line verified function unknown state record type.
+    assert_resolve_span(
+        "type Pct = range 0..100;
+         verified function drain(
+             b: &mutable
+                 MissingRecord,
+             a: Pct
+         )
+             requires a <= b.charge
+             ensures b.charge == old(b.charge) - a
+         {
+             b.charge -= a;
+         }
+",
+        "unknown record type MissingRecord",
+        "MissingRecord",
+        4,
+    );
+
+    // 5. Multi-line verified function unknown amount range type.
+    assert_resolve_span(
+        "type Pct = range 0..100;
+         record Battery { charge: Pct }
+         verified function drain(
+             b: &mutable Battery,
+             a:
+                 UnknownRange
+         )
+             requires a <= b.charge
+             ensures b.charge == old(b.charge) - a
+         {
+             b.charge -= a;
+         }
+",
+        "unknown range type UnknownRange",
+        "UnknownRange",
+        6,
+    );
+
+    // 6. Multi-line verified function duplicate parameter name anchors at second parameter.
+    assert_resolve_span(
+        "type Pct = range 0..100;
+         record Battery { charge: Pct }
+         verified function drain(
+             same_name: &mutable Battery,
+             same_name: Pct
+         )
+             requires same_name <= same_name.charge
+             ensures same_name.charge == old(same_name.charge)
+         {
+         }
+",
+        "duplicate declaration same_name",
+        "same_name",
+        5,
+    );
+
+    // 7. Multi-line ordinary reference return type error in type phase anchors at '&Pct'.
+    let ref_ret_src = "type Pct = range 0..100;
+                       function bad(v: &Pct)
+                           -> &Pct
+                       {
+                           return v;
+                       }
+";
+    let Err(FrontendError::Type(type_diags)) = compile_source(ref_ret_src) else {
+        panic!("expected Type error on reference return");
+    };
+    assert!(type_diags[0]
+        .message
+        .contains("reference return types are not supported"));
+    assert_eq!(type_diags[0].span.line, 3);
+    assert_eq!(
+        &ref_ret_src[type_diags[0].span.start..type_diags[0].span.end],
+        "&Pct"
+    );
+}

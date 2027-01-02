@@ -19,7 +19,10 @@ fn host(site: Allocation, resource: &'static str) {
     match site {
         Allocation::Syntax => assert!(error.origin.start > 0),
         Allocation::Scratch | Allocation::Table => {
-            assert_eq!((error.origin.start, error.origin.end), (0, SOURCE.len()));
+            assert_eq!(
+                &SOURCE[error.origin.start..error.origin.end],
+                "Result<success:bool,failure:bool>"
+            );
         }
     }
     // The scoped injection restores itself; this is a separate control, not an
@@ -144,17 +147,22 @@ fn exact_canonical_result_count_succeeds_and_next_distinct_pair_is_limit() {
 
 fn syntax(depth: usize) -> crate::ast::ValueType {
     use crate::ast::ResultTypeSyntax;
-    let mut nodes = vec![ResultTypeSyntax::Owned("bool".into())];
+    let mut nodes = vec![ResultTypeSyntax::Owned {
+        name: "bool".into(),
+        span: START,
+    }];
     for i in 0..depth {
         nodes.push(ResultTypeSyntax::Result {
             success: i,
             failure: 0,
+            span: START,
         });
     }
     crate::ast::ValueType {
         name: "Result".into(),
         references: Vec::new(),
         result_nodes: nodes,
+        span: START,
     }
 }
 #[test]
@@ -212,10 +220,13 @@ fn result_node_budget_failures_remain_limits_in_parser_and_resolver() {
     let crate::ast::FunctionDecl::Ordinary(f) = &mut ast.functions[0] else {
         panic!()
     };
-    f.parameters[0]
-        .ty
-        .result_nodes
-        .resize(4097, crate::ast::ResultTypeSyntax::Owned("bool".into()));
+    f.parameters[0].ty.result_nodes.resize(
+        4097,
+        crate::ast::ResultTypeSyntax::Owned {
+            name: "bool".into(),
+            span: START,
+        },
+    );
     let context = Context::new(AdmissionLimits::MAX);
     let errors = crate::resolve::resolve_bounded(&ast, &context)
         .err()

@@ -173,16 +173,20 @@ fn bare_literal_is_parsed_then_formed_in_typing() {
 }
 #[test]
 fn declarations_reject_unsupported_types_and_empty_shapes() {
-    for fields in [
-        "first: bool, second: Percent",
-        "first: &Percent, second: Percent",
-    ] {
-        bad(&format!("record Bad {{ {fields} }}"), "Parse", "expected");
-    }
+    bad(
+        "record Bad { first: bool, second: Percent }",
+        "Parse",
+        "record Bad field first cannot have non-range type bool",
+    );
+    bad(
+        "record Bad { first: &Percent, second: Percent }",
+        "Parse",
+        "expected identifier, found '&'",
+    );
     bad(
         "record Bad { first: Ticket, second: Percent }",
         "Resolve",
-        "unknown range type Ticket",
+        "record Bad field first cannot have nested record type Ticket",
     );
     bad("record Bad {}", "Parse", "at least one");
 }
