@@ -206,8 +206,8 @@ impl<'a> Parser<'a> {
                 program.statements.push(Statement::Call(self.parse_call()?));
             } else {
                 return Err(self.error(format!(
-                    "unsupported or unexpected top-level token in prototype: {:?}",
-                    self.peek_kind()
+                    "unsupported or unexpected top-level token in prototype: {}",
+                    self.peek_kind().describe()
                 )));
             }
         }
@@ -275,16 +275,30 @@ impl<'a> Parser<'a> {
             if !matches!(self.peek_kind(), TokenKind::Ident(_)) {
                 return Err(self.error("record declaration requires a field name".into()));
             }
-            let name = self.expect_ident()?;
+            let field_name = self.expect_ident()?;
             if !self.at(&TokenKind::Colon) {
                 return Err(
                     self.error("record declaration requires ':' after the field name".into())
                 );
             }
             self.advance();
+            // Diagnose built-in non-range keyword types (bool and Result)
+            // explicitly in record field position rather than emitting generic
+            // identifier or reserved-keyword syntax messages (Issue #295).
+            let record_kind = if is_linear { "linear record" } else { "record" };
+            if self.at(&TokenKind::Bool) {
+                return Err(self.error(format!(
+                    "{record_kind} {name} field {field_name} cannot have non-range type bool"
+                )));
+            }
+            if self.at(&TokenKind::Result) {
+                return Err(self.error(format!(
+                    "{record_kind} {name} field {field_name} cannot have non-range type Result"
+                )));
+            }
             let ty = self.expect_ident()?;
             fields.push(crate::ast::RecordFieldDecl {
-                name,
+                name: field_name,
                 ty,
                 span: Span {
                     end: self.tokens[self.current - 1].span.end,
@@ -319,15 +333,19 @@ impl<'a> Parser<'a> {
         let name = self.expect_ident()?;
         self.expect(&TokenKind::LParen)?;
 
+        let state_param_span = self.peek().span;
         let state_param = self.expect_ident()?;
         self.expect(&TokenKind::Colon)?;
         self.expect(&TokenKind::Amp)?;
         self.expect(&TokenKind::Mut)?;
+        let state_type_span = self.peek().span;
         let state_type = self.expect_ident()?;
         self.expect(&TokenKind::Comma)?;
 
+        let amount_param_span = self.peek().span;
         let amount_param = self.expect_ident()?;
         self.expect(&TokenKind::Colon)?;
+        let amount_type_span = self.peek().span;
         let amount_type = self.expect_ident()?;
         self.expect(&TokenKind::RParen)?;
 
@@ -339,6 +357,12 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace)?;
         let mut body = Vec::new();
         while !self.at(&TokenKind::RBrace) {
+            if self.at(&TokenKind::Eof) {
+                return Err(self.error(
+                    "unclosed '{' in verified function body; expected '}' before end of file"
+                        .into(),
+                ));
+            }
             let target = self.parse_field_access()?;
             let statement_span = target.span;
             // Verified bodies accept first-class compound addition and compound
@@ -352,8 +376,8 @@ impl<'a> Parser<'a> {
                 VerifiedAssignOp::Subtract
             } else {
                 return Err(self.error(format!(
-                    "unsupported or malformed prototype syntax: expected PlusEqual or MinusEqual, found {:?}",
-                    self.peek_kind()
+                    "unsupported or malformed prototype syntax: expected '+=' or '-=', found {}",
+                    self.peek_kind().describe()
                 )));
             };
             let operand = self.parse_expression(0)?;
@@ -371,9 +395,13 @@ impl<'a> Parser<'a> {
             name,
             span,
             state_param,
+            state_param_span,
             state_type,
+            state_type_span,
             amount_param,
+            amount_param_span,
             amount_type,
+            amount_type_span,
             requires,
             ensures,
             body,
@@ -381,6 +409,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value_type(&mut self) -> Result<crate::ast::ValueType, ParseError> {
+        let start = self.peek().span;
         let mut references = Vec::new();
         while self.at(&TokenKind::Amp) || self.at(&TokenKind::AndAnd) {
             if self.at(&TokenKind::AndAnd) {
@@ -405,10 +434,12 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_ident()?
         };
+        let end = self.tokens[self.current - 1].span.end;
         Ok(crate::ast::ValueType {
             name,
             references,
             result_nodes,
+            span: Span { end, ..start },
         })
     }
     fn parse_result_type_node(
@@ -438,6 +469,7 @@ impl<'a> Parser<'a> {
                 )),
             );
         }
+        let node_start = self.peek().span;
         let node = if self.at(&TokenKind::Result) {
             self.advance();
             self.expect(&TokenKind::Less)?;
@@ -455,13 +487,22 @@ impl<'a> Parser<'a> {
             }
             self.expect(&TokenKind::Colon)?;
             let failure = self.parse_result_type_node(nodes, depth + 1)?;
-            self.expect(&TokenKind::Greater)?;
-            crate::ast::ResultTypeSyntax::Result { success, failure }
+            let end = self.expect(&TokenKind::Greater)?.span.end;
+            crate::ast::ResultTypeSyntax::Result {
+                success,
+                failure,
+                span: Span { end, ..node_start },
+            }
         } else if self.at(&TokenKind::Bool) {
-            self.advance();
-            crate::ast::ResultTypeSyntax::Owned("bool".into())
+            let span = self.advance().span;
+            crate::ast::ResultTypeSyntax::Owned {
+                name: "bool".into(),
+                span,
+            }
         } else {
-            crate::ast::ResultTypeSyntax::Owned(self.expect_ident()?)
+            let span = self.peek().span;
+            let name = self.expect_ident()?;
+            crate::ast::ResultTypeSyntax::Owned { name, span }
         };
         // A parent may finish after its children fill the flat node budget.
         if nodes.len() >= 4096 {
@@ -556,6 +597,14 @@ impl<'a> Parser<'a> {
         let _depth = self.enter_depth()?;
         let mut body = Vec::new();
         while !self.at(&TokenKind::RBrace) {
+            // Check end-of-file explicitly before statement dispatch so an
+            // unclosed '{' block reports the missing '}' delimiter rather than
+            // misdiagnosing a no-value function as a bare expression statement.
+            if self.at(&TokenKind::Eof) {
+                return Err(
+                    self.error("unclosed '{' block; expected '}' before end of file".into())
+                );
+            }
             let span = self.tokens[self.current].span;
             if self.at(&TokenKind::Match) {
                 let stmt = self.parse_match_statement(span, loop_depth)?;
@@ -617,6 +666,11 @@ impl<'a> Parser<'a> {
             if !body.last().expect("parsed statement").falls_through()
                 && !self.at(&TokenKind::RBrace)
             {
+                if self.at(&TokenKind::Eof) {
+                    return Err(
+                        self.error("unclosed '{' block; expected '}' before end of file".into())
+                    );
+                }
                 let message = if matches!(body.last(), Some(ValueStatement::Continue { .. })) {
                     "statements after continue are unsupported in the current lexical block"
                 } else if matches!(body.last(), Some(ValueStatement::Break { .. })) {
@@ -645,6 +699,11 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace)?;
         let mut arms: Vec<crate::ast::MatchArm> = Vec::new();
         while !self.at(&TokenKind::RBrace) {
+            if self.at(&TokenKind::Eof) {
+                return Err(self.error(
+                    "unclosed '{' in match statement; expected '}' before end of file".into(),
+                ));
+            }
             let pattern_start = self.peek().span;
             let tag = self.parse_result_tag()?;
             if let Some(previous) = arms.iter().find(|arm| arm.tag == tag) {
@@ -957,6 +1016,11 @@ impl<'a> Parser<'a> {
                 Some(value) => ValueStatement::Return { value, span },
                 None => ValueStatement::ReturnNoValue { span },
             });
+            if self.at(&TokenKind::Eof) {
+                return Err(
+                    self.error("unclosed '{' block; expected '}' before end of file".into())
+                );
+            }
             if !self.at(&TokenKind::RBrace) {
                 return Err(self.error("return must terminate its lexical statement block; statements after return are not supported".into()));
             }
@@ -1237,8 +1301,19 @@ impl<'a> Parser<'a> {
                 self.advance();
                 ExprKind::BoolLiteral(value)
             }
-            TokenKind::Number(_) | TokenKind::Minus => {
-                ExprKind::IntegerLiteral(self.expect_number()?)
+            TokenKind::Number(_) => ExprKind::IntegerLiteral(self.expect_number()?),
+            // Distinguish negative integer literals (-5) from general unary
+            // negation (-x, -(a + b)) so users receive a direct prototype
+            // boundary diagnostic at '-' rather than an integer expectation error.
+            TokenKind::Minus => {
+                if self.lookahead_is(1, &TokenKind::Number(0)) {
+                    ExprKind::IntegerLiteral(self.expect_number()?)
+                } else {
+                    return Err(self.error(
+                        "unary operator - is supported only on integer literals in this prototype; unary negation of general expressions is not yet supported"
+                            .into(),
+                    ));
+                }
             }
             // Report prefix unary plus explicitly at the operator token rather
             // than falling through to a raw token-kind debug error.
@@ -1322,7 +1397,10 @@ impl<'a> Parser<'a> {
                 expression.kind
             }
             other => {
-                return Err(self.error(format!("unsupported or malformed expression: {other:?}")))
+                return Err(self.error(format!(
+                    "unsupported or malformed expression: {}",
+                    other.describe()
+                )))
             }
         };
         if self.at(&TokenKind::Dot) {
@@ -1515,7 +1593,7 @@ impl<'a> Parser<'a> {
                 Ok(name)
             }
             TokenKind::Result | TokenKind::Ok | TokenKind::Error | TokenKind::Match | TokenKind::ReservedResult(_) => Err(ParseError { span: self.peek().span, message: "the complete Result, Ok, Error, Err, and match spelling families are reserved and cannot be identifiers".into() }),
-            other => Err(self.error(format!("expected identifier, found {other:?}"))),
+            other => Err(self.error(format!("expected identifier, found {}", other.describe()))),
         }
     }
 
@@ -1565,7 +1643,7 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
-            other => Err(self.error(format!("expected integer, found {other:?}"))),
+            other => Err(self.error(format!("expected integer, found {}", other.describe()))),
         }
     }
 
@@ -1574,8 +1652,9 @@ impl<'a> Parser<'a> {
             Ok(self.advance().clone())
         } else {
             Err(self.error(format!(
-                "unsupported or malformed prototype syntax: expected {expected:?}, found {:?}",
-                self.peek_kind()
+                "unsupported or malformed prototype syntax: expected {}, found {}",
+                expected.expected_description(),
+                self.peek_kind().describe()
             )))
         }
     }
@@ -1685,5 +1764,106 @@ consume(&mut battery, 90);
             }
         ));
         assert_eq!(program.functions[0].as_verified().unwrap().body.len(), 1);
+    }
+
+    // Regression coverage for Issue #294: unclosed '{' blocks at end of file
+    // across empty no-value functions, post-return blocks, loop transfers, match
+    // statements, and verified function bodies report the missing '}' delimiter
+    // directly rather than misdiagnosing no-value functions as bare expressions.
+    #[test]
+    fn issue_294_unclosed_braces_report_missing_brace_across_ordinary_match_and_verified_blocks() {
+        for source in [
+            "function init() {
+",
+            "function f() -> bool { return true;
+",
+            "function f(flag: bool) { while flag { break;
+",
+            "function f(flag: bool) -> bool { if flag { return true; } else { return false; }
+",
+            "function f(r: Result<success: bool, failure: bool>) -> bool { match r {
+",
+            "function f(r: Result<success: bool, failure: bool>) -> bool { match r { Ok(v) => { return v; } Error(e) => { return e; }
+",
+            "verified function consume(b: &mutable Battery, a: Percent) requires a <= b.charge ensures b.charge == old(b.charge) - a {
+",
+        ] {
+            let tokens = lex(source).unwrap();
+            let err = parse(&tokens).unwrap_err();
+            assert!(
+                err.message.contains("unclosed '{'"),
+                "expected unclosed brace diagnostic for:
+{source}
+got: {}",
+                err.message
+            );
+            assert!(
+                !err.message.contains("bare expression statements"),
+                "{}",
+                err.message
+            );
+            assert!(!err.message.as_bytes().contains(&0x60), "{}", err.message);
+        }
+    }
+
+    // Regression coverage for Issue #294: unary '-' before non-literal
+    // expressions reports an explicit prototype boundary at '-', and malformed
+    // syntax uses human-readable token descriptions without Rust enum names.
+    #[test]
+    fn issue_294_unary_negation_and_syntax_errors_use_human_token_descriptions() {
+        for (source, expected_substr) in [
+            (
+                "function neg(x: Percent) -> Percent { return -x; }",
+                "unary operator - is supported only on integer literals",
+            ),
+            (
+                "function neg(x: Percent) -> Percent { return -(x + 1); }",
+                "unary operator - is supported only on integer literals",
+            ),
+            (
+                "function f() { work() }",
+                "expected ';', found '}'",
+            ),
+            (
+                "function f(x: bool { return; }",
+                "expected ')', found '{'",
+            ),
+            (
+                "1",
+                "integer literal '1'",
+            ),
+            (
+                "verified function bad(b: &mutable Battery, a: Percent) requires a <= b.charge ensures b.charge == old(b.charge) { b.charge = a; }",
+                "expected '+=' or '-=', found '='",
+            ),
+        ] {
+            let tokens = lex(source).unwrap();
+            let err = parse(&tokens).unwrap_err();
+            assert!(
+                err.message.contains(expected_substr),
+                "source: {source}
+expected: {expected_substr}
+got: {}",
+                err.message
+            );
+            for raw_enum in [
+                "Ident(",
+                "Number(",
+                "Semicolon",
+                "RBrace",
+                "LBrace",
+                "LParen",
+                "RParen",
+                "PlusEqual",
+                "MinusEqual",
+            ] {
+                assert!(
+                    !err.message.contains(raw_enum),
+                    "leaked raw TokenKind Debug string {raw_enum} in: {}",
+                    err.message
+                );
+            }
+            assert!(!err.message.as_bytes().contains(&0x60), "{}", err.message);
+        }
     }
 }
