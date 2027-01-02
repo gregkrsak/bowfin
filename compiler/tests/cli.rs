@@ -591,7 +591,7 @@ fn exclusive_reference_field_write_cli_preserves_proof_scope_and_final_gate_diag
 // 3. Passing --require-proof to check, repeating --require-proof, or omitting
 //    the input path after --require-proof fails closed with exit code 2.
 #[test]
-fn strict_require_proof_mode_enforces_at_least_one_proven_body_and_valid_flags() {
+fn strict_require_proof_mode_enforces_at_least_one_proven_body_and_validates_flags() {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 

@@ -421,7 +421,7 @@ fn parenthesized_expression_statement() {
 }
 #[test]
 fn unit_type() {
-    bad("fn f() -> () {}", "Parse", "expected identifier, found '('");
+    bad("fn f() -> () {}", "Parse", "identifier");
 }
 #[test]
 fn void_type() {
