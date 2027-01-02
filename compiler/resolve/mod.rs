@@ -55,6 +55,7 @@ pub(crate) struct ResolvedParameter {
     pub name: String,
     pub ty: ResolvedParameterType,
     pub span: Span,
+    pub type_span: Span,
 }
 #[derive(Debug)]
 pub(crate) enum ResolvedFunction {
@@ -68,6 +69,7 @@ pub(crate) struct ResolvedValueFunction {
     pub parameters: Vec<ParameterId>,
     /// None is explicitly NoValue; Some(T) is Value(T), never result inference.
     pub return_type: Option<ResolvedValueType>,
+    pub return_type_span: Option<Span>,
     pub effects: crate::effects::Declaration,
     pub body: Vec<ResolvedValueStatement>,
     pub span: Span,
@@ -517,8 +519,8 @@ fn resolve_with(
                 }
             }
             ast::FunctionDecl::Verified(f) => {
-                unreserved(&f.state_param, f.span).map_err(|e| vec![*e])?;
-                unreserved(&f.amount_param, f.span).map_err(|e| vec![*e])?;
+                unreserved(&f.state_param, f.state_param_span).map_err(|e| vec![*e])?;
+                unreserved(&f.amount_param, f.amount_param_span).map_err(|e| vec![*e])?;
             }
         }
         if resolver
@@ -602,16 +604,40 @@ fn resolve_with(
                         "non-linear records cannot wrap linear types, and Bowfin source record fields currently support only named range types because nested record fields are not yet supported in source",
                     )]);
                 }
-                if record.is_linear {
-                    return Err(vec![*error(
-                        declaration.span,
-                        format!(
-                            "linear record {} field {} cannot have nested record type {}",
-                            record.name, declaration.name, declaration.ty
-                        ),
-                        "Bowfin source record fields currently support only named range types; nested record fields are not yet supported in source",
-                    )]);
-                }
+                let record_kind = if record.is_linear {
+                    "linear record"
+                } else {
+                    "record"
+                };
+                return Err(vec![*error(
+                    declaration.span,
+                    format!(
+                        "{record_kind} {} field {} cannot have nested record type {}",
+                        record.name, declaration.name, declaration.ty
+                    ),
+                    "Bowfin source record fields currently support only named range types; nested record fields are not yet supported in source",
+                )]);
+            }
+            // Diagnose known non-range built-in or granted profile resource
+            // types on both ordinary and linear record fields explicitly so
+            // users do not receive a misleading unknown-range diagnostic.
+            let is_builtin_or_resource_non_range = declaration.ty == "bool"
+                || declaration.ty == "Result"
+                || (declaration.ty == "Sensor" && resolver.program.trusted.is_some());
+            if is_builtin_or_resource_non_range {
+                let record_kind = if record.is_linear {
+                    "linear record"
+                } else {
+                    "record"
+                };
+                return Err(vec![*error(
+                    declaration.span,
+                    format!(
+                        "{record_kind} {} field {} cannot have non-range type {}",
+                        record.name, declaration.name, declaration.ty
+                    ),
+                    "Bowfin source record fields currently support only named range types",
+                )]);
             }
             let ty = if record.is_linear {
                 resolver.ranges.get(&declaration.ty).copied().ok_or_else(|| {
@@ -751,11 +777,8 @@ impl Resolver<'_> {
             )
         })
     }
-    fn value_type(
-        &mut self,
-        ty: &ast::ValueType,
-        span: Span,
-    ) -> ResolutionResult<ResolvedValueType> {
+    fn value_type(&mut self, ty: &ast::ValueType) -> ResolutionResult<ResolvedValueType> {
+        let span = ty.span;
         let owned =
             if ty.result_nodes.is_empty() {
                 self.owned_type(&ty.name, span)?
@@ -782,30 +805,37 @@ impl Resolver<'_> {
                 .map_err(|failure| self.result_resource_error(failure))?;
                 for node in &ty.result_nodes {
                     let value = match node {
-                        ast::ResultTypeSyntax::Owned(name) => match self.owned_type(name, span)? {
+                        ast::ResultTypeSyntax::Owned {
+                            name,
+                            span: node_span,
+                        } => match self.owned_type(name, *node_span)? {
                             ResolvedValueType::Bool => hir::ValueType::Bool,
                             ResolvedValueType::Range(id) => hir::ValueType::Range(id),
                             ResolvedValueType::Record(id) => hir::ValueType::Record(id),
                             ResolvedValueType::Resource(id) => hir::ValueType::Resource(id),
                             _ => {
                                 return Err(error(
-                                    span,
+                                    *node_span,
                                     "invalid Result payload",
                                     "payloads must be ordinary owned values",
                                 ))
                             }
                         },
-                        ast::ResultTypeSyntax::Result { success, failure } => {
+                        ast::ResultTypeSyntax::Result {
+                            success,
+                            failure,
+                            span: node_span,
+                        } => {
                             let success = *values.get(*success).ok_or_else(|| {
                                 error(
-                                    span,
+                                    *node_span,
                                     "invalid Result success syntax identity",
                                     "type syntax must be finite postorder",
                                 )
                             })?;
                             let failure = *values.get(*failure).ok_or_else(|| {
                                 error(
-                                    span,
+                                    *node_span,
                                     "invalid Result failure syntax identity",
                                     "type syntax must be finite postorder",
                                 )
@@ -814,15 +844,15 @@ impl Resolver<'_> {
                                 |failure| {
                                     match failure {
                                 hir::results::AdmissionError::Source(message) => error(
-                                    span,
+                                    *node_span,
                                     message,
                                     "canonical Result identities preserve ordered payload roles",
                                 ),
                                 hir::results::AdmissionError::Resource(mut failure) => {
-                                    failure.span = span;
+                                    failure.span = *node_span;
                                     self.result_resource_error(failure)
                                 }
-                                }
+                            }
                                 },
                             )?;
                             hir::ValueType::Result(id)
@@ -902,6 +932,7 @@ impl Resolver<'_> {
         name: &str,
         ty: ResolvedParameterType,
         span: Span,
+        type_span: Span,
     ) -> ParameterId {
         let id = ParameterId(self.parameters.len());
         self.parameters.push(ResolvedParameter {
@@ -910,6 +941,7 @@ impl Resolver<'_> {
             name: name.into(),
             ty,
             span,
+            type_span,
         });
         id
     }
@@ -921,22 +953,24 @@ impl Resolver<'_> {
         match function {
             ast::FunctionDecl::Verified(f) => {
                 if f.state_param == f.amount_param {
-                    return Err(duplicate(f.span, &f.state_param));
+                    return Err(duplicate(f.amount_param_span, &f.state_param));
                 }
-                let state_type = self.record(&f.state_type, f.span)?;
-                self.validate_verified_record(state_type, f.span)?;
-                let amount_type = self.range(&f.amount_type, f.span)?;
+                let state_type = self.record(&f.state_type, f.state_type_span)?;
+                self.validate_verified_record(state_type, f.state_type_span)?;
+                let amount_type = self.range(&f.amount_type, f.amount_type_span)?;
                 let state_param = self.parameter(
                     id,
                     &f.state_param,
                     ResolvedParameterType::MutableRecord(state_type),
-                    f.span,
+                    f.state_param_span,
+                    f.state_type_span,
                 );
                 let parameter = self.parameter(
                     id,
                     &f.amount_param,
                     ResolvedParameterType::Range(amount_type),
-                    f.span,
+                    f.amount_param_span,
+                    f.amount_type_span,
                 );
                 Ok(Signature::Verified {
                     state_param,
@@ -954,18 +988,19 @@ impl Resolver<'_> {
                     if !names.insert(&p.name) {
                         return Err(duplicate(p.span, &p.name));
                     }
-                    let ty = self.value_type(&p.ty, p.span)?;
+                    let ty = self.value_type(&p.ty)?;
                     parameters.push(self.parameter(
                         id,
                         &p.name,
                         ResolvedParameterType::Value(ty),
                         p.span,
+                        p.ty.span,
                     ));
                 }
                 let return_type = f
                     .return_type
                     .as_ref()
-                    .map(|ty| self.value_type(ty, f.span))
+                    .map(|ty| self.value_type(ty))
                     .transpose()?;
                 let effects = crate::effects::Declaration::resolve(f.effects.as_ref())?;
                 Ok(Signature::Ordinary {
@@ -1378,7 +1413,7 @@ impl Resolver<'_> {
                     amount_param,
                 },
             ) => {
-                self.validate_verified_record(state_type, f.span)?;
+                self.validate_verified_record(state_type, f.state_type_span)?;
                 let mut scope = Scope {
                     state: Some((f.state_param.clone(), state_param, state_type)),
                     ..Scope::default()
@@ -1433,6 +1468,7 @@ impl Resolver<'_> {
                     name: f.name.clone(),
                     parameters,
                     return_type,
+                    return_type_span: f.return_type.as_ref().map(|ty| ty.span),
                     effects,
                     body,
                     span: f.span,
