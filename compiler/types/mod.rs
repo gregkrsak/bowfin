@@ -20,7 +20,7 @@ pub fn check(resolved: ResolvedProgram) -> Result<Program, Vec<Diagnostic>> {
             ResolvedParameterType::MutableRecord(id) => ParameterType::MutableRecord(id),
             ResolvedParameterType::Range(id) => ParameterType::Range(id),
             ResolvedParameterType::Value(ty) => {
-                ParameterType::Value(value_type(ty, parameter.span).map_err(|e| vec![*e])?)
+                ParameterType::Value(value_type(ty, parameter.type_span).map_err(|e| vec![*e])?)
             }
         };
         program.parameters.push(hir::Parameter {
@@ -35,14 +35,15 @@ pub fn check(resolved: ResolvedProgram) -> Result<Program, Vec<Diagnostic>> {
     // forward calls. No ordinary call can produce an escaping reference result.
     for function in &resolved.functions {
         if let ResolvedFunction::Ordinary(f) = function {
+            let return_span = f.return_type_span.unwrap_or(f.span);
             let ty = f
                 .return_type
-                .map(|ty| value_type(ty, f.span))
+                .map(|ty| value_type(ty, return_span))
                 .transpose()
                 .map_err(|e| vec![*e])?;
             if matches!(ty, Some(ValueType::SharedRef(_) | ValueType::MutableRef(_))) {
                 return Err(vec![Diagnostic::semantic(
-                    f.span,
+                    return_span,
                     "reference return types are not supported",
                     "escaping references and lifetime relationships remain unresolved",
                 )]);
