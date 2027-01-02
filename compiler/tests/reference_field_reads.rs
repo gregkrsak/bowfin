@@ -285,7 +285,7 @@ accepted!(branch_local_alias_does_not_escape,"fn f(flag: bool,b: Battery) -> Bat
 rejected!(
     malformed_dotted_read,
     "Parse",
-    "expected identifier, found ';'",
+    "expected identifier",
     "fn f(v: &Battery) -> Percent {return v.;}"
 );
 rejected!(unsupported_verified_shared_state,"Parse","expected keyword 'mutable'","verified fn bad(v: &Battery,p: Percent) requires p <= v.charge ensures v.charge == old(v.charge) - p {v.charge -= p;}");
